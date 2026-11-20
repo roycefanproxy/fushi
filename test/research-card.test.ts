@@ -36,12 +36,13 @@ import { ALICE, AT, DM, dm, finish, grp, harness, OWNER, started } from "./suppo
 const SECRET = "s3cr3t-token-value";
 
 /** A sessions world with the researcher and its card wired as fushid wires them, and a fake owner DM. */
-function cardWorld(o: { now?: () => Date; failSend?: boolean } = {}) {
+function cardWorld(o: { now?: () => Date; failSend?: boolean; manifest?: string } = {}) {
   const model = new FakeResearchModel();
   model.steps = [fetchStep("https://widget.example.com/notes", "Widget 4.2 caps retries at three.")];
   model.answer = "SUMMARY:\nWidget 4.2 caps retries.\nSOURCES:\nhttps://widget.example.com/notes";
   const ref: { r?: Researcher; c?: ResearchCards } = {};
   const h = harness({
+    ...(o.manifest !== undefined ? { manifest: o.manifest } : {}),
     extra: {
       research: {
         ask: (a) => (ref.r as Researcher).ask(a),
@@ -131,6 +132,57 @@ async function tainted(w: ReturnType<typeof cardWorld>) {
   const { q, sid } = await started(w.h, "e1", turn);
   await until(() => getSession(w.h.db, sid)?.outsideContent === true);
   return { s: w.h.sdk.queries.at(-1) ?? q, sid, turn };
+}
+
+/**
+ * A pack's typed tools: internal docs (a private read, safeguards §5), and code and aggregates (clean, and
+ * not a private read: owner decision).
+ */
+const PACK_TOOLS = `tools:
+  - name: acme_docs
+    description: Read an internal docs page.
+    args:
+      page: { type: string, maxLen: 200 }
+    command: [echo, "{page}"]
+    timeoutMs: 1000
+    cap: { bytes: 1000, lines: 10 }
+    dataClass: docs
+    profiles: [owner]
+  - name: code_read
+    description: Read code.
+    args:
+      path: { type: string, maxLen: 200 }
+    command: [echo, "{path}"]
+    timeoutMs: 1000
+    cap: { bytes: 1000, lines: 10 }
+    dataClass: code
+    profiles: [owner]
+  - name: acme_metrics
+    description: Read a service's error rate.
+    args:
+      service: { type: string, maxLen: 200 }
+    command: [echo, "{service}"]
+    timeoutMs: 1000
+    cap: { bytes: 1000, lines: 10 }
+    dataClass: aggregate
+    profiles: [owner]
+`;
+
+/** A pack tool's call as the runtime makes it: the guard allows it (and marks), then it ran. */
+async function packRead(
+  q: Awaited<ReturnType<typeof started>>["q"],
+  tool: string,
+  input: Record<string, unknown>,
+  response: string,
+) {
+  const id = `read-${tool}-${Math.random()}`;
+  assert.equal((await q.pre(mcpName(tool), input, id)).permissionDecision, "allow");
+  await q.hook("PostToolUse", {
+    tool_name: mcpName(tool),
+    tool_input: input,
+    tool_use_id: id,
+    tool_response: response,
+  });
 }
 
 const THREE = [
@@ -685,9 +737,10 @@ describe("research card: a tainted owner session's own questions (safeguards §5
 
 describe("research card: who gets one (safeguards §5)", () => {
   it("a clean owner session runs its own questions at once: no card", async () => {
-    const w = cardWorld();
+    const w = cardWorld({ manifest: PACK_TOOLS });
     const { q, sid } = await started(w.h, "e1", dm("what's new in widget 4.2 and 4.3?"));
     assert.equal(getSession(w.h.db, sid)?.outsideContent, false);
+    assert.equal(getSession(w.h.db, sid)?.privateRead, undefined, "no pack tool read: nothing private");
     const call = { questions: ["widget 4.2 release notes", "widget 4.3 release notes"] };
     assert.equal((await q.pre(mcpName("research"), call, "t1")).permissionDecision, "allow");
     assert.equal(getSession(w.h.db, sid)?.outsideContent, true, "marked as the call was allowed");
@@ -704,6 +757,136 @@ describe("research card: who gets one (safeguards §5)", () => {
     );
   });
 
+  it("a clean owner session that read internal docs through a pack's tool: its own questions go on one card, and it stays clean", async () => {
+    const w = cardWorld({ manifest: PACK_TOOLS });
+    const { q, sid } = await started(
+      w.h,
+      "e1",
+      dm("what does our runbook say about widget retries, and what's upstream?"),
+    );
+    assert.equal(getSession(w.h.db, sid)?.privateRead, undefined, "nothing private read yet");
+    await packRead(q, "acme_docs", { page: "runbooks/widget" }, "Widget retries: see the internal runbook.");
+    // Docs keep it clean (safeguards §4), but it read private content (§5), on its row too.
+    assert.equal(getSession(w.h.db, sid)?.outsideContent, false);
+    assert.equal(getSession(w.h.db, sid)?.privateRead, "internal docs (acme_docs)");
+    const queries = w.h.sdk.queries.length;
+    const call = { questions: ["widget 4.2 retry cap", "widget 4.3 retry changes"] };
+    assert.equal((await q.pre(mcpName("research"), call, "t1")).permissionDecision, "allow");
+    // Bound for the card, the call reads nothing from the web: the guard doesn't mark it.
+    assert.equal(getSession(w.h.db, sid)?.outsideContent, false, "not marked as the call was allowed");
+    const r = await q.tool("research", call);
+    assert.equal(r.isError, false, r.text);
+    assert.match(r.text, /A card with your 2 questions went to the owner's DM/);
+    await w.cards.idle();
+    assert.equal(w.card.length, 1, "one card for the batch");
+    const card = approvalOf(w);
+    assert.match(
+      card.summary,
+      new RegExp(
+        `^This conversation \\(${sid}\\) read internal docs \\(acme_docs\\), so its own web questions need your OK: a question it writes could carry that text to the web\\.`,
+      ),
+    );
+    assert.doesNotMatch(card.summary, /outside content/);
+    assert.equal(card.action, "1. widget 4.2 retry cap\n2. widget 4.3 retry changes");
+    assert.equal(w.model.prompts.length, 0, "nothing ran before the tap");
+    // It stays clean: no restart into the tainted variant; its next call goes on in the same process.
+    assert.equal(
+      (await q.pre(mcpName("reply"), { text: "Asked the owner." }, "x1")).permissionDecision,
+      "allow",
+    );
+    assert.equal(w.h.sdk.queries.length, queries, "no restart");
+    assert.equal(getSession(w.h.db, sid)?.outsideContent, false);
+    await finish(w.h, q, sid);
+    await w.cards.click({ cardId: card.token.refId, choice: "run", by: OWNER });
+    assert.equal(w.model.prompts.length, 2, "both ran on the one tap");
+    assert.equal(w.delivered.length, 1);
+    assert.ok(w.delivered[0]?.text.startsWith("[fushid] The owner ran your research card (2 questions)."));
+  });
+
+  it("code and aggregate reads don't count: a clean session's own questions after them run at once", async () => {
+    const w = cardWorld({ manifest: PACK_TOOLS });
+    const { q, sid } = await started(
+      w.h,
+      "e1",
+      dm("why does checkout retry twice, and is the error rate up?"),
+    );
+    await packRead(q, "code_read", { path: "pay/retry.go" }, "func retry() { /* twice */ }");
+    await packRead(q, "acme_metrics", { service: "checkout" }, "error_rate=0.4%");
+    assert.equal(getSession(w.h.db, sid)?.outsideContent, false, "code and aggregates are trusted");
+    assert.equal(getSession(w.h.db, sid)?.privateRead, undefined, "not a private read (owner decision)");
+    const call = { question: "widget library retry defaults" };
+    assert.equal((await q.pre(mcpName("research"), call, "t1")).permissionDecision, "allow");
+    const r = await q.tool("research", call);
+    assert.equal(r.isError, false, r.text);
+    assert.equal(w.model.prompts.length, 1, "ran at once");
+    await w.cards.idle();
+    assert.equal(w.card.length, 0, "no card");
+  });
+
+  it("the private read outlives a restart of fushid", async () => {
+    const w = cardWorld({ manifest: PACK_TOOLS });
+    const { q, sid } = await started(w.h, "e1", dm("what does our runbook say about retries?"));
+    await packRead(q, "acme_docs", { page: "runbooks/retry" }, "Internal runbook.");
+    assert.equal(getSession(w.h.db, sid)?.privateRead, "internal docs (acme_docs)");
+    await finish(w.h, q, sid);
+    // A new fushid on the same registry resumes the session: the row keeps the read.
+    const h2 = w.h.restart();
+    const { q: q2 } = await started(h2, "e1", dm("and what does the library do upstream?"));
+    assert.equal(h2.mgr.sessionOf("e1")?.sessionId, sid);
+    const call = { question: "widget library retry defaults" };
+    assert.equal((await q2.pre(mcpName("research"), call, "t2")).permissionDecision, "allow");
+    const r = await q2.tool("research", call);
+    assert.equal(r.isError, false, r.text);
+    assert.match(r.text, /A card with your question went to the owner's DM/);
+    await w.cards.idle();
+    assert.equal(w.card.length, 1);
+    assert.match(
+      approvalOf(w).summary,
+      /read internal docs \(acme_docs\), so its own web questions need your OK/,
+    );
+    assert.equal(w.model.prompts.length, 0);
+    assert.equal(getSession(h2.db, sid)?.outsideContent, false);
+  });
+
+  it("a new session of the conversation inherits the private read (its summary seeds it)", async () => {
+    const w = cardWorld({ manifest: PACK_TOOLS });
+    const a = await started(w.h, "e1", dm("summarise our widget runbook"));
+    await packRead(a.q, "acme_docs", { page: "runbooks/widget" }, "Internal runbook.");
+    await finish(w.h, a.q, a.sid);
+    w.h.mgr.closeEpisode("e1", "test");
+    const b = await started(w.h, "e1", dm("now look upstream"));
+    assert.notEqual(b.sid, a.sid);
+    assert.equal(getSession(w.h.db, b.sid)?.privateRead, "internal docs (acme_docs)");
+    assert.equal(getSession(w.h.db, b.sid)?.outsideContent, false);
+    const r = await b.q.tool("research", { question: "widget upstream retry defaults" });
+    assert.equal(r.isError, false, r.text);
+    await w.cards.idle();
+    assert.equal(w.card.length, 1);
+    assert.equal(w.model.prompts.length, 0);
+  });
+
+  it("after a private read, people's own messages still run at once: no card", async () => {
+    const w = cardWorld({ manifest: PACK_TOOLS });
+    const turn = dm("what changed in widget 4.2?");
+    recordChatMessage(w.h.db, {
+      chatId: DM,
+      messageId: turn.messageId as string,
+      sender: OWNER,
+      fromFushi: false,
+      sentAt: new Date(AT),
+      text: turn.text,
+    });
+    const { q } = await started(w.h, "e1", turn);
+    await packRead(q, "acme_docs", { page: "notes/widget" }, "Internal notes.");
+    const call = { messages: [turn.messageId as string] };
+    assert.equal((await q.pre(mcpName("research"), call, "t1")).permissionDecision, "allow");
+    const r = await q.tool("research", call);
+    assert.equal(r.isError, false, r.text);
+    assert.equal(w.model.prompts.length, 1);
+    await w.cards.idle();
+    assert.equal(w.card.length, 0, "no card");
+  });
+
   it("a group can't write questions: its tool has none, and nothing reaches the researcher or a card", async () => {
     const w = cardWorld();
     const turn = grp("@FUSHI what changed in widget 4.2?");
@@ -712,8 +895,9 @@ describe("research card: who gets one (safeguards §5)", () => {
     assert.equal(r.isError, true);
     assert.match(r.text, /pass the IDs of the messages/);
     // Past the schema too: the registry's reader refuses a group's written questions, marked or not.
-    assert.equal(writtenQuestions(profileDef("group"), false), "refuse");
-    assert.equal(writtenQuestions(profileDef("group"), true), "refuse");
+    for (const outside of [false, true])
+      for (const readPrivate of [false, true])
+        assert.equal(writtenQuestions(profileDef("group"), { outside, readPrivate }), "refuse");
     await w.cards.idle();
     assert.equal(w.card.length, 0);
     assert.equal(w.model.prompts.length, 0);

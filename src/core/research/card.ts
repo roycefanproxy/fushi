@@ -1,7 +1,9 @@
 // The research card (safeguards §5): a tainted owner session's own web questions, on one card in the owner's
 // DM. A session that read outside content holds private data and untrusted content, so a question it writes
-// is an outflow (§2.5): a steered session could put private data in a web query. Rather than refusing it,
-// fushid shows the owner every question exactly as it would go, on one card per batch:
+// is an outflow (§2.5): a steered session could put private data in a web query. So is a clean session's
+// once it read internal docs through a pack's tool (a `docs` tool, or a class FUSHI doesn't know): a question it
+// writes could carry that text out. Rather than refusing it, fushid shows the owner every question exactly as
+// it would go, on one card per batch:
 //
 //   Send these 3 questions to the web? · 1. … 2. … 3. … · [Run all] [No]
 //
@@ -222,9 +224,17 @@ export interface ResearchCardAsk {
   chatId: string;
   /** The questions as the session passed them (checked here). */
   questions: readonly unknown[];
-  /** What marked the session, for the card's header. */
+  /**
+   * Why its questions need the owner's OK, for the card's header: it read outside content (`outside`, the
+   * default), or it is clean but read internal docs through a pack's tool (`privateRead`).
+   */
+  cause?: CardCause | undefined;
+  /** What marked the session, or the private content it read, for the card's header. */
   source?: string | undefined;
 }
+
+/** Why a card is shown (`ResearchCardAsk.cause`). */
+export type CardCause = "outside" | "privateRead";
 
 export type ResearchCardResult = { ok: true; cardId: string; text: string } | { ok: false; reason: string };
 
@@ -256,6 +266,7 @@ interface Pending {
   sessionId: string;
   chatId: string;
   questions: string[];
+  cause: CardCause;
   source: string;
   expiresAt: number;
   /** A fresh card made from the owner's quote-reply to an earlier one (its questions are the owner's). */
@@ -321,7 +332,8 @@ export class ResearchCards {
       sessionId: a.sessionId,
       chatId: a.chatId,
       questions: c.questions,
-      source: a.source ?? "outside content",
+      cause: a.cause ?? "outside",
+      source: a.source ?? (a.cause === "privateRead" ? "internal docs" : "outside content"),
       expiresAt: this.#now().getTime() + this.#ttl,
       edited: false,
     });
@@ -479,6 +491,7 @@ export class ResearchCards {
       sessionId: p.sessionId,
       chatId: p.chatId,
       questions: c.questions,
+      cause: p.cause,
       source: p.source,
       expiresAt: this.#now().getTime() + this.#ttl,
       edited: true,
@@ -672,9 +685,25 @@ export class ResearchCards {
   }
 }
 
+/** The card's reason, by its cause; one it doesn't know reads as outside content (the stricter wording). */
+function cardWhy(p: { sessionId: string; source: string; cause?: CardCause }): string {
+  const c = p.cause ?? "outside";
+  switch (c) {
+    case "privateRead":
+      return `This conversation (${p.sessionId}) read ${cut(p.source, 100)}, so its own web questions need your OK: a question it writes could carry that text to the web.`;
+    case "outside":
+      break;
+    default: {
+      const _unknown: never = c;
+      break;
+    }
+  }
+  return `This conversation (${p.sessionId}) read outside content (${cut(p.source, 100)}), so a question it writes can't go to the web on its own: a steered conversation could hide private data in one.`;
+}
+
 /** The card the owner sees: why it is shown, every question verbatim, Run all and No. */
 export function researchCard(
-  p: Pick<Pending, "sessionId" | "questions" | "source"> & { edited?: boolean },
+  p: Pick<Pending, "sessionId" | "questions" | "source"> & { cause?: CardCause; edited?: boolean },
   token: CardToken,
   ttlMs: number = RESEARCH_CARD_LIMITS.ttlMs,
 ): OutboundMessage & { form: "approval" } {
@@ -692,7 +721,7 @@ export function researchCard(
     title: one ? "Send this question to the web?" : `Send these ${n} questions to the web?`,
     summary: p.edited
       ? `Your edit of a research card from this conversation (${p.sessionId}). ${one ? "Here is your question" : "Here are your questions"}, exactly as ${one ? "it" : "they"} would go to FUSHI's researcher.`
-      : `This conversation (${p.sessionId}) read outside content (${cut(p.source, 100)}), so a question it writes can't go to the web on its own: a steered conversation could hide private data in one. ${one ? "Here it is" : "Here they are"}, exactly as ${one ? "it" : "they"} would go to FUSHI's researcher.`,
+      : `${cardWhy(p)} ${one ? "Here it is" : "Here they are"}, exactly as ${one ? "it" : "they"} would go to FUSHI's researcher.`,
     action: lines.join("\n"),
     reasons: [
       ...(marked.length > 0

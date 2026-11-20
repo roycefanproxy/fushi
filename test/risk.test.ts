@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { classify, type RiskContext, type RiskVerdict } from "../src/core/risk/classify.ts";
-import { CLEAN, markOutside, outsideSource } from "../src/core/risk/outside.ts";
+import { CLEAN, markOutside, outsideSource, privateSource } from "../src/core/risk/outside.ts";
 import { parseShell } from "../src/core/risk/shell.ts";
 
 const HOME = "/Users/owner";
@@ -583,6 +583,46 @@ describe("outside content", () => {
     assert.equal(src("mcp__fushi__log_lines").source, "user-level data from mcp__fushi__log_lines");
     assert.equal(src("mcp__fushi__new_class").source, "outside data from mcp__fushi__new_class");
     assert.equal(src("mcp__fushi__cli").source, "aggregate data from mcp__fushi__cli");
+  });
+
+  it("a pack's docs tool's result is private content, and so is an unknown class's; code, aggregate and user-level aren't (safeguards §5)", () => {
+    type Entry = { dataClass: "aggregate" | "user-level" | "code" | "docs"; passthrough?: boolean };
+    const rules = {
+      manifestTools: new Map<string, Entry>([
+        ["mcp__fushi__acme_docs", { dataClass: "docs" }],
+        ["mcp__fushi__code_search", { dataClass: "code" }],
+        ["mcp__fushi__acme_metrics", { dataClass: "aggregate" }],
+        ["mcp__fushi__log_lines", { dataClass: "user-level" }],
+        ["mcp__fushi__cli", { dataClass: "aggregate", passthrough: true }],
+        // Fail closed: a class this build doesn't know counts as docs.
+        ["mcp__fushi__new_class", { dataClass: "other" as Entry["dataClass"] }],
+      ]),
+      fushiTools: new Set(["mcp__fushi__knowledge_read", "mcp__fushi__recall"]),
+    };
+    const priv = (tool: string, trusted?: true) =>
+      privateSource({ kind: "tool", tool, ...(trusted ? { trusted } : {}) }, rules);
+    assert.equal(priv("mcp__fushi__acme_docs"), "internal docs (acme_docs)");
+    assert.equal(priv("mcp__fushi__new_class"), "internal docs (new_class)");
+    // Owner decision: code-then-web and metrics-then-web research are everyday; user-level marks anyway.
+    for (const tool of [
+      "mcp__fushi__code_search",
+      "mcp__fushi__acme_metrics",
+      "mcp__fushi__log_lines",
+      "mcp__fushi__cli",
+    ])
+      assert.equal(priv(tool), undefined, tool);
+    // Docs and code keep the session clean all the same (§4).
+    assert.equal(outsideSource({ kind: "tool", tool: "mcp__fushi__acme_docs" }, rules).outside, false);
+    // fushid's own tools, built-ins, a trusted read, the web and messages aren't a pack's tools.
+    for (const tool of ["mcp__fushi__knowledge_read", "mcp__fushi__recall", "Read", "Bash", "WebFetch"])
+      assert.equal(priv(tool, true), undefined, tool);
+    assert.equal(privateSource({ kind: "message", senderIsOwner: true }, rules), undefined);
+    assert.equal(privateSource({ kind: "carried", source: "x" }, rules), undefined);
+    assert.equal(
+      privateSource({ kind: "tool", tool: "mcp__fushi__acme_docs" }),
+      undefined,
+      "no rules: no pack",
+    );
   });
 
   it("marks every Bash call and file read the trust check didn't vouch for, naming its web or pack command", () => {

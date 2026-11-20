@@ -45,7 +45,8 @@ export interface BuiltCall {
   output?: OutputSpec;
   /**
    * A narrow write scope (./sandbox.ts `writeScopeRules`): the command may write only in a per-call temp
-   * folder and these declared folders (`~/` not yet resolved). Passthrough tools always have one.
+   * folder and these declared folders (`~/` not yet resolved). Passthrough tools always have one; a typed
+   * tool has one when it declares `writable`.
    */
   writes?: { dirs: string[] };
 }
@@ -140,6 +141,8 @@ export function buildCall(tool: ToolSpec, rawArgs: unknown, ctx: BuildContext): 
     hosts: tool.hosts,
     args: audit,
     ...(tool.output ? { output: tool.output } : {}),
+    // Its declared folders, as a passthrough tool's (without them, the runner's default sandbox).
+    ...(tool.writable ? { writes: { dirs: [...tool.writable] } } : {}),
   };
   if (tool.selectLines) {
     const from = values.get(tool.selectLines.from);

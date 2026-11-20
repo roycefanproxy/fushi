@@ -729,17 +729,26 @@ export function mayResearch(def: ProfileBase): boolean {
   }
 }
 
+/** What a session has read, as `writtenQuestions` judges it. */
+export interface ResearchState {
+  /** It read outside content (safeguards §4). */
+  readonly outside: boolean;
+  /** It read internal docs through a pack's manifest tool (src/core/risk/outside.ts `privateSource`). */
+  readonly readPrivate: boolean;
+}
+
 /**
  * What its `research` does now with questions the session wrote (safeguards §5, §2.5): `run` them at once
- * (a clean owner session: no untrusted content, so no outflow card), put them on one approval card in the
- * owner's DM (`card`: a tainted owner session, whose written questions are an outflow the owner approves),
- * or `refuse` them (people's messages only, `none`, or a value it doesn't know).
+ * (a clean owner session that read nothing private through a pack's tools), put them on one approval card
+ * in the owner's DM (`card`: a tainted owner session, whose written questions are an outflow the owner
+ * approves, or a clean one that read internal docs through a pack's tool, since a question could carry their text
+ * to the web), or `refuse` them (people's messages only, `none`, or a value it doesn't know).
  */
-export function writtenQuestions(def: ProfileBase, outside: boolean): "run" | "card" | "refuse" {
+export function writtenQuestions(def: ProfileBase, s: ResearchState): "run" | "card" | "refuse" {
   const r = def.research;
   switch (r) {
     case "messagesOrQuestion":
-      return outflowsRefused(def, outside) ? "card" : "run";
+      return outflowsRefused(def, s.outside) || s.readPrivate !== false ? "card" : "run";
     case "messages":
     case "none":
       return "refuse";

@@ -335,9 +335,11 @@ export const ToolSpec = z
      */
     passthrough: PassthroughSpec.optional(),
     /**
-     * A passthrough tool's own data and cache folders (absolute or `~/`), the only places besides a per-call
-     * temp folder its command may write (./sandbox.ts `writeScopeRules`). Refused at run time when one is the
-     * home, FUSHI's home, or holds or sits in a never-writable place (`~/.ssh`, all of `~/Library`, …).
+     * The tool's own data and cache folders (absolute or `~/`), the only places besides a per-call temp
+     * folder (also its cwd and TMPDIR) its command may write (./sandbox.ts `writeScopeRules`). Refused at run
+     * time when one is the home, FUSHI's home, or holds or sits in a never-writable place (`~/.ssh`, all of
+     * `~/Library`, …). A passthrough tool always runs write-scoped (none declared: the temp folder only); a
+     * typed tool only when it declares this (recommended), else with the runner's default sandbox.
      */
     writable: z
       .array(
@@ -419,10 +421,6 @@ export const ToolSpec = z
     if (tool.output && tool.selectLines)
       issue("output shaping reads the whole JSON output: drop selectLines", ["selectLines"]);
 
-    if (tool.writable && !tool.passthrough)
-      issue("`writable` is for a passthrough tool (other tools keep the runner's default sandbox)", [
-        "writable",
-      ]);
     if (tool.passthrough) {
       const why = "a passthrough tool";
       if (Object.keys(tool.args).length > 0)

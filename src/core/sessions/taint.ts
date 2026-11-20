@@ -6,7 +6,7 @@
 //   - `toolMark` judges a tool call by what it reads (./../risk/outside.ts for the tool, ../risk/trust.ts for
 //     a Bash call's commands and a file tool's paths). The guard calls it as a call is allowed (before it
 //     runs: what the input decides marks then), and again after it ran (fail closed, before any other
-//     after-tool work).
+//     after-tool work). It also records the session's first private read (`markPrivate`, safeguards §5).
 //   - The inheritance reads are ../registry/carried.ts: what a marked session wrote carries its mark (topic
 //     entries, people notes, memory facts and repo memory, briefs, jobs, FUSHI's own chat lines, an
 //     episode's earlier sessions), and a session that reads it, or starts from it, takes the mark.
@@ -14,7 +14,13 @@ import { readdirSync, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { EventHub } from "../protocol/hub.ts";
 import { type Db, updateSession } from "../registry/index.ts";
-import { type ContentSource, FILE_READ_TOOLS, markOutside, type OutsideRules } from "../risk/outside.ts";
+import {
+  type ContentSource,
+  FILE_READ_TOOLS,
+  markOutside,
+  type OutsideRules,
+  privateSource,
+} from "../risk/outside.ts";
 import { bashTrust, type FileStamp, pathTrust, type TrustedPlaces } from "../risk/trust.ts";
 import { summaryOf } from "./manager-helpers.ts";
 import type { Live } from "./manager-types.ts";
@@ -48,6 +54,17 @@ export function markLive(
   });
   // Safeguards §4 step 4: the session manager narrows the session at its mark (`Live.marked`).
   if (!before.outside && live.integrity.outside) live.marked?.();
+  return true;
+}
+
+/**
+ * Safeguards §5: records the session's first private read (src/core/risk/outside.ts `privateSource`) on it
+ * and its row, once; it never goes back. True when this was the first.
+ */
+export function markPrivate(o: Pick<MarkOptions, "db">, live: Live, source: string): boolean {
+  if (live.privateRead !== undefined) return false;
+  live.privateRead = source;
+  updateSession(o.db, live.sessionId, { privateRead: source });
   return true;
 }
 
@@ -119,6 +136,9 @@ export async function toolMark(
 ): Promise<void> {
   const source = await toolSourceOf(call.tool, call.input, places);
   markLive(o, live, source, rules);
+  // Safeguards §5: before it runs too, so a question written while it does is carded (fail closed).
+  const priv = privateSource(source, rules);
+  if (priv !== undefined) markPrivate(o, live, priv);
   if (call.phase === "after" && !call.failed && !live.integrity.outside)
     rememberWrite(live, call.tool, call.input, places);
 }

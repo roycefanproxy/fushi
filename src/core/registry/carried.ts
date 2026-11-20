@@ -82,6 +82,21 @@ export function episodeMark(db: Db, episodeId: string, sessionId: string): strin
 }
 
 /**
+ * The private read a new session of an episode starts with (safeguards §5): an earlier session of the
+ * episode read internal docs through a pack's tool (its rolling summary seeds the new one).
+ * Undefined: none did.
+ */
+export function episodePrivateRead(db: Db, episodeId: string, sessionId: string): string | undefined {
+  const r = db
+    .prepare(
+      "SELECT private_read FROM sessions WHERE episode_id = ? AND session_id <> ? AND private_read IS NOT NULL ORDER BY created_at LIMIT 1",
+    )
+    .get(episodeId, sessionId) as { private_read: string } | undefined;
+  // As it was: the conversation read it ("this conversation read internal docs (…)" on the card).
+  return r?.private_read;
+}
+
+/**
  * Why a brief starts its coding session marked: the session that drafted it had read outside content when
  * it did (the brief's approval records that), or the session is one FUSHI no longer knows.
  */

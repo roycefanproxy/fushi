@@ -101,7 +101,31 @@ The session calls `acme {argv: ["--site", "b", "logs", "search", "level:error"]}
 | Writes | only in a per-call temp folder (the call's cwd and `TMPDIR`, removed after the call) and the `writable` folders, under the runner's Seatbelt profile (`writeScopeRules` in `src/core/manifests/sandbox.ts`). A `writable` folder is refused at call time when it is the home, FUSHI's home, outside the home, or holds or sits in a never-writable place (`~/.ssh`, all of `~/Library`, …), as written or through a link. Linux can't enforce this, so the call is refused there |
 | Output | `user-level` or `aggregate`; a passthrough call marks the session whatever its class (safeguards §4); recordings follow §4 above (a `user-level` tool records only its argument names) |
 
-When the parse is unclear, the call is refused, with the reason the session reads. The argv that runs, and the audit row, are the checked one: a default added, a dash-led value joined. Other tools keep the default profile: opting one into a write scope means passing its folders to `sandbox.prepare` (`PrepareOptions.writes`), and checking that its commands still work without writing their usual caches.
+When the parse is unclear, the call is refused, with the reason the session reads. The argv that runs, and the audit row, are the checked one: a default added, a dash-led value joined.
+
+## 4b. `writable` on typed tools
+
+A typed tool (named `args`, no `passthrough`) may declare `writable` too, and **declaring it is recommended**:
+
+```yaml
+- name: acme_docs
+  description: Read a page of the internal wiki.
+  args:
+    page: { type: string, maxLen: 200 }
+  command: [/usr/local/bin/acme-wiki, read, "{page}"]
+  timeoutMs: 30000
+  cap: { bytes: 65536, lines: 400 }
+  dataClass: docs
+  profiles: [owner]
+  hosts: [wiki.example-corp.test]
+  writable: [~/.cache/acme-wiki]   # the CLI's own cache: the only place it writes, besides the call's temp folder
+```
+
+| | |
+|---|---|
+| Validation | the same as a passthrough tool's: 1 to 8 unique folders, each absolute or `~/`, no quotes, backslashes, control characters or `.`/`..` segments, never `~/` or `/`. At call time a folder is refused when it is the home, FUSHI's home, outside the home, or holds or sits in a never-writable place (`~/.ssh`, all of `~/Library`, …), as written or through a link |
+| What runs | the runner's write scope, exactly as for a passthrough tool (`BuiltCall.writes`): the command writes only in a per-call temp folder (its cwd and `TMPDIR`, removed after the call) and the declared folders, never a `.git` or a bare `<name>.git` in them. Linux can't enforce this, so the call is refused there |
+| Without it | the tool keeps the runner's default profile, as before (writes not restricted), so existing packs load and run unchanged. Before declaring it, check that the command still works without writing its usual caches elsewhere |
 
 ## 5. User-level data per chat
 

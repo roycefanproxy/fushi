@@ -25,6 +25,12 @@ export interface SessionRow {
   rollingSummary: string;
   outsideContent: boolean;
   outsideSources: string[];
+  /**
+   * Safeguards §5: the first internal docs the session read through a pack's manifest tool
+   * (`privateSource`), or undefined. Clean or not, its own web questions then go on the
+   * research card.
+   */
+  privateRead: string | undefined;
   task: string | undefined;
   deployedCommit: string | undefined;
   briefId: string | undefined;
@@ -59,6 +65,7 @@ interface Row {
   rolling_summary: string;
   outside_content: number;
   outside_sources: string;
+  private_read: string | null;
   task: string | null;
   deployed_commit: string | null;
   brief_id: string | null;
@@ -93,6 +100,7 @@ const fromRow = (r: Row): SessionRow => ({
   rollingSummary: r.rolling_summary,
   outsideContent: r.outside_content === 1,
   outsideSources: JSON.parse(r.outside_sources) as string[],
+  privateRead: u(r.private_read),
   task: u(r.task),
   deployedCommit: u(r.deployed_commit),
   briefId: u(r.brief_id),
@@ -196,6 +204,7 @@ export interface SessionPatch {
   rollingSummary?: string;
   outsideContent?: boolean;
   outsideSources?: readonly string[];
+  privateRead?: string;
   task?: string;
   deployedCommit?: string;
   stoppedAt?: string | null;
@@ -214,6 +223,7 @@ const COLUMNS: Record<keyof SessionPatch, string> = {
   rollingSummary: "rolling_summary",
   outsideContent: "outside_content",
   outsideSources: "outside_sources",
+  privateRead: "private_read",
   task: "task",
   deployedCommit: "deployed_commit",
   stoppedAt: "stopped_at",

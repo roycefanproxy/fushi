@@ -136,7 +136,7 @@ export function taintedRefusal(
  */
 function taintedResearch(profile: SessionProfile, source: string | undefined): TaintedCall {
   const refuse: TaintedCall = { decision: "refuse", reason: researchRefusal(source), outflow: false };
-  const how = writtenQuestions(profileDef(profile, { outside: true }), true);
+  const how = writtenQuestions(profileDef(profile, { outside: true }), { outside: true, readPrivate: false });
   switch (how) {
     case "card":
       return { decision: "card" };

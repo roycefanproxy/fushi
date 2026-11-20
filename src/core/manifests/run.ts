@@ -5,8 +5,8 @@
 // command that tried an undeclared host through the proxy comes back `refused`, naming the host. T17: a
 // caller's `record` hook gets each run call's input and its raw output before shaping, except for a tool
 // that shapes its output or is user-level: then only what the session was served (the eval Recorder).
-// A passthrough tool (./passthrough.ts) runs with a write scope: its per-call temp folder (also its cwd and
-// TMPDIR) and its declared `writable` folders, nothing else.
+// A passthrough tool (./passthrough.ts), and a typed tool that declares `writable`, runs with a write scope:
+// its per-call temp folder (also its cwd and TMPDIR) and its declared `writable` folders, nothing else.
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -64,7 +64,7 @@ export interface RunOptions {
    */
   record?: (r: RunRecord) => void;
   /**
-   * The owner's home and FUSHI's runtime home, for a passthrough tool's `writable` folders (`~/` resolves
+   * The owner's home and FUSHI's runtime home, for a tool's `writable` folders (`~/` resolves
    * against `home`; neither home, nor a never-writable place, may be one). Defaults to this user's home and
    * `FUSHI_HOME` or `~/.fushi`.
    */

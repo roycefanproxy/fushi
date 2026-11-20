@@ -610,6 +610,12 @@ export interface Live {
   turn?: Turn;
   integrity: SessionIntegrity;
   /**
+   * Safeguards §5: the first internal docs it read through a pack's manifest tool
+   * (src/core/risk/outside.ts `privateSource`), kept in its row too; undefined for none. It never goes back.
+   * Its own web questions then go on the research card, though it stays clean.
+   */
+  privateRead?: string | undefined;
+  /**
    * The mark the running process was opened with (safeguards §4 step 4): its profile's variant. While the
    * session is marked and this is false, the session is between its mark and the restart.
    */

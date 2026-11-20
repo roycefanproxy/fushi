@@ -35,6 +35,7 @@ import {
   dropWaitingOutbox,
   enqueueInbound,
   episodeMark,
+  episodePrivateRead,
   finishTaken,
   getSession,
   holdTakenAtShutdown,
@@ -396,9 +397,14 @@ export class SessionManager implements SessionsForRouter {
       });
       // Safeguards §4: a session starts with the marks of what it starts from.
       const inherited = this.#startMarks(sessionId, spec, coding);
+      // Safeguards §5: and the private read of an earlier session of its episode.
+      const priv = episodePrivateRead(db, spec.episodeId, sessionId);
       const marked =
-        inherited.length > 0
-          ? updateSession(db, sessionId, { outsideContent: true, outsideSources: inherited })
+        inherited.length > 0 || priv !== undefined
+          ? updateSession(db, sessionId, {
+              ...(inherited.length > 0 ? { outsideContent: true, outsideSources: inherited } : {}),
+              ...(priv !== undefined ? { privateRead: priv } : {}),
+            })
           : r;
       emit("session.updated", { session: summaryOf(marked) });
       return marked;

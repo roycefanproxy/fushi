@@ -1816,6 +1816,14 @@ CREATE TRIGGER card_tokens_used_once BEFORE UPDATE OF used_at ON card_tokens
   BEGIN SELECT RAISE(ABORT, 'a card token is used once'); END;
 `;
 
+// Migration 28 (safeguards §5): a session that read internal docs through a pack's manifest tool (data class
+// `docs`, or one FUSHI doesn't know) keeps that on its row, so a restart or a resume keeps it:
+// its own web questions go on the research card, though it stays clean. NULL: none read; else the first
+// such read, for the card's header. Additive.
+const v28 = `
+ALTER TABLE sessions ADD COLUMN private_read TEXT;
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, sql: v1 },
   { version: 2, sql: v2 },
@@ -1855,4 +1863,5 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 25, sql: v25, kind: "expand", name: "trusted write grants" },
   { version: 26, sql: v26, kind: "expand", name: "the registry records its chat adapter" },
   { version: 27, sql: v27, kind: "expand", name: "research card tokens" },
+  { version: 28, sql: v28, kind: "expand", name: "sessions keep their private reads" },
 ];

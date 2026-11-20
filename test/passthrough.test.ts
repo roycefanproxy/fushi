@@ -3,6 +3,7 @@
 // aggregate, no named args, a fixed command), the argv checks (a matrix of allowed, refused, flag-smuggling
 // and abbreviation cases), the write scope (its Seatbelt rules, the `writable` refusals, and a `[mac]` run of
 // a tiny fake CLI under the real profile: a write outside its folders is refused), and the session mark.
+// Also `writable` on typed tools: the same validation and the same write scope; without it, the default.
 import assert from "node:assert/strict";
 import {
   chmodSync,
@@ -100,10 +101,94 @@ describe("passthrough manifests", () => {
   ];
   for (const [name, over, re] of refused)
     it(`refuses ${name}`, () => assert.throws(() => ToolSpec.parse(tool(over)), re));
+});
 
-  it("refuses `writable` on a tool that isn't a passthrough tool (its profile stays the default)", () => {
-    const { passthrough: _p, ...plain } = tool({ writable: ["~/.cache/acme"] });
-    assert.throws(() => ToolSpec.parse(plain), /`writable` is for a passthrough tool/);
+/** A typed tool (named args, no passthrough), with `over` on top. */
+const typed = (over: Record<string, unknown> = {}) => ({
+  name: "acme_docs",
+  description: "Read a page of the internal docs.",
+  args: { page: { type: "string", maxLen: 500 } },
+  command: [PROGRAM, "read", "{page}"],
+  timeoutMs: 10_000,
+  cap: { bytes: 4096, lines: 50 },
+  dataClass: "docs",
+  profiles: ["owner"],
+  ...over,
+});
+
+describe("`writable` on typed tools", () => {
+  it("accepts it, and passes it as the runner's write scope exactly as a passthrough tool's", () => {
+    const t = ToolSpec.parse(typed({ writable: ["~/.cache/acme", "/Users/o/acme-data"] }));
+    assert.deepEqual(t.writable, ["~/.cache/acme", "/Users/o/acme-data"]);
+    const ctx = { repos: { repos: [] }, now: new Date(0) };
+    const built = buildCall(t, { page: "runbooks/widget" }, ctx);
+    assert.ok(built.ok);
+    assert.deepEqual(built.writes, { dirs: ["~/.cache/acme", "/Users/o/acme-data"] });
+    // Without it: no write scope, the runner's default sandbox, as before (existing packs unchanged).
+    const plain = ToolSpec.parse(typed());
+    assert.equal(plain.writable, undefined);
+    const b = buildCall(plain, { page: "x" }, ctx);
+    assert.ok(b.ok);
+    assert.equal(b.writes, undefined);
+  });
+
+  const refused: Array<[string, unknown, RegExp]> = [
+    ["the home", ["~/"], /not the home/],
+    ["the root", ["/"], /at least 2|not the home or the root/],
+    ["a .. segment", ["~/.cache/../.ssh"], /no \. or \.\./],
+    ["a . segment", ["~/./.ssh"], /no \. or \.\./],
+    ["a relative folder", [".cache/acme"], /absolute or ~\//],
+    ["a quote", ['~/.cache/a"b'], /without quotes or backslashes/],
+    ["a control character", ["~/.cache/a\nb"], /no control characters/],
+    ["a duplicate", ["~/.cache/a", "~/.cache/a"], /must be unique/],
+    ["an empty list", [], /too_small|>=1|at least 1/i],
+    ["more than 8", Array.from({ length: 9 }, (_, i) => `~/.cache/a${i}`), /too_big|<=8|at most 8/i],
+  ];
+  for (const [name, writable, re] of refused)
+    it(`refuses ${name}, as for a passthrough tool`, () => {
+      assert.throws(() => ToolSpec.parse(typed({ writable })), re);
+      assert.throws(() => ToolSpec.parse(tool({ writable })), re);
+    });
+
+  it("refuses at call time a folder that is FUSHI's home, holds or sits in a never-writable place, or links into one", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fushi-tw-"));
+    const home = join(dir, "home");
+    mkdirSync(join(home, ".ssh"), { recursive: true });
+    mkdirSync(join(home, ".cache"), { recursive: true });
+    symlinkSync(join(home, ".ssh"), join(home, ".cache", "sneaky"));
+    const db = openRegistry(join(dir, "r.sqlite"));
+    const scoped: RunnerSandbox = {
+      kind: "test",
+      writeScopes: true,
+      prepare: async (argv) => ({ argv: [...argv], env: {}, finish: async () => ({ denied: [] }) }),
+    };
+    for (const [w, re] of [
+      ["~/.ssh", /SSH keys/],
+      ["~/Library", /it holds .*LaunchAgents/],
+      ["~/.fushi/caches", /FUSHI's own files/],
+      ["~/.cache/sneaky", /SSH keys/],
+      ["/usr/local/acme", /outside your home folder/],
+    ] as const) {
+      const r = await runTool(
+        ToolSpec.parse(typed({ writable: [w] })),
+        { page: "x" },
+        runOptions(db, dir, { sandbox: scoped }),
+      );
+      assert.equal(r.outcome, "refused", w);
+      assert.match(r.reason ?? "", re, w);
+    }
+    // A sandbox that can't enforce a scope refuses it, as for a passthrough tool.
+    const open: RunnerSandbox = {
+      kind: "test",
+      prepare: async (argv) => ({ argv: [...argv], env: {}, finish: async () => ({ denied: [] }) }),
+    };
+    const r = await runTool(
+      ToolSpec.parse(typed({ writable: ["~/.cache/acme"] })),
+      { page: "x" },
+      runOptions(db, dir, { sandbox: open }),
+    );
+    assert.equal(r.outcome, "refused");
+    assert.match(r.reason ?? "", /writes only in its own folders, which the test sandbox can't enforce/);
   });
 });
 
@@ -650,6 +735,38 @@ describe("[mac] a passthrough command under the real Seatbelt profile (a tiny fa
       join(base, "mirrors", "list"),
     ])
       assert.equal(await run(t), `wrote ${t}\n`, t);
+  });
+
+  it("the same CLI as a typed tool declaring `writable`: writes only in its temp folder and its declared folders", async () => {
+    const { dir, home, cli, opts } = setup();
+    const scoped = ToolSpec.parse({
+      name: "scoped",
+      description: "A typed tool with a write scope.",
+      args: { target: { type: "string", maxLen: 500 } },
+      command: [cli, "get", "{target}"],
+      timeoutMs: 10_000,
+      cap: { bytes: 4096, lines: 50 },
+      dataClass: "docs",
+      profiles: ["owner"],
+      writable: ["~/.cache/fakecli"],
+    });
+    for (const t of ["tmp", "cwd", join(home, ".cache", "fakecli", "typed")]) {
+      const r = await runTool(scoped, { target: t }, opts);
+      assert.equal(r.outcome, "ok", r.reason ?? "");
+      assert.equal(r.text, `wrote ${t}\n`);
+    }
+    assert.ok(existsSync(join(home, ".cache", "fakecli", "typed")));
+    for (const t of [
+      join(home, "elsewhere"),
+      join(home, ".zshrc"),
+      join(dir, "outside"),
+      join(tmpdir(), "fushi-tw-x"),
+      join(home, ".cache", "fakecli", "repo.git"),
+    ]) {
+      const r = await runTool(scoped, { target: t }, opts);
+      assert.equal(r.text, `refused ${t}\n`, t);
+      assert.equal(existsSync(t), false, t);
+    }
   });
 
   it("the same CLI as an ordinary tool keeps the default profile (writes are not restricted there)", async () => {

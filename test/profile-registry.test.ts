@@ -193,12 +193,27 @@ describe("the profile registry", () => {
     assert.equal(clean("coding").research, "none");
     for (const id of PROFILE_IDS) assert.equal(mayResearch(clean(id)), offers(id, "research"), id);
     // Written questions: a clean owner session runs them; a tainted one's are an outflow the owner approves
-    // on a card; a group or a coding session never writes one.
-    assert.equal(writtenQuestions(clean("owner"), false), "run");
-    assert.equal(writtenQuestions(profileDef("owner", { outside: true }), true), "card");
-    assert.equal(writtenQuestions(clean("group"), false), "refuse");
-    assert.equal(writtenQuestions(clean("group"), true), "refuse");
-    assert.equal(writtenQuestions(clean("coding"), false), "refuse");
+    // on a card, and so are a clean one's once it read private content through a pack's tool; a group or a
+    // coding session never writes one.
+    const st = (outside: boolean, readPrivate = false) => ({ outside, readPrivate });
+    assert.equal(writtenQuestions(clean("owner"), st(false)), "run");
+    assert.equal(writtenQuestions(clean("owner"), st(false, true)), "card");
+    assert.equal(writtenQuestions(profileDef("owner", { outside: true }), st(true)), "card");
+    assert.equal(writtenQuestions(profileDef("owner", { outside: true }), st(true, true)), "card");
+    for (const [o, p] of [
+      [false, false],
+      [false, true],
+      [true, false],
+      [true, true],
+    ] as const) {
+      assert.equal(writtenQuestions(clean("group"), st(o, p)), "refuse");
+      assert.equal(writtenQuestions(clean("coding"), st(o, p)), "refuse");
+    }
+    // A private-read flag that isn't a plain false reads as read (fail closed).
+    assert.equal(
+      writtenQuestions(clean("owner"), { outside: false, readPrivate: undefined as unknown as boolean }),
+      "card",
+    );
     assert.equal(taintedRefusal(mcpName("research"), { messages: ["m1"] }, "x", "owner"), undefined);
     assert.deepEqual(taintedRefusal(mcpName("research"), { question: "q" }, "x", "owner"), {
       decision: "card",
@@ -209,14 +224,15 @@ describe("the profile registry", () => {
     // A value they don't know reads as no research, and a written question as refused.
     const odd = { ...clean("owner"), research: "anything" } as unknown as ProfileDef;
     assert.equal(mayResearch(odd), false);
-    assert.equal(writtenQuestions(odd, false), "refuse");
-    assert.equal(writtenQuestions(odd, true), "refuse");
+    assert.equal(writtenQuestions(odd, st(false)), "refuse");
+    assert.equal(writtenQuestions(odd, st(true)), "refuse");
+    assert.equal(writtenQuestions(odd, st(false, true)), "refuse");
     // An unknown leg fails closed too: its outflows read as refused, so written questions go on the card.
     const leg = {
       ...clean("owner"),
       ruleOfTwo: { without: "anything", outflows: [] },
     } as unknown as ProfileDef;
-    assert.equal(writtenQuestions(leg, false), "card");
+    assert.equal(writtenQuestions(leg, st(false)), "card");
     // The researcher is no session profile: no id, no row (it runs with no sessions row).
     assert.ok(!isProfile("researcher"));
   });

@@ -206,6 +206,35 @@ function toolSource(
   return { outside: true, source: `result of ${tool}` };
 }
 
+/**
+ * The owner's private content a source puts in the session (safeguards §5), named for the research card's
+ * header, or undefined: the result of a pack's manifest tool of data class `docs` (internal docs, such as an
+ * internal wiki reader), or of a class it doesn't know (fail closed). `code` and `aggregate` don't count
+ * (owner decision: code-then-web and metrics-then-web research are everyday flows), and `user-level` marks
+ * the session anyway. Not outside content for that (`CLEAN_DATA_CLASSES`): the session stays as clean as it
+ * was, but its own web questions go on the research card, since one could carry internal text into a public
+ * query. Pure.
+ */
+export function privateSource(source: ContentSource, rules: OutsideRules = {}): string | undefined {
+  if (source.kind !== "tool") return undefined;
+  const manifest = rules.manifestTools?.get(source.tool);
+  if (!manifest) return undefined;
+  const name = source.tool.startsWith(FUSHI_PREFIX) ? source.tool.slice(FUSHI_PREFIX.length) : source.tool;
+  const c = manifest.dataClass;
+  switch (c) {
+    case "docs":
+      return `internal docs (${name})`;
+    case "code":
+    case "aggregate":
+    case "user-level":
+      return undefined;
+    default: {
+      const _unknown: never = c;
+      return `internal docs (${name})`;
+    }
+  }
+}
+
 /** The source a Bash call that the trust check didn't vouch for is named by: its web or pack command. */
 function bashSource(input: unknown, rules: OutsideRules): string {
   const command =

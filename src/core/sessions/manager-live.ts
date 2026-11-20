@@ -46,7 +46,7 @@ import {
   workspaceRefusal,
   workspaceRequest,
 } from "./manager-requests.ts";
-import { questionKey, research } from "./manager-research.ts";
+import { cleanCard, questionKey, research, researchState } from "./manager-research.ts";
 import {
   builtinsFor,
   groupAsk,
@@ -695,7 +695,7 @@ export function guardFor(
             l.pendingQuestion = undefined;
             if (!t && !window && tool === mcpName("research")) {
               const key = questionKey(input);
-              if (key !== undefined && writtenQuestions(def, l.integrity.outside) === "run")
+              if (key !== undefined && writtenQuestions(def, researchState(l)) === "run")
                 l.pendingQuestion = key;
             }
             if (t) return { reason: t.reason, restarting: false };
@@ -759,6 +759,13 @@ export function guardFor(
     },
     // Safeguards §4: the mark, before a call runs and again after it ran (./taint.ts).
     mark: async (tool, input, phase, m) => {
+      // Safeguards §5: a clean session's written questions bound for the card read nothing from the web
+      // (a run marks the session in the tool itself): no mark, so it stays clean.
+      if (tool === mcpName("research") && cleanCard(def, live(), input)) {
+        live().pendingQuestion = undefined;
+        if (phase === "after") calls.afterCall(live());
+        return;
+      }
       await toolMark(
         o,
         live(),
@@ -824,6 +831,7 @@ export function newLive(
     server,
     guard,
     integrity: { outside: row.outsideContent, sources: row.outsideSources },
+    ...(row.privateRead !== undefined ? { privateRead: row.privateRead } : {}),
     notes: [],
     boundaries: 0,
     restored: 0,
