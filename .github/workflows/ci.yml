@@ -8,7 +8,10 @@
 #   each shard with none failed. The tests that need macOS are named [mac] and skip themselves here.
 # - lint, on Linux: the goldens' guard (tools/golden-guard.sh: a PR that changes test/golden/ needs the
 #   `golden-update` label), typecheck and lint.
-# - check: the gate the main ruleset requires. It runs once the shards and lint are done, whatever their
+# - vocab, on Linux: no PR line, commit message, title or body names the owner's private vocabulary. The
+#   list is the Actions secret PRIVATE_VOCAB; tools/vocab-scan.ts (shared with the local guard) prints only
+#   where a hit is, never the text or the list, and the job fails if the secret is empty.
+# - check: the gate the main ruleset requires. It runs once the shards, lint and vocab are done, whatever their
 #   outcome, and fails unless every one of them succeeded; then it adds up the shards' counts and checks
 #   that together they ran every test file exactly once. (A matrix job is named `test (1/3)`, never `check`.)
 # - mac, on macOS: only the [mac] tests (`pnpm test:mac`, which sets FUSHI_LIVE_LAUNCHD=1: the real LaunchAgent
@@ -24,7 +27,8 @@ on:
   pull_request:
     # The default three, and a label added or removed: the goldens' guard reads the PR's labels from the
     # event, so adding `golden-update` runs CI again (so does any other label: a full run, the newest one).
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    # `edited`: a changed PR title or body, which the `vocab` job scans, runs it again (and the rest).
+    types: [opened, synchronize, reopened, labeled, unlabeled, edited]
 
 permissions:
   contents: read
@@ -108,19 +112,54 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm lint
 
+  vocab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The whole history: `git diff base...head` needs the merge base, wherever it is.
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: no private vocabulary in the PR
+        # The list reaches this step only through env, and goes to a mode-600 file: nothing echoes it, and
+        # the scan prints only file:line, "commit message of <sha>" or "PR title"/"PR body". The title and body
+        # also come through env, never inlined into the script. A fork's PR gets no secrets, so it fails too.
+        shell: bash
+        env:
+          PRIVATE_VOCAB: ${{ secrets.PRIVATE_VOCAB }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          [ "$HEAD_REPO" = "$GITHUB_REPOSITORY" ] ||
+            { echo "::error::a PR from a fork can't be scanned: it gets no PRIVATE_VOCAB"; exit 1; }
+          [ -n "${PRIVATE_VOCAB//[[:space:]]/}" ] || { echo "::error::PRIVATE_VOCAB is not set"; exit 1; }
+          list="$RUNNER_TEMP/private-vocab.txt"
+          trap 'rm -f "$list"' EXIT
+          (umask 077; printf '%s\n' "$PRIVATE_VOCAB" >"$list")
+          node tools/vocab-scan.ts "$list" "$BASE_SHA" "$HEAD_SHA"
+
   check:
-    needs: [test, lint]
+    needs: [test, lint, vocab]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: every shard and lint succeeded
+      - name: every shard, lint and vocab succeeded
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           echo "$NEEDS" | jq -e 'all(.[]; .result == "success")' >/dev/null ||
-            { echo "::error::the shards or lint didn't all succeed"; exit 1; }
+            { echo "::error::the shards, lint or vocab didn't all succeed"; exit 1; }
       - uses: actions/checkout@v4
         with:
           # Only the test files: which ones there are.
