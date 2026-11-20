@@ -1,0 +1,117 @@
+{
+  "tools": [
+    "WebFetch",
+    "WebSearch"
+  ],
+  "disallowedTools": [
+    "Agent",
+    "Bash",
+    "Edit",
+    "Glob",
+    "Grep",
+    "LSP",
+    "MultiEdit",
+    "NotebookEdit",
+    "Read",
+    "Skill",
+    "Task",
+    "ToolSearch",
+    "Write"
+  ],
+  "allowedTools": [
+    "WebFetch",
+    "WebSearch"
+  ],
+  "strictMcpConfig": true,
+  "settingSources": [],
+  "permissionMode": "dontAsk",
+  "permissionPrompts": "host",
+  "canUseTool": "<function>",
+  "model": "sonnet",
+  "effort": "medium",
+  "thinking": {
+    "type": "adaptive"
+  },
+  "maxTurns": 20,
+  "persistSession": false,
+  "includePartialMessages": false,
+  "includeHookEvents": false,
+  "forwardSubagentText": false,
+  "perTaskStopAffordance": false,
+  "enableFileCheckpointing": false,
+  "promptSuggestions": false,
+  "skills": [],
+  "agents": {},
+  "plugins": [],
+  "settings": {
+    "autoMemoryEnabled": false,
+    "autoDreamEnabled": false,
+    "permissions": {
+      "deny": [
+        "Agent",
+        "Bash",
+        "Edit",
+        "Glob",
+        "Grep",
+        "LSP",
+        "MultiEdit",
+        "NotebookEdit",
+        "Read",
+        "Skill",
+        "Task",
+        "ToolSearch",
+        "Write"
+      ]
+    }
+  },
+  "spawnClaudeCodeProcess": "<function>",
+  "maxBudgetUsd": 0.5,
+  "cwd": "<home>/fushi/personas/fushi/research",
+  "mcpServers": {},
+  "hooks": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          "pre"
+        ],
+        "timeout": 30,
+        "onFailure": "block"
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          "post"
+        ],
+        "timeout": 30,
+        "onFailure": "block"
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "hooks": [
+          "post"
+        ],
+        "timeout": 30,
+        "onFailure": "block"
+      }
+    ]
+  },
+  "systemPrompt": {
+    "type": "custom",
+    "prompt": [
+      {
+        "sha256": "a41901140d2ac3d3",
+        "chars": 981,
+        "lines": 11
+      }
+    ]
+  },
+  "env": {
+    "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS": "1",
+    "CLAUDE_CONFIG_DIR": "<home>/fushi/claude",
+    "HOME": "<home>",
+    "LANG": "en_US.UTF-8",
+    "PATH": "<PATH>"
+  }
+}

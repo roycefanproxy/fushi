@@ -1,0 +1,713 @@
+// The coding tests' shared world (moved from test/coding.test.ts so its journeys run in parallel files):
+// a real git repo and remote, the session manager, the desk and the starter, a fake runtime and chat.
+// T12 coding sessions (walkthrough docs/m0/walkthroughs/coding.md, journeys a–i), against the fake Agent
+// SDK, a fake chat port, a fake code-host pack (its role tools loaded through the pack loader, answered by
+// a scripted runner) and a real temporary git repo with a bare `origin`: worktrees are really added and
+// removed. Each T12 acceptance clause has a test here: briefs cut to their fields and limits, a new hash
+// for a change, a start only from an approved brief with nothing else from the incident, worktrees only in
+// registered repos, the owner's checkout never touched (every git command fushid ran is checked), git
+// outside `fushi/…` waiting for a tap, a merged MR closing the session and removing its worktree, low disk
+// pausing coding sessions, and a further coding session waiting at the cap. Since repo clones
+// (repo-clones.md), `mono` names its `remote` and `checkout`: FUSHI's clone is made at setup, and every tree
+// is a per-session clone of it under ~/.fushi/worktrees/mono/.
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type {
+  Capabilities,
+  OutboundMessage,
+  ProgressSummary,
+  ProgressView,
+} from "../../src/core/adapter/contract.ts";
+import type { Brief } from "../../src/core/approvals/brief.ts";
+import { actionHash } from "../../src/core/approvals/hash.ts";
+import { Approvals } from "../../src/core/approvals/index.ts";
+import { AuditLog } from "../../src/core/audit/index.ts";
+import { resolvePaths } from "../../src/core/config/load.ts";
+import { aclSchema, PersonaConfig } from "../../src/core/config/schema.ts";
+import type { ToolSpec } from "../../src/core/manifests/schema.ts";
+import { loadPacks } from "../../src/core/packs/index.ts";
+import { spawnProcess } from "../../src/core/process/spawn.ts";
+import { EventHub } from "../../src/core/protocol/hub.ts";
+import { getSession, insertEpisode, insertSession, worktreesIn } from "../../src/core/registry/index.ts";
+import { type ChatPort, FUSHI_TOOLS, PersonaMemory, SessionManager } from "../../src/core/sessions/index.ts";
+import { declaredTopicPolicy, TopicLinker } from "../../src/core/topics/index.ts";
+import {
+  CloneBook,
+  Clones,
+  CodeHost,
+  CodingDesk,
+  type CodingDeskOptions,
+  DiskGuard,
+  GIB,
+  type GitExec,
+  RepoSource,
+  type SetupPlaces,
+  type SetupRunner,
+  type StepRun,
+  spawnGit,
+  Trees,
+  Workspace,
+} from "../../src/core/workspace/index.ts";
+import { claudeRuntime } from "../../src/runtimes/claude/index.ts";
+import { ManualClock } from "./clock.ts";
+import { type FakeQuery, FakeSdk } from "./fake-sdk.ts";
+import { CODE_HOST_ENV, codeHostGitconfig, codeHostRemote } from "./gitrepo.ts";
+import { LARK_ADAPTERS, LARK_SESSIONS } from "./modules.ts";
+import { BUNDLED, IDENTIFIERS, writePack } from "./packs.ts";
+import { migratedRegistry } from "./registry.ts";
+
+export const T0 = Date.parse("2026-11-14T09:00:00.000Z");
+export const OWNER = "lark:owner";
+export const DM = "lark:oc_dm";
+export const MIN = 60_000;
+export const DAY = 24 * 60 * MIN;
+
+/** Waits on the wall clock (real git runs here), up to `ms`. */
+export async function until(fn: () => boolean, ms = 5000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!fn()) {
+    if (Date.now() > end) throw new Error("condition never held");
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+/** Test-side git (setup and what a coding session would run): never fushid's own commands. */
+export async function git(args: string[], cwd?: string): Promise<string> {
+  const r = await spawnProcess(["git", ...args], {
+    env: { kind: "allowlist" },
+    set: {
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      ...CODE_HOST_ENV,
+      GIT_AUTHOR_NAME: "t",
+      GIT_AUTHOR_EMAIL: "t@example.com",
+      GIT_COMMITTER_NAME: "t",
+      GIT_COMMITTER_EMAIL: "t@example.com",
+    },
+    secrets: new Map(),
+    ...(cwd ? { cwd } : {}),
+    timeoutMs: 30_000,
+  });
+  if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.text}`);
+  return r.stdout.text.trim();
+}
+
+/** The code-host pack: two role tools, placeholder commands (the scripted runner answers them). */
+export const CODEHOST_TOOLS = `tools:
+  - name: mr_open
+    description: Open a draft merge request.
+    role: mr_open_draft
+    args:
+      repo: { type: repo }
+      branch: { type: pattern, regex: '[a-z0-9._/-]+', maxLen: 200 }
+      target: { type: pattern, regex: '[a-z0-9._/-]+', maxLen: 200 }
+      title: { type: string, maxLen: 120 }
+      description: { type: string, maxLen: 8000, noNewlines: false }
+    command: [codehost-cli, mr, create, '--git-dir={repo}', '--source={branch}', '--target={target}', '--title={title}', '--body={description}', --draft]
+    timeoutMs: 60000
+    cap: { bytes: 4096, lines: 20 }
+    dataClass: code
+    profiles: [owner]
+  - name: mr_state
+    description: An MR's state.
+    role: mr_status
+    args:
+      repo: { type: repo }
+      url: { type: pattern, regex: 'https://[a-z0-9./_-]+', maxLen: 500 }
+    command: [codehost-cli, mr, view, '--git-dir={repo}', '--url={url}']
+    timeoutMs: 30000
+    cap: { bytes: 4096, lines: 20 }
+    dataClass: code
+    profiles: [owner]
+  - name: build_status
+    description: The build status of a commit (aggregate).
+    args:
+      commit: { type: commit }
+    command: [codehost-cli, build, '{commit}']
+    timeoutMs: 30000
+    cap: { bytes: 4096, lines: 20 }
+    dataClass: aggregate
+    profiles: [owner, coding]
+`;
+
+class FakeOwner {
+  readonly sent: Array<{ message: OutboundMessage; replyTo?: string; messageId: string }> = [];
+  readonly edits: OutboundMessage[] = [];
+  #n = 0;
+  chatId(): string {
+    return DM;
+  }
+  async send(message: OutboundMessage) {
+    return this.line(message, undefined);
+  }
+  async sendCard(build: (chatId: string) => OutboundMessage) {
+    return this.send(build(DM));
+  }
+  async line(message: OutboundMessage | string, replyTo: string | undefined) {
+    const m: OutboundMessage = typeof message === "string" ? { form: "text", text: message } : message;
+    const messageId = `lark:om_f${++this.#n}`;
+    this.sent.push({ message: m, messageId, ...(replyTo ? { replyTo } : {}) });
+    return { ok: true as const, sent: { chatId: DM, messageId } };
+  }
+  async edit(_c: string, id: string, m: OutboundMessage) {
+    this.edits.push(m);
+    return { ok: true as const, sent: { chatId: DM, messageId: id } };
+  }
+  texts(): string[] {
+    return this.sent.flatMap((s) => (s.message.form === "text" ? [s.message.text] : []));
+  }
+  cards(): Array<Extract<OutboundMessage, { form: "approval" }>> {
+    return this.sent.flatMap((s) => (s.message.form === "approval" ? [s.message] : []));
+  }
+}
+
+class Chat implements ChatPort {
+  readonly sent: Array<{ chatId: string; message: OutboundMessage }> = [];
+  /** Progress-card calls (`progress` worlds only), in order. */
+  readonly cards: Array<{ op: "open" | "update" | "close"; view?: ProgressView; summary?: ProgressSummary }> =
+    [];
+  readonly progress: ChatPort["progress"];
+  readonly #progress: boolean;
+  constructor(progress = false) {
+    this.#progress = progress;
+    this.progress = progress
+      ? {
+          open: async (chatId, view) => {
+            this.cards.push({ op: "open", view });
+            return { chatId, messageId: `lark:om_card${this.cards.length}`, ref: "card" };
+          },
+          update: async (_h, view) => {
+            this.cards.push({ op: "update", view });
+            return true;
+          },
+          close: async (_h, summary) => {
+            this.cards.push({ op: "close", summary });
+            return { ok: true as const };
+          },
+        }
+      : undefined;
+  }
+  capabilities(): Capabilities {
+    return {
+      threads: true,
+      quoteReply: true,
+      mentions: true,
+      cards: true,
+      cardButtons: true,
+      editInPlace: { minIntervalMs: 0, maxEdits: 20 },
+      reactions: true,
+      stickers: true,
+      askerOnly: false,
+      membershipLookup: true,
+      botMenu: false,
+      topNotice: false,
+      pins: true,
+      historyRead: true,
+      dmByPersonId: true,
+      progressCards: this.#progress ? { minIntervalMs: 0 } : false,
+      attachmentRead: false,
+    };
+  }
+  async send(chatId: string, message: OutboundMessage) {
+    this.sent.push({ chatId, message });
+    return { ok: true as const, messageId: `lark:om_c${this.sent.length}` };
+  }
+  async edit() {
+    return true;
+  }
+  texts(): string[] {
+    return this.sent.flatMap((s) => (s.message.form === "text" ? [s.message.text] : []));
+  }
+}
+
+/** A setup runner whose steps answer as scripted, by step name; `"block"` waits for `release` or an abort. */
+class FakeSetupRunner implements SetupRunner {
+  readonly calls: Array<{ name: string; scriptsOn: boolean; places: SetupPlaces }> = [];
+  readonly results = new Map<string, Array<Partial<StepRun> | "block">>();
+  #release: Array<() => void> = [];
+  script(name: string, ...r: Array<Partial<StepRun> | "block">): void {
+    this.results.set(name, [...(this.results.get(name) ?? []), ...r]);
+  }
+  /** Lets every blocked step end, successfully. */
+  release(): void {
+    for (const f of this.#release.splice(0)) f();
+  }
+  async run(
+    step: { name: string },
+    places: SetupPlaces,
+    o: { scriptsOn: boolean; signal?: AbortSignal },
+  ): Promise<StepRun> {
+    this.calls.push({ name: step.name, scriptsOn: o.scriptsOn, places });
+    const base: StepRun = {
+      ok: true,
+      exitCode: 0,
+      timedOut: false,
+      aborted: false,
+      tail: [],
+      deniedHosts: [],
+      ms: 1500,
+    };
+    const r = this.results.get(step.name)?.shift();
+    if (r !== "block")
+      return {
+        ...base,
+        ...(r ?? {}),
+        ...(r?.ok === false && r.exitCode === undefined ? { exitCode: 1 } : {}),
+      };
+    return new Promise((resolve) => {
+      const aborted = () => resolve({ ...base, ok: false, exitCode: null, aborted: true });
+      if (o.signal?.aborted) aborted();
+      o.signal?.addEventListener("abort", aborted, { once: true });
+      this.#release.push(() => resolve(base));
+    });
+  }
+}
+
+export interface WorldOptions {
+  /**
+   * Sessions' shell `$TMPDIR` under a short folder in `/tmp`, as a live install's `/tmp/fushi-<uid>`: the CLI's
+   * per-command files then fit there (safeguards §2.3, `codingCliTmp`), and `/tmp` is read-denied. Removed at
+   * exit.
+   */
+  shortShellTmp?: boolean;
+  /** Extra YAML for the `mono` entry (after `allow`). */
+  monoExtra?: string;
+  allow?: "read" | "code";
+  /** Register mono by the bare repo's path (a folder on this Mac, so it loads `read`), not the code host. */
+  localRemote?: boolean;
+  ignore?: boolean;
+  persona?: Record<string, unknown>;
+  /** Install the code-host pack (default yes). */
+  codehost?: boolean;
+  /** The session chat shows progress cards (`Chat.cards`). */
+  progress?: boolean;
+  /** More repos.yaml entries after `mono` (the world's folders given). */
+  extraYaml?: (p: { root: string; home: string; mono: string; origin: string }) => string | Promise<string>;
+  /** Wire the workspace tools (src/core/workspace/workspace.ts) into the session manager. */
+  workspace?: boolean;
+}
+
+let seq = 0;
+/** The next ID number (shared by every ID a test world makes). */
+export const nextSeq = (): number => ++seq;
+
+export async function world(o: WorldOptions = {}) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fushi-coding-")));
+  const home = join(root, "home");
+  mkdirSync(home, { recursive: true });
+  const origin = join(root, "origin.git");
+  // mono's registered remote: the code host (the bare `origin`, reached by git through `insteadOf`).
+  const remote = o.localRemote ? origin : codeHostRemote(origin);
+  codeHostGitconfig(home);
+  const mono = join(root, "mono");
+  await git(["init", "-q", "--bare", "-b", "master", origin]);
+  await git(["init", "-q", "-b", "master", mono]);
+  writeFileSync(join(mono, ".gitignore"), o.ignore === false ? "node_modules/\n" : ".worktrees/\n");
+  mkdirSync(join(mono, "pay"), { recursive: true });
+  writeFileSync(join(mono, "pay", "retry.go"), "package pay\n");
+  await git(["-C", mono, "add", "."]);
+  await git(["-C", mono, "commit", "-qm", "init"]);
+  await git(["-C", mono, "remote", "add", "origin", origin]);
+  await git(["-C", mono, "push", "-q", "origin", "master"]);
+  const head = await git(["-C", mono, "rev-parse", "HEAD"]);
+  const paths = resolvePaths(join(home, "fushi"));
+  if (o.shortShellTmp) {
+    const short = mkdtempSync("/tmp/fsh-");
+    process.on("exit", () => rmSync(short, { recursive: true, force: true }));
+    paths.shellTmpDir = short;
+  }
+  mkdirSync(paths.personaDir, { recursive: true });
+  const more = o.extraYaml ? await o.extraYaml({ root, home, mono, origin }) : "";
+  const reposYaml = (allow: "read" | "code", extra = o.monoExtra ?? "") =>
+    `repos:\n  - id: mono\n    remote: ${remote}\n    checkout: ${mono}\n    defaultBranch: master\n    allow: ${allow}\n${extra}${more}`;
+  writeFileSync(paths.reposFile, reposYaml(o.allow ?? "code"));
+  const db = migratedRegistry(paths.registryFile);
+  const book = new CloneBook(db);
+  const clock = { now: T0 };
+  const now = () => new Date(clock.now);
+  const hub = new EventHub(db, { now });
+  const audit = new AuditLog(db, { now });
+  const mc = new ManualClock();
+  const timers = { setTimer: mc.setTimer, clearTimer: mc.clearTimer };
+  const approvals = new Approvals({ db, hub, audit, newId: () => `a${++seq}`, ...timers });
+  const notices: string[] = [];
+  const repos = new RepoSource({
+    file: paths.reposFile,
+    paths,
+    audit,
+    notify: (t) => notices.push(t),
+    home,
+    clones: book,
+  });
+  const calls: Array<{ args: readonly string[]; cwd?: string; env?: Readonly<Record<string, string>> }> = [];
+  const realGit = spawnGit({
+    secrets: () => new Map(),
+    baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home },
+  });
+  const trees = new Trees({
+    git: (args, r) => {
+      calls.push({ args, ...(r.cwd ? { cwd: r.cwd } : {}), ...(r.env ? { env: r.env } : {}) });
+      return realGit(args, r);
+    },
+    sleep: async () => {},
+  });
+  const packsHome = join(paths.home, "packs");
+  writePack(packsHome, "codehost", {
+    "pack.yaml": "name: codehost\nversion: 1.0.0\ndescription: A code host (test fixture).\n",
+    "tools.yaml": CODEHOST_TOOLS,
+  });
+  const load = loadPacks({
+    names: o.codehost === false ? ["git"] : ["git", "codehost"],
+    bundledDir: BUNDLED,
+    homeDir: packsHome,
+    reservedTools: new Set(Object.values(FUSHI_TOOLS).flat()),
+    handles: new Set(),
+    secrets: [],
+    identifiers: IDENTIFIERS,
+  });
+  assert.deepEqual(load.refused, []);
+  const tools: ToolSpec[] = [...load.tools];
+  const hostRuns: Array<{ tool: string; input: Record<string, unknown> }> = [];
+  const answers: Record<string, (input: Record<string, unknown>) => string> = {};
+  const host = new CodeHost({
+    tools: () => tools,
+    run: async (spec, input) => {
+      const i = input as Record<string, unknown>;
+      hostRuns.push({ tool: spec.name, input: i });
+      const text = answers[spec.role ?? ""]?.(i) ?? "{}";
+      return {
+        tool: spec.name,
+        dataClass: spec.dataClass,
+        outcome: "ok",
+        text,
+        truncated: false,
+        exitCode: 0,
+        timedOut: false,
+      };
+    },
+  });
+  const free = { bytes: 100 * GIB };
+  const persona = PersonaConfig.parse(o.persona ?? {});
+  const disk = new DiskGuard({ free: () => free.bytes, limits: () => persona.coding });
+  const owner = new FakeOwner();
+  const recorded: GitExec = async (args, r) => {
+    calls.push({ args, ...(r.cwd ? { cwd: r.cwd } : {}), ...(r.env ? { env: r.env } : {}) });
+    return realGit(args, r);
+  };
+  const clones = new Clones({
+    db,
+    book,
+    audit,
+    git: recorded,
+    paths,
+    repos: () => repos.current(),
+    everyMinutes: () => repos.fetchConfig().everyMinutes,
+    disk: new DiskGuard({ free: () => free.bytes, limits: () => persona.coding }),
+    owner,
+    out: owner,
+    ownerId: () => OWNER,
+    now,
+  });
+  // FUSHI's clone of mono, made at setup (journey a); its lines aren't what these tests read.
+  await clones.tick();
+  await clones.idle();
+  owner.sent.length = 0;
+  const sdk = new FakeSdk();
+  const chat = new Chat(o.progress === true);
+  let mgr: SessionManager;
+  const memory = new PersonaMemory({
+    adapters: LARK_ADAPTERS,
+    db,
+    dir: paths.memoryDir,
+    approvals,
+    secrets: () => new Map(),
+    knownNames: () => [],
+    repos: () => repos.current(),
+    audit,
+    onApprovalOutcome: (sid, note) => mgr.addNote(sid, note),
+  });
+  let coding: CodingDesk | undefined;
+  const desk = (): CodingDesk => coding as CodingDesk;
+  const ws: { current?: Workspace } = {};
+  const wsOf = (): Workspace => ws.current as Workspace;
+  const linker = new TopicLinker({
+    db,
+    audit,
+    acl: () => aclSchema(LARK_ADAPTERS).parse({ owner: { id: OWNER, tenantId: "lark:t1" }, chats: [] }),
+    config: () => persona.topics,
+    policy: declaredTopicPolicy(),
+    sessions: { addNote: (id, note) => mgr.addNote(id, note) },
+    now,
+  });
+  mgr = new SessionManager({
+    ...LARK_SESSIONS,
+    db,
+    hub,
+    audit,
+    approvals,
+    memory,
+    paths,
+    persona,
+    repos: () => repos.current(),
+    secrets: () => new Map(),
+    manifest: () => tools,
+    chat,
+    runtime: claudeRuntime({ sdk }),
+    home,
+    baseEnv: {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      HOME: home,
+      SSH_AUTH_SOCK: "/tmp/agent.sock",
+      ACME_API_TOKEN: "t0k3n",
+      CODEHOST_TOKEN: "abc",
+    },
+    killGroup: () => true,
+    newId: () => `s${++seq}`,
+    now,
+    topics: linker,
+    ...(o.workspace
+      ? {
+          workspace: {
+            view: (scope) => wsOf().view(scope),
+            fetch: (ref, scope, by) => wsOf().fetch(ref, scope, by),
+            plan: (input) => wsOf().plan(input),
+            planClose: (input) => wsOf().planClose(input),
+            card: (input) => wsOf().card(input),
+            run: (input, by) => wsOf().run(input, by),
+          },
+        }
+      : {}),
+    coding: {
+      draftMr: (sid, a, signal) => desk().draftMr(sid, a, signal),
+      pushBranch: (sid, signal, tip) => desk().pushBranch(sid, signal, tip),
+      pushCard: (sid) => desk().pushCard(sid),
+      draftCheck: (sid) => desk().draftCheck(sid),
+      requestSetup: (sid) => desk().requestSetup(sid),
+      closed: (sid, by) => desk().closed(sid, by),
+      cardLines: (sid) => desk().cardLines(sid),
+      docHosts: () => persona.sessions.docHosts,
+      repoHosts: (id) => repos.get(id)?.hosts ?? [],
+      repoWritable: (id) => repos.get(id)?.writable ?? [],
+      touched: (sid) => desk().touched(sid),
+      commitsSince: (sid, from) => desk().commitsSince(sid, from),
+    },
+    ...timers,
+  });
+  const runner = new FakeSetupRunner();
+  const deskNotes: Array<{ sid: string; note: string }> = [];
+  const deskOptions: CodingDeskOptions = {
+    db,
+    hub,
+    audit,
+    repos,
+    trees,
+    clones,
+    host,
+    disk,
+    sessions: {
+      start: (spec) => mgr.start(spec),
+      kill: (sid, by, emit) => mgr.kill(sid, by, emit),
+      setCodingHold: (held, reason) => mgr.setCodingHold(held, reason),
+      addNote: (sid, note) => {
+        deskNotes.push({ sid, note });
+        mgr.addNote(sid, note);
+      },
+    },
+    owner,
+    dmLine: (text, replyTo) => owner.line(text, replyTo),
+    out: owner,
+    ownerId: () => OWNER,
+    config: () => ({ maxCodingSessions: persona.sessions.maxCodingSessions, coding: persona.coding }),
+    personaPrefix: "fushi/",
+    setup: { runner, git: realGit, cachesDir: paths.cachesDir, home, fushiHome: paths.home },
+    now,
+    newId: (p) => `${p}${String(++seq).padStart(5, "0")}`,
+  };
+  coding = new CodingDesk(deskOptions);
+  ws.current = new Workspace({
+    repos,
+    clones,
+    coding: {
+      treeFacts: () => desk().treeFacts(),
+      closeTree: (id, by) => desk().closeTree(id, by),
+    },
+    reposFile: paths.reposFile,
+    fushiHome: paths.home,
+    home,
+    companyHosts: () => persona.sessions.companyHosts,
+    sessionWritable: () => [paths.sessionsDir, paths.shellTmpDir, paths.worktreesDir],
+    now,
+  });
+  return {
+    /** The workspace tools' service (wired into the manager with `workspace: true`). */
+    workspace: ws.current,
+    runner,
+    deskNotes,
+    /** A second desk on the same registry: fushid after a restart. */
+    newDesk: () => new CodingDesk(deskOptions),
+    root,
+    home,
+    mono,
+    origin,
+    /** mono's registered remote: `origin` as a code-host URL. */
+    remote,
+    head,
+    paths,
+    db,
+    hub,
+    audit,
+    approvals,
+    repos,
+    calls,
+    trees,
+    clones,
+    book,
+    tools,
+    hostRuns,
+    answers,
+    free,
+    persona,
+    owner,
+    sdk,
+    chat,
+    mgr,
+    memory,
+    coding,
+    clock,
+    /** The manager's timers (the interrupt grace, the warm window). */
+    timers: mc,
+    reposYaml,
+    notices,
+  };
+}
+export type World = Awaited<ReturnType<typeof world>>;
+
+let bn = 0;
+/** The number the next approved brief gets (`b<n>`). */
+export const nextBriefNumber = (): number => bn + 1;
+export const brief = (over: Partial<Brief> = {}): Brief => ({
+  goal: "fix",
+  repoId: "mono",
+  base: "master",
+  evidence: ["5xx from retries doubling on timeout, dashboard https://metrics.example/d/1"],
+  scope: "checkout retry timeout: retry once, not twice",
+  acceptanceTests: "go test ./pay/...",
+  ...over,
+});
+
+/**
+ * A brief stored and approved as T10 would, then handed to the coding desk. Its approval records whether the
+ * drafting session had read outside content (`outside`, safeguards §4: then the coding session starts marked).
+ */
+export async function approve(
+  w: World,
+  b: Brief = brief(),
+  o: { outside?: boolean } = {},
+): Promise<{ briefId: string; line: string }> {
+  const briefId = `b${++bn}`;
+  w.db
+    .prepare(
+      `INSERT INTO briefs (brief_id, hash, goal, repo_id, base, evidence, suspected_location, scope, acceptance_tests,
+         topic_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?)`,
+    )
+    .run(
+      briefId,
+      actionHash({ kind: "brief", brief: { ...b, scope: `${b.scope} ${briefId}` } }),
+      b.goal,
+      b.repoId,
+      b.base,
+      JSON.stringify(b.evidence),
+      b.suspectedLocation ?? null,
+      b.scope,
+      b.acceptanceTests,
+      b.topicId ?? null,
+      new Date(w.clock.now).toISOString(),
+    );
+  const at = new Date(w.clock.now).toISOString();
+  if (!getSession(w.db, "s-drafter")) {
+    insertEpisode(w.db, { episodeId: "e-drafter", chatId: DM, at: new Date(w.clock.now) });
+    insertSession(w.db, {
+      sessionId: "s-drafter",
+      chatId: DM,
+      episodeId: "e-drafter",
+      profile: "owner",
+      model: "m",
+      cwd: "/",
+      dial: "relaxed",
+      at: new Date(w.clock.now),
+    });
+  }
+  const action = { kind: "brief", brief: b };
+  w.db
+    .prepare(
+      `INSERT INTO approvals (approval_id, kind, session_id, chat_id, reason, action, action_hash, outside_content,
+         brief_id, status, requested_at, expires_at, decided_at, decided_via)
+       VALUES (?, 'brief', 's-drafter', ?, 'a brief', ?, ?, ?, ?, 'approved', ?, ?, ?, 'chat')`,
+    )
+    .run(
+      `a-${briefId}`,
+      DM,
+      JSON.stringify(action),
+      actionHash(action),
+      o.outside ? 1 : 0,
+      briefId,
+      at,
+      at,
+      at,
+    );
+  const line = await w.coding.start({
+    briefId,
+    brief: b,
+    approvalId: `a-${briefId}`,
+    sessionId: "s-drafter",
+  });
+  return { briefId, line };
+}
+
+/** The coding session of the newest active worktree, its query and row. */
+export async function session(w: World, i = -1) {
+  const rows = worktreesIn(w.db, ["active", "paused"]);
+  const row = rows.at(i);
+  assert.ok(row?.sessionId, "an active coding session");
+  await until(() => w.sdk.queries.some((q) => q.options.cwd === row.path));
+  const q = w.sdk.queries.filter((x) => x.options.cwd === row.path).at(-1) as FakeQuery;
+  return { row, q, sid: row.sessionId };
+}
+
+/** What the coding session does in its worktree: a change, a commit, the push of its own branch. */
+export async function commitAndPush(path: string, branch: string): Promise<string> {
+  writeFileSync(join(path, "pay", "retry.go"), "package pay\n// retry once\n");
+  await git(["-C", path, "commit", "-qam", "fix: retry once on timeout"]);
+  await git(["-C", path, "push", "-q", "origin", `HEAD:refs/heads/${branch}`]);
+  return git(["-C", path, "rev-parse", "HEAD"]);
+}
+
+/** fushid's minute tick, `minutes` times, the clock moving a minute before each. */
+export async function ticks(w: World, minutes: number): Promise<void> {
+  for (let i = 0; i < minutes; i++) {
+    w.clock.now += MIN;
+    await w.coding.tick();
+  }
+}
+
+export const promptText = (q: FakeQuery, i = 0): string => {
+  const c = q.prompts[i]?.message.content;
+  return typeof c === "string" ? c : JSON.stringify(c);
+};
+
+/** No git command fushid ran names the owner's checkout as `-C`, `--work-tree` (or GIT_WORK_TREE) or working folder. */
+export function assertCheckoutUntouched(w: World): void {
+  assert.ok(w.calls.length > 0);
+  for (const c of w.calls) {
+    assert.notEqual(c.cwd, w.mono, `cwd of ${c.args.join(" ")}`);
+    assert.notEqual(c.env?.GIT_WORK_TREE, w.mono, `GIT_WORK_TREE of ${c.args.join(" ")}`);
+    c.args.forEach((a, i) => {
+      if (a === "-C") assert.notEqual(c.args[i + 1], w.mono, c.args.join(" "));
+      assert.ok(!a.startsWith("--work-tree"), c.args.join(" "));
+    });
+    assert.ok(c.args.includes("core.hooksPath=/dev/null"), "hooks off");
+    assert.ok(c.args.includes("core.fsmonitor=false"), "fsmonitor off");
+  }
+}

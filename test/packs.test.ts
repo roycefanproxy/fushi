@@ -1,0 +1,613 @@
+// T14: loading packs at start (walkthrough knowledge.md journey a, §2.1–2.2, §2.7): the bundled packs,
+// an in-house-style pack, refusals as a whole, doc-level refusals and notes, audiences, the index check,
+// skill links, the start notice, and the pack policy's alert keys, war rooms and ID patterns.
+import assert from "node:assert/strict";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readlinkSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import { CARD_TEXT_MAX, cardText } from "../src/adapters/lark/cardtext.ts";
+import {
+  AlertPersons,
+  bundledPacksDir,
+  type LoadPacksOptions,
+  linkSkills,
+  loadPacks,
+  Policy,
+  PolicyFile,
+  packNotice,
+  packTopicPolicy,
+} from "../src/core/packs/index.ts";
+import { openRegistry } from "../src/core/registry/index.ts";
+import { FUSHI_TOOLS } from "../src/core/sessions/profiles.ts";
+import { acmeFiles, BUNDLED, IDENTIFIERS, tempPacks, writePack } from "./support/packs.ts";
+
+const NOW = new Date("2026-11-13T10:00:00Z");
+const reserved = new Set(Object.values(FUSHI_TOOLS).flat());
+
+function opts(home: string, over: Partial<LoadPacksOptions> = {}): LoadPacksOptions {
+  return {
+    names: ["git", "knowledge", "acme"],
+    bundledDir: BUNDLED,
+    homeDir: home,
+    reservedTools: reserved,
+    handles: new Set(["sec-gateway-incident", "checkout-team"]),
+    secrets: ["s3cr3t-value-123"],
+    identifiers: IDENTIFIERS,
+    now: () => NOW,
+    ...over,
+  };
+}
+
+function acmeHome(edit: (files: Record<string, string>) => void = () => {}): string {
+  const home = tempPacks();
+  const files = acmeFiles();
+  edit(files);
+  writePack(home, "acme", files);
+  return home;
+}
+
+describe("pack loader: journey a", () => {
+  it("loads git and knowledge from the install, acme from ~/.fushi/packs, in order", () => {
+    const load = loadPacks(opts(acmeHome()));
+    assert.deepEqual(
+      load.packs.map((p) => [p.name, p.version, p.bundled]),
+      [
+        ["git", "0.1.1", true],
+        ["knowledge", "0.1.0", true],
+        ["acme", "2.3.0", false],
+      ],
+    );
+    assert.deepEqual(load.refused, []);
+    assert.deepEqual(
+      load.tools.map((t) => t.name),
+      ["code_search", "code_read", "code_history", "code_head", "acme_stats"],
+    );
+    assert.deepEqual(
+      load.skills.map((s) => `${s.pack}/${s.name}`),
+      ["knowledge/knowledge", "acme/metrics"],
+    );
+    const acme = load.packs[2];
+    assert.equal(acme?.docs, 6);
+    assert.equal(acme?.groupSafeDocs, 3);
+    assert.equal(acme?.restrictedDocs, 2);
+    assert.equal(acme?.alertSources, 2);
+    assert.match(acme?.hash ?? "", /^[0-9a-f]{64}$/);
+    assert.deepEqual(load.refusedDocs, [
+      { id: "acme/runbooks/old-pager", reason: "no `updated` in its header" },
+    ]);
+    assert.deepEqual(load.unmatchedAudience, [
+      { id: "acme/security/token-rotation", handle: "sec-gateway-incdent" },
+    ]);
+    assert.deepEqual(load.knowledgeDirs, [join(load.packs[2]?.dir ?? "", "knowledge")]);
+    assert.equal(load.library.size, 6);
+    assert.equal(load.policy.alertSourceCount, 2);
+  });
+
+  it("the start notice lists what loaded, the doc left out and the audience typo", () => {
+    const notice = packNotice(loadPacks(opts(acmeHome())));
+    const lines = notice.split("\n");
+    assert.equal(
+      lines[0],
+      "Packs loaded: git 0.1.1, knowledge 0.1.0, acme 2.3.0 (5 tools, 2 skills, 6 docs, 2 alert sources).",
+    );
+    assert.ok(lines.includes("1 doc not loaded: acme/runbooks/old-pager (no `updated` in its header)."));
+    assert.ok(
+      lines.includes(
+        "1 audience names no allowlisted chat: acme/security/token-rotation lists `sec-gateway-incdent`.",
+      ),
+    );
+  });
+
+  it("the same files give the same hash; a changed file another", () => {
+    const a = loadPacks(opts(acmeHome())).packs[2]?.hash;
+    const b = loadPacks(opts(acmeHome())).packs[2]?.hash;
+    const c = loadPacks(
+      opts(
+        acmeHome(
+          (f) => (f["skills/metrics/SKILL.md"] = "---\nname: metrics\ndescription: x\n---\nchanged\n"),
+        ),
+      ),
+    ).packs[2]?.hash;
+    assert.equal(a, b);
+    assert.notEqual(a, c);
+  });
+
+  it("3′ a bad manifest refuses the pack as a whole; fushid goes on with the others", () => {
+    const home = acmeHome((f) => {
+      f["skills/metrics/tools.yaml"] = (f["skills/metrics/tools.yaml"] ?? "")
+        .replace("dataClass: aggregate", "dataClass: user-level")
+        .replace("profiles: [owner, group]", "profiles: [owner, coding]");
+    });
+    const load = loadPacks(opts(home));
+    assert.deepEqual(
+      load.packs.map((p) => p.name),
+      ["git", "knowledge"],
+    );
+    assert.equal(load.refused[0]?.name, "acme");
+    assert.match(load.refused[0]?.reason ?? "", /user-level tools are never given to coding sessions/);
+    assert.equal(load.library.size, 0, "none of its docs");
+    assert.equal(load.policy.alertSourceCount, 0, "nor its policy");
+    assert.match(
+      packNotice(load),
+      /Pack acme not loaded: .*FUSHI runs without it; fix it at the terminal and it loads by itself\./,
+    );
+  });
+
+  it("3″ a tool named like fushid's own, or one another pack has, refuses the later pack", () => {
+    const own = loadPacks(
+      opts(
+        acmeHome(
+          (f) =>
+            (f["skills/metrics/tools.yaml"] = (f["skills/metrics/tools.yaml"] ?? "").replace(
+              "acme_stats",
+              "reply",
+            )),
+        ),
+      ),
+    );
+    assert.match(own.refused[0]?.reason ?? "", /tool name `reply` is one of fushid's own/);
+    const clash = loadPacks(
+      opts(
+        acmeHome(
+          (f) =>
+            (f["skills/metrics/tools.yaml"] = (f["skills/metrics/tools.yaml"] ?? "").replace(
+              "acme_stats",
+              "code_read",
+            )),
+        ),
+      ),
+    );
+    assert.equal(clash.refused[0]?.reason, "tool name `code_read` is already taken (pack git)");
+    const knowledge = loadPacks(
+      opts(
+        acmeHome(
+          (f) =>
+            (f["skills/metrics/tools.yaml"] = (f["skills/metrics/tools.yaml"] ?? "").replace(
+              "acme_stats",
+              "knowledge_read",
+            )),
+        ),
+      ),
+    );
+    assert.match(knowledge.refused[0]?.reason ?? "", /one of fushid's own/);
+  });
+
+  it("3‴ a listed pack that isn't there is refused", () => {
+    const home = tempPacks();
+    const load = loadPacks(opts(home));
+    assert.deepEqual(load.refused, [{ name: "acme", reason: `${join(home, "acme")} doesn't exist` }]);
+    assert.match(packNotice(load), /Pack acme not loaded: .*acme doesn't exist\. FUSHI runs without it/);
+  });
+
+  it("only what the config lists loads", () => {
+    const load = loadPacks(opts(acmeHome(), { names: ["git"] }));
+    assert.deepEqual(
+      load.packs.map((p) => p.name),
+      ["git"],
+    );
+    assert.equal(load.library.size, 0);
+  });
+
+  it("data, not code: a symlink, a program inside a pack, a second knowledge skill, a misnamed pack", () => {
+    const home = acmeHome();
+    symlinkSync("/etc/hosts", join(home, "acme", "knowledge", "hosts.md"));
+    assert.match(loadPacks(opts(home)).refused[0]?.reason ?? "", /hosts\.md is a symlink/);
+
+    const prog = loadPacks(
+      opts(
+        acmeHome(
+          (f) =>
+            (f["skills/metrics/tools.yaml"] = (f["skills/metrics/tools.yaml"] ?? "").replace(
+              "[metrics-cli,",
+              "[./bin/metrics,",
+            )),
+        ),
+      ),
+    );
+    assert.match(prog.refused[0]?.reason ?? "", /runs a program from inside a pack/);
+
+    const ks = loadPacks(
+      opts(
+        acmeHome((f) => (f["skills/knowledge/SKILL.md"] = "---\nname: knowledge\ndescription: x\n---\nx\n")),
+      ),
+    );
+    assert.equal(ks.refused[0]?.reason, "only the bundled knowledge pack carries the knowledge skill");
+
+    const named = loadPacks(
+      opts(acmeHome((f) => (f["pack.yaml"] = "name: other\nversion: 1.0.0\ndescription: x\n"))),
+    );
+    assert.match(named.refused[0]?.reason ?? "", /pack\.yaml names it "other", not "acme"/);
+
+    const noIndex = loadPacks(opts(acmeHome((f) => delete f["knowledge/index.md"])));
+    assert.equal(noIndex.refused[0]?.reason, "knowledge/ has docs but no index.md");
+  });
+
+  it("executable files are listed, never run", () => {
+    const home = acmeHome((f) => (f["skills/metrics/run.sh"] = "#!/bin/sh\necho hi\n"));
+    chmodSync(join(home, "acme", "skills", "metrics", "run.sh"), 0o755);
+    const load = loadPacks(opts(home));
+    assert.deepEqual(load.packs[2]?.executables, ["skills/metrics/run.sh"]);
+  });
+
+  it("3⁗ doc checks: a secret refuses it; a person pattern makes it owner-only; no class is owner-only", () => {
+    const home = acmeHome((f) => {
+      f["knowledge/runbooks/leak.md"] =
+        "---\ntitle: Leak\nowner: x\nupdated: 2026-01-01\nclass: owner-only\n---\nkey s3cr3t-value-123\n";
+      f["knowledge/runbooks/mail.md"] =
+        "---\ntitle: Mail\nowner: x\nupdated: 2026-01-01\nclass: group-safe\n---\nwrite to alice@example.com\n";
+      f["knowledge/runbooks/staff.md"] =
+        "---\ntitle: Staff\nowner: x\nupdated: 2026-01-01\nclass: restricted\naudience: [checkout-team]\n---\nask staff:alice\n";
+      f["knowledge/runbooks/nocls.md"] = "---\ntitle: No class\nowner: x\nupdated: 2026-01-01\n---\nbody\n";
+      f["knowledge/runbooks/future.md"] =
+        "---\ntitle: F\nowner: x\nupdated: 2027-01-01\nclass: group-safe\n---\nbody\n";
+      f["knowledge/runbooks/extra.md"] =
+        "---\ntitle: E\nowner: x\nupdated: 2026-01-01\nclass: group-safe\nauthor: me\n---\nb\n";
+      f["knowledge/runbooks/aud.md"] =
+        "---\ntitle: A\nowner: x\nupdated: 2026-01-01\nclass: group-safe\naudience: [x1]\n---\nb\n";
+      f["knowledge/runbooks/noaud.md"] =
+        "---\ntitle: N\nowner: x\nupdated: 2026-01-01\nclass: restricted\n---\nb\n";
+      f["knowledge/runbooks/nohead.md"] = "just text\n";
+    });
+    const load = loadPacks(opts(home));
+    const refused = Object.fromEntries(load.refusedDocs.map((d) => [d.id, d.reason]));
+    assert.equal(refused["acme/runbooks/leak"], "holds a known secret value");
+    assert.equal(refused["acme/runbooks/future"], "updated is in the future");
+    assert.match(refused["acme/runbooks/extra"] ?? "", /unknown field author/);
+    assert.match(refused["acme/runbooks/aud"] ?? "", /only a restricted doc has an audience/);
+    assert.match(refused["acme/runbooks/noaud"] ?? "", /a restricted doc names its audience/);
+    assert.match(refused["acme/runbooks/nohead"] ?? "", /no header/);
+    assert.equal(load.library.get("acme/runbooks/mail")?.class, "owner-only");
+    assert.equal(
+      load.library.get("acme/runbooks/staff")?.class,
+      "owner-only",
+      "the pack's own person pattern",
+    );
+    assert.equal(load.library.get("acme/runbooks/nocls")?.class, "owner-only");
+    const notes = Object.fromEntries(load.docNotes.map((d) => [d.id, d.reason]));
+    assert.equal(notes["acme/runbooks/mail"], "loaded as owner-only (an email address in a group-safe doc)");
+    assert.equal(notes["acme/runbooks/nocls"], "no class in its header: loaded as owner-only");
+    assert.match(packNotice(load), /acme\/runbooks\/nocls: no class in its header: loaded as owner-only\./);
+  });
+
+  it("the index: a broken link and a doc it doesn't link are noted", () => {
+    const home = acmeHome((f) => {
+      f["knowledge/index.md"] = `${f["knowledge/index.md"]}- [Gone](runbooks/gone.md): x\n`;
+      f["knowledge/runbooks/unlinked.md"] =
+        "---\ntitle: U\nowner: x\nupdated: 2026-01-01\nclass: group-safe\n---\nb\n";
+    });
+    const load = loadPacks(opts(home));
+    assert.ok(load.indexNotes.some((n) => /links runbooks\/gone\.md, which isn't a doc/.test(n)));
+    assert.ok(load.indexNotes.includes("acme/runbooks/unlinked isn't linked from its pack's index"));
+  });
+
+  it("the bundled packs are found from the package root", () => {
+    assert.equal(bundledPacksDir(), BUNDLED);
+    assert.ok(existsSync(join(BUNDLED, "knowledge", "skills", "knowledge", "SKILL.md")));
+  });
+});
+
+describe("pack skills linked into the persona (Q2)", () => {
+  it("links each skill, keeps a right link, removes stale fushid links, a hand-copied skill wins", () => {
+    const home = acmeHome();
+    const load = loadPacks(opts(home));
+    const skills = join(tempPacks(), "skills");
+    mkdirSync(join(skills, "metrics"), { recursive: true });
+    writeFileSync(join(skills, "metrics", "SKILL.md"), "hand-copied");
+    symlinkSync(join(home, "acme", "skills", "old"), join(skills, "old"));
+    symlinkSync("/tmp", join(skills, "elsewhere"));
+    const r = linkSkills(skills, load.skills, [BUNDLED, home]);
+    assert.deepEqual(r.linked, ["knowledge"]);
+    assert.deepEqual(r.removed, ["old"]);
+    assert.deepEqual(r.shadowed, ["metrics"]);
+    assert.equal(readlinkSync(join(skills, "knowledge")), join(BUNDLED, "knowledge", "skills", "knowledge"));
+    assert.ok(lstatSync(join(skills, "elsewhere")).isSymbolicLink(), "a link fushid didn't make stays");
+    assert.ok(!lstatSync(join(skills, "metrics")).isSymbolicLink());
+    const again = linkSkills(skills, load.skills, [BUNDLED, home]);
+    assert.deepEqual([again.linked, again.kept, again.removed], [[], ["knowledge"], []]);
+    rmSync(join(skills, "metrics"), { recursive: true });
+    const after = linkSkills(skills, [], [BUNDLED, home]);
+    assert.deepEqual(after.removed, ["knowledge"], "a pack no longer loaded loses its links");
+    // Live: a link into a removed checkout is replaced, not left "shadowing" the pack's skill.
+    symlinkSync(join(tempPacks(), "gone", "knowledge"), join(skills, "knowledge"));
+    const relinked = linkSkills(skills, load.skills, [BUNDLED, home]);
+    assert.deepEqual(relinked.removed, ["knowledge"]);
+    assert.ok(relinked.linked.includes("knowledge") && !relinked.shadowed.includes("knowledge"));
+    assert.equal(readlinkSync(join(skills, "knowledge")), join(BUNDLED, "knowledge", "skills", "knowledge"));
+  });
+
+  it("a link into another app version's slot is moved to this one's, before a deploy prunes that slot", () => {
+    const home = acmeHome();
+    const load = loadPacks(opts(home));
+    const skills = join(tempPacks(), "skills");
+    const app = tempPacks();
+    const oldSlot = join(app, "0123456789ab", "packs", "knowledge", "skills", "knowledge");
+    mkdirSync(oldSlot, { recursive: true });
+    mkdirSync(skills, { recursive: true });
+    symlinkSync(oldSlot, join(skills, "knowledge"));
+    const r = linkSkills(skills, load.skills, [BUNDLED, home, app]);
+    assert.deepEqual([r.removed, r.shadowed], [["knowledge"], []]);
+    assert.ok(r.linked.includes("knowledge"));
+    assert.equal(readlinkSync(join(skills, "knowledge")), join(BUNDLED, "knowledge", "skills", "knowledge"));
+    // Without the app folder as a root the old link was kept as someone else's: the live bug.
+    rmSync(join(skills, "knowledge"));
+    symlinkSync(oldSlot, join(skills, "knowledge"));
+    const before = linkSkills(skills, load.skills, [BUNDLED, home]);
+    assert.ok(before.shadowed.includes("knowledge"));
+  });
+});
+
+// ── the policy (§2.7, journey i) ──────────────────────────────────────────────────────────────────────
+
+const DOWNSTREAM = [
+  "[FIRING][warning][region-a][P1] Downstream ledger-db High Error Rate - checkout-api",
+  "Service: checkout-api",
+  "Cluster: prod-a",
+  "Rule: downstream_error_rate",
+  "Alert time: 2026-11-13 09:58",
+  "Oncall: @Alice Wong",
+  "Notify via: phone",
+  "Tags: svc=checkout-api, to_svc=ledger-db",
+  "Value: 4.2%",
+  "[button: Metrics (https://metrics.example/d/abc?panel=17&from=now-1h)]",
+].join("\n");
+const PANIC = [
+  "checkout-api(prod) panicked",
+  "Instance: checkout-api-7f9",
+  "Commit: 0123456789abcdef0123456789abcdef01234567",
+  "Assignee: @Bob Li, @Carol Tan",
+  "Count: 12",
+  "Stack (https://errors.example/issues?error_id=8f2c91&env=prod)",
+].join("\n");
+
+function acmePolicy(): Policy {
+  const load = loadPacks(opts(acmeHome()));
+  return load.policy;
+}
+
+describe("pack policy: alert keys, war rooms, ID patterns (journey i)", () => {
+  it("1 a downstream-error card: title groups, fields, tags, a link ID, the incident key, the oncall", () => {
+    const k = acmePolicy().alertKeys({ text: DOWNSTREAM, contentType: "card", fromAlertSource: true });
+    assert.deepEqual(k, {
+      source: "downstream-error",
+      pack: "acme",
+      keys: {
+        status: "FIRING",
+        severity: "warning",
+        region: "region-a",
+        priority: "P1",
+        rule: "Downstream ledger-db High Error Rate",
+        service: "checkout-api",
+        cluster: "prod-a",
+        ruleName: "downstream_error_rate",
+        svcTag: "checkout-api",
+        toService: "ledger-db",
+        panel: "17",
+      },
+      incidentKey: "downstream-error/Downstream ledger-db High Error Rate/region-a",
+      windowMs: 6 * 3_600_000,
+      resolved: false,
+      ids: { panel: "17" },
+      persons: ["Alice Wong"],
+    });
+    const resolved = acmePolicy().alertKeys({
+      text: DOWNSTREAM.replace("[FIRING]", "[RESOLVED]"),
+      fromAlertSource: true,
+    });
+    assert.equal(resolved?.resolved, true);
+    assert.equal(resolved?.incidentKey, k?.incidentKey, "a resolved alert keeps its incident key");
+  });
+
+  it("2 routing anchors: the incident key and each ids value", () => {
+    assert.deepEqual(acmePolicy().alertAnchors({ text: DOWNSTREAM, fromAlertSource: true }), [
+      { anchor: "incident:downstream-error/Downstream ledger-db High Error Rate/region-a", kind: "incident" },
+      { anchor: "alert-id:panel=17", kind: "alert-id" },
+    ]);
+  });
+
+  it("5 a panic card: the error_id from the stack link, two assignees", () => {
+    const k = acmePolicy().alertKeys({ text: PANIC, fromAlertSource: true });
+    assert.equal(k?.source, "panic");
+    assert.equal(k?.incidentKey, "panic/checkout-api/8f2c91");
+    assert.deepEqual(k?.ids, { errorId: "8f2c91" });
+    assert.deepEqual(k?.persons, ["Bob Li", "Carol Tan"]);
+    assert.equal(k?.windowMs, undefined);
+  });
+
+  it("4 a shared war room named after the rule, only from an alert source by default", () => {
+    const p = acmePolicy();
+    const shared = { chatId: "lark:oc_war", name: "Downstream ledger-db High Error Rate" };
+    assert.deepEqual(
+      p.warRoom({ text: "", contentType: "shared_chat", fromAlertSource: true, sharedChat: shared }),
+      {
+        chatId: "lark:oc_war",
+        name: "Downstream ledger-db High Error Rate",
+        keys: { rule: "Downstream ledger-db High Error Rate" },
+      },
+    );
+    assert.equal(
+      p.warRoom({ text: "", contentType: "shared_chat", fromAlertSource: false, sharedChat: shared }),
+      undefined,
+    );
+  });
+
+  it("7 nothing from people's messages or cards no shape matches", () => {
+    const p = acmePolicy();
+    assert.equal(p.alertKeys({ text: DOWNSTREAM, fromAlertSource: false }), undefined);
+    assert.equal(p.alertKeys({ text: "Disk almost full\nHost: db-7", fromAlertSource: true }), undefined);
+    assert.deepEqual(p.alertAnchors({ text: "Disk almost full", fromAlertSource: true }), []);
+  });
+
+  it("behind T11's TopicPolicy: incident key with its window, ids as exact anchors, the rule; person fields kept", () => {
+    const persons = new AlertPersons(() => NOW.getTime());
+    const tp = packTopicPolicy(acmePolicy(), { persons });
+    const k = tp.alertKeys({
+      sourceId: "lark:bot",
+      chatId: "lark:oc_alarm",
+      text: `${DOWNSTREAM}\nsee TCK-12345`,
+    });
+    assert.deepEqual(k.keys, [
+      {
+        anchor: "incident:downstream-error/Downstream ledger-db High Error Rate/region-a",
+        kind: "incident",
+        windowMs: 6 * 3_600_000,
+      },
+    ]);
+    assert.deepEqual(
+      k.ids.map((x) => x.anchor),
+      ["ticket:TCK-12345", "panel:17"],
+    );
+    assert.equal(k.rule, "Downstream ledger-db High Error Rate");
+    assert.equal(k.resolved, false);
+    assert.deepEqual(persons.values(), ["Alice Wong"]);
+    assert.deepEqual(tp.idAnchors("TCK-12345"), [{ anchor: "ticket:TCK-12345", kind: "ticket" }]);
+    assert.deepEqual(tp.alertKeys({ sourceId: "x", chatId: "y", text: "Disk almost full" }), {
+      ids: [],
+      keys: [],
+      resolved: false,
+    });
+  });
+
+  it("behind T11's TopicPolicy: a shared room's keys by the war_rooms pattern (a cut name's rule kept)", () => {
+    const policy = new Policy([
+      {
+        pack: "acme",
+        policy: PolicyFile.parse({
+          war_rooms: [
+            {
+              name: "^\\[(?<regionShort>[A-Z]{2})\\]\\[(?<date>[0-9]{2}-[0-9]{2})\\]-\\[(?<priority>P[0-9])\\] (?<rule>.+?)(?:\\.\\.\\.)?$",
+            },
+          ],
+        }),
+      },
+    ]);
+    const tp = packTopicPolicy(policy);
+    assert.deepEqual(
+      tp.warRoom?.({ chatId: "lark:oc_war", name: "[RA][11-14]-[P1] Downstream ledger-db Hi..." }),
+      {
+        rule: "Downstream ledger-db Hi",
+        keys: { regionShort: "RA", date: "11-14", priority: "P1", rule: "Downstream ledger-db Hi" },
+      },
+    );
+    assert.equal(tp.warRoom?.({ chatId: "lark:oc_war", name: "Release planning" }), undefined);
+    assert.equal(packTopicPolicy(new Policy([])).warRoom?.({ chatId: "c", name: "x" }), undefined);
+  });
+
+  it("a card read by the core's card reader: run-on fields give their values; a long card keeps its link ID", () => {
+    const policy = new Policy([
+      {
+        pack: "acme",
+        policy: PolicyFile.parse({
+          alert_sources: [
+            {
+              name: "queue-alarm",
+              title:
+                "^\\[(?<state>[a-z]+)\\]\\[(?<region>[a-z0-9-]+)\\]\\[(?<priority>P[0-9])\\] (?<rule>.+) - (?<service>[a-z-]+)$",
+              fields: { Cluster: "cluster", 值班人: "oncall" },
+              tags: { queue: "queue" },
+              ids: { alert_group: { param: "groupID" } },
+              incident: { same: ["rule", "region"] },
+              person_fields: ["值班人"],
+            },
+          ],
+        }),
+      },
+    ]);
+    const card = {
+      title: "[firing][region-a][P1] Queue backlog growing - billing-worker",
+      elements: [
+        [
+          { tag: "text", text: "Service:" },
+          { tag: "text", text: " billing-worker" },
+          { tag: "text", text: "Cluster:" },
+          { tag: "text", text: " default" },
+          { tag: "text", text: "值班人：" },
+          { tag: "text", text: " Erin Park" },
+          { tag: "text", text: "Notify by:" },
+          { tag: "text", text: " Chat + Phone" },
+        ],
+        [
+          { tag: "text", text: "Tags: " },
+          { tag: "text", text: "queue: " },
+          { tag: "text", text: "billing-jobs" },
+          { tag: "text", text: "dc: " },
+          { tag: "text", text: "dc-1" },
+        ],
+        ...Array.from({ length: 100 }, (_, i) => [{ tag: "text", text: `detail ${i} ${"y".repeat(40)}` }]),
+        [
+          {
+            tag: "a",
+            href: `https://alerts.example.test/history?groupID=0a1b2c3d4e5f60718293a4b5&backupURL=${"%2F".repeat(300)}`,
+            text: "History",
+          },
+        ],
+      ],
+    };
+    const text = cardText(card).text;
+    assert.ok(text.length > CARD_TEXT_MAX, "the body was cut");
+    const k = policy.alertKeys({ text, contentType: "card", fromAlertSource: true });
+    assert.equal(k?.keys.cluster, "default");
+    assert.equal(k?.keys.oncall, "Erin Park");
+    assert.equal(k?.keys.queue, "billing-jobs");
+    assert.deepEqual(k?.ids, { alert_group: "0a1b2c3d4e5f60718293a4b5" });
+    assert.deepEqual(k?.persons, ["Erin Park"]);
+  });
+
+  it("id_patterns become anchors in any message; person_patterns join the reply checks", () => {
+    const p = acmePolicy();
+    assert.deepEqual(p.idAnchors("see TCK-12345 and TCK-12345, TCK-9"), [
+      { pattern: "ticket", value: "TCK-12345" },
+    ]);
+    assert.deepEqual(p.anchorSpecs(), [{ kind: "ticket", pattern: "TCK-[0-9]{4,8}" }]);
+    assert.ok(p.personPatterns()[0]?.regex.test("ping staff:alice"));
+  });
+
+  it("a bad policy refuses its pack: a regex that doesn't compile, a `same` key nothing produces, unknown fields", () => {
+    const bad = [
+      ["alert_sources:\n  - name: x\n    title: '(['\n", /regex that compiles/],
+      [
+        "alert_sources:\n  - name: x\n    title: '^(?<a>.+)$'\n    incident: { same: [b] }\n",
+        /key "b" comes from no title group/,
+      ],
+      ["oops: 1\n", /Unrecognized key/],
+      [
+        "alert_sources:\n  - name: x\n    title: '^(?<region>.+)$'\n    incident: { same: [region] }\n",
+        /an incident key must contain rule or one of the ids keys/,
+      ],
+      ["id_patterns:\n  - name: t\n    regex: 'x*'\n", /doesn't match the empty string/],
+    ] as const;
+    for (const [text, why] of bad) {
+      const load = loadPacks(opts(acmeHome((f) => (f["policy.yaml"] = text))));
+      assert.equal(load.refused[0]?.name, "acme");
+      assert.match(load.refused[0]?.reason ?? "", why);
+    }
+    assert.ok(PolicyFile.safeParse({}).success, "an empty policy is fine");
+  });
+
+  it("the alert cards' person fields are remembered a week and rebuilt from the registry at start", () => {
+    let now = NOW.getTime();
+    const persons = new AlertPersons(() => now);
+    persons.add(["Alice Wong", "x"]);
+    assert.deepEqual(persons.values(), ["Alice Wong"]);
+    now += 8 * 24 * 3_600_000;
+    assert.deepEqual(persons.values(), []);
+
+    const db = openRegistry(join(tempPacks(), "r.sqlite"));
+    const ins = db.prepare(
+      "INSERT INTO chat_messages (chat_id, message_id, sender, sent_at, text) VALUES ('lark:oc_alarm', ?, ?, ?, ?)",
+    );
+    ins.run("m1", "lark:bot", NOW.toISOString(), PANIC);
+    ins.run("m2", "lark:alice", NOW.toISOString(), PANIC);
+    const fresh = new AlertPersons(() => NOW.getTime());
+    fresh.rebuild(db, acmePolicy(), (sender) => sender === "lark:bot");
+    assert.deepEqual(fresh.values().sort(), ["Bob Li", "Carol Tan"]);
+  });
+});

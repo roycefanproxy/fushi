@@ -1,0 +1,621 @@
+// Pack and tool manifest schemas (T8): `pack.yaml` at a pack's root, `tools.yaml` next to a skill's
+// `SKILL.md` (or at the root of a manifest-only pack such as `packs/git`). Manifests are data, reviewed
+// like code: anything the schema can't prove safe is rejected at load time, before a session sees it.
+import { parse } from "yaml";
+import { z } from "zod";
+import { hostPatternList } from "../network/hosts.ts";
+import { ArgSpec, type ArgType } from "./args.ts";
+import { gitCommandProblems, isGitAlias, isGitProgram } from "./git.ts";
+import { hasControlChar, PassthroughSpec } from "./passthrough.ts";
+import { checkValue, durationSeconds } from "./values.ts";
+
+export const PROFILES = ["owner", "group", "coding"] as const;
+export type ProfileName = (typeof PROFILES)[number];
+
+export const DATA_CLASSES = ["aggregate", "user-level", "code", "docs"] as const;
+export type DataClass = (typeof DATA_CLASSES)[number];
+
+/**
+ * Code-host roles (T12, walkthrough coding.md §2.4): a pack's tool that opens a draft MR or reads an MR's
+ * state. Core knows only these shapes; the pack supplies the command. fushid runs a role tool itself (no
+ * session is offered one) and reads one JSON object from its output.
+ */
+export const TOOL_ROLES = ["mr_open_draft", "mr_status"] as const;
+export type ToolRole = (typeof TOOL_ROLES)[number];
+
+/** Each role's arguments: name, type, and the most a string may hold. */
+export const ROLE_ARGS: Record<ToolRole, Record<string, { types: readonly string[]; maxLen?: number }>> = {
+  mr_open_draft: {
+    repo: { types: ["repo"] },
+    branch: { types: ["pattern"], maxLen: 200 },
+    target: { types: ["pattern", "string"], maxLen: 200 },
+    title: { types: ["string"], maxLen: 120 },
+    description: { types: ["string"], maxLen: 8000 },
+  },
+  mr_status: {
+    repo: { types: ["repo"] },
+    url: { types: ["pattern"], maxLen: 500 },
+  },
+};
+
+/** Programs a manifest may never run: shells, and wrappers that would run a shell or another program. */
+export const FORBIDDEN_PROGRAMS: ReadonlySet<string> = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "fish",
+  "dash",
+  "ksh",
+  "csh",
+  "tcsh",
+  "env",
+  "eval",
+  "exec",
+  "xargs",
+  "sudo",
+  "doas",
+  "nohup",
+  "osascript",
+]);
+
+const NAME = /^[a-z][a-z0-9_]{0,63}$/;
+const ARG_NAME = /^[a-zA-Z][a-zA-Z0-9]{0,31}$/;
+const ENV_VAR = /^[A-Z_][A-Z0-9_]{0,127}$/;
+/** A `writable` folder: absolute or `~/`, without quotes or backslashes (a Seatbelt string would need them escaped). */
+const WRITABLE_DIR = /^(?:~\/|\/)[^"\\]*$/;
+/** The data classes a passthrough tool may have: its output always marks the session (safeguards §4). */
+export const PASSTHROUGH_DATA_CLASSES: ReadonlySet<DataClass> = new Set(["user-level", "aggregate"]);
+/** Variables that make the dynamic loader or a runtime load other code; never passed to a manifest tool. */
+const FORBIDDEN_ENV =
+  /^(?:LD_|DYLD_)|^(?:NODE_OPTIONS|PYTHONSTARTUP|PYTHONPATH|PERL5OPT|RUBYOPT|BASH_ENV|ENV)$/;
+
+export { ArgSpec, type ArgType } from "./args.ts";
+
+/**
+ * Types whose values have a fixed shape with no separators; only these, and a separator-free pattern
+ * (`separatorFree`), may come before another placeholder in one element.
+ */
+export const FIXED_FORMAT_TYPES: ReadonlySet<ArgType> = new Set(["commit", "int", "enum"]);
+
+const SAFE_CHAR = /^[A-Za-z0-9_-]$/;
+const SAFE_ESCAPES = new Set([".", "-", "d"]);
+const SAFE_RANGES = [/^[a-z]$/, /^[A-Z]$/, /^[0-9]$/];
+
+/**
+ * Whether every value a pattern's regex can match is made of letters, digits, `_`, `.` and `-` only, so it
+ * holds no separator that could run into the rest of its element (`a.b_c`, never `x)|true,y`). Conservative:
+ * a regex it can't read token by token (`.`, `\s`, `[^…]`, lookarounds, a range beyond a-z, A-Z or 0-9) is
+ * not separator-free.
+ */
+export function separatorFree(regex: string): boolean {
+  let i = 0;
+  while (i < regex.length) {
+    const c = regex[i] as string;
+    if (SAFE_CHAR.test(c) || c === "^" || c === "$" || c === ")" || c === "|" || "?*+".includes(c)) {
+      i++;
+    } else if (c === "\\") {
+      if (!SAFE_ESCAPES.has(regex[i + 1] ?? "")) return false;
+      i += 2;
+    } else if (c === "(") {
+      if (regex[i + 1] !== "?") i++;
+      else if (regex[i + 2] === ":") i += 3;
+      else return false;
+    } else if (c === "{") {
+      const q = /^\{\d+(?:,\d*)?\}/.exec(regex.slice(i));
+      if (!q) return false;
+      i += q[0].length;
+    } else if (c === "[") {
+      const end = classEnd(regex, i + 1);
+      if (end < 0) return false;
+      i = end + 1;
+    } else return false;
+  }
+  return true;
+}
+
+/** The index of the `]` closing a class whose members start at `from`, or -1 when one isn't safe. */
+function classEnd(regex: string, from: number): number {
+  if (regex[from] === "^" || regex[from] === "]") return -1;
+  const atoms: Array<{ ch: string; escaped: boolean }> = [];
+  let i = from;
+  for (; i < regex.length && regex[i] !== "]"; i++) {
+    const c = regex[i] as string;
+    if (c === "\\") {
+      const n = regex[i + 1] ?? "";
+      if (!SAFE_ESCAPES.has(n)) return -1;
+      atoms.push({ ch: n === "d" ? "\\d" : n, escaped: true });
+      i++;
+    } else if (SAFE_CHAR.test(c) || c === ".") atoms.push({ ch: c, escaped: false });
+    else return -1;
+  }
+  if (i >= regex.length) return -1;
+  for (let k = 1; k < atoms.length - 1; k++) {
+    const dash = atoms[k] as { ch: string; escaped: boolean };
+    if (dash.ch !== "-" || dash.escaped) continue;
+    const a = (atoms[k - 1] as { ch: string }).ch;
+    const b = (atoms[k + 1] as { ch: string }).ch;
+    if (!SAFE_RANGES.some((r) => r.test(a) && r.test(b))) return -1;
+    k++;
+  }
+  return i;
+}
+
+/**
+ * One piece of a command element: literal text, a placeholder with an optional format, a `{source:<id>}`
+ * prefix, or an `{if:<arg>=<value>|<value>…}` guard. A source prefix is the pinned snapshot of a skills
+ * source (skills and packs), resolved by the pack loader to the snapshot's `tree/` folder: it opens an
+ * element after `command[0]` and the rest of the element is a fixed path to a file in the snapshot, run by
+ * the interpreter in `command[0]` (`python3 -I …`). A guard opens an element and renders nothing: the
+ * element is kept only when that enum argument has one of the listed values, so one tool can pass a fixed
+ * flag (`{if:metric=a.mt|b.mt}--raw`) or a different filter shape for some of its values.
+ */
+export type Part =
+  | { kind: "lit"; text: string }
+  | { kind: "arg"; name: string; format?: "ago" }
+  | { kind: "source"; id: string }
+  | { kind: "if"; name: string; values: string[] };
+
+const PLACEHOLDER = /\{([^{}]*)\}/g;
+const PLACEHOLDER_BODY = /^([a-zA-Z][a-zA-Z0-9]{0,31})(?::(ago))?$/;
+const SOURCE_BODY = /^source:([a-z][a-z0-9_-]{0,47})$/;
+const GUARD_BODY = /^if:([a-zA-Z][a-zA-Z0-9]{0,31})=([^{}|]+(?:\|[^{}|]+)*)$/;
+
+/** Whether an element's guard, if it has one, lets it through for these argument values. */
+export function guardHolds(parts: readonly Part[], value: (name: string) => string | undefined): boolean {
+  const guard = parts[0];
+  if (guard?.kind !== "if") return true;
+  const v = value(guard.name);
+  return v !== undefined && guard.values.includes(v);
+}
+
+/**
+ * A JSON path into a tool's output: `a.b`, `items[*].msg`, `$.data.*.name` (keys, `*` for every item), and
+ * `messages[key=_msg].value` (the items of a list whose `key` is `_msg`).
+ */
+const JSON_PATH =
+  /^(?:\$\.)?(?:[A-Za-z0-9_-]+|\*)(?:\.(?:[A-Za-z0-9_-]+|\*)|\[\*\]|\[[A-Za-z0-9_-]+=[A-Za-z0-9_.:@/-]{1,100}\])*$/;
+export const JsonPath = z
+  .string()
+  .max(200)
+  .regex(JSON_PATH, "a JSON path like a.b, items[*].msg, messages[key=_msg].value or $.data.*");
+
+/**
+ * How fushid shapes a tool's JSON output before the session sees it (skills and packs, owner decision
+ * 2026-11-14). `reduce: log_signatures` turns log entries into `<*>` signatures with counts, first and last
+ * seen and top locations: only that reaches the session, never a raw line. `project` keeps only the listed
+ * paths; `drop` removes them (e.g. operator names). Output that isn't JSON passes nothing on.
+ */
+export const OutputSpec = z
+  .object({
+    reduce: z.enum(["log_signatures"]).optional(),
+    /** Where the entries are; the output itself when omitted (an array of entries). */
+    entriesPath: JsonPath.optional(),
+    /** Each entry's message, relative to the entry. */
+    messagePath: JsonPath.default("message"),
+    /** Each entry's time (ISO text, or an epoch number or its digits), relative to the entry. */
+    timePath: JsonPath.optional(),
+    /** The epoch time's unit; by default read from its size (seconds, milli-, micro- or nanoseconds). */
+    timeUnit: z.enum(["s", "ms", "us", "ns"]).optional(),
+    /** Each entry's location (file:line, a function, a host), relative to the entry. */
+    locationPath: JsonPath.optional(),
+    /** At most this many signatures, the most frequent first. */
+    top: z.int().min(1).max(500).default(50),
+    project: z.array(JsonPath).min(1).max(64).optional(),
+    drop: z.array(JsonPath).min(1).max(64).optional(),
+    /**
+     * The JSON starts at the first line beginning with `{` or `[`; lines before it (a CLI's SDK logging to
+     * stdout) are dropped and never reach the session.
+     */
+    jsonStart: z.boolean().optional(),
+  })
+  .strict()
+  .refine(
+    (o) => o.reduce !== undefined || o.project !== undefined || o.drop !== undefined || o.jsonStart === true,
+    { message: "output needs reduce, project, drop or jsonStart" },
+  );
+export type OutputSpec = z.infer<typeof OutputSpec>;
+
+/** Splits a command element into literal and placeholder parts; throws on malformed braces. */
+export function parseElement(element: string): Part[] {
+  const parts: Part[] = [];
+  let last = 0;
+  for (const m of element.matchAll(PLACEHOLDER)) {
+    const lit = element.slice(last, m.index);
+    if (lit.includes("{") || lit.includes("}")) throw new Error(`unbalanced brace in "${element}"`);
+    if (lit !== "") parts.push({ kind: "lit", text: lit });
+    const source = SOURCE_BODY.exec(m[1] ?? "");
+    if (source?.[1]) {
+      parts.push({ kind: "source", id: source[1] });
+      last = m.index + m[0].length;
+      continue;
+    }
+    const guard = GUARD_BODY.exec(m[1] ?? "");
+    if (guard?.[1] && guard[2]) {
+      parts.push({ kind: "if", name: guard[1], values: guard[2].split("|") });
+      last = m.index + m[0].length;
+      continue;
+    }
+    const body = PLACEHOLDER_BODY.exec(m[1] ?? "");
+    if (!body?.[1]) throw new Error(`bad placeholder "{${m[1]}}" in "${element}"`);
+    parts.push(body[2] ? { kind: "arg", name: body[1], format: "ago" } : { kind: "arg", name: body[1] });
+    last = m.index + m[0].length;
+  }
+  const tail = element.slice(last);
+  if (tail.includes("{") || tail.includes("}")) throw new Error(`unbalanced brace in "${element}"`);
+  if (tail !== "") parts.push({ kind: "lit", text: tail });
+  return parts;
+}
+
+export const ToolSpec = z
+  .object({
+    name: z.string().regex(NAME, "lower_snake_case, starting with a letter"),
+    description: z.string().min(1).max(2000),
+    args: z.record(z.string().regex(ARG_NAME, "camelCase letters and digits"), ArgSpec).default({}),
+    /** argv array; `{arg}` placeholders fill parts of single elements. Never run through a shell. */
+    command: z.array(z.string().min(1).max(4096)).min(1).max(64),
+    timeoutMs: z.int().min(100).max(600_000),
+    cap: z.object({ bytes: z.int().min(1).max(1_048_576), lines: z.int().min(1).max(100_000) }).strict(),
+    dataClass: z.enum(DATA_CLASSES),
+    profiles: z
+      .array(z.enum(PROFILES))
+      .min(1)
+      .refine((p) => new Set(p).size === p.length, "profiles must be unique"),
+    risky: z.boolean().default(false),
+    /**
+     * Hosts the command may reach (src/core/network/hosts.ts patterns); default none. The runner runs every
+     * command in an OS sandbox that lets it reach only these, through fushid's proxy (./sandbox.ts).
+     */
+    hosts: hostPatternList(32),
+    /**
+     * How the eval suite treats the tool (T17, docs/m0/walkthroughs/evals.md Defaults 7). `live` (the
+     * default): its session calls are recorded live and answered from recordings in a replay. `fixture`:
+     * never recorded live (too big, or no stable answer), answered only from a case's hand-made recording.
+     * No typed tool runs in a replay either way.
+     */
+    replay: z.enum(["live", "fixture"]).default("live"),
+    /**
+     * A tool that reads a moving ref of its `repo` (repo-clones.md §2.3, `code_head`): how old the repo
+     * clone's last good fetch may be (a duration such as `10m`). The Gate fetches first when it is older; a
+     * replay serves such a tool's recording only when captured no later than its now (the no-hindsight rule).
+     */
+    fresh: z
+      .string()
+      .refine((d) => durationSeconds(d) !== undefined, "a duration such as 10m")
+      .optional(),
+    /**
+     * Which arguments form the call's time window (T17 §2.5, G4), so a recording knows the window it
+     * covers: `last` a relative one (a duration, an int of seconds, or an enum whose every value is a
+     * duration such as `1h`, ending at the call); `startAgo` and `endAgo` a past one, as a pair (each a
+     * duration or such an enum: the window starts and ends that long before the call); `start` and `end`
+     * an absolute one (text or epoch seconds; `end` defaults to the call's time), read in `zone` (an
+     * offset such as `+08:00`; UTC when absent) when they carry none.
+     */
+    window: z
+      .object({
+        last: z.string().optional(),
+        /** The unit of an int `last` (the default s): `d` for a tool that takes "the last N days". */
+        lastUnit: z.enum(["s", "m", "h", "d"]).optional(),
+        startAgo: z.string().optional(),
+        endAgo: z.string().optional(),
+        start: z.string().optional(),
+        end: z.string().optional(),
+        zone: z
+          .string()
+          .regex(/^(?:Z|[+-](?:0\d|1[0-4]):[0-5]\d)$/, "an offset such as +08:00, or Z")
+          .optional(),
+      })
+      .strict()
+      .optional(),
+    /**
+     * Variables the command needs beyond the basics (PATH, HOME, LANG, LC_*, TMPDIR, TZ, USER), passed from
+     * `fushid`'s environment by name. Secrets are still stripped; loader-injection variables are refused.
+     */
+    env: z
+      .array(z.string().regex(ENV_VAR, "environment variable name, upper case"))
+      .max(32)
+      .refine((e) => new Set(e).size === e.length, "env names must be unique")
+      .default([]),
+    /** Exit codes that mean success, e.g. [0, 1] for grep, where 1 means no match. */
+    okExitCodes: z
+      .array(z.int().min(0).max(255))
+      .min(1)
+      .max(16)
+      .refine((c) => new Set(c).size === c.length, "exit codes must be unique")
+      .default([0]),
+    /** Return only these lines of output (1-based, inclusive), named by int arguments. Applied before the cap. */
+    selectLines: z.object({ from: z.string(), to: z.string().optional() }).strict().optional(),
+    /** A code-host role (T12): fushid runs this tool itself, never a session; fixed args, a JSON answer. */
+    role: z.enum(TOOL_ROLES).optional(),
+    /** Output shaping: a reducer and field projection, applied by fushid before the session sees it. */
+    output: OutputSpec.optional(),
+    /**
+     * A passthrough tool (./passthrough.ts): the session passes the argv after `command` as its one
+     * argument, `argv`, checked against these global options, subcommand paths and denied options. Owner
+     * sessions only; `user-level` or `aggregate` data, so its output always marks the session.
+     */
+    passthrough: PassthroughSpec.optional(),
+    /**
+     * A passthrough tool's own data and cache folders (absolute or `~/`), the only places besides a per-call
+     * temp folder its command may write (./sandbox.ts `writeScopeRules`). Refused at run time when one is the
+     * home, FUSHI's home, or holds or sits in a never-writable place (`~/.ssh`, all of `~/Library`, …).
+     */
+    writable: z
+      .array(
+        z
+          .string()
+          .min(2)
+          .max(500)
+          .regex(WRITABLE_DIR, "an absolute or ~/ folder, without quotes or backslashes")
+          .refine((d) => !hasControlChar(d), "no control characters")
+          .refine((d) => !d.split("/").some((x) => x === "." || x === ".."), "no . or .. segments")
+          .refine((d) => d !== "~/" && d !== "/", "not the home or the root"),
+      )
+      .min(1)
+      .max(8)
+      .refine((l) => new Set(l).size === l.length, "writable folders must be unique")
+      .optional(),
+  })
+  .strict()
+  .superRefine((tool, ctx) => {
+    const issue = (message: string, path: (string | number)[] = []) =>
+      ctx.addIssue({ code: "custom", message, path });
+
+    const program = tool.command[0] ?? "";
+    if (program.includes("{")) issue("the program (command[0]) must be literal", ["command", 0]);
+    // Folded: macOS finds `BASH` or `GIT` on its case-insensitive disk.
+    const base = (program.split("/").pop() ?? program).toLowerCase();
+    if (FORBIDDEN_PROGRAMS.has(base)) issue(`program "${base}" is not allowed (no shells)`, ["command", 0]);
+    if (isGitAlias(program))
+      issue(`program "${base}" is git under another name: run \`git <command>\``, ["command", 0]);
+    if (isGitProgram(program)) {
+      const parsed: Part[][] = [];
+      for (const element of tool.command) {
+        try {
+          parsed.push(parseElement(element));
+        } catch {
+          break; // reported with the element below
+        }
+      }
+      if (parsed.length === tool.command.length) {
+        const repos = new Set(
+          Object.entries(tool.args)
+            .filter(([, a]) => a.type === "repo")
+            .map(([n]) => n),
+        );
+        for (const p of gitCommandProblems(tool.command, parsed, repos)) issue(p.message, ["command", p.at]);
+      }
+    }
+
+    if (tool.fresh !== undefined && !Object.values(tool.args).some((a) => a.type === "repo"))
+      issue("`fresh` is for a tool that reads a repo: it needs a repo argument", ["fresh"]);
+
+    tool.env.forEach((name, i) => {
+      if (FORBIDDEN_ENV.test(name)) issue(`environment variable ${name} is not allowed`, ["env", i]);
+    });
+
+    // Skills and packs (owner decision 2026-11-14): a user-level tool that lists `group` is offered only to
+    // group sessions of chats where user-level data is allowed (`userLevel: allowed`, never with outsiders).
+    // T12 Q4: coding sessions get the packs' read-only typed tools, never user-level data.
+    if (tool.dataClass === "user-level" && tool.profiles.includes("coding")) {
+      issue("user-level tools are never given to coding sessions", ["profiles"]);
+    }
+    if (tool.role) {
+      const want = ROLE_ARGS[tool.role];
+      const names = Object.keys(tool.args).sort();
+      if (names.join(",") !== Object.keys(want).sort().join(","))
+        issue(`role ${tool.role} takes exactly the arguments ${Object.keys(want).join(", ")}`, ["args"]);
+      for (const [name, w] of Object.entries(want)) {
+        const spec = tool.args[name];
+        if (!spec) continue;
+        if (!w.types.includes(spec.type)) issue(`${name}: type ${w.types.join(" or ")}`, ["args", name]);
+        if (spec.optional) issue(`${name}: a role's arguments are required`, ["args", name]);
+        if (w.maxLen !== undefined && "maxLen" in spec && spec.maxLen > w.maxLen)
+          issue(`${name}: maxLen at most ${w.maxLen}`, ["args", name]);
+      }
+      if (tool.selectLines)
+        issue("a role tool returns its whole JSON answer (no selectLines)", ["selectLines"]);
+      if (tool.output) issue("a role tool returns its whole JSON answer (no output shaping)", ["output"]);
+    }
+    if (tool.output && tool.selectLines)
+      issue("output shaping reads the whole JSON output: drop selectLines", ["selectLines"]);
+
+    if (tool.writable && !tool.passthrough)
+      issue("`writable` is for a passthrough tool (other tools keep the runner's default sandbox)", [
+        "writable",
+      ]);
+    if (tool.passthrough) {
+      const why = "a passthrough tool";
+      if (Object.keys(tool.args).length > 0)
+        issue(`${why} takes the CLI's argv as its one argument: declare no args`, ["args"]);
+      if (!PASSTHROUGH_DATA_CLASSES.has(tool.dataClass))
+        issue(`${why} is user-level or aggregate, so its output marks the session`, ["dataClass"]);
+      if (tool.profiles.length !== 1 || tool.profiles[0] !== "owner")
+        issue(`${why} is for owner sessions only: profiles [owner]`, ["profiles"]);
+      if (isGitProgram(program)) issue(`${why} can't run git (git has its own rules)`, ["command", 0]);
+      if (tool.role) issue(`${why} has no role`, ["role"]);
+      if (tool.selectLines) issue(`${why} has no selectLines`, ["selectLines"]);
+      if (tool.window) issue(`${why} has no window (it has no named arguments)`, ["window"]);
+      tool.command.forEach((element, i) => {
+        if (/\{(?!source:)/.test(element))
+          issue(`${why}'s command is fixed: no placeholders or guards (the argv follows it)`, ["command", i]);
+      });
+    }
+
+    const used = new Set<string>(
+      [tool.selectLines?.from, tool.selectLines?.to].filter((n) => n !== undefined),
+    );
+    tool.command.forEach((element, i) => {
+      let parts: Part[];
+      try {
+        parts = parseElement(element);
+      } catch (err) {
+        issue((err as Error).message, ["command", i]);
+        return;
+      }
+      const sources = parts.filter((p) => p.kind === "source");
+      if (sources.length > 0) {
+        if (i === 0) issue("command[0] may not be a source path: run it with an interpreter", ["command", 0]);
+        if (parts[0]?.kind !== "source" || sources.length > 1)
+          issue("{source:<id>} must open its element, once", ["command", i]);
+        if (parts.some((p) => p.kind === "arg"))
+          issue("a {source:<id>} element is a fixed file path: no placeholders in it", ["command", i]);
+        const rest = parts[1];
+        if (rest?.kind !== "lit" || !rest.text.startsWith("/") || rest.text.split("/").includes(".."))
+          issue("{source:<id>} is followed by /<path to a file in the source>", ["command", i]);
+      }
+      const guards = parts.filter((p) => p.kind === "if");
+      if (guards.length > 0) {
+        if (parts[0]?.kind !== "if" || guards.length > 1)
+          issue("{if:<arg>=<values>} must open its element, once", ["command", i]);
+        if (parts.length === 1) issue("{if:…} guards nothing: an element follows it", ["command", i]);
+      }
+      for (const g of guards) {
+        const spec = tool.args[g.name];
+        if (spec?.type !== "enum") {
+          issue(`{if:${g.name}=…} needs a declared enum argument`, ["command", i]);
+          continue;
+        }
+        used.add(g.name);
+        const stray = g.values.filter((v) => !spec.values.includes(v));
+        if (stray.length > 0)
+          issue(`{if:${g.name}=…}: not one of its values: ${stray.join(", ")}`, ["command", i]);
+        if (new Set(g.values).size !== g.values.length)
+          issue(`{if:${g.name}=…} lists a value twice`, ["command", i]);
+      }
+      const args = parts.filter((p) => p.kind === "arg");
+      args.forEach((p, j) => {
+        const spec = tool.args[p.name];
+        if (!spec) {
+          issue(`placeholder {${p.name}} names no declared argument`, ["command", i]);
+          return;
+        }
+        used.add(p.name);
+        if (p.format === "ago" && spec.type !== "duration") {
+          issue(`{${p.name}:ago} needs a duration argument`, ["command", i]);
+        }
+        const isLast = j === args.length - 1;
+        const fixed =
+          FIXED_FORMAT_TYPES.has(spec.type) || (spec.type === "pattern" && separatorFree(spec.regex));
+        if (!isLast && !fixed) {
+          issue(
+            `{${p.name}} (${spec.type}) must be the last placeholder in its element; only commit, int, enum and a pattern of letters, digits and _.- may come earlier`,
+            ["command", i],
+          );
+        }
+      });
+      // Two placeholders must be separated by literal text, so one value can't run into the next.
+      for (let k = 1; k < parts.length; k++) {
+        if (parts[k]?.kind === "arg" && parts[k - 1]?.kind === "arg") {
+          issue("adjacent placeholders need literal text between them", ["command", i]);
+        }
+      }
+      // Literal text after the last placeholder would let a value pick up an unchecked suffix.
+      if (args.length > 0 && parts[parts.length - 1]?.kind === "lit") {
+        issue("an element must end with its last placeholder (a declared prefix comes first)", [
+          "command",
+          i,
+        ]);
+      }
+    });
+
+    for (const [name, spec] of Object.entries(tool.args)) {
+      if (!used.has(name)) issue(`argument "${name}" is declared but not used in command`, ["args", name]);
+      if (spec.type === "int" && spec.min > spec.max) issue("min is greater than max", ["args", name]);
+      if (spec.type === "pattern") {
+        try {
+          new RegExp(spec.regex, "u");
+        } catch {
+          issue("regex does not compile", ["args", name, "regex"]);
+        }
+      }
+      if ("default" in spec && spec.default !== undefined) {
+        if (!spec.optional) issue("only optional arguments take a default", ["args", name, "default"]);
+        const checked = checkValue(spec, spec.default);
+        if (!checked.ok) issue(`default: ${checked.reason}`, ["args", name, "default"]);
+      }
+    }
+
+    if (tool.window) {
+      const w = tool.window;
+      const ago = w.startAgo !== undefined || w.endAgo !== undefined;
+      if (w.last === undefined && w.start === undefined && !ago)
+        issue("window names a `last`, a `start` or a `startAgo` argument", ["window"]);
+      if (w.end !== undefined && w.start === undefined) issue("window.end needs window.start", ["window"]);
+      if (w.lastUnit !== undefined && (w.last === undefined || tool.args[w.last]?.type !== "int"))
+        issue("window.lastUnit goes with a `last` that names an int argument", ["window", "lastUnit"]);
+      if (ago && (w.startAgo === undefined || w.endAgo === undefined))
+        issue("window.startAgo and window.endAgo go together", ["window"]);
+      if (ago && (w.last !== undefined || w.start !== undefined || w.end !== undefined))
+        issue("window.startAgo and window.endAgo don't go with last, start or end", ["window"]);
+      // An enum counts as a duration when every one of its values is one (`5m`, `1h`, `24h`…).
+      const durationEnum = (spec: ArgSpec) =>
+        spec.type === "enum" && spec.values.every((v) => durationSeconds(v) !== undefined);
+      const types: Record<"last" | "startAgo" | "endAgo" | "start" | "end", readonly string[]> = {
+        last: ["duration", "int", "duration enum"],
+        startAgo: ["duration", "duration enum"],
+        endAgo: ["duration", "duration enum"],
+        start: ["string", "pattern", "int"],
+        end: ["string", "pattern", "int"],
+      };
+      for (const key of ["last", "startAgo", "endAgo", "start", "end"] as const) {
+        const name = w[key];
+        if (name === undefined) continue;
+        const spec = tool.args[name];
+        if (!spec) {
+          issue(`window.${key} names no declared argument "${name}"`, ["window", key]);
+          continue;
+        }
+        const kind = durationEnum(spec) ? "duration enum" : spec.type;
+        if (!types[key].includes(kind))
+          issue(`window.${key} must name a ${types[key].join(", ")} argument`, ["window", key]);
+      }
+    }
+
+    if (tool.selectLines) {
+      for (const key of ["from", "to"] as const) {
+        const name = tool.selectLines[key];
+        if (name === undefined) continue;
+        if (tool.args[name]?.type !== "int")
+          issue(`selectLines.${key} must name an int argument`, ["selectLines"]);
+      }
+    }
+  });
+export type ToolSpec = z.infer<typeof ToolSpec>;
+
+export const ToolsFile = z
+  .object({
+    tools: z
+      .array(ToolSpec)
+      .min(1)
+      .refine((t) => new Set(t.map((x) => x.name)).size === t.length, "tool names must be unique"),
+  })
+  .strict();
+export type ToolsFile = z.infer<typeof ToolsFile>;
+
+export const PackFile = z
+  .object({
+    name: z.string().regex(/^[a-z][a-z0-9-]{0,63}$/, "lowercase letters, digits and dashes"),
+    version: z.string().regex(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, "semantic version"),
+    description: z.string().min(1).max(500),
+  })
+  .strict();
+export type PackFile = z.infer<typeof PackFile>;
+
+export class ManifestError extends Error {
+  override name = "ManifestError";
+}
+
+function parseYaml<T>(text: string, schema: z.ZodType<T>, what: string): T {
+  let raw: unknown;
+  try {
+    raw = parse(text);
+  } catch (err) {
+    throw new ManifestError(`cannot parse ${what}: ${(err as Error).message}`);
+  }
+  const result = schema.safeParse(raw);
+  if (!result.success) throw new ManifestError(`invalid ${what}: ${z.prettifyError(result.error)}`);
+  return result.data;
+}
+
+export const parseToolsYaml = (text: string): ToolsFile => parseYaml(text, ToolsFile, "tools.yaml");
+export const parsePackYaml = (text: string): PackFile => parseYaml(text, PackFile, "pack.yaml");

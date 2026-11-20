@@ -1,0 +1,4 @@
+; argv: /usr/bin/sandbox-exec -p <profile> ticket-cli get TCK-1234
+(version 1)
+(allow default)
+(deny network*)

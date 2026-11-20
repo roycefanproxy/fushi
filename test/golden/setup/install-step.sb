@@ -1,0 +1,98 @@
+; places.cache: <home>/fushi/caches/mono
+; places.checkout: <checkout>
+; places.clone: <home>/fushi/repos/mono
+; places.fushiHome: <home>/fushi
+; places.home: <home>
+; places.tree: <tree>
+; env: ALL_PROXY=http://127.0.0.1:<port>
+; env: GOCACHE=<home>/fushi/caches/mono/go-build
+; env: GOMODCACHE=<home>/fushi/caches/mono/go-mod
+; env: HTTPS_PROXY=http://127.0.0.1:<port>
+; env: HTTP_PROXY=http://127.0.0.1:<port>
+; env: NODE_USE_ENV_PROXY=1
+; env: NO_PROXY=
+; env: PIP_CACHE_DIR=<home>/fushi/caches/mono/pip
+; env: TMPDIR=<home>/fushi/caches/mono/tmp
+; env: XDG_CACHE_HOME=<home>/fushi/caches/mono/xdg-cache
+; env: YARN_CACHE_FOLDER=<home>/fushi/caches/mono/yarn
+; env: all_proxy=http://127.0.0.1:<port>
+; env: http_proxy=http://127.0.0.1:<port>
+; env: https_proxy=http://127.0.0.1:<port>
+; env: no_proxy=
+; env: npm_config_cache=<home>/fushi/caches/mono/npm
+; env: npm_config_cache_dir=<home>/fushi/caches/mono/pnpm-cache
+; env: npm_config_https_proxy=http://127.0.0.1:<port>
+; env: npm_config_ignore_scripts=true
+; env: npm_config_proxy=http://127.0.0.1:<port>
+; env: npm_config_state_dir=<home>/fushi/caches/mono/pnpm-state
+; env: npm_config_store_dir=<home>/fushi/caches/mono/pnpm-store
+; env: npm_config_update_notifier=false
+; env: pnpm_config_cache_dir=<home>/fushi/caches/mono/pnpm-cache
+; env: pnpm_config_https_proxy=http://127.0.0.1:<port>
+; env: pnpm_config_ignore_scripts=true
+; env: pnpm_config_proxy=http://127.0.0.1:<port>
+; env: pnpm_config_state_dir=<home>/fushi/caches/mono/pnpm-state
+; env: pnpm_config_store_dir=<home>/fushi/caches/mono/pnpm-store
+(version 1)
+(allow default)
+(deny network*)
+(allow network-outbound (remote ip "localhost:<port>"))
+(deny file-write*)
+(allow file-write*
+  (literal "/dev/dtracehelper")
+  (literal "/dev/null")
+  (literal "/dev/tty")
+  (literal "/dev/zero")
+  (regex #"^/dev/fd/")
+  (subpath "<home>/fushi/caches/mono")
+  (subpath "<tree>"))
+(allow file-write* (regex #"^/private/tmp/pnpm-[a-z-]+-locks-501(/|$)"))
+(deny file-write*
+  (literal "<tree>/.git")
+  (literal "<tree>/.git/commondir")
+  (literal "<tree>/.git/config")
+  (literal "<tree>/.git/config.worktree")
+  (literal "<tree>/.git/gitdir")
+  (literal "<tree>/.git/objects")
+  (literal "<tree>/.git/objects/info")
+  (literal "<tree>/.git/objects/info/alternates")
+  (subpath "<tree>/.git/hooks")
+  (subpath "<tree>/.git/info")
+  (subpath "<tree>/.git/modules"))
+(deny file-read*
+  (subpath "/Library/Keychains")
+  (subpath "/etc/krb5.keytab")
+  (subpath "/private/etc/krb5.keytab")
+  (subpath "<checkout>")
+  (subpath "<home>/.aws/credentials")
+  (subpath "<home>/.claude/.credentials.json")
+  (subpath "<home>/.config/gcloud")
+  (subpath "<home>/.config/gh/hosts.yml")
+  (subpath "<home>/.docker/config.json")
+  (subpath "<home>/.git-credentials")
+  (subpath "<home>/.gnupg")
+  (subpath "<home>/.kube/config")
+  (subpath "<home>/.netrc")
+  (subpath "<home>/.npmrc")
+  (subpath "<home>/.password-store")
+  (subpath "<home>/.pypirc")
+  (subpath "<home>/.ssh")
+  (subpath "<home>/.ssh/id_dsa")
+  (subpath "<home>/.ssh/id_ecdsa")
+  (subpath "<home>/.ssh/id_ecdsa_sk")
+  (subpath "<home>/.ssh/id_ed25519")
+  (subpath "<home>/.ssh/id_ed25519_sk")
+  (subpath "<home>/.ssh/id_rsa")
+  (subpath "<home>/.ssh/id_xmss")
+  (subpath "<home>/Library/Keychains")
+  (subpath "<home>/fushi"))
+(allow file-read*
+  (subpath "<home>/fushi/caches/mono")
+  (subpath "<home>/fushi/repos/mono")
+  (subpath "<tree>"))
+(allow file-read-metadata
+  (literal "<home>/fushi")
+  (literal "<home>/fushi/caches")
+  (literal "<home>/fushi/repos")
+  (literal "<home>/fushi/worktrees")
+  (literal "<home>/fushi/worktrees/mono"))

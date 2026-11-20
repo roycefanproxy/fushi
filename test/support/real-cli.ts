@@ -1,0 +1,197 @@
+// The real Claude Code CLI (the Agent SDK's pinned binary) running Bash commands in its own sandbox, driven
+// by a scripted stand-in for the Messages API on a localhost port: each reply asks for the next command, and
+// the command's output comes back in the next request. No model and no network beyond localhost, so a
+// `[mac]` test can check what the sandbox FUSHI configures really allows.
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+// biome-ignore lint/style/noRestrictedImports: the point is the real CLI, not fushid's runtime port
+import { type Options, type Query, query } from "@anthropic-ai/claude-agent-sdk";
+
+interface ToolResultBlock {
+  type: "tool_result";
+  tool_use_id: string;
+  content?: string | Array<{ type: string; text?: string }>;
+}
+
+const textOf = (c: ToolResultBlock["content"]): string =>
+  typeof c === "string" ? c : (c ?? []).map((b) => b.text ?? "").join("");
+
+/** A tool call the scripted model makes: a Bash command, or any tool with its input. */
+export type ScriptedCall = string | { tool: string; input: Record<string, unknown> };
+
+/** One SSE reply: a text block or a tool call. */
+function reply(
+  res: ServerResponse,
+  model: string,
+  block: { text: string } | { id: string; call: ScriptedCall },
+) {
+  res.writeHead(200, { "content-type": "text/event-stream" });
+  const ev = (type: string, data: object) =>
+    res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+  const tool = "call" in block;
+  ev("message_start", {
+    message: {
+      id: `msg_${tool ? block.id : "end"}`,
+      type: "message",
+      role: "assistant",
+      model,
+      content: [],
+      stop_reason: null,
+      stop_sequence: null,
+      usage: { input_tokens: 1, output_tokens: 1 },
+    },
+  });
+  if (tool) {
+    const c =
+      typeof block.call === "string"
+        ? { tool: "Bash", input: { command: block.call, description: "probe" } }
+        : block.call;
+    ev("content_block_start", {
+      index: 0,
+      content_block: { type: "tool_use", id: block.id, name: c.tool, input: {} },
+    });
+    ev("content_block_delta", {
+      index: 0,
+      delta: { type: "input_json_delta", partial_json: JSON.stringify(c.input) },
+    });
+  } else {
+    ev("content_block_start", { index: 0, content_block: { type: "text", text: "" } });
+    ev("content_block_delta", { index: 0, delta: { type: "text_delta", text: block.text } });
+  }
+  ev("content_block_stop", { index: 0 });
+  ev("message_delta", {
+    delta: { stop_reason: tool ? "tool_use" : "end_turn", stop_sequence: null },
+    usage: { output_tokens: 1 },
+  });
+  ev("message_stop", {});
+  res.end();
+}
+
+/**
+ * Runs `commands` one Bash call each, in order, in the real CLI under `sandbox` with `cwd`, and returns each
+ * call's output as the CLI reported it to the model. `env` is the CLI's whole environment (the API
+ * variables are added).
+ */
+export function sandboxedBash(o: {
+  /** The session's `sandbox` option as fushid built it. */
+  sandbox: unknown;
+  cwd: string;
+  env: Record<string, string>;
+  commands: readonly string[];
+  /** Called as each command is about to run (its permission check), with the live query. */
+  before?: (index: number, q: Query) => Promise<void>;
+}): Promise<string[]> {
+  return realCli({ ...o, calls: o.commands });
+}
+
+/**
+ * The scripted stand-in for the Messages API on a localhost port: each main-loop request gets the next of
+ * `calls` as a tool call (then "done"), and each call's result, as the CLI reported it, is kept by its
+ * tool-use ID (`toolu_<n>`).
+ */
+export async function scriptedApi(calls: readonly ScriptedCall[]): Promise<{
+  outputs: Map<string, string>;
+  server: ReturnType<typeof createServer>;
+  port: number;
+}> {
+  const o = { calls };
+  const outputs = new Map<string, string>();
+  let next = 0;
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    let body = "";
+    req.setEncoding("utf8");
+    req.on("data", (d: string) => {
+      body += d;
+    });
+    req.on("end", () => {
+      if (!req.url?.startsWith("/v1/messages") || req.url.includes("count_tokens")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ input_tokens: 1 }));
+        return;
+      }
+      const r = JSON.parse(body) as {
+        model: string;
+        tools?: unknown[];
+        messages: Array<{ content: unknown }>;
+      };
+      // Every message: a settings change mid-turn adds a message after the tool result.
+      for (const m of r.messages)
+        for (const b of Array.isArray(m.content) ? (m.content as ToolResultBlock[]) : [])
+          if (b.type === "tool_result" && !outputs.has(b.tool_use_id))
+            outputs.set(b.tool_use_id, textOf(b.content));
+      // Only the main loop (it offers tools) runs the script; any side request (WebFetch's summary of a
+      // page) gets a plain answer.
+      if (!r.tools?.length || next >= o.calls.length) reply(res, r.model, { text: "done" });
+      else {
+        const i = next++;
+        reply(res, r.model, { id: `toolu_${i}`, call: o.calls[i] as ScriptedCall });
+      }
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const { port } = server.address() as AddressInfo;
+  return { outputs, server, port };
+}
+
+/**
+ * Makes `calls` in order in the real CLI, one tool call per model reply, and returns each call's result as
+ * the CLI reported it to the model. `tools` are the built-in tools offered (Bash when absent); `settings`
+ * are flag settings (permission rules). `hooks` and `canUseTool` are a session's own (fushid's guard);
+ * without them each call is allowed at its permission check.
+ */
+export async function realCli(o: {
+  sandbox: unknown;
+  cwd: string;
+  env: Record<string, string>;
+  calls: readonly ScriptedCall[];
+  tools?: readonly string[];
+  settings?: Options["settings"];
+  hooks?: Options["hooks"];
+  canUseTool?: Options["canUseTool"];
+  before?: (index: number, q: Query) => Promise<void>;
+  /** Further SDK options (fushid's own spawner, to know the process group). */
+  extra?: Partial<Options>;
+  /** Fewer results than calls is fine (a test that kills the CLI mid-call). */
+  partial?: boolean;
+}): Promise<string[]> {
+  const { outputs, server, port } = await scriptedApi(o.calls);
+  const stderr: string[] = [];
+  try {
+    const q = query({
+      prompt: "Run the commands.",
+      options: {
+        cwd: o.cwd,
+        tools: [...(o.tools ?? ["Bash"])],
+        settingSources: [],
+        ...(o.settings ? { settings: o.settings } : {}),
+        ...(o.hooks ? { hooks: o.hooks } : {}),
+        permissionMode: "default",
+        canUseTool: async (name, input, opts) => {
+          const i = Number(/^toolu_(\d+)$/.exec(opts.toolUseID)?.[1] ?? -1);
+          if (o.before && i >= 0) await o.before(i, q);
+          return o.canUseTool ? o.canUseTool(name, input, opts) : { behavior: "allow", updatedInput: input };
+        },
+        persistSession: false,
+        sandbox: o.sandbox as NonNullable<Options["sandbox"]>,
+        env: {
+          ...o.env,
+          ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}`,
+          ANTHROPIC_API_KEY: "test-key",
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+        },
+        stderr: (d) => stderr.push(d),
+        ...(o.extra ?? {}),
+      },
+    });
+    try {
+      for await (const m of q) if (m.type === "result" && m.subtype !== "success") stderr.push(m.subtype);
+    } catch (err) {
+      if (!o.partial) throw err;
+    }
+  } finally {
+    server.close();
+  }
+  if (outputs.size !== o.calls.length && !o.partial)
+    throw new Error(`the CLI made ${outputs.size} of ${o.calls.length} calls: ${stderr.join("")}`);
+  return o.calls.map((_, i) => outputs.get(`toolu_${i}`) ?? "");
+}

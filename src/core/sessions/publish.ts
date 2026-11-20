@@ -1,0 +1,110 @@
+// Publishing cards (safeguards §2.3): under the Rule of Two no outflow gets a card, except from a coding
+// session whose reads aren't restricted to its own places (a checkout-layout tree, or a repo marked
+// `readsHome` because its toolchain needs the owner's home). Such a session holds private data, so what it
+// sends out needs the owner's tap:
+//   push_branch    the card shows the branch's commits, diffstat, new and binary files and large literal
+//                  additions; the commit shown is pinned, and only that commit is pushed;
+//   draft_mr       the title and the description.
+// `post_to_group` and `topic_add` never get one: a group holds no private data, a clean owner session no
+// untrusted content, and a tainted owner session has them refused (./ruleoftwo.ts). The guard (./guard.ts
+// `publish`) holds each card call and, once approved, runs exactly the recorded input; the tool handlers then
+// take only a call the owner approved (`approvedPublish`, each used once), so a call that bypassed the guard
+// publishes nothing.
+import { actionHash } from "../approvals/hash.ts";
+import type { PublishHold } from "./guard.ts";
+import { mcpName } from "./profiles.ts";
+
+export const PUBLISH_TOOLS = ["push_branch", "draft_mr"] as const;
+export type PublishTool = (typeof PUBLISH_TOOLS)[number];
+
+/** The input fields each publish tool's identity covers. */
+const FIELDS: Record<PublishTool, readonly string[]> = {
+  push_branch: ["tip"],
+  draft_mr: ["title", "description"],
+};
+
+const BY_MCP = new Map(PUBLISH_TOOLS.map((t) => [mcpName(t), t]));
+
+/** The publish tool a call names (`mcp__fushi__push_branch`), or undefined. */
+export function publishTool(tool: string): PublishTool | undefined {
+  return BY_MCP.get(tool);
+}
+
+/** A publish call's identity: the tool and its fields (absent ones left out), as the approval recorded it. */
+export function publishKey(tool: PublishTool, input: Record<string, unknown>): string {
+  const fields: Record<string, unknown> = {};
+  for (const f of FIELDS[tool]) if (input[f] !== undefined) fields[f] = input[f];
+  return actionHash({ tool, fields });
+}
+
+/** The approved publish calls of one session, each taken once. */
+export interface ApprovedPublish {
+  approvedPublish?: Set<string>;
+}
+
+/** Records a call the owner approved. */
+export function approvePublish(l: ApprovedPublish, tool: PublishTool, input: Record<string, unknown>): void {
+  l.approvedPublish ??= new Set();
+  l.approvedPublish.add(publishKey(tool, input));
+}
+
+/** Takes an approved call: true once per approval. */
+export function takeApproved(l: ApprovedPublish, tool: PublishTool, input: Record<string, unknown>): boolean {
+  return l.approvedPublish?.delete(publishKey(tool, input)) === true;
+}
+
+/** What a publish tool says when it is called without the owner's approval. */
+export const NOT_APPROVED = "this runs only from the owner's card: call the tool again and wait for the tap";
+
+/** `draft_mr`'s card. */
+export function draftMrHold(input: Record<string, unknown>): PublishHold {
+  const title = typeof input.title === "string" ? input.title.trim() : "";
+  const description = typeof input.description === "string" ? input.description : "";
+  if (title === "" || description.trim() === "")
+    return { refused: "draft_mr needs a title and a description" };
+  return {
+    input: { title: input.title, description: input.description },
+    shown: {
+      title: "Open this draft MR?",
+      summary: `Draft MR: ${oneLine(title, 200)}`,
+      detail: `Title: ${title}\n\n${description}`,
+      run: "Open",
+    },
+    reasons: ["The code host shows the title and the description to everyone who can read the repo."],
+  };
+}
+
+/** `push_branch`'s card, from the starter's look at the branch (its pinned commit and what it carries). */
+export function pushHold(
+  p: { ok: true; branch: string; tip: string; detail: string } | { ok: false; text: string },
+): PublishHold {
+  if (!p.ok) return { refused: p.text };
+  return {
+    input: { tip: p.tip },
+    shown: {
+      title: `Push \`${p.branch}\` to the code host?`,
+      summary: `Push ${p.branch} at ${p.tip.slice(0, 7)}`,
+      detail: p.detail,
+      run: "Push",
+    },
+    reasons: [
+      `Only the commit shown (${p.tip.slice(0, 7)}) is pushed: if the branch moves first, the session asks again.`,
+    ],
+  };
+}
+
+function oneLine(s: string, max: number): string {
+  const l = s.replace(/\s+/g, " ").trim();
+  return l.length <= max ? l : `${l.slice(0, max - 1)}…`;
+}
+
+/**
+ * Whether a coding session's `push_branch` and `draft_mr` need the owner's card: its reads aren't restricted
+ * to its own places (safeguards §2.3), because its tree is a checkout-layout worktree or its repo is marked
+ * `readsHome`. A clone-layout tree of any other repo reads only its own places, so it holds no private data.
+ */
+export function publishNeedsCard(
+  coding: { layout: "clone" | "checkout"; readsHome?: boolean } | undefined,
+): boolean {
+  return coding === undefined || coding.layout !== "clone" || coding.readsHome === true;
+}

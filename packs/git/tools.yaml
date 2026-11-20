@@ -1,0 +1,183 @@
+# Typed code tools (T8). Each command is an argv array run by the manifest runner, never through a shell.
+# They read objects from the .git only (--git-dir), so no checkout is needed.
+# {repo} expands to the registered repo's read path (FUSHI's own clone, ~/.fushi/repos/<id>, fetched by
+# fushid; a legacy entry's .git); {commit} is a full 40-character hash. fushid's Gate runs first: a commit
+# missing from the clone is fetched (up to 20 s), and a tool declaring `fresh` gets a recent enough fetch.
+# Paths: relative, no "..", no leading "-" or "/", no pathspec magic.
+# Local only: no tool declares `hosts`, so the runner's sandbox gives them no network at all.
+# The runner hardens every git command (src/core/process/git-safe.ts): no pager, hooks, fsmonitor, signature
+# programs, external diff, textconv or transport, whatever the repo's config says.
+tools:
+  - name: code_search
+    description: >-
+      Search a registered repo's files at one commit (git grep, extended regex, line numbers).
+      Use the commit from the deployed-version lookup, not master. Narrow with a path glob such as
+      "services/payments/*" when you can. Returns "commit:path:line:text" lines.
+    args:
+      repo:
+        type: repo
+        description: Registered repo id.
+      commit:
+        type: commit
+        description: Full 40-character commit hash.
+      pattern:
+        type: string
+        maxLen: 200
+        noNewlines: true
+        description: Extended regular expression to search for.
+      path:
+        type: pattern
+        regex: '(?!/)(?!.*(?:^|/)\.\.(?:/|$))[A-Za-z0-9._@+/*-]+'
+        maxLen: 300
+        optional: true
+        description: Optional path or glob to limit the search, relative to the repo root.
+    command:
+      - git
+      - "--git-dir={repo}"
+      - grep
+      - --no-color
+      - -n
+      - -I
+      - -E
+      - --max-count=50
+      - "-e{pattern}"
+      - "{commit}"
+      - --
+      - "{path}"
+    # git grep exits 1 when nothing matches.
+    okExitCodes: [0, 1]
+    timeoutMs: 15000
+    cap:
+      bytes: 65536
+      lines: 300
+    dataClass: code
+    profiles: [owner, group, coding]
+    hosts: []
+    replay: live
+
+  - name: code_read
+    description: >-
+      Read one file from a registered repo exactly as it is at one commit (git show commit:path).
+      Give a line range for large files; lines are 1-based and inclusive.
+    args:
+      repo:
+        type: repo
+        description: Registered repo id.
+      commit:
+        type: commit
+        description: Full 40-character commit hash.
+      path:
+        type: pattern
+        regex: '(?!/)(?!.*(?:^|/)\.\.(?:/|$))[A-Za-z0-9._@+/-]+'
+        maxLen: 300
+        description: File path relative to the repo root.
+      startLine:
+        type: int
+        min: 1
+        max: 1000000
+        optional: true
+        default: 1
+        description: "First line."
+      endLine:
+        type: int
+        min: 1
+        max: 1000000
+        optional: true
+        description: "Last line."
+    command:
+      - git
+      - "--git-dir={repo}"
+      - show
+      - --no-textconv
+      - "{commit}:{path}"
+    selectLines:
+      from: startLine
+      to: endLine
+    timeoutMs: 10000
+    cap:
+      bytes: 131072
+      lines: 400
+    dataClass: code
+    profiles: [owner, group, coding]
+    hosts: []
+    replay: live
+
+  - name: code_history
+    description: >-
+      List recent commits that touched a path, reachable from one commit (git log). Shows hash, date
+      and subject only, no author names or emails.
+    args:
+      repo:
+        type: repo
+        description: Registered repo id.
+      commit:
+        type: commit
+        description: Full 40-character commit hash to start from.
+      path:
+        type: pattern
+        regex: '(?!/)(?!.*(?:^|/)\.\.(?:/|$))[A-Za-z0-9._@+/-]+'
+        maxLen: 300
+        description: File or folder path relative to the repo root.
+      since:
+        type: duration
+        max: 365d
+        optional: true
+        default: 30d
+        description: "How far back, such as 7d."
+      maxCount:
+        type: int
+        min: 1
+        max: 200
+        optional: true
+        default: 50
+        description: "At most this many commits."
+    command:
+      - git
+      - "--git-dir={repo}"
+      - log
+      - --no-color
+      - "--format=%H %cs %s"
+      - "--since={since:ago}"
+      - "--max-count={maxCount}"
+      - "{commit}"
+      - --
+      - "{path}"
+    timeoutMs: 15000
+    cap:
+      bytes: 32768
+      lines: 200
+    dataClass: code
+    profiles: [owner, group, coding]
+    hosts: []
+    replay: live
+
+  - name: code_head
+    description: >-
+      The tip of a branch of a registered repo as last fetched by FUSHI (its remote's branch, never
+      anyone's local work), with the commit date. Use it to turn "master" into a commit for the other
+      code tools. A branch glob such as "release/*" lists each match. The note says how fresh it is.
+    args:
+      repo:
+        type: repo
+        description: Registered repo id.
+      branch:
+        type: pattern
+        regex: '(?!/)(?!-)(?!.*(?:^|/)\.\.(?:/|$))[A-Za-z0-9._/*-]+'
+        maxLen: 200
+        description: Branch name or glob, e.g. master or release/*.
+    command:
+      - git
+      - "--git-dir={repo}"
+      - for-each-ref
+      - "--format=%(objectname) %(refname:lstrip=3) %(committerdate:iso-strict)"
+      - --count=50
+      - "refs/remotes/origin/{branch}"
+    fresh: 10m
+    timeoutMs: 10000
+    cap:
+      bytes: 8192
+      lines: 50
+    dataClass: code
+    profiles: [owner, group, coding]
+    hosts: []
+    replay: live

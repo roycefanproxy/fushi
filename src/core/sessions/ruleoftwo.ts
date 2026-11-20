@@ -1,0 +1,179 @@
+// The Rule of Two (safeguards §2): no session holds private data, untrusted content and a channel out at
+// once. A group holds no private data and a coding session reads only its own places, so their outflows go
+// with no card; a clean owner session holds no untrusted content, so its posts go with no card. An owner
+// session that has read outside content (tainted) holds all three unless its channels out are closed, so
+// this module refuses them: a post to a group, a group-safe topic entry, a job that posts to a group, and
+// the web (a URL or a search is text sent out). The session writes the text as a reply instead, and the
+// owner sends it on with `/fushi send <group>` (src/core/commands), which no session can trigger. One
+// outflow goes on a card instead of being refused: research questions the session wrote (safeguards §5), an
+// outflow the owner approves on one card that shows them verbatim (src/core/research/card.ts). Pure; it
+// reads only the profile registry (which has no runtime imports): the reply path uses its texts too.
+
+import { profileDef, type SessionProfile, writtenQuestions } from "./profile-registry.ts";
+
+/** fushid's tools as a session calls them (`mcpName` in ./profiles.ts; a test checks they agree). */
+const fushiTool = (tool: string): string => `mcp__fushi__${tool}`;
+
+/** The tool error a tainted owner session gets for an outflow. */
+export function outflowRefusal(source: string | undefined): string {
+  return `This session read outside content (${source ?? "outside content"}), so it can't send anything out. Write the text as your reply here, exactly as it should appear, and tell the owner they can send it on.`;
+}
+
+/** The tool error a tainted owner session gets for the web. */
+export function webRefusal(source: string | undefined): string {
+  return `This session read outside content (${source ?? "outside content"}), so it can't use the web: a URL or a search is text sent out. For web research, call \`research\` with the IDs of the owner's own messages that ask the question, or with \`questions\` you write (up to 5), which go to the owner on one card first.`;
+}
+
+/**
+ * The tool error for `research` with a question the session wrote where no card can take it (safeguards
+ * §5): the question would be text sent out. People's own messages still go.
+ */
+export function researchRefusal(source: string | undefined): string {
+  return `This session read outside content (${source ?? "outside content"}), so a question you wrote can't go to the web. Call \`research\` with \`messages\`, the IDs of the owner's own messages that ask it; or write the question as your reply, and the owner can send it on to research by replying to it with \`/fushi research\`.`;
+}
+
+/**
+ * The tool error for a write outside a tainted owner session's own places (safeguards §4, owner decision
+ * 2: its folder grants are paused, and no grant card is offered).
+ */
+export function grantsPaused(source: string | undefined, folder: string): string {
+  return `This session read outside content (${source ?? "outside content"}), so its folder grants are paused and it writes only its own places: ${folder} isn't one. Write the file in your scratch folder and tell the owner where it is, or show the change in your reply.`;
+}
+
+/**
+ * The tool error for any call between the mark and the restart (safeguards §4 step 4: the guard denies
+ * every call from every agent until the session's process runs in its profile's tainted variant).
+ */
+export function restartRefusal(source: string | undefined): string {
+  return `This session just read outside content (${source ?? "outside content"}), so FUSHI is restarting it with outside-content limits; this call didn't run. Carry on once it resumes: the call may need another way then.`;
+}
+
+/**
+ * What the restarted process is told as the turn carries on in it (safeguards §4 step 4): what changed and
+ * why. The owner's request still stands.
+ */
+export function restartedInput(source: string | undefined): string {
+  return `[fushid] This conversation read outside content (${source ?? "outside content"}), so FUSHI restarted it with outside-content limits: no network, no web tools (WebFetch, WebSearch: for web research, call \`research\` with the owner's own messages), folder grants paused (write only in your own scratch folder), and nothing goes out from it on its own (post_to_group, a group-safe topic entry, a job for a group; research questions you write go to the owner on one card first). A call cut by the restart didn't run. Carry on with the owner's request within these limits; what should go out, write as your reply, exactly as it should appear.`;
+}
+
+/**
+ * fushid's line in the owner's DM when an owner session is first marked (safeguards §4 step 4): what
+ * changed, why, and how to start clean.
+ */
+export function markLine(source: string | undefined): string {
+  return `This conversation read outside content (${source ?? "outside content"}), so it now runs with outside-content limits: no network or web, folder grants paused, and nothing it writes goes out on its own. \`/fushi new\` starts a clean conversation.`;
+}
+
+/** fushid's own line in the owner's DM, once per turn in which an outflow was refused. */
+export function outflowLine(source: string | undefined): string {
+  return `This conversation read outside content (${source ?? "outside content"}), so FUSHI can't post from it. To send one of FUSHI's messages as written, reply to it with \`/fushi send <group>\`.`;
+}
+
+/**
+ * When a declared outflow's call is one, per profile (safeguards §2.5). An owner session's `topic_add` is
+ * one only with `class: group_safe` (its entries are owner-only otherwise), and its `job_draft` only naming
+ * a destination other than the DM (a change that keeps an existing job's group destination is refused by
+ * the scheduler). A profile with no entry here, or a declared outflow its entry doesn't name, makes every
+ * call of it one: a group's topic entries are group-safe whatever the input, and its jobs post in its group.
+ */
+const OUTWARD: {
+  readonly [P in SessionProfile]: Readonly<Record<string, (input: Record<string, unknown>) => boolean>>;
+} = {
+  owner: {
+    topic_add: (input) => input.class === "group_safe",
+    job_draft: (input) => {
+      if (typeof input.destination !== "string") return false;
+      const d = input.destination.trim().toLowerCase();
+      return d !== "" && d !== "dm";
+    },
+    // Safeguards §5: the owner's own messages are words a person chose to send to the web by asking;
+    // questions the session wrote (`question`, `questions`) are its text sent out.
+    research: (input) =>
+      (input.question !== undefined && input.question !== null && input.question !== "") ||
+      (input.questions !== undefined && input.questions !== null),
+  },
+  group: {},
+  coding: {},
+};
+const WEB_TOOLS = new Set(["WebFetch", "WebSearch"]);
+
+/**
+ * What the Rule of Two makes of a tainted session's outflow: `refuse` it (`outflow` says it is one, which
+ * earns the turn fushid's line about `/fushi send`; the web isn't one: a URL or a query is text sent out, but
+ * there is nothing to send on), or `card`: research questions the session wrote, which the tool puts on one
+ * approval card in the owner's DM (safeguards §5) and which run only on the owner's tap.
+ */
+export type TaintedCall = { decision: "refuse"; reason: string; outflow: boolean } | { decision: "card" };
+
+/**
+ * What a tainted session's call becomes, or undefined (it goes as any call does): the profile's declared
+ * outflows (src/core/sessions/profile-registry.ts `ruleOfTwo.outflows`, every variant's the same by type),
+ * each as a call names it (`WebFetch`, `mcp__fushi__post_to_group`), where its input makes it one
+ * (`OUTWARD`). The declaration is the enforcement: a tool it doesn't list is never refused or carded here, and
+ * one it lists is refused, but for `research`, which the registry's `writtenQuestions` reader decides.
+ */
+export function taintedRefusal(
+  tool: string,
+  input: Record<string, unknown>,
+  source: string | undefined,
+  profile: SessionProfile,
+): TaintedCall | undefined {
+  for (const out of profileDef(profile).ruleOfTwo.outflows) {
+    const web = WEB_TOOLS.has(out);
+    if (tool !== (web ? out : fushiTool(out))) continue;
+    if (!(OUTWARD[profile][out]?.(input) ?? true)) return undefined;
+    if (out === "research") return taintedResearch(profile, source);
+    return web
+      ? { decision: "refuse", reason: webRefusal(source), outflow: false }
+      : { decision: "refuse", reason: outflowRefusal(source), outflow: true };
+  }
+  return undefined;
+}
+
+/**
+ * A tainted session's written research questions (safeguards §5): on the owner's card where the registry
+ * says so; refused otherwise, and for any answer that would run them with no tap (fail closed).
+ */
+function taintedResearch(profile: SessionProfile, source: string | undefined): TaintedCall {
+  const refuse: TaintedCall = { decision: "refuse", reason: researchRefusal(source), outflow: false };
+  const how = writtenQuestions(profileDef(profile, { outside: true }), true);
+  switch (how) {
+    case "card":
+      return { decision: "card" };
+    case "run":
+    case "refuse":
+      return refuse;
+    default: {
+      const _unknown: never = how;
+      return refuse;
+    }
+  }
+}
+
+/** An http(s) URL in typed text, up to whitespace or a closing bracket or quote. */
+const URL_IN_TEXT = /\bhttps?:\/\/[^\s<>"'`)\]]+/gi;
+
+/** A URL as `WebFetch`'s identity check compares it: its href without the fragment; undefined if unreadable. */
+export function urlKey(url: string): string | undefined {
+  try {
+    const u = new URL(url.trim());
+    if (u.protocol !== "http:" && u.protocol !== "https:") return undefined;
+    u.hash = "";
+    return u.href;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The URLs in the owner's own typed text (safeguards §2.4: a clean owner session fetches one of these with
+ * no card), each as `urlKey` gives it. Trailing sentence punctuation is left off.
+ */
+export function typedUrls(text: string): string[] {
+  const out: string[] = [];
+  for (const m of text.matchAll(URL_IN_TEXT)) {
+    const k = urlKey(m[0].replace(/[.,;:!?]+$/, ""));
+    if (k !== undefined) out.push(k);
+  }
+  return out;
+}

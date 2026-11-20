@@ -1,0 +1,154 @@
+# Skills and packs walkthrough
+
+Status: **core built offline (2026-11-15)**, per the owner's decisions of 2026-11-14 on skills, sources, the lock and per-chat user-level data. It replaces T14's "packs load at start; a change takes a restart" and T12's "the repo's `.claude` from the owner's checkout". The company pack itself (its manifests, the owner-session skills it names, its knowledge) lives outside this repo.
+
+Code: `src/core/packs/{git,sources,lock,skillsets,updates,fingerprints,status,report}.ts`, `src/core/manifests/reduce.ts`, `src/core/acl/userlevel.ts`, the profile builder (`src/core/sessions/profiles.ts`), the session manager's post-start check, registry migration 11.
+
+## 1. The rules
+
+| Rule | How it holds |
+|---|---|
+| Skills grant no power | a skill is instructions. Typed tools (manifests run by fushid's runner) are the only power of group and coding sessions; group sessions get no skills at all (the lock refuses a non-empty `group` list, and the profile passes `skills: []`, no plugins) |
+| Sources are pinned, immutable snapshots | `~/.fushi/sources/<id>@<commit>/`, written by fushid from git objects (`ls-tree`, `cat-file --batch`) of its own bare mirror (`sources/.mirrors/<id>.git`), never from a working tree; whole subtrees (helper scripts walk up to a shared `lib/`); made read-only; on the floor (write-denied to every session); a link that leaves the tree refuses the snapshot; the content hash is checked once per run before use |
+| The lock says what each kind of session gets | `personas/<p>/lock.yaml`: a pinned commit per source and an explicit list per kind (`owner`, `coding/<repoId>`, `group`). Read live by its stamp; a bad file keeps the last good lock and the owner is told once. Only fushid writes it (Pin, `/fushi skills pin`) |
+| Every session gets an explicit list | never `"all"`; `syncClaudeAiSkills: false`, `disableSkillShellExecution: true`; after start, the loaded skills, commands and subagents are compared with the set and a mismatch ends the session before its first turn reaches it (audited `skills.check`, the owner told) |
+| Coding sessions read nothing from the repo's config | `settingSources: []`, no `projectConfigRoot`: no repo hooks, settings, commands or agents. fushid reads the root `CLAUDE.md` / `AGENTS.md` at the base commit and adds it to the instructions; the repo's skills come from a snapshot of `skillsDir` (repos.yaml) at the base commit, filtered by the lock's `coding/<repoId>` |
+| Packs reload live | a change to a listed pack, the lock or the persona config's `packs` is picked up within 15 s; a pack that now fails is refused (the owner told, "it loads by itself" once fixed) |
+
+## 2. How the SDK loads a snapshot (probe, 2026-11-15, SDK 0.3.318, CLI 2.1.318)
+
+Checked with a local plugin of three skills in a temp folder and a temp `CLAUDE_CONFIG_DIR` (no login needed: everything below is answered before a model call).
+
+| Finding | Consequence |
+|---|---|
+| A local plugin's skills load as `<plugin>:<folder>`; `plugin.json` `skills: ["./tree/a/b"]` loads nested folders; `agents: []` and `commands: []` suppress the default folders | a snapshot's root is fushid's: `.claude-plugin/plugin.json` listing every skill folder of `tree/`, nothing else at the root |
+| `Options.skills: ["p:alpha"]` (or the bare `alpha`) leaves only that skill in the model's listing (`getContextUsage().skills`), bundled skills included; `[]` leaves none | fushid passes qualified names only |
+| `supportedCommands()` and the init message list every skill of every loaded plugin, whatever the filter | the post-start check reads the model-visible set from `getContextUsage()`; commands may only be skills of fushid's plugins |
+| A plugin's `hooks/hooks.json` runs at session start even with `"hooks": {}` in its manifest | no snapshot root ever holds a `hooks/` folder: git content goes under `tree/` only |
+| Symlinked skill folders, and `skills` paths outside the plugin root, are not loaded | snapshots hold the real files; per-session subsets are a filter, not a generated folder |
+| `settingSources: []` loads no project `.claude/` skills, agents, commands or CLAUDE.md, and no skills from the config folder | coding sessions get their instructions from fushid |
+| A read-only plugin folder loads | snapshots stay 0555 |
+
+## 3. Tool scripts in sources
+
+A manifest names a script in a pinned source with a `{source:<id>}` prefix, run by an interpreter:
+
+```yaml
+command: [python3, -I, "{source:team_skills}/skills/querying-metrics/scripts/query_metrics.py", "--region={region}"]
+```
+
+| Rule | |
+|---|---|
+| Where | only at the start of an element after `command[0]`, followed by a fixed `/path`; no placeholders in that element |
+| Resolved | by the pack loader, to the lock's pinned snapshot (`<snapshot>/tree/<path>`), which must hold it as a regular file (not through a link); otherwise the pack is refused |
+| `command[0]` | never a source path, never a program inside a pack or `~/.fushi/sources`: always an interpreter or CLI on PATH (`python3 -I` keeps the script's folder and `PYTHONPATH` off `sys.path`) |
+| Recorded | each tool's scripts (`ScriptRef`), so an update card names the typed tools a changed script backs |
+
+## 4. Output reducers
+
+| Manifest `output` | What the session gets |
+|---|---|
+| `reduce: log_signatures` | the tool's JSON log entries (`entriesPath`, default the output itself) as signatures: numbers, hex, UUIDs, long IDs and quoted values become `<*>`, except error and status codes (below); grouped with counts, first and last seen (`timePath`: ISO text or an epoch number, its unit read from its size or set by `timeUnit: s/ms/us/ns`) and top locations (`locationPath`); `messagePath` defaults to `message`; `top` signatures. Raw lines, and the tool's stderr, never reach the session; a final pass removes any UUID or run of 6+ digits |
+| `project: [paths]` / `drop: [paths]` | the JSON output with only, or without, those paths (`a.b`, `items[*].op`, `$.data.*`; `messages[key=_msg].value` picks a list's items by a field's value, in every path) |
+| output that isn't JSON | nothing is passed on; the call fails |
+
+In a `log_signatures` signature:
+- **Error and status codes are kept:** a number of 1 to 5 digits after `code=`, `error_code=`, `status=`, `status_code=` or `http code ` (any case), or one that fills brackets (`[1606]`). Codes aren't personal data, and they are the most useful part of a pattern. A longer number in those places is an ID and is still masked, as is a bracket that doesn't close on the number (`[2026-11-15 …`).
+- **The 300-character limit keeps the error part:** a longer signature is cut to its first 300 characters. When it holds an `|error|` segment past that point, as pipe-delimited lines do (`|basic| … |info| … |error| …`), the segment is kept instead: the head, ` … `, then the segment up to the next `|label|`, at most 200 characters.
+
+**Recordings** (evals.md §2.3): a tool with `output` (any reducer, `project`, `drop` or `jsonStart`) records only the text the session was served, never its raw stdout or stderr. The runner doesn't hand the raw output to the Recorder (`RunRecord.shapedOnly`), and the Recorder drops it anyway. A recording made before this rule (`stdoutIs: raw`) is still read, and shaped again when it is served.
+
+## 4a. Passthrough tools
+
+A pack can expose a company CLI's **read** subcommands to owner sessions without the session's sandbox getting the CLI's hosts (safeguards §3). fushid's runner runs each call, and checks the argv first:
+
+```yaml
+- name: acme
+  description: Read logs, metrics and tickets with the company CLI.
+  command: [/usr/local/bin/acme]
+  timeoutMs: 60000
+  cap: { bytes: 65536, lines: 400 }
+  dataClass: user-level        # or aggregate; never code or docs
+  profiles: [owner]            # owner sessions only
+  hosts: [api.corp.example]    # reached through the runner's proxy
+  writable: [~/.cache/acme]    # the CLI's own data and cache folders
+  passthrough:
+    globalFlags:
+      value:
+        - --format
+        - { flag: --site, values: [a, b, c], default: a }   # limited to these values
+      bare: [--verbose]
+    allow: [[logs, search], [logs, aggregate], [metrics, query], [tickets, get], [docs, "*"]]
+    denyFlags: [--output, -o, --print-token, --filter-tags-file]
+    allowFlags:                  # real options that are prefixes of a denied one, on these paths
+      - { flag: --filter, paths: [[logs, aggregate]] }
+    valueFlags: [--start, --end] # options after the subcommand that take a value
+```
+
+The session calls `acme {argv: ["--site", "b", "logs", "search", "level:error"]}`: an array of strings, never a shell string, at most `maxArgs` (32) of at most `maxArgLen` (1024) characters each.
+
+| Rule | How it holds |
+|---|---|
+| Before the subcommand | only the declared global options, written out in full: `--x value` or `--x=value` for a `value` option, `--x` alone for a `bare` one. Any other option there is refused, an abbreviation included |
+| A limited option | a `value` entry `{flag, values, default}` (a long option; a plain string takes any value, as before). Checked anywhere in the call, since some CLIs read root options after the subcommand: `--site v` and `--site=v` must name a listed value; any other spelling (`--sit`, `-site`, `-site=v`) is refused like a denied option; a second `--site` is refused, since CLIs differ in which one wins. When the call gives none, `default` is added before the subcommand (`--site a`). If the option has a short alias, deny it. The session's schema lists the values |
+| The subcommand | the words after the global options must start with an `allow` path; a trailing `*` means any subcommand below it, and needs one. Anything else is refused: writes aren't offered (no card path for now) |
+| Positionals | allowed only after a matched path. The CLI decides whether such a word is a positional or a subcommand, so list a command only if every word below it is a read: a leaf, or `*` over reads only |
+| `denyFlags` | refused anywhere, in every form a parser might read: `--x`, `--x=v`, an abbreviation (`--ou` for `--output`, as getopt_long and argparse accept), `-x`, a short cluster holding it (`-vx`, `-xvalue`), and Go's single-dash long forms (`-output`, `-output=v`). List each option's full name |
+| `allowFlags` | a long option listed here is matched exactly on the `allow` paths it names (entries without `*`): `--filter` and `--filter=v` pass there although they abbreviate the denied `--filter-tags-file`. Every other abbreviation, `-filter`, and `--filter` on other paths are still refused. List an option only where that subcommand's `--help` shows it as its own option. That is what makes it sound: a CLI that expands abbreviations takes an exact match first (getopt_long, argparse), and one that doesn't never reads `--filter` as anything else. A `*` path isn't accepted, since a later subcommand under it may lack the option. An entry that abbreviates no denied or limited option is refused as needless |
+| Values | the argument after a long value option written out in full (a global `value` one, or one in `valueFlags`) is its value, not an option. A value starting with one `-` (`--start -7d`) is joined to it, and `--start=-7d` runs. Every parser reads that form as the value, and a CLI that knows `--start` as bare refuses it, so a wrong `valueFlags` entry can't turn `-7d` into `-7 -d`. A value starting with `--` is refused, and so is one starting with `-` after a short global option (a number like `-5` passes). `-7d` anywhere else is read as options, so a denied `-d` in it is refused |
+| Fixed | `--` and a lone `-` are refused; no argument names `command[0]` again; no option points the CLI at another config (`-c`, `--config`, `--config-file`, `-kubeconfig`, an abbreviation of `--config`) unless it is a declared global option |
+| The command | fixed: no named `args`, placeholders or guards (a `{source:<id>}` script is fine); never git or a shell |
+| Writes | only in a per-call temp folder (the call's cwd and `TMPDIR`, removed after the call) and the `writable` folders, under the runner's Seatbelt profile (`writeScopeRules` in `src/core/manifests/sandbox.ts`). A `writable` folder is refused at call time when it is the home, FUSHI's home, outside the home, or holds or sits in a never-writable place (`~/.ssh`, all of `~/Library`, …), as written or through a link. Linux can't enforce this, so the call is refused there |
+| Output | `user-level` or `aggregate`; a passthrough call marks the session whatever its class (safeguards §4); recordings follow §4 above (a `user-level` tool records only its argument names) |
+
+When the parse is unclear, the call is refused, with the reason the session reads. The argv that runs, and the audit row, are the checked one: a default added, a dash-led value joined. Other tools keep the default profile: opting one into a write scope means passing its folders to `sandbox.prepare` (`PrepareOptions.writes`), and checking that its commands still work without writing their usual caches.
+
+## 5. User-level data per chat
+
+| | |
+|---|---|
+| On | the ACL's `userLevel: allowed` (`/fushi userlevel <chat> on|off`, or the toggle on an allowed group's card from `/fushi groups <n>`); automatically for a war room the alarm bot shared, while its incident topic is open or mitigated (the owner hears when it starts and ends) |
+| Never | while the group has members from outside the company (`allowExternalMembers`, or the membership last seen) |
+| Replies there | identifiers (user, conversation, device, message IDs) and lines from tool output pass; emails, phone numbers, secrets and code blocks are still blocked; each such reply is audited (`reply.user_level`, with what the normal checks would have blocked) |
+| Tools | a `user-level` tool listing `group` is offered to such a chat's group session, and refused at call time once the chat stops allowing it. A `user-level` tool never goes to coding sessions |
+
+## 6. Updates
+
+| Step | |
+|---|---|
+| Check | hourly tick; each source in the persona config's `skills.sources` (a git URL or local repo path, and the branch it follows) is fetched every `checkEveryHours` (24) into fushid's mirror |
+| Card | when the head moved past the pin: the skills that changed (new, removed), the scripts that changed and the typed tools they back, risk flags (owner-session skills, typed-tool scripts, shared code outside skill folders, coding skills), the diff stat and the `git diff` command on the mirror; [Pin] [Not now]. One card per head; a newer head supersedes a waiting card |
+| Pin | writes the snapshot, dry-validates the packs with it (every tool that uses the source still loads and every `{source:}` path resolves), then writes the lock; refused otherwise, with the reason on the card |
+| Rollback | `/fushi skills pin <source> <commit>`: any commit the mirror has; old snapshots are kept |
+| CLIs on PATH | each manifest program's sha256 is recorded at load; when one changes, the owner is told once, naming the tools that run it; nothing is blocked |
+| Showing it | `/fushi skills` (DM) and `fushi skills` (`daemon.skills`): per kind, each skill with `source@commit` (or a pack, or the repo's own), the sources and the updates waiting |
+
+## 7. Persona files
+
+```yaml
+# personas/fushi/config.yaml
+skills:
+  sources:
+    team_skills: { git: "git@code.example:team/skills.git", ref: main }
+# personas/fushi/lock.yaml (written by fushid on the owner's decision)
+sources:
+  team_skills: { commit: 3f9c2e1a0b4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f }
+skills:
+  owner: [knowledge, team_skills:alert-rca, team_skills:querying-metrics]
+  coding/web: [lint, unit-test]
+  group: []
+# repos.yaml, per repo
+skillsDir: skills
+services: { files: "services/**/service.yaml", name: "resources[].name" }   # knowledge.md §2.8
+knowledge: [{ path: knowledge/AGENTS.md, class: group-safe }]              # knowledge.md §2.8
+```
+
+A pack's knowledge doc may reference a registered repo's files instead of copying them (`from: {repo, paths}`, [knowledge](knowledge.md) §2.3 and §2.8): its body is read from the repo at the commit FUSHI reads code at, and the owner gets one card when a referenced file changes.
+
+Without a lock file the owner gets the loaded packs' skills and nothing else.
+
+## 8. Live checks still to do
+
+1. A logged-in session: the model is offered exactly the lock's skills, and a Skill call to an unlisted one is refused.
+2. The first real Pin from a DM card, and a rollback.
+3. A coding session on a repo with `skillsDir`: the repo's CLAUDE.md in the instructions, its hooks not run.

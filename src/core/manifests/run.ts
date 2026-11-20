@@ -1,0 +1,420 @@
+// Manifest runner execution (T8): validates a call, starts it through the shared spawn helper outside the
+// session's sandbox (argv only, never a shell; allowlisted environment) but inside the runner's own network
+// sandbox (./sandbox.ts: only the manifest's declared `hosts`), enforces the timeout and the output cap,
+// attaches the data class, and writes exactly one audit row per call, refusals and failures included. A
+// command that tried an undeclared host through the proxy comes back `refused`, naming the host. T17: a
+// caller's `record` hook gets each run call's input and its raw output before shaping, except for a tool
+// that shapes its output or is user-level: then only what the session was served (the eval Recorder).
+// A passthrough tool (./passthrough.ts) runs with a write scope: its per-call temp folder (also its cwd and
+// TMPDIR) and its declared `writable` folders, nothing else.
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import type { AuditLog } from "../audit/index.ts";
+import { hardenGit } from "../process/git-safe.ts";
+import { type CapturedStream, type SpawnResult, spawnProcess } from "../process/spawn.ts";
+import type { Secrets } from "../secrets/file.ts";
+import { grantRefusal } from "../sessions/writescope.ts";
+import { type BuiltCall, buildCall, capOutput, type RepoSet, selectLines } from "./build.ts";
+import { shapeOutput } from "./reduce.ts";
+import { platformSandbox, type RunnerSandbox } from "./sandbox.ts";
+import type { DataClass, ToolSpec } from "./schema.ts";
+
+export const TOOL_AUDIT_KIND = "tool.call";
+
+export type ToolOutcome = "ok" | "refused" | "failed" | "timedOut";
+
+/** What the model gets back. `text` is stdout after line selection and the cap. */
+export interface ToolResult {
+  tool: string;
+  dataClass: DataClass;
+  outcome: ToolOutcome;
+  text: string;
+  truncated: boolean;
+  /** Present when truncated, e.g. "[output truncated: 300 of 4000 lines, at most 300 lines and 65536 bytes]". */
+  note?: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  /** Why it was refused or failed, written for the model (for a failure, with the start of stderr). */
+  reason?: string;
+}
+
+export interface RunOptions {
+  repos: RepoSet;
+  /** The loaded secrets; their names and values never reach the child. */
+  secrets: Secrets;
+  audit: Pick<AuditLog, "write">;
+  /** Who asked: the session ID. */
+  actor: string;
+  now?: () => Date;
+  /** The environment the allowlist picks from; defaults to `process.env`. */
+  baseEnv?: NodeJS.ProcessEnv;
+  /** Working folder for the child; defaults to the OS temp folder (git tools name their `.git` explicitly). */
+  cwd?: string;
+  killGraceMs?: number;
+  /** Aborting (a session stop) kills the running command. */
+  signal?: AbortSignal;
+  /** The network sandbox every command runs in; defaults to this platform's (./sandbox.ts). */
+  sandbox?: RunnerSandbox;
+  /** Hosts the command tried that its manifest doesn't declare: blocked, and the owner may want to know. */
+  blockedHosts?: (tool: string, hosts: readonly string[], toolStillWorked: boolean) => void;
+  /**
+   * T17 (docs/m0/walkthroughs/evals.md §2.3, G2): told once per call that ran (not a refusal), after its
+   * audit row, with the input and the raw output before shaping. It must return at once; a throw is ignored.
+   */
+  record?: (r: RunRecord) => void;
+  /**
+   * The owner's home and FUSHI's runtime home, for a passthrough tool's `writable` folders (`~/` resolves
+   * against `home`; neither home, nor a never-writable place, may be one). Defaults to this user's home and
+   * `FUSHI_HOME` or `~/.fushi`.
+   */
+  homes?: { home: string; fushiHome: string };
+  /** Where a write-scoped call's per-call temp folder is made; the OS temp folder by default. */
+  tmpRoot?: string;
+}
+
+/** One call that ran, for the eval Recorder: the input, the raw output, and what the session was served. */
+export interface RunRecord {
+  tool: string;
+  dataClass: DataClass;
+  /** Validated, defaults applied, durations in seconds: the `tool.call` audit form. */
+  args: Record<string, string | number>;
+  argv: string[];
+  /** When the call was validated: `{arg:ago}` placeholders and relative windows resolve against it. */
+  at: Date;
+  /** Raw stdout and stderr as captured, before shaping; absent when `rawDropped` or `shapedOnly`. */
+  stdout?: string;
+  stderr?: string;
+  /** Raw stdout was over RECORD_RAW_LIMIT_BYTES: only the served text (`result.text`) is there. */
+  rawDropped: boolean;
+  /**
+   * The tool shapes its output (`output`: a reducer, `project`, `drop`, `jsonStart`) or is `user-level`: the
+   * raw output is never handed on, only the served text (`result.text`).
+   */
+  shapedOnly?: boolean;
+  exitCode: number | null;
+  timedOut: boolean;
+  /** The capture stopped at the tool's cap or the read limit: the raw output is what was captured. */
+  truncated: boolean;
+  /** What the session got back. */
+  result: ToolResult;
+}
+
+/** The most raw stdout a recording keeps (T17 §2.1); above it only the served text. */
+export const RECORD_RAW_LIMIT_BYTES = 8 * 1_048_576;
+
+/** `sandbox-exec` exits 71 (EX_OSERR) when it can't exec the program it wraps. */
+const WRAPPER_EXEC_FAILED = 71;
+const WRAPPER_EXEC = /^sandbox-exec: execvp\(\) of '[^']*' failed: (.*)$/m;
+
+/** Output that says a direct connection was blocked (the sandbox can't name its host). */
+const DIRECT_BLOCKED =
+  /Operation not permitted|Could not resolve host|Couldn't connect to server|nodename nor servname|Temporary failure in name resolution|Network is unreachable/i;
+
+/** How much output a `selectLines` tool may read before the range is picked. */
+export const SELECT_READ_LIMIT_BYTES = 16 * 1_048_576;
+const STDERR_CAP = { bytes: 8192, lines: 40 };
+const REASON_STDERR_CHARS = 1000;
+
+/** Validates `rawArgs`, runs the tool and audits the call. Throws only when the audit row can't be written. */
+export async function runTool(tool: ToolSpec, rawArgs: unknown, options: RunOptions): Promise<ToolResult> {
+  const now = options.now?.() ?? new Date();
+  const built = buildCall(tool, rawArgs, { repos: options.repos, now });
+  if (!built.ok) {
+    options.audit.write({
+      actor: options.actor,
+      kind: TOOL_AUDIT_KIND,
+      decision: "refused",
+      reason: built.reason,
+      refs: { tool: tool.name, dataClass: tool.dataClass, argNames: argNames(rawArgs) },
+    });
+    return {
+      tool: tool.name,
+      dataClass: tool.dataClass,
+      outcome: "refused",
+      text: "",
+      truncated: false,
+      exitCode: null,
+      timedOut: false,
+      reason: built.reason,
+    };
+  }
+  return execute(built, options, now);
+}
+
+async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<ToolResult> {
+  const sandbox = options.sandbox ?? platformSandbox();
+  // A `git` command gets the read hardening (src/core/process/git-safe.ts): nothing its repo's config names runs.
+  const spawned = hardenGit(call.argv, call.hosts);
+  let prepared: Awaited<ReturnType<RunnerSandbox["prepare"]>>;
+  let scope: { tmp: string; dirs: string[] } | undefined;
+  try {
+    if (call.writes) {
+      const s = writeScope(call.writes.dirs, options);
+      if ("refused" in s) prepared = { refused: s.refused };
+      else if (!sandbox.writeScopes) {
+        rmSync(s.tmp, { recursive: true, force: true });
+        prepared = {
+          refused: `${call.tool} writes only in its own folders, which the ${sandbox.kind} sandbox can't enforce`,
+        };
+      } else {
+        scope = s;
+        prepared = await sandbox.prepare(spawned.argv, call.hosts, { writes: [s.tmp, ...s.dirs] });
+      }
+    } else prepared = await sandbox.prepare(spawned.argv, call.hosts);
+  } catch (err) {
+    prepared = { refused: `the runner's sandbox could not start: ${(err as Error).message}` };
+  }
+  if ("refused" in prepared && scope) rmSync(scope.tmp, { recursive: true, force: true });
+  if ("refused" in prepared) {
+    options.audit.write({
+      actor: options.actor,
+      kind: TOOL_AUDIT_KIND,
+      decision: "refused",
+      reason: prepared.refused,
+      refs: { tool: call.tool, dataClass: call.dataClass, args: call.args, sandbox: sandbox.kind },
+    });
+    return {
+      tool: call.tool,
+      dataClass: call.dataClass,
+      outcome: "refused",
+      text: "",
+      truncated: false,
+      exitCode: null,
+      timedOut: false,
+      reason: prepared.refused,
+    };
+  }
+  let run: SpawnResult | undefined;
+  let startError: string | undefined;
+  try {
+    run = await spawnProcess(prepared.argv, {
+      env: { kind: "allowlist", extra: call.env },
+      set: { ...spawned.env, ...prepared.env, ...(scope ? { TMPDIR: scope.tmp } : {}) },
+      secrets: options.secrets,
+      ...(options.baseEnv ? { baseEnv: options.baseEnv } : {}),
+      cwd: scope?.tmp ?? options.cwd ?? tmpdir(),
+      timeoutMs: call.timeoutMs,
+      ...(options.killGraceMs === undefined ? {} : { killGraceMs: options.killGraceMs }),
+      capture: call.lines || call.output ? { bytes: SELECT_READ_LIMIT_BYTES } : call.cap,
+      stderrCapture: STDERR_CAP,
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+  } catch (err) {
+    startError = (err as Error).message;
+  }
+  const { denied } = await prepared.finish();
+  if (scope) rmSync(scope.tmp, { recursive: true, force: true });
+
+  const result: ToolResult = {
+    tool: call.tool,
+    dataClass: call.dataClass,
+    outcome: "ok",
+    text: "",
+    truncated: false,
+    exitCode: run?.exitCode ?? null,
+    timedOut: run?.timedOut ?? false,
+  };
+  // Skills and packs: a tool with `output` passes on only its shaped output; a reducer's raw output (and its
+  // stderr, which may echo lines) never reaches the session.
+  let shapeFailed: string | undefined;
+  if (run) {
+    const output = call.output ? shaped(run.stdout, call) : shape(run.stdout, call);
+    if ("failed" in output) shapeFailed = output.failed;
+    else {
+      result.text = output.text;
+      result.truncated = output.truncated;
+      if (output.note !== undefined) result.note = output.note;
+    }
+  }
+
+  // `summary` goes to the audit row: no stderr, which may echo arguments or file content.
+  let summary: string | undefined;
+  if (!run) summary = `could not start ${call.argv[0]}: ${startError}`;
+  else if (run.timedOut) summary = `timed out after ${call.timeoutMs} ms and was killed`;
+  else if (run.error !== undefined) summary = `could not start ${call.argv[0]}: ${run.error}`;
+  else if (run.aborted) summary = "stopped before it finished";
+  else if (run.exitCode === null) summary = `killed by ${run.signal ?? "a signal"}`;
+  else if (run.exitCode === WRAPPER_EXEC_FAILED && WRAPPER_EXEC.test(run.stderr.text))
+    summary = `could not start ${call.argv[0]}: ENOENT (${WRAPPER_EXEC.exec(run.stderr.text)?.[1] ?? "not found"})`;
+  else if (!call.okExitCodes.includes(run.exitCode)) summary = `exited with code ${run.exitCode}`;
+  else if (shapeFailed !== undefined) summary = shapeFailed;
+  if (summary !== undefined) {
+    result.outcome = run?.timedOut ? "timedOut" : "failed";
+    if (call.output?.reduce) result.text = "";
+    const stderr = call.output?.reduce ? "" : (run?.stderr.text.trim().slice(0, REASON_STDERR_CHARS) ?? "");
+    result.reason = stderr === "" ? summary : `${summary}: ${stderr}`;
+    if (denied.length === 0 && DIRECT_BLOCKED.test(stderr))
+      result.reason +=
+        call.hosts.length === 0
+          ? ` [The runner's sandbox gives ${call.tool} no network: its manifest declares no hosts.]`
+          : ` [The runner's sandbox lets ${call.tool} reach only ${declared(call.hosts)}, through its proxy.]`;
+  }
+  if (denied.length > 0) {
+    // Nothing reached an undeclared host either way. A command that still succeeded (live: CLIs whose own
+    // telemetry SDKs call home) keeps its result; one that failed may have needed the host, and says so.
+    const hosts = denied.join(", ");
+    if (summary === undefined) {
+      result.note = [result.note, `blocked ${hosts} (not declared; the tool still worked)`]
+        .filter((n) => n !== undefined)
+        .join("; ");
+    } else {
+      summary = `${summary}; also tried to reach ${hosts}, blocked`;
+      result.reason =
+        `${result.reason ?? summary} [${call.tool} also tried to reach ${hosts}, which its manifest does not ` +
+        `declare (it may reach ${declared(call.hosts)}); nothing was sent there. If it needed that host, ` +
+        "declaring it is a pack change the owner makes at the terminal; don't retry with another host or tool.]";
+    }
+    options.blockedHosts?.(call.tool, denied, summary === undefined);
+  }
+
+  options.audit.write({
+    actor: options.actor,
+    kind: TOOL_AUDIT_KIND,
+    decision: result.outcome,
+    ...(summary === undefined ? {} : { reason: summary }),
+    refs: {
+      tool: call.tool,
+      dataClass: call.dataClass,
+      args: call.args,
+      env: call.env,
+      exitCode: result.exitCode,
+      timedOut: result.timedOut,
+      truncated: result.truncated,
+      ...(call.output?.reduce ? { reduced: call.output.reduce } : {}),
+      sandbox: sandbox.kind,
+      ...(call.hosts.length > 0 ? { hosts: call.hosts } : {}),
+      ...(denied.length > 0 ? { deniedHosts: denied } : {}),
+      ...(scope ? { writable: scope.dirs } : {}),
+      ...(run ? { outputBytes: run.stdout.totalBytes, durationMs: run.durationMs } : {}),
+      ...(run?.signal ? { signal: run.signal } : {}),
+    },
+  });
+  if (options.record) {
+    const stdout = run?.stdout.text ?? "";
+    const rawDropped = Buffer.byteLength(stdout, "utf8") > RECORD_RAW_LIMIT_BYTES;
+    // Only what the session was served of a shaped or user-level tool: its raw output (log lines, the
+    // fields a projection drops, user-level records) is never kept.
+    const shapedOnly = call.output !== undefined || call.dataClass === "user-level";
+    try {
+      options.record({
+        tool: call.tool,
+        dataClass: call.dataClass,
+        args: call.args,
+        argv: call.argv,
+        at,
+        ...(rawDropped || shapedOnly ? {} : { stdout, stderr: run?.stderr.text ?? "" }),
+        rawDropped,
+        shapedOnly,
+        exitCode: result.exitCode,
+        timedOut: result.timedOut,
+        truncated: run?.stdout.truncated ?? false,
+        result: { ...result },
+      });
+    } catch {
+      // A recording never fails the call (T17): the hook logs its own failures.
+    }
+  }
+  return result;
+}
+
+/**
+ * T17 (docs/m0/walkthroughs/evals.md §2.4): a recorded call's answer as the session would be served it
+ * now, through the tool's current line selection, output shaping and cap. `served`: the text is already
+ * what a session got (a `code` tool's recording), so only the cap applies. A failure passes nothing on.
+ */
+export function serveRecorded(
+  call: BuiltCall,
+  stdout: string,
+  served = false,
+): { text: string; truncated: boolean; note?: string } | { failed: string } {
+  if (served) return capOutput(stdout, call.cap);
+  const stream: CapturedStream = {
+    text: stdout,
+    truncated: false,
+    lines: stdout.split("\n").length,
+    totalLines: stdout.split("\n").length,
+    totalBytes: Buffer.byteLength(stdout, "utf8"),
+  };
+  if (call.output) return shaped(stream, call);
+  if (call.lines) return shape(stream, call);
+  return capOutput(stdout, call.cap);
+}
+
+/** A tool's `output` shaping, then its cap; a failure passes nothing on. */
+function shaped(
+  stdout: CapturedStream,
+  call: BuiltCall,
+): { text: string; truncated: boolean; note?: string } | { failed: string } {
+  if (!call.output) throw new Error("unreachable: no output spec");
+  if (stdout.truncated)
+    return { failed: `the output is over ${SELECT_READ_LIMIT_BYTES} bytes, so nothing from it is passed on` };
+  const r = shapeOutput(stdout.text, call.output);
+  if (!r.ok) return { failed: r.reason };
+  return capOutput(r.text, call.cap);
+}
+
+/** Applies the tool's line selection and cap to captured stdout, with a note the model can read. */
+function shape(stdout: CapturedStream, call: BuiltCall): { text: string; truncated: boolean; note?: string } {
+  const cap = call.cap;
+  if (!call.lines) {
+    if (!stdout.truncated) return { text: stdout.text, truncated: false };
+    return {
+      text: stdout.text,
+      truncated: true,
+      note: `[output truncated: ${stdout.lines} of ${stdout.totalLines} lines, at most ${cap.lines} lines and ${cap.bytes} bytes]`,
+    };
+  }
+  const capped = capOutput(selectLines(stdout.text, call.lines), cap);
+  const readCut = stdout.truncated && (call.lines.to === undefined || call.lines.to > stdout.lines);
+  if (!readCut) return capped;
+  const readNote = `[read stopped at the ${SELECT_READ_LIMIT_BYTES}-byte limit, line ${stdout.lines} of ${stdout.totalLines}]`;
+  return { text: capped.text, truncated: true, note: capped.note ? `${capped.note} ${readNote}` : readNote };
+}
+
+/**
+ * A write-scoped call's folders: a new per-call temp folder, and the declared `writable` folders resolved
+ * (`~/` against the home) to real paths, each refused when it is the home, FUSHI's home, or holds or sits in
+ * a never-writable place (src/core/sessions/writescope.ts `grantRefusal`), as written or as resolved.
+ */
+function writeScope(
+  declaredDirs: readonly string[],
+  options: RunOptions,
+): { tmp: string; dirs: string[] } | { refused: string } {
+  const homes = options.homes ?? {
+    home: homedir(),
+    fushiHome: process.env.FUSHI_HOME ?? join(homedir(), ".fushi"),
+  };
+  const home = realish(homes.home);
+  const fushiHome = realish(homes.fushiHome);
+  const dirs: string[] = [];
+  for (const d of declaredDirs) {
+    const abs = d.startsWith("~/") ? join(homes.home, d.slice(2)) : d;
+    const real = realish(abs);
+    const why = grantRefusal(abs, homes.home, homes.fushiHome) ?? grantRefusal(real, home, fushiHome);
+    if (why) return { refused: `the tool's writable folder ${d} is refused: ${why}` };
+    dirs.push(real);
+  }
+  const tmp = realpathSync(mkdtempSync(join(options.tmpRoot ?? tmpdir(), "fushi-call-")));
+  return { tmp, dirs };
+}
+
+/** The real path of `p`, or of its nearest existing parent with the rest appended (a folder not made yet). */
+function realish(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    const parent = dirname(p);
+    return parent === p ? p : join(realish(parent), basename(p));
+  }
+}
+
+const declared = (hosts: readonly string[]) => (hosts.length > 0 ? hosts.join(", ") : "no hosts");
+
+/** Argument names only, for a refused call's audit row: the values failed their checks. */
+function argNames(raw: unknown): string[] {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return [];
+  return Object.keys(raw)
+    .slice(0, 32)
+    .map((k) => k.slice(0, 64));
+}

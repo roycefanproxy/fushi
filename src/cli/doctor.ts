@@ -1,0 +1,314 @@
+// `fushi doctor` limited to M0 checks (T15, walkthrough journey h): the local permission checks of the
+// secrets file and the socket folder (`lstat`s, the only files the command looks at), then whether fushid
+// answers `hello` and what `daemon.status` says. It sends no idempotency key: it changes nothing. The full
+// External-stage self-check comes later.
+import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { basename, join } from "node:path";
+import type { DaemonStatus } from "../../protocol/v1.ts";
+import { checkSocketDir, checkSocketFile } from "../core/protocol/socketdir.ts";
+import { checkSecretsPermissions } from "../core/secrets/file.ts";
+import { linkTarget, unreportedState } from "../core/upgrade/files.ts";
+import { Client, Unreachable } from "./client.ts";
+import { type CliPaths, type Env, unreachableLine } from "./context.ts";
+import { plural, stoppedByWords, tilde, when } from "./format.ts";
+import {
+  exitMeaning,
+  fushidProcesses,
+  jobState,
+  label,
+  pathLine,
+  plistFile,
+  renderPlist,
+} from "./launchd.ts";
+
+export type Level = "ok" | "warn" | "FAIL";
+
+export interface CheckResult {
+  name: string;
+  level: Level;
+  detail: string;
+}
+
+const exists = (path: string): boolean => {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const modeOf = (path: string) => (lstatSync(path).mode & 0o777).toString(8);
+
+/** Check 1: a loose folder or file FAILs; a file that doesn't exist yet (a limited start) warns. */
+export function secretsCheck(paths: Pick<CliPaths, "secretsDir" | "secretsFile">): CheckResult {
+  const name = "secrets permissions";
+  const { secretsDir: dir, secretsFile: file } = paths;
+  if (!exists(file)) {
+    const dirProblems = exists(dir)
+      ? checkSecretsPermissions(dir, file).filter((p) => !p.includes(file))
+      : [];
+    if (dirProblems.length > 0) return { name, level: "FAIL", detail: dirProblems.join("; ") };
+    return { name, level: "warn", detail: `${tilde(file)} doesn't exist yet (limited start)` };
+  }
+  const problems = checkSecretsPermissions(dir, file);
+  if (problems.length > 0) return { name, level: "FAIL", detail: problems.join("; ") };
+  return {
+    name,
+    level: "ok",
+    detail: `${tilde(dir)} is ${modeOf(dir)}, ${basename(file)} is ${modeOf(file)}`,
+  };
+}
+
+/** Check 2: the socket folder looser than 0700 or not the owner's, or the socket looser than 0600. */
+export function socketCheck(paths: Pick<CliPaths, "runDir" | "socketFile">): CheckResult {
+  const name = "socket permissions";
+  const { runDir: dir, socketFile: sock } = paths;
+  if (!exists(dir))
+    return { name, level: "FAIL", detail: `${tilde(dir)} doesn't exist (fushid never started)` };
+  const problems = [...checkSocketDir(dir), ...checkSocketFile(sock)];
+  if (problems.length > 0) return { name, level: "FAIL", detail: problems.join("; ") };
+  const socket = exists(sock) ? `${basename(sock)} is ${modeOf(sock)}` : `no ${basename(sock)}`;
+  return { name, level: "ok", detail: `${tilde(dir)} is ${modeOf(dir)}, ${socket}` };
+}
+
+/** Check 4: warnings only. */
+export function stateCheck(st: DaemonStatus, now: Date): CheckResult[] {
+  const name = "daemon state";
+  const warns: string[] = [];
+  if (st.limited) {
+    const missing = st.adapters.flatMap((a) => a.missingSecrets);
+    warns.push(
+      `limited start: missing ${missing.join(", ")}. Run: fushi secret set ${missing[0] ?? "<NAME>"}`,
+    );
+  }
+  if (st.stopped) {
+    const since = st.stoppedAt ? ` since ${when(st.stoppedAt, now)}` : "";
+    const away =
+      st.arrivedWhileStopped > 0
+        ? `; ${plural(st.arrivedWhileStopped, "message")} arrived (pick them in the DM)`
+        : "";
+    warns.push(`stopped${since}${stoppedByWords(st.stoppedBy)}${away}. fushi start to start`);
+  }
+  for (const a of st.adapters) {
+    if (a.connected || a.missingSecrets.length > 0) continue;
+    warns.push(`${a.name} not connected${a.error ? `: ${a.error}` : ""}`);
+  }
+  if (st.approvalsPending > 0)
+    warns.push(`${plural(st.approvalsPending, "approval")} waiting (fushi approvals)`);
+  for (const p of st.packsRefused ?? []) warns.push(`pack ${p.name} refused: ${p.reason}`);
+  // Safeguards §5: groups and marked conversations have no web while the researcher isn't offered.
+  if (st.research && !st.research.offered)
+    warns.push(
+      `web research not offered: ${st.research.missing ?? "a setting is missing"} (config.yaml \`research.enabled\`, \`company.domains\`)`,
+    );
+  if (warns.length === 0) return [{ name, level: "ok", detail: st.state }];
+  return warns.map((detail) => ({ name, level: "warn" as const, detail }));
+}
+
+/** Repo clones (repo-clones.md §2.8): each clone's state and age; a `code` entry left `read`, and why. */
+export async function repoChecks(client: Pick<Client, "request">, now: Date): Promise<CheckResult[]> {
+  try {
+    return repoRows((await client.request("repos.list", {})).repos, now);
+  } catch {
+    // An older fushid, or none with clones: no rows.
+    return [];
+  }
+}
+
+interface RepoRow {
+  id: string;
+  registered: boolean;
+  state: string;
+  detail?: string | undefined;
+  lastFetchOkAt?: string | undefined;
+  lastFetchError?: string | undefined;
+  readOnly?: string | undefined;
+}
+
+export function repoRows(repos: readonly RepoRow[], now: Date): CheckResult[] {
+  const name = "repo clones";
+  const out: CheckResult[] = [];
+  for (const r of repos) {
+    const age = r.lastFetchOkAt ? `fetched ${when(r.lastFetchOkAt, now)}` : "never fetched";
+    let row: CheckResult;
+    if (r.state === "legacy")
+      row = { name, level: "warn", detail: `${r.id}: reads your checkout (no remote)` };
+    else if (!r.registered)
+      row = { name, level: "warn", detail: `${r.id}: a clone not in repos.yaml (/fushi repos)` };
+    else if (r.state === "ready")
+      row = r.lastFetchError
+        ? { name, level: "warn", detail: `${r.id}: ready, ${age}; fetching fails: ${r.lastFetchError}` }
+        : { name, level: "ok", detail: `${r.id}: ready, ${age}` };
+    else if (r.state === "failed")
+      row = {
+        name,
+        level: "warn",
+        detail: `${r.id}: the clone failed: ${r.lastFetchError ?? "?"} (fushi repos fetch ${r.id})`,
+      };
+    else row = { name, level: "warn", detail: `${r.id}: ${r.state}${r.detail ? ` (${r.detail})` : ""}` };
+    out.push(row);
+    if (r.readOnly) out.push({ name, level: "warn", detail: `${r.id} stays read-only: ${r.readOnly}` });
+  }
+  return out;
+}
+
+export interface DoctorReport {
+  checks: CheckResult[];
+  summary?: string;
+}
+
+/** T16: the LaunchAgent, the live code and the shim (macOS only; none without a System). */
+export async function launchdChecks(env: Env): Promise<CheckResult[]> {
+  const sys = env.system;
+  const rt = env.runtime;
+  if (!sys || !rt || sys.platform !== "darwin") return [];
+  const name = "LaunchAgent";
+  const file = plistFile(sys.home, rt.persona);
+  const job = await jobState(sys, rt.persona);
+  // Two fushids are two clients on the chat connection: every message handled twice, or by the wrong one.
+  const procs = await fushidProcesses(sys);
+  const extra = job.pid !== undefined ? procs.filter((p) => p.pid !== job.pid) : procs.slice(1);
+  const second: CheckResult[] = extra.map((p) => ({
+    name: "second fushid",
+    level: "FAIL",
+    detail: `pid ${p.pid} runs from ${tilde(p.root)} besides ${job.pid !== undefined ? `launchd's pid ${job.pid}` : `pid ${procs[0]?.pid}`}: stop it (kill ${p.pid})`,
+  }));
+  if (!existsSync(file) && !job.loaded)
+    return [
+      { name, level: "warn", detail: "not installed: fushid won't start at login (fushi install)" },
+      ...second,
+    ];
+  const out: CheckResult[] = [...second];
+  const want = renderPlist({
+    persona: rt.persona,
+    node: sys.node,
+    fushiHome: rt.home,
+    ...(rt.override ? { fushiHomeOverride: rt.override } : {}),
+  });
+  const same = existsSync(file) && readFileSync(file, "utf8") === want;
+  out.push(
+    same && job.loaded
+      ? { name, level: "ok", detail: `${label(rt.persona)} loaded${job.pid ? `, pid ${job.pid}` : ""}` }
+      : {
+          name,
+          level: "warn",
+          detail: `${!same ? "differs from what fushi install writes" : "not loaded"}: run fushi install`,
+        },
+  );
+  out.push(...lastExitCheck(job.lastExit, rt.home));
+  const current = join(rt.home, "app", "current", "src", "daemon", "main.ts");
+  out.push(
+    existsSync(current)
+      ? { name: "live code", level: "ok", detail: tilde(join(rt.home, "app", "current")) }
+      : {
+          name: "live code",
+          level: "FAIL",
+          detail: `nothing at ${tilde(current)}: tools/deploy-live.sh <tag>`,
+        },
+  );
+  out.push(...upgradeChecks(rt.home));
+  const bin = join(sys.home, ".local", "bin");
+  if (!(sys.env.PATH ?? "").split(":").includes(bin))
+    out.push({
+      name: "shim",
+      level: "warn",
+      detail: `~/.local/bin isn't on PATH: ${pathLine(sys.env.SHELL)}`,
+    });
+  return out;
+}
+
+/**
+ * The LaunchAgent's last exit, by its meaning: nothing for a clean 0, ok for 75 (a restart someone asked
+ * for: an upgrade's switch exits 75 every time), warn for the rest (70, 78, 130, a crash).
+ */
+export function lastExitCheck(code: number | undefined, home: string): CheckResult[] {
+  if (code === undefined || code === 0) return [];
+  const m = exitMeaning(code);
+  return [
+    {
+      name: "LaunchAgent",
+      level: m.fault ? "warn" : "ok",
+      detail: `last exit ${code}: ${m.text}${m.fault ? ` (see ${tilde(join(home, "logs"))})` : ""}`,
+    },
+  ];
+}
+
+/**
+ * Upgrade leftovers (upgrade walkthrough §2.7): a `next` the launcher hasn't used, and the newest upgrade
+ * whose outcome nobody has reported (its reason, so a start that keeps failing can be explained).
+ */
+export function upgradeChecks(home: string): CheckResult[] {
+  const out: CheckResult[] = [];
+  const app = join(home, "app");
+  const next = linkTarget(app, "next");
+  if (next)
+    out.push({
+      name: "upgrade",
+      level: "warn",
+      detail: `${tilde(join(app, "next"))} → ${tilde(next)}: the next start tries that slot on trial`,
+    });
+  const s = unreportedState(home);
+  if (s) {
+    const why = s.reason ? `: ${s.reason}` : s.state === "trial" ? ": it stopped before confirming" : "";
+    out.push({
+      name: "upgrade",
+      level: s.state === "promoted" ? "ok" : "warn",
+      detail: `${s.id} to ${s.to.tag} is ${s.state.replace("_", " ")}${why} (not reported yet; see ${tilde(join(home, "logs", "fushid.err.log"))})`,
+    });
+  }
+  return out;
+}
+
+/** Every check; 3 and 4 run after a failure in 1 or 2 as well. */
+export async function runDoctor(env: Env): Promise<DoctorReport> {
+  const checks = [secretsCheck(env.paths), socketCheck(env.paths), ...(await launchdChecks(env))];
+  const reachable = "daemon reachable";
+  let client: Client;
+  try {
+    client = await Client.open({
+      socketPath: env.paths.socketFile,
+      clientVersion: env.version,
+      ...env.client,
+    });
+  } catch (err) {
+    if (!(err instanceof Unreachable)) throw err;
+    checks.push({ name: reachable, level: "FAIL", detail: unreachableLine(err, env.paths.socketFile) });
+    return { checks };
+  }
+  try {
+    const w = client.welcome;
+    checks.push({
+      name: reachable,
+      level: "ok",
+      detail: `fushid ${w.serverVersion}, protocol ${w.protocolVersion}`,
+    });
+    let st: DaemonStatus;
+    try {
+      st = await client.request("daemon.status", {});
+    } catch (err) {
+      checks.push({ name: "daemon state", level: "FAIL", detail: (err as Error).message });
+      return { checks };
+    }
+    const now = env.io.now();
+    checks.push(...stateCheck(st, now));
+    checks.push(...(await repoChecks(client, now)));
+    const summary = [
+      `fushid ${st.serverVersion}`,
+      `persona ${st.persona}`,
+      `up since ${when(st.startedAt, now)}`,
+      `sessions ${st.sessions.active} active, ${st.sessions.stopped} stopped`,
+      `${plural(st.approvalsPending, "approval")} pending`,
+      `headSeq ${st.headSeq}`,
+    ].join(" · ");
+    return { checks, summary };
+  } finally {
+    client.close();
+  }
+}
+
+export function printDoctor(env: Env, report: DoctorReport): number {
+  for (const c of report.checks) env.io.out(`${c.level.padEnd(4)} ${c.name}: ${c.detail}`);
+  if (report.summary) env.io.out(report.summary);
+  return report.checks.some((c) => c.level === "FAIL") ? 1 : 0;
+}

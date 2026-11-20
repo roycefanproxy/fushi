@@ -1,0 +1,210 @@
+# Checks every pull request, once per change. Every change reaches main through a PR, so this is the only CI
+# run there is: none on the push to main, none on a tag. tools/release.sh finds the run of the PR that landed
+# as main's HEAD (its squash commit) and checks it tested exactly what landed (the PR's head merged onto
+# HEAD's first parent, with HEAD's files), that the whole run succeeded, and that its `mac` job passed (or,
+# with --mac-local, that every other job passed and the `mac` job never got a runner; then it runs the [mac]
+# tests itself). Each test runs once per release (docs/runbook.md, "Release"):
+# - test (1/3), test (2/3), test (3/3), on Linux: the full suite split by file (`node --test --test-shard`),
+#   each shard with none failed. The tests that need macOS are named [mac] and skip themselves here.
+# - lint, on Linux: the goldens' guard (tools/golden-guard.sh: a PR that changes test/golden/ needs the
+#   `golden-update` label), typecheck and lint.
+# - check: the gate the main ruleset requires. It runs once the shards and lint are done, whatever their
+#   outcome, and fails unless every one of them succeeded; then it adds up the shards' counts and checks
+#   that together they ran every test file exactly once. (A matrix job is named `test (1/3)`, never `check`.)
+# - mac, on macOS: only the [mac] tests (`pnpm test:mac`, which sets FUSHI_LIVE_LAUNCHD=1: the real LaunchAgent
+#   test, test/upgrade-launchd.test.ts, under a throwaway label), with none failed, none skipped, and more than 0.
+#   No typecheck or lint: lint does those. The ruleset requires it too.
+name: CI
+# The title ends with the merge the run checked out (refs/pull/N/merge, GITHUB_SHA), whose first parent is
+# the base it tested: the run's pull_requests[] (with base.sha) is emptied once the PR merges, so
+# tools/release.sh reads the tested base from this commit. Keep "tested <sha>" last.
+run-name: "${{ github.event.pull_request.title }} · tested ${{ github.sha }}"
+
+on:
+  pull_request:
+    # The default three, and a label added or removed: the goldens' guard reads the PR's labels from the
+    # event, so adding `golden-update` runs CI again (so does any other label: a full run, the newest one).
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.shard }}/3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      # Every shard runs to its end: one failing shard still shows the others' results.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The full history and the release tags: the schema test (test/schema-compat.test.ts) checks the
+          # previous release reachable from HEAD, and a shallow clone has none, so it would run nowhere.
+          fetch-depth: 0
+      - name: the merge under test
+        # Its parents: the base (main's tip when the run started), then the PR's head.
+        run: git cat-file -p HEAD | grep '^parent '
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: pnpm test (shard ${{ matrix.shard }}/3)
+        # bash -eo pipefail: the test's own exit code, not tee's. FUSHI_TEST_SHARD runs every third file
+        # (package.json's test script); FUSHI_TEST_JUNIT adds a JUnit report, whose file= attributes name
+        # the files this shard ran (and support files that define shared tests, left out). The counts,
+        # files and skipped tests go to check.
+        shell: bash
+        env:
+          FUSHI_TEST_SHARD: ${{ matrix.shard }}/3
+          FUSHI_TEST_JUNIT: ${{ github.workspace }}/junit.xml
+        run: |
+          pnpm test 2>&1 | tee test.log
+          grep -E '^ℹ (tests|pass|fail|cancelled|skipped|todo)' test.log
+          grep -qx 'ℹ fail 0' test.log || { echo "::error::shard ${{ matrix.shard }}/3 has no 'ℹ fail 0'"; exit 1; }
+          mkdir shard
+          for k in tests pass fail cancelled skipped todo; do
+            v=$(sed -n "s/^ℹ $k \([0-9][0-9]*\)$/\1/p" test.log | tail -n 1)
+            [ -n "$v" ] || { echo "::error::shard ${{ matrix.shard }}/3 has no 'ℹ $k N' line"; exit 1; }
+            echo "$k $v"
+          done >shard/counts
+          grep -oE 'file="[^"]+"' junit.xml | sed -e 's/^file="//' -e 's/"$//' -e "s|^$GITHUB_WORKSPACE/||" |
+            { grep -E '\.test\.ts$' || true; } | sort -u >shard/files
+          { grep -E '^ *﹣ ' test.log || true; } | sed -E 's/^ *﹣ //; s/ \([0-9.]+ms\)//' >shard/skipped
+          echo "::notice title=shard ${{ matrix.shard }}/3::$(sed -n 's/^tests //p' shard/counts) tests in $(wc -l <shard/files) files"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: shard/
+          retention-days: 3
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The merge under test and its parents: HEAD^1 is the base the PR is measured against.
+          fetch-depth: 2
+      - name: goldens unchanged, or the PR labelled golden-update
+        env:
+          GOLDEN_UPDATE: ${{ contains(github.event.pull_request.labels.*.name, 'golden-update') }}
+        run: tools/golden-guard.sh HEAD^1 HEAD
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm lint
+
+  check:
+    needs: [test, lint]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: every shard and lint succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$NEEDS" | jq -e 'all(.[]; .result == "success")' >/dev/null ||
+            { echo "::error::the shards or lint didn't all succeed"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          # Only the test files: which ones there are.
+          sparse-checkout: test
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shard-*
+          path: shards
+      - name: the shards add up to the full suite
+        run: |
+          total=0
+          for i in 1 2 3; do
+            c=shards/shard-$i/counts
+            [ -f "$c" ] || { echo "::error::no counts from shard $i/3"; exit 1; }
+            n() { sed -n "s/^$1 //p" "$c"; }
+            echo "shard $i/3: $(n tests) tests ($(n pass) passed, $(n skipped) skipped) in $(wc -l <shards/shard-$i/files) files"
+            for k in fail cancelled todo; do
+              [ "$(n "$k")" = 0 ] || { echo "::error::shard $i/3: $k $(n "$k")"; exit 1; }
+            done
+            [ $(($(n pass) + $(n skipped))) -eq "$(n tests)" ] ||
+              { echo "::error::shard $i/3: its passed and skipped don't add up to its tests"; exit 1; }
+            total=$((total + $(n tests)))
+          done
+          echo "skipped on Linux (the [mac] ones run in the mac job):"
+          cat shards/shard-*/skipped | sort | sed 's/^/  /'
+          # Every test file ran, in exactly one shard.
+          find test -name '*.test.ts' | sort >all
+          cat shards/shard-*/files | sort >ran
+          if ! diff all <(sort -u ran) || [ -n "$(uniq -d ran)" ]; then
+            uniq -d ran | sed 's/^/ran twice: /'
+            echo "::error::the shards didn't run every test file exactly once"
+            exit 1
+          fi
+          echo "::notice title=the full suite::$total tests in $(wc -l <all) files, each file in one of 3 shards"
+
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # As in the shards: the same tree, history and tags.
+          fetch-depth: 0
+      - name: the merge under test
+        run: git cat-file -p HEAD | grep '^parent '
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          # No pnpm cache here: saving it takes longer than the install it would save.
+      - run: pnpm install --frozen-lockfile
+      - name: resvg, for send_image's SVG
+        # Homebrew's bottle, one binary: the [mac] SVG tests render with it, and skip (so fail here) without it.
+        # Homebrew updates its formula list first: the runner image's own list can be a release behind.
+        env:
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_ENV_HINTS: "1"
+        # Pinned to 0.50.x: an upgrade fails here, loudly, until the SVG tests are checked against it.
+        run: |
+          brew install resvg
+          v=$(resvg --version)
+          echo "resvg $v"
+          case "$v" in
+            0.50.*) ;;
+            *) echo "::error::resvg $v, not 0.50.x: check send_image's SVG tests against it, then move this pin"; exit 1 ;;
+          esac
+      - name: pnpm test:mac
+        # bash -eo pipefail: the test's own exit code, not tee's. Then every [mac] test ran and passed: `ℹ fail
+        # 0`, `ℹ skipped 0` (a [mac] test that skips here would run nowhere), and more than 0 of them.
+        shell: bash
+        run: |
+          pnpm test:mac 2>&1 | tee test.log
+          grep -E '^ℹ (tests|pass|fail|skipped)' test.log
+          grep -qx 'ℹ fail 0' test.log || { echo "::error::pnpm test:mac has no 'ℹ fail 0'"; exit 1; }
+          if ! grep -qx 'ℹ skipped 0' test.log; then
+            grep -E '^ *﹣ ' test.log || true
+            echo "::error::pnpm test:mac skipped some [mac] tests: every one must run here"
+            exit 1
+          fi
+          total=$(sed -n 's/^ℹ tests \([0-9][0-9]*\)$/\1/p' test.log | tail -n 1)
+          [ -n "$total" ] || { echo "::error::pnpm test:mac has no 'ℹ tests N' line"; exit 1; }
+          # node --test counts a file none of whose tests match the name pattern as one passing test,
+          # "✔ <file> (…ms)" at the top level; the rest are the [mac] tests.
+          files=$(grep -c -E '^✔ [^ ]+\.test\.ts \([0-9.]+ms\)$' test.log || true)
+          n_mac=$((total - files))
+          [ "$n_mac" -gt 0 ] || { echo "::error::pnpm test:mac ran 0 [mac] tests"; exit 1; }
+          echo "::notice title=[mac] tests::$n_mac ran, none skipped"

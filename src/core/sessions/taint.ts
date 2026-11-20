@@ -1,0 +1,162 @@
+// Taint completeness (safeguards §4, step 3): the session manager's half of the outside-content mark.
+//   - `markLive` puts sources on a live session's mark and keeps it in the session's row, once, before the
+//     model reads what set it, and tells the session manager when the session was first marked (what taint
+//     changes, step 4). Every place that marks a running turn's session goes through it; the turn's own
+//     messages are marked as they are taken (./manager-intake.ts `takeIn`), and the manager checks after.
+//   - `toolMark` judges a tool call by what it reads (./../risk/outside.ts for the tool, ../risk/trust.ts for
+//     a Bash call's commands and a file tool's paths). The guard calls it as a call is allowed (before it
+//     runs: what the input decides marks then), and again after it ran (fail closed, before any other
+//     after-tool work).
+//   - The inheritance reads are ../registry/carried.ts: what a marked session wrote carries its mark (topic
+//     entries, people notes, memory facts and repo memory, briefs, jobs, FUSHI's own chat lines, an
+//     episode's earlier sessions), and a session that reads it, or starts from it, takes the mark.
+import { readdirSync, realpathSync, statSync } from "node:fs";
+import { join } from "node:path";
+import type { EventHub } from "../protocol/hub.ts";
+import { type Db, updateSession } from "../registry/index.ts";
+import { type ContentSource, FILE_READ_TOOLS, markOutside, type OutsideRules } from "../risk/outside.ts";
+import { bashTrust, type FileStamp, pathTrust, type TrustedPlaces } from "../risk/trust.ts";
+import { summaryOf } from "./manager-helpers.ts";
+import type { Live } from "./manager-types.ts";
+
+/** What marking reads of the manager. */
+export interface MarkOptions {
+  db: Db;
+  hub: EventHub;
+}
+
+/**
+ * Puts `sources` on the session's mark (it never goes down) and keeps it in the session's row; the console
+ * hears when the session became marked. True when the mark changed.
+ */
+export function markLive(
+  o: MarkOptions,
+  live: Live,
+  sources: readonly ContentSource[] | ContentSource,
+  rules?: OutsideRules,
+): boolean {
+  const before = live.integrity;
+  for (const s of Array.isArray(sources) ? sources : [sources])
+    live.integrity = markOutside(live.integrity, s as ContentSource, rules);
+  if (live.integrity === before) return false;
+  o.hub.transaction((emit) => {
+    const after = updateSession(o.db, live.sessionId, {
+      outsideContent: live.integrity.outside,
+      outsideSources: live.integrity.sources,
+    });
+    if (before.outside !== live.integrity.outside) emit("session.updated", { session: summaryOf(after) });
+  });
+  // Safeguards §4 step 4: the session manager narrows the session at its mark (`Live.marked`).
+  if (!before.outside && live.integrity.outside) live.marked?.();
+  return true;
+}
+
+/** `markLive` with carried sources (text a marked session wrote, named by why). */
+export function markCarried(o: MarkOptions, live: Live, why: readonly (string | undefined)[]): boolean {
+  const sources = why
+    .filter((w): w is string => w !== undefined)
+    .map((source) => ({ kind: "carried" as const, source }));
+  return sources.length > 0 && markLive(o, live, sources);
+}
+
+/** The mark a session's writes carry now: its first source when marked, "" when clean. */
+export function markOf(live: Pick<Live, "integrity">): string {
+  return live.integrity.outside ? (live.integrity.sources[0] ?? "outside content") : "";
+}
+
+/** Tools whose writes the session's later reads may trust, and the input field naming the file. */
+const WRITE_TARGET: Readonly<Record<string, string>> = {
+  Write: "file_path",
+  Edit: "file_path",
+  MultiEdit: "file_path",
+  NotebookEdit: "notebook_path",
+};
+/** Fields naming what a file tool reads. */
+const READ_TARGET: Readonly<Record<string, { field: string; kind: "file" | "tree" }>> = {
+  Read: { field: "file_path", kind: "file" },
+  Edit: { field: "file_path", kind: "file" },
+  MultiEdit: { field: "file_path", kind: "file" },
+  NotebookEdit: { field: "notebook_path", kind: "file" },
+  Grep: { field: "path", kind: "tree" },
+};
+
+/** What a tool call reads, as a content source: with `trusted` or `why` for a Bash call or a file tool. */
+export async function toolSourceOf(
+  tool: string,
+  input: unknown,
+  places: () => TrustedPlaces,
+): Promise<ContentSource> {
+  if (tool === "Bash") {
+    const t = await bashTrust(input, places());
+    return t.trusted
+      ? { kind: "tool", tool, input, trusted: true }
+      : { kind: "tool", tool, input, why: t.why };
+  }
+  if (FILE_READ_TOOLS.has(tool)) {
+    const spec = READ_TARGET[tool];
+    const rec = (typeof input === "object" && input !== null ? input : {}) as Record<string, unknown>;
+    const p = spec ? rec[spec.field] : undefined;
+    const target = typeof p === "string" && p !== "" ? p : spec?.kind === "tree" ? "." : undefined;
+    if (target === undefined || !spec) return { kind: "tool", tool, input, why: `a ${tool} with no path` };
+    const t = await pathTrust(target, spec.kind, places());
+    if (!t.trusted) return { kind: "tool", tool, input, why: t.why };
+    return { kind: "tool", tool, input, trusted: true };
+  }
+  return { kind: "tool", tool, input };
+}
+
+/**
+ * Marks the session for a tool call by what it reads (safeguards §4). `before`: the call was just allowed
+ * and hasn't run; `after`: it ran, and a clean session's own file write is remembered as one its later
+ * reads may trust.
+ */
+export async function toolMark(
+  o: MarkOptions,
+  live: Live,
+  call: { tool: string; input: unknown; phase: "before" | "after"; failed?: boolean },
+  rules: OutsideRules,
+  places: () => TrustedPlaces,
+): Promise<void> {
+  const source = await toolSourceOf(call.tool, call.input, places);
+  markLive(o, live, source, rules);
+  if (call.phase === "after" && !call.failed && !live.integrity.outside)
+    rememberWrite(live, call.tool, call.input, places);
+}
+
+/** A clean session's Write or Edit: its file, as it is now, is one the session's later reads trust. */
+function rememberWrite(live: Live, tool: string, input: unknown, places: () => TrustedPlaces): void {
+  const field = WRITE_TARGET[tool];
+  if (!field) return;
+  const p = (input as Record<string, unknown> | undefined)?.[field];
+  if (typeof p !== "string" || p === "") return;
+  try {
+    const pl = places();
+    const abs = p.startsWith("/") ? p : join(pl.cwd, p);
+    const real = realpathSync(abs);
+    const st = statSync(real);
+    if (!st.isFile()) return;
+    live.cleanWrites ??= new Map<string, FileStamp>();
+    live.cleanWrites.set(real, { size: st.size, mtimeMs: st.mtimeMs });
+  } catch {
+    // Not there: nothing to trust.
+  }
+}
+
+/** FUSHI's Claude config folder's own transcript folder of a session, by its runtime session ID. */
+export function ownTranscriptDir(claudeConfigDir: string, sdkSessionId: string | undefined): string[] {
+  if (!sdkSessionId || !/^[\w-]{8,80}$/.test(sdkSessionId)) return [];
+  const projects = join(claudeConfigDir, "projects");
+  try {
+    return readdirSync(projects)
+      .map((p) => join(projects, p, sdkSessionId))
+      .filter((d) => {
+        try {
+          return statSync(d).isDirectory();
+        } catch {
+          return false;
+        }
+      });
+  } catch {
+    return [];
+  }
+}

@@ -1,0 +1,236 @@
+// Where sessions may write (owner decision 2026-11-18, walkthrough write-scope.md): the places no session
+// writes whatever the grants, the folder a write grant card offers, the grants FUSHI refuses to offer, and
+// the `.git` folders inside a granted folder, which the sandbox denies.
+//
+// An owner DM session reads outside content (web pages, docs, alerts, forwarded messages), so its default
+// write scope is its own places only (src/core/sessions/profiles.ts); a write elsewhere asks the owner for a
+// folder grant (src/core/grants). The places below are where something written now runs later as the owner
+// (a LaunchAgent, a shell start-up file, an SSH or git setting, a git hook, Claude Code's own settings and
+// hooks, a program on the owner's PATH): never writable from a session, for any profile, and never granted.
+import { type Dirent, lstatSync, readdirSync } from "node:fs";
+import { dirname, join, resolve, sep } from "node:path";
+
+const inside = (p: string, dir: string) => p === dir || p.startsWith(dir.endsWith(sep) ? dir : dir + sep);
+
+/** Shell start-up and login files under the home folder: each runs when the owner opens a shell. */
+export const SHELL_STARTUP = [
+  ".zshrc",
+  ".zprofile",
+  ".zshenv",
+  ".zlogin",
+  ".zlogout",
+  ".bashrc",
+  ".bash_profile",
+  ".bash_login",
+  ".bash_logout",
+  ".profile",
+] as const;
+
+/**
+ * The never-writable places under `home`, each with why: what is written there runs later as the owner.
+ * The sandbox denies them for every session (deny wins over a grant's allow) and no grant covers them.
+ */
+export function neverWritable(home: string): Array<{ path: string; why: string }> {
+  const h = (p: string) => join(home, p);
+  return [
+    { path: h("Library/LaunchAgents"), why: "a LaunchAgent (launchd starts it as you)" },
+    ...SHELL_STARTUP.map((f) => ({ path: h(f), why: "a shell start-up file (it runs in every new shell)" })),
+    { path: h(".config/fish"), why: "the fish shell's start-up files" },
+    { path: h(".ssh"), why: "SSH keys and settings (ssh runs its `rc` and `config` commands as you)" },
+    { path: h(".gitconfig"), why: "your global git settings (hooks, aliases and filters run as you)" },
+    { path: h(".config/git"), why: "your global git settings (hooks, aliases and filters run as you)" },
+    // Claude Code's own settings: hooks and MCP servers are commands it runs as you; skills and CLAUDE.md
+    // instruct every session you start. (FUSHI's own Claude config folder is on the floor already.)
+    { path: h(".claude"), why: "your Claude Code settings, hooks, skills and memory" },
+    { path: h(".claude.json"), why: "your Claude Code settings (its MCP servers are commands it runs)" },
+    // FUSHI installs its `fushi` command here, so this folder is on the owner's PATH: a program written
+    // there runs the next time its name is typed.
+    { path: h(".local/bin"), why: "a folder on your PATH (a program there runs when its name is typed)" },
+    // Safeguards §3 (2026-11-19): the list grows.
+    ...COMMAND_CONFIGS.map(([p, what]) => ({
+      path: h(p),
+      why: `${what} (it names commands that run as you)`,
+    })),
+    ...SHELL_EDITOR.map(([p, what]) => ({ path: h(p), why: `${what} (it runs when you use it)` })),
+    ...PATH_FOLDERS.map((p) => ({
+      path: h(p),
+      why: "a folder on your PATH (a program there runs when its name is typed)",
+    })),
+  ];
+}
+
+/**
+ * Files that name a command to run (safeguards §3): cloud and cluster CLI configs (`credential_process`,
+ * `exec` plugins), container credential helpers, package manager rc files (scripts, hooks, registries and
+ * their auth), CLI auth configs and aliases.
+ */
+export const COMMAND_CONFIGS: ReadonlyArray<readonly [string, string]> = [
+  [".aws", "the AWS CLI's config"],
+  [".kube", "kubectl's config"],
+  [".config/gcloud", "the gcloud CLI's config"],
+  [".azure", "the Azure CLI's config"],
+  [".docker", "Docker's config and credential helpers"],
+  [".config/containers", "the container tools' config and credential helpers"],
+  [".npmrc", "npm's config"],
+  [".yarnrc", "yarn's config"],
+  [".yarnrc.yml", "yarn's config"],
+  [".bunfig.toml", "bun's config"],
+  [".config/pnpm", "pnpm's config"],
+  ["Library/Preferences/pnpm", "pnpm's config"],
+  [".pypirc", "the Python package index config"],
+  [".pip", "pip's config"],
+  [".config/pip", "pip's config"],
+  [".condarc", "conda's config"],
+  [".gemrc", "RubyGems' config"],
+  [".cargo/config.toml", "cargo's config"],
+  [".cargo/config", "cargo's config"],
+  [".config/gh", "the GitHub CLI's config and aliases"],
+  [".netrc", "credentials for every tool that reads .netrc"],
+  [".git-credentials", "git's stored credentials"],
+  [".terraformrc", "Terraform's config and credential helpers"],
+  [".config/direnv", "direnv's config"],
+  [".direnvrc", "direnv's config"],
+];
+
+/** Shell and editor configs (safeguards §3): shell frameworks, vim and neovim, tmux, the editor, macOS Services. */
+export const SHELL_EDITOR: ReadonlyArray<readonly [string, string]> = [
+  [".oh-my-zsh", "a shell framework folder"],
+  [".zprezto", "a shell framework folder"],
+  [".zim", "a shell framework folder"],
+  [".zsh", "a shell framework folder"],
+  [".config/zsh", "zsh's config folder"],
+  [".bash_it", "a shell framework folder"],
+  [".inputrc", "readline's config"],
+  [".config/starship.toml", "the prompt's config"],
+  [".vimrc", "vim's config"],
+  [".gvimrc", "vim's config"],
+  [".exrc", "vi's config"],
+  [".vim", "vim's config folder"],
+  [".config/nvim", "neovim's config"],
+  [".tmux.conf", "tmux's config"],
+  [".config/tmux", "tmux's config"],
+  [".vscode", "the editor's extensions"],
+  ["Library/Application Support/Code/User", "the editor's user settings and tasks"],
+  ["Library/Application Support/Cursor/User", "the editor's user settings and tasks"],
+  ["Library/Services", "macOS Services (they run from any app's menu)"],
+];
+
+/** Folders on the PATH (safeguards §3), besides `~/.local/bin`. */
+export const PATH_FOLDERS: readonly string[] = ["bin", "go/bin", ".cargo/bin"];
+
+/**
+ * Names that count as `outside-run` in a granted folder (safeguards §3): what is written there runs later
+ * outside the sandbox, when the owner opens the folder, runs a build or a test, or starts Claude Code in it.
+ * A write to one is held for the owner's card with the exact command or content, even inside a grant.
+ * Folders match as any path segment; `.vscode/tasks.json` and `.github/workflows/` by their path.
+ */
+const OUTSIDE_RUN_FOLDERS: ReadonlyArray<readonly [string, string]> = [
+  [".claude", "Claude Code's project settings, hooks and skills"],
+  [".husky", "git hooks (husky)"],
+  [".githooks", "git hooks"],
+];
+const OUTSIDE_RUN_FILES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^\.mcp\.json$/, "Claude Code's MCP servers (commands it runs)"],
+  [/^(CLAUDE|AGENTS)\.md$/, "instructions every Claude Code session there follows"],
+  [/^\.envrc$/, "direnv's file (it runs when you enter the folder)"],
+  [/^\.pre-commit-config\.yaml$/, "pre-commit hooks"],
+  [/^conftest\.py$/, "pytest's conftest (it runs with the tests)"],
+  [/^setup\.py$/, "a Python build script"],
+  [/^build\.rs$/, "a Rust build script"],
+  [/^(GNUmakefile|[Mm]akefile|.+\.mk)$/, "a Makefile"],
+  [/^package\.json$/, "package.json (its scripts run on install, build and test)"],
+];
+
+/**
+ * Why writing `path` inside the granted folder `folder` runs something outside the sandbox later, or
+ * undefined (safeguards §3, `outside-run`).
+ */
+export function outsideRunWhy(path: string, folder: string): string | undefined {
+  const abs = resolve(path);
+  const f = resolve(folder);
+  if (!inside(abs, f) || abs === f) return undefined;
+  const rel = abs.slice(f.length + (f.endsWith(sep) ? 0 : 1)).split(sep);
+  for (const [name, what] of OUTSIDE_RUN_FOLDERS)
+    if (rel.slice(0, -1).includes(name) || rel.at(-1) === name) return what;
+  const joined = rel.join("/");
+  if (/(^|\/)\.vscode\/tasks\.json$/.test(joined)) return "the editor's tasks";
+  if (/(^|\/)\.github\/workflows(\/|$)/.test(joined)) return "CI workflows";
+  const base = rel.at(-1) ?? "";
+  for (const [re, what] of OUTSIDE_RUN_FILES) if (re.test(base)) return what;
+  return undefined;
+}
+
+/** Why `p` is never writable from a session, or undefined. `gitFolders`: any `.git` folder counts too. */
+export function neverWritableWhy(p: string, home: string, gitFolders: boolean): string | undefined {
+  const abs = resolve(p);
+  for (const n of neverWritable(home)) if (inside(abs, n.path)) return n.why;
+  if (gitFolders && abs.split(sep).includes(".git"))
+    return "a git folder (its hooks and config run as you on the next git command)";
+  return undefined;
+}
+
+/**
+ * The folder a grant card offers for a write to `target`: the target itself when it is a folder already
+ * or the call makes it one (`mkdir`), else the folder it is written in.
+ */
+export function grantFolderFor(target: string, verb: string, isDir = folderExists): string {
+  const abs = resolve(target);
+  return verb === "create folder" || isDir(abs) ? abs : dirname(abs);
+}
+
+function folderExists(p: string): boolean {
+  try {
+    return lstatSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Why FUSHI won't offer a grant on `folder`, or undefined: it must be inside the home folder and not the
+ * home folder itself, not FUSHI's own runtime home, and neither inside nor around a never-writable place.
+ * A `.git` folder inside it is fine (the sandbox denies it); one around it is not.
+ */
+export function grantRefusal(folder: string, home: string, fushiHome: string): string | undefined {
+  const f = resolve(folder);
+  const h = resolve(home);
+  if (!inside(f, h)) return "it is outside your home folder";
+  if (f === h) return "it is your whole home folder";
+  if (inside(f, fushiHome) || inside(resolve(fushiHome), f)) return "it holds FUSHI's own files";
+  const why = neverWritableWhy(f, h, true);
+  if (why) return `it is ${why}`;
+  for (const n of neverWritable(h)) if (inside(n.path, f)) return `it holds ${n.path}, ${n.why}`;
+  return undefined;
+}
+
+/** How deep, and how many folders, the `.git` scan of a granted folder reads. */
+const GIT_SCAN = { depth: 4, folders: 2_000 } as const;
+const SKIP = new Set(["node_modules", ".git"]);
+
+/**
+ * The `.git` folders and files inside `folder`, found by a bounded walk (no symlinks followed), so the
+ * sandbox can deny them while the folder is granted. A repo made later in the folder is not listed until
+ * the session's next process; the guard refuses a write naming a `.git` path in any case.
+ */
+export function gitDirsUnder(folder: string): string[] {
+  const out: string[] = [];
+  let seen = 0;
+  const walk = (dir: string, depth: number) => {
+    if (depth > GIT_SCAN.depth || seen >= GIT_SCAN.folders) return;
+    seen++;
+    let names: Dirent[] = [];
+    try {
+      names = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const d of names) {
+      const p = join(dir, d.name);
+      if (d.name === ".git") out.push(p);
+      if (d.isDirectory() && !SKIP.has(d.name)) walk(p, depth + 1);
+    }
+  };
+  out.push(join(folder, ".git"));
+  walk(folder, 0);
+  return [...new Set(out)];
+}

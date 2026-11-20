@@ -1,0 +1,17 @@
+# pnpm settings for this repo (single package; no workspace packages).
+
+# Dependency build scripts: deny by default. Each entry is an explicit decision:
+# true = allowed to run its install script, false = known and denied.
+# protobufjs: its postinstall is only a version check; not needed.
+allowBuilds:
+  protobufjs: false
+# Fail the install if a dependency wants to run a build script with no decision above.
+strictDepBuilds: true
+# Hold back releases younger than 7 days (minutes).
+minimumReleaseAge: 10080
+# Refuse to install on a Node version outside "engines".
+engineStrict: true
+# Peer dependency problems fail the install.
+strictPeerDependencies: true
+# Pin exact versions when adding dependencies.
+savePrefix: ""

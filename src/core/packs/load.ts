@@ -1,0 +1,465 @@
+// The pack loader (T14, walkthrough knowledge.md §2.1–2.2): the packs the persona config lists, in order,
+// at start and again whenever a pack, the lock or the list changes (skills and packs: live, no restart);
+// bundled ones (`git`, `knowledge`) from the install, every other from `~/.fushi/packs/<name>/`.
+// A pack is data, never code: `pack.yaml`, tool manifests (T8 schemas), owner-session skills, an optional
+// `policy.yaml` and knowledge docs. A pack that fails a check is refused as a whole and fushid starts
+// without it; a doc that fails is left out. Reads files only; runs nothing.
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parse } from "yaml";
+import { z } from "zod";
+import { type Doc, parseDoc, REPO_DOCS_PACK } from "../knowledge/doc.ts";
+import { Library, type PackIndex } from "../knowledge/library.ts";
+import {
+  ManifestError,
+  type PackFile,
+  parsePackYaml,
+  parseToolsYaml,
+  type ToolSpec,
+} from "../manifests/schema.ts";
+import { Policy, PolicyFile } from "./policy.ts";
+import { type SnapshotInfo, snapshotFile } from "./sources.ts";
+
+export const BUNDLED_PACKS: ReadonlySet<string> = new Set(["git", "knowledge"]);
+/** The only skill name a non-bundled pack may not use: the one thin knowledge skill is the core's. */
+const KNOWLEDGE_SKILL = "knowledge";
+const SKILL_NAME = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const MAX_FILES = 5000;
+
+/** The install's `packs/` folder: next to the package's `package.json`, from `src/` and from `dist/` alike. */
+export function bundledPacksDir(from: string = fileURLToPath(import.meta.url)): string {
+  let dir = dirname(from);
+  for (let i = 0; i < 8; i++) {
+    if (existsSync(join(dir, "package.json")) && existsSync(join(dir, "packs"))) return join(dir, "packs");
+    const up = dirname(dir);
+    if (up === dir) break;
+    dir = up;
+  }
+  return resolve(dirname(from), "../../../packs");
+}
+
+export interface LoadPacksOptions {
+  /** Persona config `packs`, in load order. */
+  names: readonly string[];
+  /** The install's `packs/` folder. */
+  bundledDir: string;
+  /** `~/.fushi/packs`. */
+  homeDir: string;
+  /** fushid's own tool names: a manifest tool may not take one. */
+  reservedTools: ReadonlySet<string>;
+  /** The ACL's chat handles at start (restricted docs' audiences are checked against them). */
+  handles: ReadonlySet<string>;
+  /** Loaded secret values: a doc holding one is refused. */
+  secrets: Iterable<string>;
+  /** Built-in and configured person-identifying patterns (the packs' own are added). */
+  identifiers: ReadonlyArray<{ name: string; regex: RegExp }>;
+  now?: () => Date;
+  /**
+   * Skills and packs: the pinned source snapshots a manifest's `{source:<id>}` resolves to (the lock's pin),
+   * and `~/.fushi/sources` (no `command[0]` may point into it).
+   */
+  sources?: { dir: string; resolve: (id: string) => SnapshotInfo | undefined };
+}
+
+/** A typed tool's script in a source snapshot (the update check names the tools a changed script backs). */
+export interface ScriptRef {
+  tool: string;
+  source: string;
+  commit: string;
+  /** The script's path in the source's tree. */
+  path: string;
+}
+
+export interface LoadedPack {
+  name: string;
+  version: string;
+  description: string;
+  dir: string;
+  bundled: boolean;
+  /** sha256 over the pack's files (relative path and content, sorted). */
+  hash: string;
+  tools: ToolSpec[];
+  skills: Array<{ name: string; dir: string }>;
+  docs: number;
+  groupSafeDocs: number;
+  restrictedDocs: number;
+  alertSources: number;
+  /** Executable files in the pack: listed, never run. */
+  executables: string[];
+  /** Its tools' scripts in source snapshots. */
+  scripts: ScriptRef[];
+}
+
+export interface DocProblem {
+  id: string;
+  reason: string;
+}
+
+export interface PackLoad {
+  packs: LoadedPack[];
+  refused: Array<{ name: string; reason: string }>;
+  tools: ToolSpec[];
+  skills: Array<{ pack: string; name: string; dir: string }>;
+  /** Every loaded tool's scripts in source snapshots. */
+  scripts: ScriptRef[];
+  library: Library;
+  policy: Policy;
+  /** Docs left out. */
+  refusedDocs: DocProblem[];
+  /** Docs loaded with a note (owner-only for want of a class, demoted by the content check). */
+  docNotes: DocProblem[];
+  /** Restricted docs' audience handles that match no allowlisted chat. */
+  unmatchedAudience: Array<{ id: string; handle: string }>;
+  /** Index problems: broken links, docs no index line links. */
+  indexNotes: string[];
+  /** Every loaded pack's `knowledge/` folder: denied to every session (Q6). */
+  knowledgeDirs: string[];
+}
+
+class PackRefused extends Error {
+  constructor(message: string) {
+    super(
+      message
+        .replace(/✖\s*/g, "")
+        .replace(/\s*\n\s*/g, " ")
+        .trim()
+        .slice(0, 500),
+    );
+  }
+}
+
+interface Staged {
+  pack: LoadedPack;
+  policy?: PolicyFile;
+  docFiles: Array<{ path: string; text: string }>;
+  index?: { lines: string[] };
+}
+
+/** Loads the listed packs. Never throws for a bad pack: it is refused and reported. */
+export function loadPacks(o: LoadPacksOptions): PackLoad {
+  const refused: PackLoad["refused"] = [];
+  const staged: Staged[] = [];
+  const tools = new Map<string, string>();
+  const skills = new Map<string, string>();
+  // T12: at most one loaded tool per code-host role.
+  const roles = new Map<string, string>();
+  for (const name of o.names) {
+    try {
+      const s = stagePack(name, o);
+      const mine = new Set<string>();
+      for (const t of s.pack.tools) {
+        if (o.reservedTools.has(t.name))
+          throw new PackRefused(`tool name \`${t.name}\` is one of fushid's own`);
+        const other = tools.get(t.name);
+        if (other) throw new PackRefused(`tool name \`${t.name}\` is already taken (pack ${other})`);
+        if (t.role) {
+          const taken = roles.get(t.role) ?? (mine.has(t.role) ? name : undefined);
+          if (taken) throw new PackRefused(`role \`${t.role}\` is already served (pack ${taken})`);
+          mine.add(t.role);
+        }
+      }
+      for (const t of s.pack.tools) if (t.role) roles.set(t.role, name);
+      for (const sk of s.pack.skills) {
+        const other = skills.get(sk.name);
+        if (other) throw new PackRefused(`skill \`${sk.name}\` is already taken (pack ${other})`);
+      }
+      for (const t of s.pack.tools) tools.set(t.name, name);
+      for (const sk of s.pack.skills) skills.set(sk.name, name);
+      staged.push(s);
+    } catch (err) {
+      refused.push({ name, reason: (err as Error).message });
+    }
+  }
+
+  const policy = new Policy(
+    staged.filter((s) => s.policy).map((s) => ({ pack: s.pack.name, policy: s.policy as PolicyFile })),
+  );
+  const identifiers = [...o.identifiers, ...policy.personPatterns()];
+  const today = (o.now?.() ?? new Date()).toISOString().slice(0, 10);
+  const secrets = [...o.secrets];
+  const docs: Doc[] = [];
+  const indexes: PackIndex[] = [];
+  const refusedDocs: DocProblem[] = [];
+  const docNotes: DocProblem[] = [];
+  const unmatchedAudience: PackLoad["unmatchedAudience"] = [];
+  const indexNotes: string[] = [];
+  for (const s of staged) {
+    const mine: Doc[] = [];
+    for (const f of s.docFiles) {
+      const r = parseDoc(s.pack.name, f.path, f.text, { secrets, identifiers, today });
+      const id = `${s.pack.name}/${f.path.replace(/\.md$/i, "")}`;
+      if (!r.ok) {
+        refusedDocs.push({ id, reason: r.reason });
+        continue;
+      }
+      for (const w of r.warnings) docNotes.push({ id, reason: w });
+      for (const h of r.doc.audience) if (!o.handles.has(h)) unmatchedAudience.push({ id, handle: h });
+      mine.push(r.doc);
+    }
+    docs.push(...mine);
+    s.pack.docs = mine.length;
+    s.pack.groupSafeDocs = mine.filter((d) => d.class === "group-safe").length;
+    s.pack.restrictedDocs = mine.filter((d) => d.class === "restricted").length;
+    if (s.index) {
+      const byPath = new Map(mine.map((d) => [d.path, d.id]));
+      const links = new Map<number, string>();
+      const linked = new Set<string>();
+      s.index.lines.forEach((line, i) => {
+        for (const m of line.matchAll(/\]\(([^)\s#]+\.md)(?:#[^)]*)?\)/g)) {
+          const target = normalize(m[1] as string)
+            .split(sep)
+            .join("/");
+          const id = byPath.get(target);
+          if (id === undefined) {
+            if (!refusedDocs.some((d) => d.id === `${s.pack.name}/${target.replace(/\.md$/i, "")}`))
+              indexNotes.push(
+                `${s.pack.name}/knowledge/index.md line ${i + 1} links ${target}, which isn't a doc`,
+              );
+            continue;
+          }
+          if (!links.has(i)) links.set(i, id);
+          linked.add(id);
+        }
+      });
+      for (const d of mine)
+        if (!linked.has(d.id)) indexNotes.push(`${d.id} isn't linked from its pack's index`);
+      indexes.push({ pack: s.pack.name, lines: s.index.lines, links });
+    }
+  }
+
+  const packs = staged.map((s) => s.pack);
+  return {
+    packs,
+    refused,
+    tools: packs.flatMap((p) => p.tools),
+    skills: packs.flatMap((p) => p.skills.map((sk) => ({ pack: p.name, ...sk }))),
+    scripts: packs.flatMap((p) => p.scripts),
+    library: new Library(docs, indexes),
+    policy,
+    refusedDocs,
+    docNotes,
+    unmatchedAudience,
+    indexNotes,
+    knowledgeDirs: staged
+      .filter((s) => s.docFiles.length > 0 || s.index)
+      .map((s) => join(s.pack.dir, "knowledge")),
+  };
+}
+
+function stagePack(name: string, o: LoadPacksOptions): Staged {
+  if (name === REPO_DOCS_PACK)
+    throw new PackRefused(`the name \`${REPO_DOCS_PACK}\` is reserved for repos' own knowledge docs`);
+  const bundled = BUNDLED_PACKS.has(name);
+  const dir = resolve(bundled ? o.bundledDir : o.homeDir, name);
+  const top = lstatOf(dir);
+  if (!top) throw new PackRefused(`${dir} doesn't exist`);
+  if (top.isSymbolicLink()) throw new PackRefused(`${dir} is a symlink`);
+  if (!top.isDirectory()) throw new PackRefused(`${dir} isn't a folder`);
+  const files = walk(dir);
+  const has = (p: string) => files.has(p);
+  const read = (p: string) => files.get(p) as Buffer;
+  if (!has("pack.yaml")) throw new PackRefused("no pack.yaml");
+  let meta: PackFile;
+  try {
+    meta = parsePackYaml(read("pack.yaml").toString("utf8"));
+  } catch (err) {
+    throw new PackRefused(`pack.yaml: ${(err as Error).message}`);
+  }
+  if (meta.name !== name) throw new PackRefused(`pack.yaml names it "${meta.name}", not "${name}"`);
+
+  const tools: ToolSpec[] = [];
+  const scripts: ScriptRef[] = [];
+  const noProgramIn = [dir, o.bundledDir, o.homeDir, ...(o.sources ? [o.sources.dir] : [])];
+  const addTools = (path: string) => {
+    let parsed: ToolSpec[];
+    try {
+      parsed = parseToolsYaml(read(path).toString("utf8")).tools;
+    } catch (err) {
+      throw new PackRefused(`${path}: ${err instanceof ManifestError ? err.message : String(err)}`);
+    }
+    for (const t of parsed) {
+      const program = t.command[0] ?? "";
+      if (program.includes("/") && (!isAbsolute(program) || inside(resolve(program), noProgramIn)))
+        throw new PackRefused(
+          `${path}: ${t.name} runs a program from inside a pack or a source (run a script with an interpreter: python3 -I {source:<id>}/…)`,
+        );
+      if (tools.some((x) => x.name === t.name))
+        throw new PackRefused(`${path}: tool name \`${t.name}\` twice`);
+      tools.push(resolveSources(t, path, o, scripts));
+    }
+  };
+  if (has("tools.yaml")) addTools("tools.yaml");
+
+  const skills: Array<{ name: string; dir: string }> = [];
+  const skillDirs = new Set<string>();
+  for (const p of files.keys()) {
+    const m = /^skills\/([^/]+)\//.exec(p);
+    if (m) skillDirs.add(m[1] as string);
+  }
+  for (const s of [...skillDirs].sort()) {
+    if (!SKILL_NAME.test(s))
+      throw new PackRefused(`skills/${s}: a skill folder name is lowercase letters, digits, - and _`);
+    if (!has(`skills/${s}/SKILL.md`)) throw new PackRefused(`skills/${s} has no SKILL.md`);
+    if (s === KNOWLEDGE_SKILL && name !== "knowledge")
+      throw new PackRefused("only the bundled knowledge pack carries the knowledge skill");
+    if (has(`skills/${s}/tools.yaml`)) addTools(`skills/${s}/tools.yaml`);
+    skills.push({ name: s, dir: join(dir, "skills", s) });
+  }
+
+  let policy: PolicyFile | undefined;
+  if (has("policy.yaml")) {
+    let raw: unknown;
+    try {
+      raw = parse(read("policy.yaml").toString("utf8"));
+    } catch (err) {
+      throw new PackRefused(`policy.yaml isn't YAML: ${(err as Error).message.split("\n")[0]}`);
+    }
+    const r = PolicyFile.safeParse(raw ?? {});
+    if (!r.success)
+      throw new PackRefused(`policy.yaml: ${z.prettifyError(r.error).split("\n").slice(0, 3).join(" ")}`);
+    policy = r.data;
+  }
+
+  const docFiles: Staged["docFiles"] = [];
+  for (const [p, buf] of files) {
+    if (!p.startsWith("knowledge/") || !p.toLowerCase().endsWith(".md") || p === "knowledge/index.md")
+      continue;
+    docFiles.push({ path: p.slice("knowledge/".length), text: buf.toString("utf8") });
+  }
+  docFiles.sort((a, b) => (a.path < b.path ? -1 : 1));
+  let index: Staged["index"];
+  if (has("knowledge/index.md")) {
+    const lines = read("knowledge/index.md").toString("utf8").split(/\r?\n/);
+    if (lines.at(-1) === "") lines.pop();
+    index = { lines };
+  } else if (docFiles.length > 0) throw new PackRefused("knowledge/ has docs but no index.md");
+
+  const hash = createHash("sha256");
+  for (const p of [...files.keys()].sort()) hash.update(p).update("\0").update(read(p)).update("\0");
+  return {
+    pack: {
+      name,
+      version: meta.version,
+      description: meta.description,
+      dir,
+      bundled,
+      hash: hash.digest("hex"),
+      tools,
+      skills,
+      docs: 0,
+      groupSafeDocs: 0,
+      restrictedDocs: 0,
+      alertSources: policy?.alert_sources.length ?? 0,
+      executables: [...executables(dir, files.keys())],
+      scripts,
+    },
+    ...(policy ? { policy } : {}),
+    docFiles,
+    ...(index ? { index } : {}),
+  };
+}
+
+/**
+ * A tool with each `{source:<id>}` element resolved to the file in the source's pinned snapshot (a regular
+ * file there, or the pack is refused). The schema already holds the element's shape: the prefix opens it,
+ * a fixed `/path` follows, no placeholders.
+ */
+function resolveSources(t: ToolSpec, file: string, o: LoadPacksOptions, scripts: ScriptRef[]): ToolSpec {
+  if (!t.command.some((e) => e.startsWith("{source:"))) return t;
+  const command = t.command.map((element) => {
+    const m = /^\{source:([a-z][a-z0-9_-]{0,47})\}(\/.*)$/.exec(element);
+    if (!m) return element;
+    const id = m[1] as string;
+    const rel = (m[2] as string).slice(1);
+    const snap = o.sources?.resolve(id);
+    if (!snap)
+      throw new PackRefused(
+        `${file}: ${t.name} uses {source:${id}}, which has no pinned snapshot in the lock`,
+      );
+    if (!snapshotFile(snap, rel))
+      throw new PackRefused(`${file}: ${t.name}: ${rel} isn't a file in ${id}@${snap.commit.slice(0, 12)}`);
+    scripts.push({ tool: t.name, source: id, commit: snap.commit, path: rel });
+    return join(snap.tree, rel);
+  });
+  return { ...t, command };
+}
+
+/** Every regular file under `dir` by relative path (`/`-separated); dotfiles skipped; a symlink refuses. */
+function walk(dir: string): Map<string, Buffer> {
+  const out = new Map<string, Buffer>();
+  const visit = (abs: string, rel: string) => {
+    for (const e of readdirSync(abs, { withFileTypes: true })) {
+      if (e.name.startsWith(".")) continue;
+      const a = join(abs, e.name);
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isSymbolicLink()) throw new PackRefused(`${r} is a symlink (a pack holds regular files only)`);
+      if (e.isDirectory()) visit(a, r);
+      else if (e.isFile()) {
+        if (out.size >= MAX_FILES) throw new PackRefused(`more than ${MAX_FILES} files`);
+        out.set(r, readFileSync(a));
+      }
+    }
+  };
+  visit(dir, "");
+  return out;
+}
+
+function* executables(dir: string, paths: Iterable<string>): Generator<string> {
+  for (const p of paths) if (((lstatOf(join(dir, p))?.mode ?? 0) & 0o111) !== 0) yield p;
+}
+
+function inside(path: string, roots: readonly string[]): boolean {
+  return roots.some((r) => {
+    const rel = relative(resolve(r), path);
+    return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  });
+}
+
+function lstatOf(p: string) {
+  try {
+    return lstatSync(p);
+  } catch {
+    return undefined;
+  }
+}
+
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+/** The owner's notice after a start's load (journey a.5); empty when nothing was configured or found. */
+export function packNotice(load: PackLoad): string {
+  const lines: string[] = [];
+  if (load.packs.length > 0) {
+    const tools = load.tools.length;
+    const skills = load.skills.length;
+    const docs = load.library.size;
+    const alerts = load.packs.reduce((n, p) => n + p.alertSources, 0);
+    const parts = [plural(tools, "tool"), plural(skills, "skill"), plural(docs, "doc")];
+    if (alerts > 0) parts.push(plural(alerts, "alert source"));
+    lines.push(
+      `Packs loaded: ${load.packs.map((p) => `${p.name} ${p.version}`).join(", ")} (${parts.join(", ")}).`,
+    );
+  }
+  for (const r of load.refused)
+    lines.push(
+      `Pack ${r.name} not loaded: ${r.reason}. FUSHI runs without it; fix it at the terminal and it loads by itself.`,
+    );
+  if (load.refusedDocs.length > 0)
+    lines.push(
+      `${plural(load.refusedDocs.length, "doc")} not loaded: ${load.refusedDocs
+        .slice(0, 10)
+        .map((d) => `${d.id} (${d.reason})`)
+        .join("; ")}${load.refusedDocs.length > 10 ? `; +${load.refusedDocs.length - 10} more` : ""}.`,
+    );
+  for (const d of load.docNotes.slice(0, 10)) lines.push(`${d.id}: ${d.reason}.`);
+  if (load.unmatchedAudience.length > 0)
+    lines.push(
+      `${plural(load.unmatchedAudience.length, "audience names", "audiences name")} no allowlisted chat: ${load.unmatchedAudience
+        .slice(0, 10)
+        .map((u) => `${u.id} lists \`${u.handle}\``)
+        .join("; ")}.`,
+    );
+  for (const n of load.indexNotes.slice(0, 5)) lines.push(`Index: ${n}.`);
+  return lines.join("\n");
+}

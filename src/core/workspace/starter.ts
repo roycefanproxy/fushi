@@ -1,0 +1,2059 @@
+// The coding desk (T12, walkthrough coding.md): T10's `CodingStarter` and the owner's `/fushi coding`. It
+//   - starts a coding session only from an approved `brief` approval (the desk calls `start`), after checking
+//     again that the repo allows coding, the registry parses, the disk is above the floor, the open cap
+//     (Q1) has room and FUSHI isn't stopped; otherwise the brief waits (`queued`) and starts when it can;
+//   - fetches the repo's clone first (repo-clones.md journey c: up to 5 min, else its last fetched state at
+//     most 4 h old), resolves the base there, pins it with a keep ref and makes the session's tree, a
+//     per-session clone borrowing from FUSHI's clone (Trees, Q1); posts the header in the owner's DM, opens episode `origin: coding`
+//     rooted at it (linked to the brief's topic when it names one) and starts the session with exactly
+//     the rendered brief as its first turn;
+//   - runs `draft_mr` through the code-host pack's `mr_open_draft` tool and watches the MR with `mr_status`
+//     (Q10); a merged or closed MR writes the topic's group-safe note, closes the session and removes the
+//     worktree when it is clean and pushed (else a card);
+//   - pauses coding work below the disk floor and resumes it above the resume mark (Q3);
+//   - closes quiet sessions after a card (Q2), and sessions whose worktree folder is gone;
+//   - reconciles its rows at start: only recorded rows are ever touched.
+//   - runs the repo's `setup:` steps in the new tree before the session starts (coordinator walkthrough §2.9,
+//     owner decisions 2026-11-17; ./setup.ts runs one step): the row stays `creating` until they succeed or
+//     the owner starts it anyway; a failure, or install scripts the output says were skipped, is a card;
+//     re-runs only on the owner's tap of a [Run setup] card the session asked for, bound to a hash of the
+//     dependency files it changed;
+//   - pushes a session's own branch for it (`push_branch`).
+// Rows from before the move (`layout: checkout`, Q5) keep T12's commands on the owner's `.git` until they close.
+// Nothing here imports an agent SDK: the session manager starts and ends sessions.
+import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { bindCardToken, issueCardToken } from "../adapter/cards.ts";
+import type { CardButton, CardToken, OutboundMessage } from "../adapter/contract.ts";
+import type { ChatOut, SendOutcome } from "../adapter/membership.ts";
+import type { OwnerDm } from "../adapter/owner.ts";
+import { type Brief, renderBrief } from "../approvals/brief.ts";
+import type { CodingStarter } from "../approvals/desk.ts";
+import type { AuditLog } from "../audit/index.ts";
+import { isLocalRemote, type PersonaConfig, type ResolvedRepo, type SetupStep } from "../config/schema.ts";
+import type { Emit, EventHub } from "../protocol/hub.ts";
+import {
+  briefMark,
+  closeEpisodeRow,
+  closeReasonOf,
+  createEpisode,
+  type Db,
+  getEpisode,
+  getSession,
+  getWorktree,
+  insertWorktree,
+  isStopped,
+  OPEN,
+  recordChatMessage,
+  setCloseReason,
+  updateWorktree,
+  type WorktreeRow,
+  worktreeOfSession,
+  worktreesIn,
+  worktreeTaken,
+} from "../registry/index.ts";
+import type { ComposedTurn } from "../sessions/prompt.ts";
+import { appendEntry, finalTopic } from "../topics/store.ts";
+import { type Clones, keepRef, ago as since } from "./clones.ts";
+import type { CodeHost } from "./codehost.ts";
+import { type DiskGuard, gib } from "./disk.ts";
+import { within } from "./repos.ts";
+import {
+  dependencyChanges,
+  pointsToScripts,
+  type SetupPlaces,
+  type SetupRunner,
+  type StepRun,
+  setupTmp,
+  skippedScripts,
+} from "./setup.ts";
+import { type GitExec, samePath, subjectOf, type Trees, worktreeFolder } from "./worktrees.ts";
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const CARD_TTL_MS = 7 * DAY_MS;
+const URL_RE = /^https?:\/\/\S{1,490}$/;
+
+/** What the coding desk asks of the session manager. */
+export interface CodingSessions {
+  start(spec: {
+    episodeId: string;
+    chatId: string;
+    profile: "coding";
+    first: ComposedTurn[];
+    coding: { briefId: string; repoId: string; worktree: string; branch: string };
+    label: string;
+    seed?: { topicId?: string };
+  }): string;
+  kill(sessionId: string, by: string, emit: Emit): unknown;
+  setCodingHold(held: boolean, reason: string): number;
+  addNote(sessionId: string, note: string): void;
+}
+
+export interface CodingDeskOptions {
+  db: Db;
+  hub: Pick<EventHub, "transaction">;
+  audit: Pick<AuditLog, "write">;
+  repos: { get(id: string): ResolvedRepo | undefined; invalid(): string | undefined };
+  trees: Trees;
+  host: CodeHost;
+  disk: DiskGuard;
+  sessions: CodingSessions;
+  owner: Pick<OwnerDm, "sendCard" | "chatId">;
+  /**
+   * The upgrade's start hold (upgrade walkthrough §2.6): while it returns a reason ("after the upgrade to
+   * v0.3.0"), an approved brief is queued and starts after; nothing running is touched.
+   */
+  upgradeHold?: () => string | undefined;
+  /** A brief queued behind the upgrade's hold: its card with [Upgrade now] [Cancel upgrade]. */
+  upgradeHeldBrief?: (briefId: string) => void;
+  /** A line in the owner's DM, quote-replying `replyTo` (a coding episode's message) where given. */
+  dmLine: (text: string, replyTo?: string) => Promise<SendOutcome>;
+  out: Pick<ChatOut, "edit">;
+  ownerId: () => string;
+  config: () => { maxCodingSessions: number; coding: PersonaConfig["coding"] };
+  /**
+   * Skills and packs: writes the repo's snapshot at the base commit (its `skillsDir` and root CLAUDE.md /
+   * AGENTS.md, from git objects) before the session starts. A failure starts the session without them.
+   */
+  repoSnapshot?: (repo: ResolvedRepo, base: string) => Promise<void>;
+  /** FUSHI's repo clones (repo-clones.md): the fetch before a start, the base, keep refs; new trees need them. */
+  clones?: Pick<
+    Clones,
+    "beforeStart" | "withKeep" | "dropKeep" | "path" | "remoteTip" | "resolve" | "fetchSha" | "fetch"
+  >;
+  /** The persona's branch prefix (`fushi/`): `push_branch` pushes only branches under it. */
+  personaPrefix?: string;
+  /**
+   * Setup (./setup.ts): the step runner, fushid's git (the dependency files a re-run is bound to), and the
+   * places a step works with. Without it a repo's `setup:` steps are refused (the start waits on a card).
+   */
+  setup?: { runner: SetupRunner; git: GitExec; cachesDir: string; home: string; fushiHome: string };
+  now?: () => Date;
+  newId?: (prefix: string) => string;
+  log?: (message: string) => void;
+}
+
+type CardKind = "cleanup" | "idle" | "failed" | "setup" | "scripts" | "rerun";
+const CARD_BUTTONS: Record<CardKind, CardButton[]> = {
+  setup: [
+    { label: "Retry", choice: "retry_setup", style: "primary" },
+    { label: "Start anyway", choice: "start" },
+    { label: "Discard", choice: "discard", style: "danger" },
+  ],
+  scripts: [
+    { label: "Run once with scripts", choice: "scripts_once", style: "primary" },
+    { label: "Keep off", choice: "keep_off" },
+  ],
+  rerun: [
+    { label: "Run setup", choice: "run_setup", style: "primary" },
+    { label: "Not now", choice: "no" },
+  ],
+  cleanup: [
+    { label: "Remove anyway", choice: "remove", style: "danger" },
+    { label: "Keep", choice: "keep" },
+  ],
+  idle: [
+    { label: "Close", choice: "close", style: "danger" },
+    { label: "Keep 7 more days", choice: "keep" },
+  ],
+  failed: [
+    { label: "Retry", choice: "retry", style: "primary" },
+    { label: "Discard", choice: "discard" },
+  ],
+};
+
+/** One coding tree, as the `workspace` tool shows it. */
+export interface TreeFact {
+  worktreeId: string;
+  repoId: string;
+  branch: string;
+  path: string;
+  state: string;
+  sessionId?: string;
+  /** `git status` shows changes; undefined when it couldn't be read. */
+  dirty?: boolean;
+  /** Why it is kept (a dirty or unpushed tree after its session closed). */
+  kept?: string;
+  keepUntil?: string;
+  setup?: string;
+  label: string;
+}
+
+export class CodingDesk implements CodingStarter {
+  readonly #o: CodingDeskOptions;
+  readonly #now: () => Date;
+  #chain: Promise<unknown> = Promise.resolve();
+  #seq = 0;
+  #lastTick: number | undefined;
+  #wasStopped = false;
+  /** Rows whose MR is checked at the next tick (a start, a wake, the kill switch off). */
+  #checkAll = true;
+  /** Running setups, by worktree: the kill switch aborts them. */
+  readonly #setupRuns = new Map<string, AbortController>();
+
+  constructor(o: CodingDeskOptions) {
+    this.#o = o;
+    this.#now = o.now ?? (() => new Date());
+  }
+
+  /** Runs one change at a time (starts, closes, cleanups, the watch), in order. */
+  #serial<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.#chain.then(fn, fn);
+    this.#chain = next.catch(() => undefined);
+    return next;
+  }
+
+  /** Waits for what's queued so far (tests). */
+  idle(): Promise<unknown> {
+    return this.#chain;
+  }
+
+  #id(prefix: string): string {
+    return this.#o.newId?.(prefix) ?? `${prefix}-${Date.now().toString(36)}-${++this.#seq}`;
+  }
+
+  #audit(kind: string, decision: string, refs: Record<string, unknown>, reason?: string, actor = "fushid") {
+    this.#o.audit.write({ actor, kind, decision, refs, ...(reason ? { reason } : {}) });
+  }
+
+  // ---- Starting ----
+
+  /** T10's hook: an approved brief. Returns the owner's line. */
+  start(b: { briefId: string; brief: Brief; approvalId: string; sessionId: string }): Promise<string> {
+    return this.#serial(() => this.#start(b));
+  }
+
+  async #start(b: { briefId: string; brief: Brief; approvalId: string; sessionId: string }): Promise<string> {
+    const repo = this.#o.repos.get(b.brief.repoId);
+    if (repo?.allow !== "code") {
+      this.#audit("coding.start_failed", "refused", { briefId: b.briefId, repoId: b.brief.repoId }, "repo");
+      throw new Error(`${b.brief.repoId} no longer allows coding, so nothing started`);
+    }
+    const hash = this.#briefHash(b.briefId);
+    const place = await this.#place(repo, subjectOf(b.brief.scope, hash));
+    const row = insertWorktree(this.#o.db, {
+      worktreeId: this.#id("w"),
+      repoId: repo.id,
+      briefId: b.briefId,
+      approvalId: b.approvalId,
+      draftedBy: b.sessionId,
+      subject: place.subject,
+      path: place.path,
+      branch: place.branch,
+      base: b.brief.base,
+      state: "queued",
+      at: this.#now(),
+    });
+    const wait = this.#waitReason(repo);
+    if (wait !== undefined) {
+      this.#audit(
+        "coding.queued",
+        "queued",
+        { briefId: b.briefId, approvalId: b.approvalId, repoId: repo.id },
+        wait,
+      );
+      if (wait === this.#o.upgradeHold?.()) this.#o.upgradeHeldBrief?.(b.briefId);
+      return `It starts ${wait}.`;
+    }
+    return this.#launch(row, b.brief, repo);
+  }
+
+  /** Why a start waits now, as "it starts …" words; undefined when it can start. */
+  #waitReason(repo: ResolvedRepo): string | undefined {
+    const open = worktreesIn(this.#o.db, ["creating", "active", "paused"]).length;
+    const cap = this.#o.config().maxCodingSessions;
+    if (open >= cap) return `when one of the ${cap} open coding sessions closes (\`/fushi coding\`)`;
+    if (isStopped(this.#o.db)) return "when FUSHI is started again (`/fushi start all`)";
+    const held = this.#o.upgradeHold?.();
+    if (held !== undefined) return held;
+    if (this.#o.repos.invalid() !== undefined) return "once `repos.yaml` parses again";
+    const d = this.#o.disk.check([
+      repo.worktreeDir,
+      ...(repo.clone ? [repo.clone.path] : []),
+      ...this.#openDirs(),
+    ]);
+    if (d.paused) {
+      if (d.changed) this.#diskChanged(d);
+      return `once the disk is back above ${this.#o.config().coding.diskResumeGiB} GiB free`;
+    }
+    return undefined;
+  }
+
+  /** The subject, branch and folder of a new worktree: `-2`, `-3`, … when an earlier one holds them. */
+  async #place(repo: ResolvedRepo, base: string): Promise<{ subject: string; branch: string; path: string }> {
+    for (let i = 1; i < 50; i++) {
+      const subject = i === 1 ? base : `${base}-${i}`;
+      const branch = `${repo.branchPrefix}${subject}`;
+      const path = join(repo.worktreeDir, worktreeFolder(repo, subject));
+      if (!within(path, repo.worktreeDir) || path === repo.worktreeDir)
+        throw new Error(`the worktree folder must stay inside ${repo.worktreeDir}`);
+      const queued = worktreesIn(this.#o.db, ["queued"]).some(
+        (w) => (w.repoId === repo.id && w.branch === branch) || w.path === path,
+      );
+      if (
+        queued ||
+        worktreeTaken(this.#o.db, repo.id, branch, path) ||
+        existsSync(path) ||
+        (await this.#o.clones?.remoteTip(repo.id, branch)) !== undefined
+      )
+        continue;
+      return { subject, branch, path };
+    }
+    throw new Error("no free branch name for this brief");
+  }
+
+  #briefHash(briefId: string): string {
+    const r = this.#o.db.prepare("SELECT hash FROM briefs WHERE brief_id = ?").get(briefId) as
+      | { hash: string }
+      | undefined;
+    return r?.hash ?? "0000";
+  }
+
+  #brief(briefId: string): Brief | undefined {
+    const r = this.#o.db.prepare("SELECT * FROM briefs WHERE brief_id = ?").get(briefId) as
+      | {
+          goal: "fix" | "reproduce";
+          repo_id: string;
+          base: string;
+          evidence: string;
+          suspected_location: string | null;
+          scope: string;
+          acceptance_tests: string;
+          topic_id: string | null;
+        }
+      | undefined;
+    if (!r) return undefined;
+    return {
+      goal: r.goal,
+      repoId: r.repo_id,
+      base: r.base,
+      evidence: JSON.parse(r.evidence) as string[],
+      ...(r.suspected_location ? { suspectedLocation: r.suspected_location } : {}),
+      scope: r.scope,
+      acceptanceTests: r.acceptance_tests,
+      ...(r.topic_id ? { topicId: r.topic_id } : {}),
+    };
+  }
+
+  /**
+   * Fetches the clone, resolves the base there, pins it, makes the tree, posts the header, opens the episode
+   * and starts the session.
+   */
+  async #launch(row0: WorktreeRow, brief: Brief, repo: ResolvedRepo): Promise<string> {
+    const db = this.#o.db;
+    let row = updateWorktree(db, row0.worktreeId, {
+      state: "creating",
+      lastActivityAt: this.#now().toISOString(),
+    });
+    this.#audit("coding.starting", "starting", {
+      briefId: row.briefId,
+      approvalId: row.approvalId,
+      repoId: row.repoId,
+      worktreeId: row.worktreeId,
+    });
+    const clones = this.#o.clones;
+    const clonePath = clones?.path(repo.id);
+    if (!clones || !clonePath || repo.remote === undefined)
+      return this.#failed(row, `${repo.id}'s clone isn't ready, so nothing started`);
+    const fetched = await clones.beforeStart(repo.id);
+    if (!fetched.ok) return this.#failed(row, fetched.reason);
+    const base = await this.#base(repo, brief.base);
+    if (!base.ok) return this.#failed(row, base.reason);
+    const keep = keepRef(row.worktreeId);
+    row = updateWorktree(db, row.worktreeId, { baseCommit: base.commit, keepRef: keep });
+    // Its commits carry the repo's declared identity (fushid never runs git in the owner's checkout to ask).
+    const identity = repo.commitAs ?? {};
+    const made = await clones.withKeep(repo.id, row.worktreeId, base.commit, () =>
+      this.#o.trees.createTree({
+        clone: clonePath,
+        tree: row.path,
+        root: repo.worktreeDir,
+        remote: repo.remote as string,
+        branch: row.branch,
+        commit: base.commit,
+        identity,
+      }),
+    );
+    if (!made.ok) return this.#failed(row, made.reason);
+    if (this.#o.repoSnapshot) {
+      try {
+        await this.#o.repoSnapshot(repo, base.commit);
+      } catch (err) {
+        const reason = (err as Error).message.slice(0, 300);
+        this.#audit("skills.repo_snapshot", "failed", { repoId: repo.id, base: base.commit, reason });
+        this.#o.log?.(`coding: repo snapshot of ${repo.id}@${base.commit.slice(0, 12)} failed: ${reason}`);
+      }
+    }
+    this.#audit("worktree.created", "created", {
+      worktreeId: row.worktreeId,
+      repoId: row.repoId,
+      branch: row.branch,
+      baseCommit: base.commit,
+      layout: "clone",
+    });
+    const from =
+      brief.base === repo.defaultBranch
+        ? fetched.fetchedNow
+          ? ` (${repo.defaultBranch}, fetched just now)`
+          : ` (${repo.defaultBranch} as fetched ${since(fetched.agoMs)} ago${fetched.error ? `; the fetch failed: ${fetched.error}` : ""})`
+        : "";
+    const steps = repo.setup ?? [];
+    if (steps.length === 0) {
+      updateWorktree(db, row.worktreeId, { setupStatus: "none" });
+      return this.#begin(row, brief, from);
+    }
+    // Setup first (coordinator §2.9): the row stays `creating`; the session starts when the steps succeed.
+    const note: SetupNote = { from, next: 0, done: [] };
+    updateWorktree(db, row.worktreeId, { setupStatus: "running", setupNote: JSON.stringify(note) });
+    this.#audit("worktree.setup", "started", { worktreeId: row.worktreeId, steps: steps.length });
+    this.#startSetup(row.worktreeId);
+    return `Preparing its tree first: setup (${steps.map((x) => x.name).join(", ")}). The session starts when it's done.`;
+  }
+
+  /**
+   * The brief's base as a full hash, in FUSHI's clone: the default branch's `origin/<branch>` tip, or a
+   * commit (a short one resolved; a full one missing there fetched once with `fetch origin <sha>`).
+   */
+  async #base(
+    repo: ResolvedRepo,
+    base: string,
+  ): Promise<{ ok: true; commit: string } | { ok: false; reason: string }> {
+    const clones = this.#o.clones;
+    if (!clones) return { ok: false, reason: "no clones" };
+    if (base === repo.defaultBranch) {
+      const tip = await clones.remoteTip(repo.id, base);
+      return tip ? { ok: true, commit: tip } : { ok: false, reason: `${base} isn't in ${repo.id}'s clone` };
+    }
+    if (!/^[0-9a-f]{7,40}$/.test(base))
+      return { ok: false, reason: `base ${base} is neither a commit nor ${repo.defaultBranch}` };
+    let have = await clones.resolve(repo.id, base);
+    if (!have && base.length === 40 && (await clones.fetchSha(repo.id, base)))
+      have = await clones.resolve(repo.id, base);
+    return have
+      ? { ok: true, commit: have }
+      : {
+          ok: false,
+          reason:
+            base.length === 40
+              ? `base ${base} isn't on ${repo.id}'s remote (fetched just now)`
+              : `base ${base} isn't in ${repo.id}'s clone: give the full hash, so FUSHI can fetch it`,
+        };
+  }
+
+  /** The worktree exists (and its setup ran, if any): the header, the episode, the session. */
+  async #begin(row0: WorktreeRow, brief: Brief, from = "", setupLine?: string): Promise<string> {
+    const db = this.#o.db;
+    const row = updateWorktree(db, row0.worktreeId, {
+      state: "active",
+      lastActivityAt: this.#now().toISOString(),
+    });
+    const label = labelOf(brief);
+    const topic = brief.topicId ? finalTopic(db, brief.topicId) : undefined;
+    const header = [
+      `**Coding: ${label}** (brief ${row.briefId}, ${row.approvalId})`,
+      `repo ${row.repoId} · base ${(row.baseCommit ?? "").slice(0, 7)}${from} · branch \`${row.branch}\`${topic ? ` · topic ${topic.topicId}` : ""}`,
+      ...(setupLine ? [setupLine] : []),
+      "Reply to this message to talk to it.",
+    ].join("\n");
+    const sent = await this.#o.dmLine(header);
+    if (!sent.ok) return this.#failed(row, `the owner's DM isn't reachable (${sent.reason})`);
+    const chatId = sent.sent.chatId;
+    const episodeId = this.#id("e");
+    const at = this.#now();
+    createEpisode(db, {
+      episodeId,
+      chatId,
+      label: `Coding: ${label}`,
+      origin: "coding",
+      rootMessageId: sent.sent.messageId,
+      ...(topic ? { topicId: topic.topicId } : {}),
+      at,
+    });
+    recordChatMessage(db, {
+      chatId,
+      messageId: sent.sent.messageId,
+      episodeId,
+      sender: "fushi",
+      fromFushi: true,
+      sentAt: at,
+      text: header,
+    });
+    const first: ComposedTurn = {
+      dedupId: `brief:${row.briefId}:${row.worktreeId}`,
+      chatId,
+      chatKind: "dm",
+      messageId: sent.sent.messageId,
+      sender: "fushid",
+      senderIsOwner: false,
+      text: briefTurn(row, brief),
+      receivedAt: at.toISOString(),
+      scheduled: {
+        kind: "brief",
+        jobId: row.briefId,
+        ownerSetUp: true,
+        // Safeguards §4: a brief drafted after its session read outside content starts this one marked.
+        ...((): { outside?: string } => {
+          const m = briefMark(this.#o.db, row.approvalId);
+          return m ? { outside: m } : {};
+        })(),
+      },
+    };
+    let sessionId: string;
+    try {
+      sessionId = this.#o.sessions.start({
+        episodeId,
+        chatId,
+        profile: "coding",
+        first: [first],
+        coding: { briefId: row.briefId, repoId: row.repoId, worktree: row.path, branch: row.branch },
+        label: `Coding: ${label}`.slice(0, 60),
+        ...(topic ? { seed: { topicId: topic.topicId } } : {}),
+      });
+    } catch (err) {
+      return this.#failed(row, (err as Error).message);
+    }
+    updateWorktree(db, row.worktreeId, { sessionId });
+    this.#audit("coding.started", "started", {
+      briefId: row.briefId,
+      approvalId: row.approvalId,
+      repoId: row.repoId,
+      sessionId,
+      worktreeId: row.worktreeId,
+    });
+    return `Coding session started: see "Coding: ${label}".`;
+  }
+
+  // ---- Setup (coordinator §2.9) ----
+
+  /** The places a repo's setup step works with in `tree`. */
+  #places(repo: ResolvedRepo, tree: string): SetupPlaces | undefined {
+    const o = this.#o.setup;
+    if (!o) return undefined;
+    const clone = this.#o.clones?.path(repo.id);
+    return {
+      tree,
+      cache: join(o.cachesDir, repo.id),
+      ...(clone ? { clone } : {}),
+      home: o.home,
+      fushiHome: o.fushiHome,
+      ...(repo.checkout ? { checkout: repo.checkout } : {}),
+    };
+  }
+
+  /** Starts (or restarts) a row's setup run; a run already going for the row is cancelled first. */
+  #startSetup(worktreeId: string): void {
+    this.#cancelSetup(worktreeId);
+    const ac = new AbortController();
+    this.#setupRuns.set(worktreeId, ac);
+    void this.#runSetup(worktreeId, ac);
+  }
+
+  /** Cancels a row's setup run: its step is killed and nothing it reports afterwards is acted on. */
+  #cancelSetup(worktreeId: string): void {
+    const ac = this.#setupRuns.get(worktreeId);
+    this.#setupRuns.delete(worktreeId);
+    ac?.abort();
+  }
+
+  /**
+   * Runs a row's setup steps from `note.next`. Only the steps themselves run outside the desk's queue (one may
+   * take up to an hour); reading the row before a step and everything after it (the note, a card, the
+   * session's start, a re-run's note) go through the queue, and only while this run is still the row's
+   * current one (`#setupRuns`) and the row is `running`. So a card tap, a close or a second run can't
+   * interleave with a run's bookkeeping, and a run a newer one replaced (or a close cancelled) stops silently.
+   * The kill switch aborts a step but keeps the run current, so its failure card says it was stopped.
+   */
+  async #runSetup(worktreeId: string, ac: AbortController): Promise<void> {
+    const current = () => this.#setupRuns.get(worktreeId) === ac;
+    try {
+      for (;;) {
+        const next = await this.#serial(async () => {
+          const row = getWorktree(this.#o.db, worktreeId);
+          const repo = row ? this.#o.repos.get(row.repoId) : undefined;
+          if (!current() || !row || !repo || row.setupStatus !== "running") return undefined;
+          const note = setupNoteOf(row);
+          const steps = repo.setup ?? [];
+          if (note.next >= steps.length) {
+            await this.#setupDone(worktreeId);
+            return undefined;
+          }
+          return { row, repo, note, steps };
+        });
+        if (!next) return;
+        const { row, repo, note, steps } = next;
+        const i = note.next;
+        const step = steps[i] as SetupStep;
+        const scriptsOn = step.kind === "install" && (step.scripts === "on" || note.scriptsOnce === i);
+        const r = await this.#runStep(repo, row, step, scriptsOn, ac.signal);
+        const go = await this.#serial(async () => {
+          const now = getWorktree(this.#o.db, worktreeId);
+          if (!current() || now?.setupStatus !== "running") return false;
+          this.#audit("worktree.setup", r.ok ? "ok" : "failed", {
+            worktreeId,
+            step: step.name,
+            kind: step.kind,
+            ok: r.ok,
+            exit: r.exitCode,
+            ms: r.ms,
+            scripts: scriptsOn ? "on" : "off",
+            ...(note.scriptsOnce === i ? { allowedOnce: true } : {}),
+            ...(r.deniedHosts.length > 0 ? { deniedHosts: r.deniedHosts } : {}),
+            ...(r.timedOut ? { timedOut: true } : {}),
+            ...(note.rerun ? { rerun: true } : {}),
+          });
+          const offInstall = step.kind === "install" && !scriptsOn;
+          if (!r.ok) {
+            // A failure that points to skipped install scripts: the install step that ran with them off.
+            const scriptsStep =
+              !r.refused && !r.aborted && pointsToScripts(r.tail)
+                ? offInstall
+                  ? i
+                  : lastIndexWhere(steps.slice(0, i), (x) => x.kind === "install" && x.scripts !== "on")
+                : undefined;
+            await this.#setupStopped(worktreeId, {
+              step: i,
+              run: r,
+              ...(scriptsStep !== undefined && scriptsStep >= 0 ? { scriptsStep } : {}),
+            });
+            return false;
+          }
+          note.done = [
+            ...note.done.slice(0, i),
+            { name: step.name, ms: r.ms, ...(scriptsOn ? { scripts: true } : {}) },
+          ];
+          note.next = i + 1;
+          if (note.scriptsOnce === i) delete note.scriptsOnce;
+          updateWorktree(this.#o.db, worktreeId, { setupNote: JSON.stringify(note) });
+          const skipped = offInstall ? skippedScripts(r.tail) : [];
+          if (skipped.length > 0 && !note.rerun) {
+            await this.#setupStopped(worktreeId, {
+              step: i,
+              run: r,
+              scriptsStep: i,
+              packages: skipped,
+              stepOk: true,
+            });
+            return false;
+          }
+          return true;
+        });
+        if (!go) return;
+      }
+    } catch (err) {
+      this.#log(`coding: setup of ${worktreeId}: ${(err as Error).message}`);
+      await this.#serial(async () => {
+        const row = getWorktree(this.#o.db, worktreeId);
+        if (current() && row?.setupStatus === "running")
+          await this.#setupStopped(worktreeId, {
+            step: setupNoteOf(row).next,
+            run: { ...REFUSED_RUN, refused: (err as Error).message.slice(0, 200) },
+          });
+      });
+    } finally {
+      if (current()) this.#setupRuns.delete(worktreeId);
+    }
+  }
+
+  async #runStep(
+    repo: ResolvedRepo,
+    row: WorktreeRow,
+    step: SetupStep,
+    scriptsOn: boolean,
+    signal: AbortSignal,
+  ): Promise<StepRun> {
+    const o = this.#o.setup;
+    const places = this.#places(repo, row.path);
+    if (!o || !places) return { ...REFUSED_RUN, refused: "this fushid has no setup runner" };
+    if (isStopped(this.#o.db)) return { ...REFUSED_RUN, refused: "FUSHI is stopped" };
+    const tmp = setupTmp(places.cache);
+    try {
+      mkdirSync(places.cache, { recursive: true, mode: 0o700 });
+      rmSync(tmp, { recursive: true, force: true });
+      mkdirSync(tmp, { recursive: true, mode: 0o700 });
+    } catch (err) {
+      return { ...REFUSED_RUN, refused: `the cache folder: ${(err as Error).message.slice(0, 200)}` };
+    }
+    return o.runner.run(step, places, { scriptsOn, signal });
+  }
+
+  /** Every step succeeded: a new tree's session starts; a re-run tells the session and the owner. */
+  async #setupDone(worktreeId: string): Promise<void> {
+    const row = getWorktree(this.#o.db, worktreeId);
+    if (!row || row.setupStatus !== "running") return;
+    const note = setupNoteOf(row);
+    const line = `setup: ${note.done.map((d) => `${d.name} ✓${d.scripts ? " (scripts on)" : ""}`).join(" · ")} (${secs(note.done.reduce((a, d) => a + d.ms, 0))})`;
+    updateWorktree(this.#o.db, worktreeId, {
+      setupStatus: "ok",
+      setupNote: JSON.stringify({ ...note, wait: undefined }),
+    });
+    if (note.rerun) {
+      if (row.sessionId) {
+        this.#o.sessions.addNote(row.sessionId, `fushid ran the repo's setup again: ${line.slice(7)}.`);
+        await this.#o.dmLine(
+          `Setup ran again for "${this.#label(row)}": ${line.slice(7)}.`,
+          this.#root(row.sessionId),
+        );
+      }
+      return;
+    }
+    const brief = this.#brief(row.briefId);
+    if (row.state !== "creating" || !brief) return;
+    try {
+      await this.#begin(row, brief, note.from, line);
+    } catch {}
+  }
+
+  /**
+   * A step failed, or an install ran with scripts off and its output names skipped build scripts: the row
+   * waits for the owner (`waiting`) and a card says what happened. A re-run's failure is a line and a note.
+   */
+  async #setupStopped(
+    worktreeId: string,
+    w: { step: number; run: StepRun; scriptsStep?: number; packages?: string[]; stepOk?: boolean },
+  ): Promise<void> {
+    const row = getWorktree(this.#o.db, worktreeId);
+    const repo = row ? this.#o.repos.get(row.repoId) : undefined;
+    if (!row || !repo || row.setupStatus !== "running") return;
+    const steps = repo.setup ?? [];
+    const step = steps[w.step];
+    const note = setupNoteOf(row);
+    const what = !step ? "setup" : `\`${step.name}\` (${step.command.join(" ").slice(0, 120)})`;
+    const outcome = w.run.refused
+      ? `was refused: ${w.run.refused}`
+      : w.run.aborted
+        ? "was stopped with FUSHI"
+        : w.run.timedOut
+          ? `ran past its ${step?.timeoutMinutes ?? 15} min limit and was killed`
+          : `failed (exit ${w.run.exitCode ?? "none"})`;
+    const last = w.run.tail.filter((l) => l.trim() !== "").slice(-12);
+    const lastLines =
+      last.length > 0 ? [`Last lines of ${step?.name ?? "the step"}:`, ...last.map(codeLine)] : [];
+    if (note.rerun) {
+      updateWorktree(this.#o.db, worktreeId, {
+        setupStatus: "ok",
+        setupNote: JSON.stringify({ ...note, failed: w.step }),
+      });
+      if (row.sessionId) {
+        this.#o.sessions.addNote(
+          row.sessionId,
+          `fushid's re-run of the repo's setup stopped: ${step?.name ?? "a step"} ${outcome}. ${last.at(-1) ?? ""}`.trim(),
+        );
+        await this.#o.dmLine(
+          [
+            `Setup's re-run for "${this.#label(row)}" stopped: ${what} ${outcome}.`,
+            ...last.slice(-5).map(codeLine),
+          ].join("\n"),
+          this.#root(row.sessionId),
+        );
+      }
+      return;
+    }
+    const scriptsStep = w.scriptsStep !== undefined ? steps[w.scriptsStep] : undefined;
+    const kind: CardKind = scriptsStep ? "scripts" : "setup";
+    const { ms: _ms, ...run } = w.run;
+    updateWorktree(this.#o.db, worktreeId, {
+      setupStatus: "waiting",
+      setupNote: JSON.stringify({
+        ...note,
+        wait: {
+          kind,
+          step: w.step,
+          ...(w.scriptsStep !== undefined ? { scriptsStep: w.scriptsStep } : {}),
+          ...(w.stepOk ? { stepOk: true } : {}),
+          reason: `${step?.name ?? "setup"} ${outcome}`.slice(0, 300),
+          run: { ...run, tail: last },
+        },
+      }),
+    });
+    this.#audit("worktree.setup", "waiting", { worktreeId, step: step?.name, card: kind });
+    const label = this.#label(row);
+    if (scriptsStep) {
+      const hosts = scriptsStep.hosts.length > 0 ? scriptsStep.hosts.join(", ") : "no hosts";
+      await this.#card(
+        "scripts",
+        row,
+        w.stepOk
+          ? `Setup skipped install scripts for "${label}"`
+          : `Setup failed for "${label}": it may need install scripts`,
+        [
+          w.stepOk
+            ? `\`${scriptsStep.name}\` ran with dependency install scripts off; it skipped the build scripts of: ${(w.packages ?? []).join(", ")}.`
+            : `${what} ${outcome}; \`${scriptsStep.name}\` ran with dependency install scripts off${w.packages && w.packages.length > 0 ? ` (skipped: ${w.packages.join(", ")})` : ""}.`,
+          `Run once with scripts: \`${scriptsStep.name}\` runs again, this once, with the packages' own install scripts, outside the session's sandbox, with network to ${hosts}; the steps after it run again too.`,
+          `To keep them on for ${repo.id}, add this line to its \`${scriptsStep.name}\` step under \`setup:\` in ~/.fushi/repos.yaml, at the terminal: \`scripts: on\``,
+          ...(w.stepOk ? [] : lastLines),
+        ],
+      );
+      return;
+    }
+    const denied =
+      w.run.deniedHosts.length > 0 && step
+        ? [
+            `It tried ${w.run.deniedHosts.join(", ")}, which \`${step.name}\` doesn't list. To allow ${w.run.deniedHosts.length === 1 ? "it" : "them"}, add ${w.run.deniedHosts.length === 1 ? "it" : "them"} to that step's \`hosts:\` in ~/.fushi/repos.yaml, at the terminal.`,
+          ]
+        : [];
+    await this.#card("setup", row, `Setup failed for "${label}"`, [
+      `${what} ${outcome}. The session hasn't started.`,
+      ...denied,
+      ...lastLines,
+    ]);
+  }
+
+  /** A tap on a setup, scripts or re-run card. Returns the card's resolved line. */
+  async #setupClick(
+    kind: CardKind,
+    row: WorktreeRow,
+    choice: string,
+    extra: string | undefined,
+  ): Promise<string> {
+    const db = this.#o.db;
+    const note = setupNoteOf(row);
+    const restart = (patch: Partial<SetupNote>) => {
+      const next: SetupNote = { ...note, ...patch };
+      delete next.wait;
+      updateWorktree(db, row.worktreeId, { setupStatus: "running", setupNote: JSON.stringify(next) });
+      this.#startSetup(row.worktreeId);
+    };
+    if (kind === "rerun") {
+      if (choice !== "run_setup") return "Not run.";
+      if (!(row.state === "active" || row.state === "paused") || !row.baseCommit)
+        return "✗ The session isn't open.";
+      if (row.setupStatus === "running") return "✗ Setup is already running.";
+      const changes = this.#o.setup
+        ? await dependencyChanges(this.#o.setup.git, row.path, row.baseCommit, this.#o.trees.refused)
+        : undefined;
+      if (!changes || "error" in changes || changes.hash !== extra) {
+        this.#audit("worktree.setup", "stale", { worktreeId: row.worktreeId });
+        return "✗ The dependency files changed since this card, so setup didn't run: the session can ask again.";
+      }
+      this.#audit("worktree.setup", "rerun", { worktreeId: row.worktreeId, files: changes.files.length });
+      updateWorktree(db, row.worktreeId, {
+        setupStatus: "running",
+        setupNote: JSON.stringify({ from: "", next: 0, done: [], rerun: true } satisfies SetupNote),
+      });
+      this.#startSetup(row.worktreeId);
+      return "✓ Running setup again.";
+    }
+    if (row.state !== "creating" || row.setupStatus !== "waiting" || note.wait?.kind !== kind)
+      return "Nothing changed.";
+    const repo = this.#o.repos.get(row.repoId);
+    const steps = repo?.setup ?? [];
+    if (kind === "scripts") {
+      const at = note.wait.scriptsStep ?? note.wait.step;
+      const name = steps[at]?.name ?? "the install step";
+      if (choice === "scripts_once") {
+        this.#audit("worktree.setup", "scripts_once", { worktreeId: row.worktreeId, step: name });
+        restart({ next: at, scriptsOnce: at, done: note.done.slice(0, at) });
+        return `✓ Running \`${name}\` once with install scripts on.`;
+      }
+      if (note.wait.stepOk) {
+        restart({});
+        return "Kept off; setup goes on.";
+      }
+      // Kept off after a failure: the failure stands, with its own card.
+      updateWorktree(db, row.worktreeId, { setupStatus: "running" });
+      await this.#setupStopped(row.worktreeId, {
+        step: note.wait.step,
+        run: { ...REFUSED_RUN, ...note.wait.run },
+      });
+      return "Kept off.";
+    }
+    // kind === "setup"
+    if (choice === "retry_setup") {
+      restart({ next: note.wait.step, done: note.done.slice(0, note.wait.step) });
+      return `✓ Running setup again from \`${steps[note.wait.step]?.name ?? "the failed step"}\`.`;
+    }
+    if (choice === "start") {
+      const brief = this.#brief(row.briefId);
+      if (!brief) return "✗ The brief is gone.";
+      const why = note.wait.reason;
+      updateWorktree(db, row.worktreeId, { setupStatus: "skipped" });
+      this.#audit("worktree.setup", "skipped", { worktreeId: row.worktreeId });
+      try {
+        await this.#begin(row, brief, note.from, `setup: ${why}; started anyway`);
+      } catch (err) {
+        return `✗ ${(err as Error).message}`;
+      }
+      const sid = getWorktree(db, row.worktreeId)?.sessionId;
+      if (sid)
+        this.#o.sessions.addNote(
+          sid,
+          `The repo's setup didn't finish (${why}), so dependencies or generated files may be missing. Don't install or copy them yourself: tell the owner what you need.`,
+        );
+      return "✓ Started without setup.";
+    }
+    // Discard: the tree and its keep ref go; the brief can be approved again.
+    this.#cancelSetup(row.worktreeId);
+    if (repo && existsSync(row.path)) this.#o.trees.dropTree(row.path, repo.worktreeDir);
+    await this.#o.clones?.dropKeep(row.repoId, row.worktreeId).catch(() => undefined);
+    updateWorktree(db, row.worktreeId, { state: "failed", reason: "setup failed; discarded by the owner" });
+    this.#audit("coding.start_failed", "discarded", { worktreeId: row.worktreeId }, "setup");
+    return "Discarded.";
+  }
+
+  /**
+   * `request_setup` of a coding session: the dependency files it changed since its base, on a [Run setup]
+   * card bound to their hash. Never runs anything by itself.
+   */
+  requestSetup(sessionId: string): Promise<{ ok: boolean; text: string }> {
+    return this.#serial(() => this.#requestSetup(sessionId));
+  }
+
+  async #requestSetup(sessionId: string): Promise<{ ok: boolean; text: string }> {
+    const row = worktreeOfSession(this.#o.db, sessionId);
+    const repo = row ? this.#o.repos.get(row.repoId) : undefined;
+    if (!row || !repo || !row.baseCommit) return { ok: false, text: "this session has no recorded worktree" };
+    const steps = repo.setup ?? [];
+    if (steps.length === 0) return { ok: false, text: `${repo.id} declares no setup steps.` };
+    if (row.layout !== "clone" || !this.#o.setup)
+      return { ok: false, text: "Setup doesn't run for this tree." };
+    if (row.setupStatus === "running") return { ok: false, text: "Setup is running now; wait for its note." };
+    const changes = await dependencyChanges(
+      this.#o.setup.git,
+      row.path,
+      row.baseCommit,
+      this.#o.trees.refused,
+    );
+    if ("error" in changes)
+      return { ok: false, text: `The changed files couldn't be read: ${changes.error}` };
+    if (changes.files.length === 0)
+      return {
+        ok: false,
+        text: "No dependency manifest, lockfile or package-manager setting changed since your base, so setup isn't needed again.",
+      };
+    const shown = changes.files.slice(0, 12);
+    await this.#card(
+      "rerun",
+      row,
+      `Run setup again for "${this.#label(row)}"?`,
+      [
+        `The session changed these dependency files since its base: ${shown.join(", ")}${changes.files.length > shown.length ? `, and ${changes.files.length - shown.length} more` : ""}.`,
+        `Setup runs ${steps.map((x) => `\`${x.name}\``).join(", ")} on the tree as it is now, outside the session's sandbox: install steps reach only their hosts, with install scripts off unless repos.yaml says \`scripts: on\`.`,
+        `The tap runs it only while those files are unchanged (sha256 ${changes.hash.slice(0, 12)}…).`,
+      ],
+      changes.hash,
+    );
+    this.#audit("worktree.setup", "requested", {
+      worktreeId: row.worktreeId,
+      sessionId,
+      files: changes.files.length,
+    });
+    return {
+      ok: true,
+      text: "Asked the owner to run setup again (a card in their DM). Don't change those files meanwhile: the tap runs only while they hash the same. A note tells you when it ran.",
+    };
+  }
+
+  /** The kill switch: a running setup step is killed; its card says it was stopped with FUSHI. */
+  killSwitch(stopped: boolean): void {
+    if (!stopped) return;
+    for (const ac of this.#setupRuns.values()) ac.abort();
+  }
+
+  /** A start that failed: the row `failed`, a card with Retry and Discard. Throws the reason for the desk. */
+  async #failed(row: WorktreeRow, reason: string): Promise<never> {
+    updateWorktree(this.#o.db, row.worktreeId, { state: "failed", reason: reason.slice(0, 300) });
+    this.#audit(
+      "coding.start_failed",
+      "failed",
+      { worktreeId: row.worktreeId, briefId: row.briefId },
+      reason,
+    );
+    const repo = this.#o.repos.get(row.repoId);
+    if (row.layout === "clone") {
+      // A tree this attempt made goes (Retry makes a new row); so does its keep ref.
+      if (repo && row.baseCommit && existsSync(row.path)) this.#o.trees.dropTree(row.path, repo.worktreeDir);
+      await this.#o.clones?.dropKeep(row.repoId, row.worktreeId).catch(() => undefined);
+    } else if (repo) await this.#o.trees.prune(legacy(repo)).catch(() => undefined);
+    await this.#card("failed", row, `Coding session for brief ${row.briefId} didn't start`, [reason]);
+    throw new Error(reason);
+  }
+
+  /** The upgrade's hold is off: queued briefs start now, if there's room. */
+  holdReleased(): void {
+    void this.#serial(() => this.#next());
+  }
+
+  /** A coding tree's setup steps run now (the upgrade's idle test waits for them). */
+  setupRunning(): boolean {
+    return worktreesIn(this.#o.db, ["creating", "active", "paused"]).some((r) => r.setupStatus === "running");
+  }
+
+  /** Starts queued briefs while there's room, oldest first. */
+  async #next(): Promise<void> {
+    for (const q of worktreesIn(this.#o.db, ["queued"])) {
+      const repo = this.#o.repos.get(q.repoId);
+      const brief = this.#brief(q.briefId);
+      if (repo?.allow !== "code" || !brief) {
+        updateWorktree(this.#o.db, q.worktreeId, {
+          state: "failed",
+          reason: "the repo no longer allows coding",
+        });
+        void this.#o.dmLine(
+          `${q.repoId} no longer allows coding, so the queued brief ${q.briefId} didn't start.`,
+        );
+        continue;
+      }
+      if (this.#waitReason(repo) !== undefined) return;
+      try {
+        const line = await this.#launch(q, brief, repo);
+        await this.#o.dmLine(`Brief ${q.briefId} (${q.approvalId}) was waiting. ${line}`);
+      } catch {}
+    }
+  }
+
+  // ---- The session's tools and hooks ----
+
+  /** `draft_mr` of a coding session: the pack's `mr_open_draft`, recorded only when it says draft. */
+  draftMr(sessionId: string, a: { title: string; description: string }, signal: AbortSignal) {
+    return this.#serial(() => this.#draftMr(sessionId, a, signal));
+  }
+
+  /**
+   * Before `draft_mr`'s card (safeguards §2.3, a repo marked `readsHome`): what the call says when it would open no MR (no worktree, the
+   * MR already open, a reproduce brief, no MR tool: the owner is told to open it), so no card asks for
+   * nothing; undefined when it would open one.
+   */
+  draftCheck(sessionId: string): Promise<string | undefined> {
+    return this.#serial(async () => {
+      const row = worktreeOfSession(this.#o.db, sessionId);
+      if (!row || !this.#o.repos.get(row.repoId)) return "this session has no recorded worktree";
+      if (row.mrState === "opened" && row.mrUrl) return `The draft MR is already open: ${row.mrUrl}`;
+      if (this.#brief(row.briefId)?.goal === "reproduce" || !this.#o.host.tool("mr_open_draft"))
+        return (await this.#draftMr(sessionId, { title: "", description: "" }, new AbortController().signal))
+          .text;
+      return undefined;
+    });
+  }
+
+  async #draftMr(
+    sessionId: string,
+    a: { title: string; description: string },
+    signal: AbortSignal,
+  ): Promise<{ ok: boolean; text: string }> {
+    const row = worktreeOfSession(this.#o.db, sessionId);
+    const repo = row ? this.#o.repos.get(row.repoId) : undefined;
+    if (!row || !repo) return { ok: false, text: "this session has no recorded worktree" };
+    if (row.mrState === "opened" && row.mrUrl)
+      return { ok: true, text: `The draft MR is already open: ${row.mrUrl}` };
+    const refs = { worktreeId: row.worktreeId, sessionId };
+    // Reproducing a bug changes no code: a `reproduce` brief ends with a report, never an MR.
+    if (this.#brief(row.briefId)?.goal === "reproduce") {
+      this.#audit("mr.refused", "reproduce", refs);
+      return {
+        ok: false,
+        text: "This is a reproduce brief: it ends with a report (how to trigger the bug, what you observed, the evidence), never an MR.",
+      };
+    }
+    const root = this.#root(sessionId);
+    if (!this.#o.host.tool("mr_open_draft")) {
+      this.#audit("mr.no_tool", "none", refs);
+      const n = this.#number(row.worktreeId);
+      await this.#o.dmLine(
+        `This session pushed \`${row.branch}\`; no MR tool is installed, so open the draft MR yourself and send me its link with \`/fushi coding mr ${n} <url>\`.`,
+        root,
+      );
+      return { ok: false, text: "No MR tool is installed: the branch is pushed; tell the owner." };
+    }
+    const tip = await this.#tip(row, repo);
+    const r = await this.#o.host.openDraft(
+      {
+        repo: repo.id,
+        branch: row.branch,
+        target: repo.defaultBranch,
+        title: a.title,
+        description: a.description,
+      },
+      { sessionId, signal },
+    );
+    if (!r.ok) {
+      this.#audit("mr.refused", r.kind, { ...refs, ...(r.url ? { url: r.url } : {}) }, r.reason);
+      if (r.kind === "refused")
+        await this.#o.dmLine(
+          `The MR tool's answer isn't a draft MR (${r.reason}), so I didn't record it${r.url ? `: check ${r.url} on the code host` : ""}.`,
+          root,
+        );
+      return { ok: false, text: `The draft MR wasn't recorded: ${r.reason}.` };
+    }
+    if (!tip || !(r.value.sha === tip || tip.startsWith(r.value.sha))) {
+      this.#audit("mr.refused", "tip", { ...refs, url: r.value.url }, "the MR's tip isn't the branch's");
+      return {
+        ok: false,
+        text: `The MR (${r.value.url}) doesn't have your branch's last commit: push \`${row.branch}\` first, then call draft_mr again.`,
+      };
+    }
+    const now = this.#now().toISOString();
+    updateWorktree(this.#o.db, row.worktreeId, {
+      mrUrl: r.value.url,
+      mrId: r.value.id ?? null,
+      mrState: "opened",
+      mrSha: r.value.sha,
+      mrCheckedAt: now,
+      lastActivityAt: now,
+    });
+    this.#audit("mr.opened", "opened", { ...refs, url: r.value.url });
+    await this.#o.dmLine(`Draft MR opened: ${r.value.url} (${row.branch} → ${repo.defaultBranch}).`, root);
+    this.#topicNote(sessionId, `Fix MR opened: ${r.value.url}`, r.value.url);
+    return {
+      ok: true,
+      text: `Draft MR opened: ${r.value.url}. fushid watches it; tell the owner in your reply.`,
+    };
+  }
+
+  /**
+   * `push_branch` of a coding session: its sandbox can't reach the code host, so fushid pushes the session's
+   * own branch from its tree, outside the sandbox, with the owner's SSH agent, then fetches FUSHI's clone.
+   * Only the row's branch, under the repo's branch prefix; only clone-layout trees of repos with a `remote`.
+   * No tap (owner decision 2026-11-17, and the Rule of Two, safeguards §2.3: the session reads only its own
+   * places). A repo marked `readsHome` is the exception: its push is the owner's tap on a card (`pushCard`),
+   * and only the commit that card showed (`tip`) is pushed.
+   */
+  pushBranch(sessionId: string, signal: AbortSignal, tip?: string): Promise<{ ok: boolean; text: string }> {
+    return this.#serial(() => this.#pushBranch(sessionId, signal, tip));
+  }
+
+  /**
+   * `push_branch`'s card (safeguards §2.3, a repo marked `readsHome`): the branch, its tip, and what the push carries since the tree's
+   * base: the commits, the diffstat, new and binary files, and large literal additions. Or why fushid won't
+   * push it (the same refusals as the push).
+   */
+  async pushCard(
+    sessionId: string,
+  ): Promise<{ ok: true; branch: string; tip: string; detail: string } | { ok: false; text: string }> {
+    const p = await this.#pushable(sessionId, false);
+    if (!p.ok) return p;
+    const { row } = p;
+    const preview = await this.#o.trees.pushPreview({
+      tree: row.path,
+      branch: row.branch,
+      base: row.baseCommit ?? row.base,
+    });
+    if (!preview.ok) return { ok: false, text: `fushid couldn't read ${row.branch}: ${preview.reason}.` };
+    return { ok: true, branch: row.branch, tip: preview.tip, detail: preview.detail };
+  }
+
+  /** The session's row and repo when fushid pushes its branch; else why not (audited, the owner told). */
+  async #pushable(
+    sessionId: string,
+    audit: boolean,
+  ): Promise<
+    | {
+        ok: true;
+        row: NonNullable<ReturnType<typeof worktreeOfSession>>;
+        repo: ResolvedRepo & { remote: string };
+      }
+    | { ok: false; text: string }
+  > {
+    const row = worktreeOfSession(this.#o.db, sessionId);
+    const repo = row ? this.#o.repos.get(row.repoId) : undefined;
+    if (!row || !repo) return { ok: false, text: "this session has no recorded worktree" };
+    const refs = { worktreeId: row.worktreeId, sessionId, repoId: row.repoId, branch: row.branch };
+    const refuse = (why: string, text: string) => {
+      if (audit) this.#audit("branch.push", "refused", refs, why);
+      return { ok: false as const, text };
+    };
+    if (!(row.state === "active" || row.state === "paused"))
+      return refuse("not open", "This session's worktree isn't open, so nothing was pushed.");
+    if (row.layout !== "clone" || repo.remote === undefined)
+      return refuse(
+        "no remote",
+        `${repo.id} has no remote of FUSHI's own (its tree is in the owner's checkout), so fushid doesn't push it: push with \`git push origin HEAD:refs/heads/${row.branch}\`.`,
+      );
+    if (isLocalRemote(repo.remote)) {
+      // A tree from before the registry kept such repos `read`: its origin is a folder on this Mac, and a
+      // push there runs that repo's receiving side outside the sandbox (pushTree refuses it too).
+      if (audit)
+        await this.#o.dmLine(
+          `I didn't push \`${row.branch}\` of ${repo.id}: its remote is a folder on this Mac, and I push only to a code host. Set \`remote:\` to its code host to code there.`,
+          this.#root(sessionId),
+        );
+      return refuse(
+        "local remote",
+        `${repo.id}'s remote is a folder on this Mac, so fushid doesn't push it; the owner was told.`,
+      );
+    }
+    const prefix = this.#o.personaPrefix ?? repo.branchPrefix;
+    if (!row.branch.startsWith(prefix) || !row.branch.startsWith(repo.branchPrefix) || row.branch === prefix)
+      return refuse("prefix", `${row.branch} isn't under ${prefix}, so fushid doesn't push it.`);
+    return { ok: true, row, repo: repo as ResolvedRepo & { remote: string } };
+  }
+
+  async #pushBranch(
+    sessionId: string,
+    signal: AbortSignal,
+    tip: string | undefined,
+  ): Promise<{ ok: boolean; text: string }> {
+    const p = await this.#pushable(sessionId, true);
+    if (!p.ok) return p;
+    const { row, repo } = p;
+    const refs = { worktreeId: row.worktreeId, sessionId, repoId: row.repoId, branch: row.branch };
+    // Safeguards §2.3: a repo whose sessions read the owner's home pushes only the commit a card pinned.
+    if (tip === undefined && repo.readsHome === true) {
+      this.#audit("branch.push", "refused", refs, "no approved commit");
+      return { ok: false, text: "push_branch runs only from the owner's card: call it again." };
+    }
+    const r = await this.#o.trees.pushTree({
+      tree: row.path,
+      root: repo.worktreeDir,
+      remote: repo.remote,
+      branch: row.branch,
+      ...(tip !== undefined ? { tip } : {}),
+      signal,
+    });
+    if (!r.ok) {
+      this.#audit("branch.push", "failed", refs, r.reason);
+      return {
+        ok: false,
+        text: `The push of ${row.branch} failed: ${r.reason}.${/non-fast-forward/.test(r.reason) ? " Someone else pushed to it: tell the owner; don't force anything." : ""}`,
+      };
+    }
+    updateWorktree(this.#o.db, row.worktreeId, { lastActivityAt: this.#now().toISOString() });
+    this.#audit("branch.push", r.upToDate ? "up_to_date" : "pushed", { ...refs, tip: r.tip });
+    // FUSHI's clone learns the branch now, not at the next scheduled fetch.
+    const fetched = await this.#o.clones?.fetch(repo.id, "coding").catch(() => undefined);
+    const short = r.tip.slice(0, 7);
+    await this.#o.dmLine(
+      r.upToDate
+        ? `\`${row.branch}\` is already on the code host at ${short}.`
+        : `Pushed \`${row.branch}\` (${short}) to the code host.`,
+      this.#root(sessionId),
+    );
+    return {
+      ok: true,
+      text: `${r.upToDate ? "Already pushed" : "Pushed"}: ${row.branch} at ${r.tip} is on the code host${fetched && !fetched.ok ? " (FUSHI's clone fetches it at its next fetch)" : ""}. If its MR isn't open yet, open it with draft_mr.`,
+    };
+  }
+
+  /** The session manager's close hook: any close of a coding session cleans its worktree up. */
+  closed(sessionId: string, by: string): void {
+    void this.#serial(async () => {
+      const row = worktreeOfSession(this.#o.db, sessionId);
+      if (!row || !(row.state === "active" || row.state === "paused")) return;
+      const reason = closeReasonOf(this.#o.db, sessionId) ?? "abandoned";
+      setCloseReason(this.#o.db, sessionId, reason);
+      const s = getSession(this.#o.db, sessionId);
+      if (s) closeEpisodeRow(this.#o.db, s.episodeId, by, this.#now());
+      this.#audit("coding.closed", "closed", { sessionId, reason, via: by });
+      await this.#cleanup(row, reason, by);
+      await this.#next();
+    }).catch((err: unknown) => this.#log(`coding: close of ${sessionId}: ${(err as Error).message}`));
+  }
+
+  /** The worktree's activity (a turn started or ended): the idle sweep counts from here. */
+  touched(sessionId: string): void {
+    const row = worktreeOfSession(this.#o.db, sessionId);
+    if (row && (row.state === "active" || row.state === "paused"))
+      updateWorktree(this.#o.db, row.worktreeId, {
+        lastActivityAt: this.#now().toISOString(),
+        idleCardAt: null,
+      });
+  }
+
+  /** The commits made in the session's tree since `from` (its HEAD when a turn began): the turn's summary. */
+  async commitsSince(sessionId: string, from: string): Promise<number | undefined> {
+    const row = worktreeOfSession(this.#o.db, sessionId);
+    if (!row || !(row.state === "active" || row.state === "paused")) return undefined;
+    // A checkout-layout tree's git is pinned to its folder in the owner's .git, so it needs the repo.
+    const repo = this.#o.repos.get(row.repoId);
+    if (row.layout === "clone") return this.#o.trees.treeCommitsSince(row.path, from).catch(() => undefined);
+    if (!repo) return undefined;
+    return this.#o.trees.treeCommitsSince(row.path, from, legacy(repo).gitDir).catch(() => undefined);
+  }
+
+  /** A coding session's base commit (skills and packs: its repo skills and instructions are read at it). */
+  baseCommit(sessionId: string): string | undefined {
+    return worktreeOfSession(this.#o.db, sessionId)?.baseCommit ?? undefined;
+  }
+
+  /** The session card's extra lines: the base commit, the MR. */
+  cardLines(sessionId: string): string[] {
+    const row = worktreeOfSession(this.#o.db, sessionId);
+    if (!row) return [];
+    const lines = [`Base commit: ${row.baseCommit ?? row.base}`];
+    lines.push(
+      row.mrUrl ? `MR: ${row.mrUrl} (${row.mrState ?? "opened"})` : "MR: none yet (open it with draft_mr)",
+    );
+    return lines;
+  }
+
+  /** Closes a session for `reason`, through the session manager (its close hook does the cleanup). */
+  #closeSession(row: WorktreeRow, reason: string, by: string): void {
+    if (!row.sessionId) return;
+    const s = getSession(this.#o.db, row.sessionId);
+    if (!s || s.status === "closed") return;
+    setCloseReason(this.#o.db, row.sessionId, reason);
+    const id = row.sessionId;
+    this.#o.hub.transaction((emit) => this.#o.sessions.kill(id, by, emit));
+  }
+
+  /**
+   * After a close: the worktree and its local branch go when the worktree is clean and everything on the
+   * branch is in the MR (or the branch has no commits); otherwise a card. Never the remote branch or the MR.
+   */
+  async #cleanup(row: WorktreeRow, reason: string, by: string): Promise<void> {
+    const db = this.#o.db;
+    // A setup re-run in this tree stops: nothing it reports afterwards counts.
+    this.#cancelSetup(row.worktreeId);
+    const repo = this.#o.repos.get(row.repoId);
+    if (!existsSync(row.path)) {
+      if (row.layout === "clone") await this.#o.clones?.dropKeep(row.repoId, row.worktreeId);
+      else if (repo) await this.#o.trees.prune(legacy(repo));
+      updateWorktree(db, row.worktreeId, {
+        state: "removed",
+        reason: "missing",
+        removedAt: this.#now().toISOString(),
+      });
+      this.#audit(
+        "worktree.removed",
+        "removed",
+        { worktreeId: row.worktreeId, repoId: row.repoId, branch: row.branch },
+        "missing",
+      );
+      return;
+    }
+    if (!repo) {
+      updateWorktree(db, row.worktreeId, { state: "kept", reason: "the repo isn't registered any more" });
+      this.#audit("worktree.kept", "kept", { worktreeId: row.worktreeId }, "repo gone");
+      return;
+    }
+    const changes = await this.#o.trees.changes(
+      row.path,
+      row.layout === "clone" ? undefined : legacy(repo).gitDir,
+    );
+    const tip = await this.#tip(row, repo);
+    const pushed =
+      tip !== undefined &&
+      (tip === row.baseCommit ||
+        (row.mrSha !== undefined && (await this.#contained(row, repo, tip, row.mrSha))));
+    if (changes === 0 && pushed) {
+      await this.#remove(row, repo, reason, false);
+      return;
+    }
+    const why: string[] = [];
+    if (changes === undefined) why.push("its status couldn't be read");
+    else if (changes > 0) why.push(`${changes} file${changes === 1 ? "" : "s"} changed and not committed`);
+    if (!pushed) why.push(row.mrSha ? "commits the MR doesn't have" : "commits not in any MR");
+    updateWorktree(db, row.worktreeId, { state: "kept", reason });
+    this.#audit(
+      "worktree.kept",
+      "kept",
+      { worktreeId: row.worktreeId, repoId: row.repoId, branch: row.branch },
+      why.join("; "),
+    );
+    await this.#card("cleanup", row, `Remove the worktree of "${this.#label(row)}"?`, [
+      ...why,
+      `Worktree: ${row.path} (branch ${row.branch}); it was closed: ${reason} (by ${by}).`,
+    ]);
+  }
+
+  /** The session's branch tip: from its tree's own `.git` (clone layout) or the owner's (checkout). */
+  #tip(row: WorktreeRow, repo: ResolvedRepo): Promise<string | undefined> {
+    return row.layout === "clone"
+      ? this.#o.trees.treeTip(row.path, row.branch)
+      : this.#o.trees.tip(legacy(repo), row.branch);
+  }
+
+  #contained(row: WorktreeRow, repo: ResolvedRepo, tip: string, sha: string): Promise<boolean> {
+    return row.layout === "clone"
+      ? this.#o.trees.treeContained(row.path, tip, sha)
+      : this.#o.trees.contained(legacy(repo), tip, sha);
+  }
+
+  async #remove(row: WorktreeRow, repo: ResolvedRepo, reason: string, force: boolean): Promise<boolean> {
+    let r: { ok: true } | { ok: false; reason: string };
+    if (row.layout === "clone") {
+      const clone = this.#o.clones?.path(repo.id);
+      r = this.#o.trees.removeTree({ tree: row.path, root: repo.worktreeDir, ...(clone ? { clone } : {}) });
+      if (r.ok) await this.#o.clones?.dropKeep(repo.id, row.worktreeId);
+    } else r = await this.#o.trees.remove(legacy(repo), row.path, row.branch, force);
+    if (!r.ok) {
+      updateWorktree(this.#o.db, row.worktreeId, { state: "kept", reason });
+      this.#audit("worktree.kept", "kept", { worktreeId: row.worktreeId }, r.reason);
+      await this.#o.dmLine(`I couldn't remove the worktree ${row.path}: ${r.reason}. It's kept.`);
+      return false;
+    }
+    updateWorktree(this.#o.db, row.worktreeId, {
+      state: "removed",
+      reason,
+      removedAt: this.#now().toISOString(),
+    });
+    this.#audit(
+      "worktree.removed",
+      "removed",
+      {
+        worktreeId: row.worktreeId,
+        repoId: row.repoId,
+        branch: row.branch,
+        baseCommit: row.baseCommit,
+      },
+      reason,
+    );
+    return true;
+  }
+
+  // ---- The MR watch, the disk guard, the idle sweep (fushid's minute tick) ----
+
+  /** Every minute: the disk guard, and the MR watch for MRs due a check. */
+  tick(): Promise<void> {
+    return this.#serial(() => this.#tick());
+  }
+
+  async #tick(): Promise<void> {
+    const now = this.#now().getTime();
+    // A wake (the Mac slept): one check of each MR at once.
+    if (this.#lastTick !== undefined && now - this.#lastTick > 3 * 60_000) this.#checkAll = true;
+    this.#lastTick = now;
+    const stopped = isStopped(this.#o.db);
+    if (stopped) {
+      this.#wasStopped = true;
+      return;
+    }
+    if (this.#wasStopped) {
+      this.#wasStopped = false;
+      this.#checkAll = true;
+      await this.#next();
+    }
+    this.#diskTick();
+    const every = this.#o.config().coding.mrCheckMinutes * 60_000;
+    const all = this.#checkAll;
+    this.#checkAll = false;
+    for (const row of worktreesIn(this.#o.db, ["active", "paused"])) {
+      if (row.mrState !== "opened" || !row.mrUrl) continue;
+      if (!all && row.mrCheckedAt && now - Date.parse(row.mrCheckedAt) < every) continue;
+      await this.#checkMr(row);
+    }
+  }
+
+  async #checkMr(row: WorktreeRow): Promise<void> {
+    const repo = this.#o.repos.get(row.repoId);
+    if (!repo || !row.mrUrl || !row.sessionId) return;
+    const r = await this.#o.host.status(
+      { repo: repo.id, url: row.mrUrl },
+      { sessionId: row.sessionId, signal: new AbortController().signal },
+    );
+    const at = this.#now().toISOString();
+    if (!r.ok) {
+      updateWorktree(this.#o.db, row.worktreeId, { mrCheckedAt: at });
+      if (r.kind !== "no_tool") this.#log(`coding: MR check of ${row.mrUrl}: ${r.reason}`);
+      return;
+    }
+    const after = updateWorktree(this.#o.db, row.worktreeId, {
+      mrCheckedAt: at,
+      ...(r.value.sha ? { mrSha: r.value.sha } : {}),
+      ...(r.value.state !== "opened" ? { mrState: r.value.state } : {}),
+    });
+    if (r.value.state === "opened") return;
+    this.#audit("mr.state", r.value.state, {
+      worktreeId: row.worktreeId,
+      url: row.mrUrl,
+      state: r.value.state,
+    });
+    await this.#mrEnded(after, r.value.state, "fushid");
+  }
+
+  /** A merged or closed MR (or the owner's `done`): the notes, then the session closes and cleans up. */
+  async #mrEnded(row: WorktreeRow, state: "merged" | "closed" | "done", by: string): Promise<void> {
+    const url = row.mrUrl ?? "";
+    const what =
+      state === "merged"
+        ? "merged"
+        : state === "closed"
+          ? "closed without merging"
+          : "done (the owner said so)";
+    if (row.sessionId) this.#topicNote(row.sessionId, `Fix MR ${what}: ${url}`.trim(), url);
+    if (row.draftedBy && row.draftedBy !== row.sessionId)
+      this.#o.sessions.addNote(row.draftedBy, `The coding session's MR was ${what}: ${url}.`);
+    const mr = row.mrId ? `MR ${row.mrId}` : "The MR";
+    const line =
+      state === "merged"
+        ? `${mr} merged. I closed this coding session; the branch stays on the code host.`
+        : state === "closed"
+          ? `${mr} was closed without merging. I closed this coding session; the branch stays on the code host.`
+          : "Marked done. I closed this coding session.";
+    await this.#o.dmLine(line, row.sessionId ? this.#root(row.sessionId) : undefined);
+    // The close hook (`closed`) cleans the worktree up next, in order.
+    this.#closeSession(row, state, by);
+  }
+
+  #diskTick(): void {
+    const dirs = this.#openDirs();
+    if (dirs.length === 0 && !this.#o.disk.paused) return;
+    const d = this.#o.disk.check(dirs);
+    if (d.changed) this.#diskChanged(d);
+  }
+
+  #diskChanged(d: { paused: boolean; freeBytes: number | undefined; where: string | undefined }): void {
+    const rows = worktreesIn(this.#o.db, d.paused ? ["active"] : ["paused"]);
+    for (const r of rows) updateWorktree(this.#o.db, r.worktreeId, { state: d.paused ? "paused" : "active" });
+    const names = rows.map((r) => `"${this.#label(r)}"`).join(", ");
+    const limits = this.#o.config().coding;
+    if (d.paused) {
+      this.#o.sessions.setCodingHold(true, `low disk (${gib(d.freeBytes)} free)`);
+      this.#audit("coding.paused", "paused", { freeBytes: d.freeBytes, sessions: rows.length });
+      void this.#o.dmLine(
+        `Low disk: ${gib(d.freeBytes)} free${d.where ? ` at ${d.where}` : ""}. I paused ${rows.length === 0 ? "new coding work" : `${rows.length} coding session${rows.length === 1 ? "" : "s"} (${names})`}. They resume at ${limits.diskResumeGiB} GiB free.${this.#o.clones ? " Fetching and cloning are paused too; code reads use the clones as they are." : ""}`,
+      );
+    } else {
+      this.#o.sessions.setCodingHold(false, "disk ok");
+      this.#audit("coding.resumed", "resumed", { freeBytes: d.freeBytes, sessions: rows.length });
+      void this.#o.dmLine(
+        `Disk OK (${gib(d.freeBytes)} free)${rows.length > 0 ? `: ${names} resumed` : ""}.`,
+      );
+      void this.#serial(() => this.#next());
+    }
+  }
+
+  #openDirs(): string[] {
+    const out: string[] = [];
+    for (const r of worktreesIn(this.#o.db, ["creating", "active", "paused"])) {
+      const repo = this.#o.repos.get(r.repoId);
+      if (repo) out.push(repo.worktreeDir);
+    }
+    return out;
+  }
+
+  /** Hourly: idle cards and closes (Q2), and sessions whose worktree folder is gone. */
+  sweep(): Promise<void> {
+    return this.#serial(() => this.#sweep());
+  }
+
+  async #sweep(): Promise<void> {
+    if (isStopped(this.#o.db)) return;
+    const now = this.#now().getTime();
+    const cfg = this.#o.config().coding;
+    for (const row of worktreesIn(this.#o.db, ["active", "paused"])) {
+      if (!row.sessionId) continue;
+      if (!existsSync(row.path)) {
+        await this.#o.dmLine(
+          `The worktree of "${this.#label(row)}" is gone, so I closed it.`,
+          this.#root(row.sessionId),
+        );
+        this.#closeSession(row, "missing", "fushid");
+        continue;
+      }
+      const s = getSession(this.#o.db, row.sessionId);
+      const last = Math.max(Date.parse(row.lastActivityAt), s ? Date.parse(s.lastActivityAt) : 0);
+      if (row.keepUntil && Date.parse(row.keepUntil) > now) continue;
+      if (row.idleCardAt) {
+        if (now - Date.parse(row.idleCardAt) >= cfg.idleCloseDays * DAY_MS) {
+          const days = Math.round((now - last) / DAY_MS);
+          await this.#o.dmLine(
+            `"${this.#label(row)}" closed after ${days} quiet days.`,
+            this.#root(row.sessionId),
+          );
+          this.#closeSession(row, "idle", "fushid");
+        }
+        continue;
+      }
+      if (now - last >= cfg.idleCardDays * DAY_MS) {
+        updateWorktree(this.#o.db, row.worktreeId, { idleCardAt: new Date(now).toISOString() });
+        await this.#card("idle", row, `"${this.#label(row)}" has been quiet for ${cfg.idleCardDays} days`, [
+          `No turn, no message and no MR change since ${new Date(last).toISOString().slice(0, 16).replace("T", " ")}.`,
+          `Unanswered, it closes in ${cfg.idleCloseDays} days (its worktree removed if clean).`,
+        ]);
+      }
+    }
+  }
+
+  // ---- Start of fushid ----
+
+  /**
+   * Reconciles at start: a `creating` row whose path `git worktree list` shows goes on to its session, one it
+   * doesn't show is `failed` (and `git worktree prune` runs); an open row whose folder is gone closes; queued
+   * briefs start while there's room. Nothing it didn't record is touched.
+   */
+  reconcile(): Promise<void> {
+    return this.#serial(async () => {
+      for (const row of worktreesIn(this.#o.db, ["creating"])) {
+        const repo = this.#o.repos.get(row.repoId);
+        const brief = this.#brief(row.briefId);
+        const listed = !repo
+          ? false
+          : row.layout === "clone"
+            ? this.#o.trees.treeOn(row.path, row.branch)
+            : (await this.#o.trees.list(legacy(repo))).some((e) => samePath(e.path, row.path));
+        // Setup waiting on the owner's card: the card still stands. Setup cut by the restart: its card now.
+        if (repo && brief && listed && row.baseCommit && !row.sessionId && row.setupStatus === "waiting")
+          continue;
+        if (repo && brief && listed && row.baseCommit && !row.sessionId && row.setupStatus === "running") {
+          await this.#setupStopped(row.worktreeId, {
+            step: setupNoteOf(row).next,
+            run: { ...REFUSED_RUN, refused: "fushid stopped while it ran" },
+          });
+          continue;
+        }
+        if (repo && brief && listed && row.baseCommit && !row.sessionId) {
+          try {
+            await this.#begin(row, brief, setupNoteOf(row).from);
+          } catch {}
+          continue;
+        }
+        updateWorktree(this.#o.db, row.worktreeId, {
+          state: "failed",
+          reason: "fushid stopped while creating it",
+        });
+        if (row.layout === "clone") {
+          if (repo) this.#o.trees.dropTree(row.path, repo.worktreeDir);
+          await this.#o.clones?.dropKeep(row.repoId, row.worktreeId);
+        } else if (repo) await this.#o.trees.prune(legacy(repo));
+        this.#audit("coding.start_failed", "failed", { worktreeId: row.worktreeId }, "restart");
+      }
+      for (const row of worktreesIn(this.#o.db, ["active", "paused"])) {
+        if (row.setupStatus === "running") {
+          // A re-run the restart cut: the session is told; it may ask again.
+          updateWorktree(this.#o.db, row.worktreeId, { setupStatus: "ok" });
+          if (row.sessionId)
+            this.#o.sessions.addNote(
+              row.sessionId,
+              "fushid restarted while the repo's setup ran again: ask again if you still need it.",
+            );
+        }
+        const s = row.sessionId ? getSession(this.#o.db, row.sessionId) : undefined;
+        if (!s || s.status === "closed") {
+          await this.#cleanup(row, closeReasonOf(this.#o.db, row.sessionId ?? "") ?? "abandoned", "fushid");
+          continue;
+        }
+        if (!existsSync(row.path)) {
+          await this.#o.dmLine(
+            `The worktree of "${this.#label(row)}" is gone, so I closed it.`,
+            this.#root(s.sessionId),
+          );
+          this.#closeSession(row, "missing", "fushid");
+        }
+      }
+      this.#checkAll = true;
+      this.#diskTick();
+      await this.#next();
+    });
+  }
+
+  // ---- The owner's `/fushi coding` (T18) ----
+
+  /** Open, queued and kept rows, numbered as `/fushi coding` shows them. */
+  #listed(): WorktreeRow[] {
+    return worktreesIn(this.#o.db, [...OPEN, "kept"]);
+  }
+
+  #number(worktreeId: string): number {
+    return this.#listed().findIndex((r) => r.worktreeId === worktreeId) + 1;
+  }
+
+  /**
+   * The coding trees as the `workspace` tool shows them (workspace.md §2): repo, branch, path, state, clean
+   * or dirty (`git status` in the tree; undefined when it can't be read), kept until when, setup status.
+   */
+  async treeFacts(): Promise<TreeFact[]> {
+    const out: TreeFact[] = [];
+    for (const r of this.#listed()) {
+      const repo = this.#o.repos.get(r.repoId);
+      const changes =
+        r.state === "queued" || !existsSync(r.path)
+          ? undefined
+          : await this.#o.trees
+              .changes(r.path, r.layout === "clone" || !repo ? undefined : legacy(repo).gitDir)
+              .catch(() => undefined);
+      out.push({
+        worktreeId: r.worktreeId,
+        repoId: r.repoId,
+        branch: r.branch,
+        path: r.path,
+        state: r.state,
+        ...(r.sessionId ? { sessionId: r.sessionId } : {}),
+        ...(changes !== undefined ? { dirty: changes > 0 } : {}),
+        ...(r.state === "kept" ? { kept: r.reason ?? "kept" } : {}),
+        ...(r.keepUntil ? { keepUntil: r.keepUntil } : {}),
+        ...(r.setupStatus ? { setup: r.setupStatus } : {}),
+        label: this.#label(r),
+      });
+    }
+    return out;
+  }
+
+  /** Closes one tree as `/fushi coding close <n>` does (a dirty tree gets its keep card). */
+  closeTree(worktreeId: string, by: string): Promise<string> {
+    return this.#serial(async () => {
+      const r = this.#listed().find((x) => x.worktreeId === worktreeId);
+      return r ? this.#ownerClose(r, by) : `No open coding tree ${worktreeId}.`;
+    });
+  }
+
+  /** `/fushi coding [<n>] | close <n> | keep <n> [days] | mr <n> <url> | done <n>`. */
+  command(args: readonly string[], by: string): Promise<string> {
+    return this.#serial(() => this.#command(args, by));
+  }
+
+  async #command(args: readonly string[], by: string): Promise<string> {
+    const rows = this.#listed();
+    const [verb, a1, a2] = args;
+    const pick = (s: string | undefined) => {
+      const n = Number(s);
+      return Number.isInteger(n) && n >= 1 && n <= rows.length ? rows[n - 1] : undefined;
+    };
+    if (verb === undefined) return this.#listText(rows);
+    if (/^\d+$/.test(verb)) {
+      const r = pick(verb);
+      return r ? this.#detail(r) : `No coding session ${verb}. ${this.#listText(rows)}`;
+    }
+    const r = pick(a1);
+    const usage = "`/fushi coding [<n>]` · `close <n>` · `keep <n> [days]` · `mr <n> <url>` · `done <n>`";
+    if (!["close", "keep", "mr", "done"].includes(verb)) return `Usage: ${usage}`;
+    if (!r) return `No coding session ${a1 ?? ""} (see \`/fushi coding\`).`.replace("  ", " ");
+    switch (verb) {
+      case "close":
+        return this.#ownerClose(r, by);
+      case "keep": {
+        const days = a2 === undefined ? this.#o.config().coding.idleCardDays : Number(a2);
+        if (!Number.isFinite(days) || days <= 0 || days > 90) return "keep: 1 to 90 days.";
+        updateWorktree(this.#o.db, r.worktreeId, {
+          keepUntil: new Date(this.#now().getTime() + days * DAY_MS).toISOString(),
+          idleCardAt: null,
+        });
+        return `Keeping "${this.#label(r)}" for ${days} more days.`;
+      }
+      case "mr":
+        return this.#recordMr(r, a2);
+      case "done": {
+        if (!(r.state === "active" || r.state === "paused")) return `"${this.#label(r)}" isn't running.`;
+        this.#audit("coding.closed", "done", { worktreeId: r.worktreeId, via: "owner" }, undefined, by);
+        await this.#mrEnded(r, "done", by);
+        return `Done: "${this.#label(r)}" closed.`;
+      }
+    }
+    return `Usage: ${usage}`;
+  }
+
+  async #ownerClose(r: WorktreeRow, by: string): Promise<string> {
+    if (r.state === "queued") {
+      updateWorktree(this.#o.db, r.worktreeId, {
+        state: "removed",
+        reason: "abandoned",
+        removedAt: this.#now().toISOString(),
+      });
+      return `Discarded the waiting brief ${r.briefId}.`;
+    }
+    if (r.state === "kept") {
+      const repo = this.#o.repos.get(r.repoId);
+      if (!repo) return "Its repo isn't registered any more; remove the worktree by hand.";
+      return (await this.#remove(r, repo, r.reason ?? "abandoned", true))
+        ? `Removed the kept worktree ${r.path}.`
+        : `The worktree ${r.path} couldn't be removed.`;
+    }
+    this.#closeSession(r, "abandoned", by);
+    return `Closed "${this.#label(r)}".${r.mrState === "opened" && r.mrUrl ? ` Its draft MR ${r.mrUrl} is still open: close it on the code host if you don't need it.` : ""}`;
+  }
+
+  /** `/fushi coding mr <n> <url>`: only when no `mr_open_draft` tool is installed. */
+  async #recordMr(r: WorktreeRow, url: string | undefined): Promise<string> {
+    if (this.#o.host.tool("mr_open_draft"))
+      return "The MR tool is installed: the session opens its MR with draft_mr.";
+    if (!url || !URL_RE.test(url)) return "mr: give the MR's link, e.g. `/fushi coding mr 1 https://…`.";
+    if (!(r.state === "active" || r.state === "paused") || !r.sessionId)
+      return `"${this.#label(r)}" isn't running.`;
+    const repo = this.#o.repos.get(r.repoId);
+    const tip = repo ? await this.#tip(r, repo) : undefined;
+    updateWorktree(this.#o.db, r.worktreeId, {
+      mrUrl: url,
+      mrState: "opened",
+      mrSha: tip ?? null,
+      mrCheckedAt: this.#now().toISOString(),
+    });
+    this.#audit("mr.opened", "opened", { worktreeId: r.worktreeId, url, via: "owner" });
+    this.#topicNote(r.sessionId, `Fix MR opened: ${url}`, url);
+    this.#o.sessions.addNote(r.sessionId, `The owner recorded your MR: ${url}.`);
+    return `Recorded the MR of "${this.#label(r)}": ${url}.`;
+  }
+
+  #listText(rows: readonly WorktreeRow[]): string {
+    if (rows.length === 0) return "No coding sessions.";
+    const now = this.#now().getTime();
+    return [
+      "Coding sessions:",
+      ...rows.map((r, i) => {
+        const mr = r.mrUrl ? `MR ${r.mrId ?? r.mrUrl} ${r.mrState ?? "opened"}` : "no MR";
+        const state =
+          r.state === "queued"
+            ? "waiting to start"
+            : r.state === "creating" && r.setupStatus === "running"
+              ? "running setup"
+              : r.state === "creating" && r.setupStatus === "waiting"
+                ? "setup waits for your card"
+                : r.state === "kept"
+                  ? "closed, worktree kept"
+                  : r.state === "paused"
+                    ? "paused (disk)"
+                    : `idle ${ago(now - Date.parse(r.lastActivityAt))}`;
+        return `${i + 1}. ${this.#label(r)} · ${r.repoId} · ${r.branch} · ${mr} · ${state}`;
+      }),
+      "`/fushi coding <n>` for one; `close <n>`, `keep <n> [days]`, `done <n>`.",
+    ].join("\n");
+  }
+
+  #detail(r: WorktreeRow): string {
+    const brief = this.#brief(r.briefId);
+    return [
+      `**${this.#label(r)}** (${r.state}${r.reason ? `: ${r.reason}` : ""})`,
+      `brief ${r.briefId} (${r.approvalId}) · base ${r.baseCommit ?? r.base}`,
+      `worktree ${r.path} · branch ${r.branch}`,
+      r.mrUrl ? `MR ${r.mrUrl} (${r.mrState ?? "opened"})` : "no MR yet",
+      ...(brief ? ["", renderBrief(brief)] : []),
+    ].join("\n");
+  }
+
+  #label(r: WorktreeRow): string {
+    const b = this.#brief(r.briefId);
+    return b ? labelOf(b) : r.subject;
+  }
+
+  // ---- Cards ----
+
+  async #card(
+    kind: CardKind,
+    row: WorktreeRow,
+    title: string,
+    reasons: string[],
+    extra?: string,
+  ): Promise<void> {
+    const cardId = `${kind}:${row.worktreeId}${extra ? `:${extra}` : ""}`;
+    const buttons = CARD_BUTTONS[kind];
+    const last: { token?: CardToken } = {};
+    let r: SendOutcome;
+    try {
+      r = await this.#o.owner.sendCard((chatId) => {
+        last.token = issueCardToken(this.#o.db, {
+          purpose: "coding",
+          refId: cardId,
+          chatId,
+          choices: buttons.map((b) => b.choice),
+          ttlMs: CARD_TTL_MS,
+          now: this.#now(),
+        });
+        return this.#cardMessage(title, row, reasons, last.token, buttons);
+      });
+    } catch (err) {
+      r = { ok: false, reason: (err as Error).message };
+    }
+    if (!r.ok || !last.token) {
+      this.#log(`coding: ${kind} card not sent: ${r.ok ? "no token" : r.reason}`);
+      return;
+    }
+    bindCardToken(this.#o.db, last.token, r.sent.messageId);
+  }
+
+  #cardMessage(
+    title: string,
+    row: WorktreeRow,
+    reasons: string[],
+    token: CardToken,
+    buttons: CardButton[],
+  ): Extract<OutboundMessage, { form: "approval" }> {
+    return {
+      form: "approval",
+      title,
+      summary: `repo ${row.repoId} · branch ${row.branch} · brief ${row.briefId}`,
+      action: row.path,
+      reasons,
+      token,
+      buttons,
+    };
+  }
+
+  /** A coding card's tap (the intake checked the owner and redeemed the token). */
+  click(i: { cardId: string; choice: string; by: string }): void {
+    void this.#serial(() => this.#click(i)).catch((err: unknown) =>
+      this.#log(`coding: card ${i.cardId}: ${(err as Error).message}`),
+    );
+  }
+
+  async #click(i: { cardId: string; choice: string; by: string }): Promise<void> {
+    const [kindText = "", worktreeId = "", extra] = i.cardId.split(":");
+    const kind = kindText as CardKind;
+    const row = getWorktree(this.#o.db, worktreeId);
+    if (!row) return;
+    this.#audit("coding.card", i.choice, { worktreeId: row.worktreeId, kind }, undefined, i.by);
+    let resolved = "Nothing changed.";
+    if (kind === "setup" || kind === "scripts" || kind === "rerun") {
+      resolved = await this.#setupClick(kind, row, i.choice, extra);
+    } else if (kind === "cleanup" && row.state === "kept") {
+      if (i.choice === "remove") {
+        const repo = this.#o.repos.get(row.repoId);
+        resolved =
+          repo && (await this.#remove(row, repo, row.reason ?? "abandoned", true))
+            ? "✓ Removed the worktree and its local branch."
+            : "✗ It couldn't be removed.";
+      } else resolved = "Kept. `/fushi coding close <n>` removes it later.";
+    } else if (kind === "idle" && (row.state === "active" || row.state === "paused")) {
+      if (i.choice === "close") {
+        this.#closeSession(row, "idle", i.by);
+        resolved = "✓ Closed.";
+      } else {
+        updateWorktree(this.#o.db, row.worktreeId, {
+          keepUntil: new Date(this.#now().getTime() + 7 * DAY_MS).toISOString(),
+          idleCardAt: null,
+        });
+        resolved = "Kept for 7 more days.";
+      }
+    } else if (kind === "failed" && row.state === "failed") {
+      if (i.choice === "retry") {
+        const brief = this.#brief(row.briefId);
+        resolved = "✗ The brief is gone.";
+        if (brief) {
+          try {
+            resolved = `✓ ${await this.#start({ briefId: row.briefId, brief, approvalId: row.approvalId, sessionId: row.draftedBy ?? "" })}`;
+          } catch (err) {
+            resolved = `✗ ${(err as Error).message}`;
+          }
+        }
+      } else resolved = "Discarded.";
+    }
+    await this.#resolveCard(i.cardId, row, resolved);
+  }
+
+  async #resolveCard(cardId: string, row: WorktreeRow, resolved: string): Promise<void> {
+    const t = this.#o.db
+      .prepare(
+        `SELECT chat_id, message_id FROM card_tokens WHERE purpose = 'coding' AND ref_id = ? AND message_id IS NOT NULL
+         ORDER BY rowid DESC LIMIT 1`,
+      )
+      .get(cardId) as { chat_id: string; message_id: string } | undefined;
+    if (!t) return;
+    const dead = issueCardToken(this.#o.db, {
+      purpose: "coding",
+      refId: cardId,
+      chatId: t.chat_id,
+      choices: [],
+      ttlMs: 0,
+      now: this.#now(),
+    });
+    const r = await this.#o.out.edit(
+      t.chat_id,
+      t.message_id,
+      {
+        ...this.#cardMessage("Coding", row, [], dead, []),
+        resolved,
+        outcome: resolved.startsWith("✓") ? "approved" : resolved.startsWith("✗") ? "denied" : "cancelled",
+      },
+      { dmWith: this.#o.ownerId() },
+    );
+    if (r.ok) bindCardToken(this.#o.db, dead, t.message_id);
+  }
+
+  // ---- Helpers ----
+
+  /** The coding episode's header: fushid's lines in it quote-reply it, so replies route to the session. */
+  #root(sessionId: string): string | undefined {
+    const s = getSession(this.#o.db, sessionId);
+    return s ? getEpisode(this.#o.db, s.episodeId)?.rootMessageId : undefined;
+  }
+
+  /** fushid's group-safe note in the session's topic (topics journey l): the MR's link and state only. */
+  #topicNote(sessionId: string, text: string, link: string): void {
+    const s = getSession(this.#o.db, sessionId);
+    const t = s?.topicId ? finalTopic(this.#o.db, s.topicId) : undefined;
+    if (!t) return;
+    appendEntry(this.#o.db, {
+      topicId: t.topicId,
+      kind: "note",
+      class: "group_safe",
+      text,
+      ...(link ? { links: [link] } : {}),
+      author: "fushid",
+      sessionId,
+      at: this.#now(),
+    });
+    this.#audit("topic.entry", "added", { topicId: t.topicId, sessionId, class: "group_safe" });
+  }
+
+  #log(m: string): void {
+    this.#o.log?.(m);
+  }
+}
+
+/** A legacy row's repo as T12's commands name it: the owner's `.git` (Q5), never FUSHI's clone. */
+function legacy(repo: ResolvedRepo): ResolvedRepo {
+  return { ...repo, gitDir: repo.ownerGitDir ?? repo.gitDir };
+}
+
+/** A brief's label: the scope's first words, at most 50 characters. */
+export function labelOf(b: Pick<Brief, "scope">): string {
+  const words = b.scope.replace(/\s+/g, " ").trim().split(" ");
+  let out = "";
+  for (const w of words) {
+    if (`${out} ${w}`.trim().length > 50) break;
+    out = `${out} ${w}`.trim();
+  }
+  return out || b.scope.slice(0, 50);
+}
+
+/** A coding session's first turn: fushid's own lines, then exactly the rendered brief (the owner approved it). */
+export function briefTurn(
+  row: Pick<WorktreeRow, "briefId" | "approvalId" | "repoId" | "path" | "branch" | "baseCommit">,
+  brief: Brief,
+): string {
+  return [
+    `[coding brief] Brief ${row.briefId}, approved by the owner (${row.approvalId}). Repo ${row.repoId}; your worktree ${row.path} on branch ${row.branch}, from ${row.baseCommit ?? brief.base}.`,
+    "",
+    renderBrief(brief),
+  ].join("\n");
+}
+
+function ago(ms: number): string {
+  const m = Math.max(0, Math.round(ms / 60_000));
+  if (m < 60) return `${m} min`;
+  const h = Math.round(m / 60);
+  return h < 48 ? `${h} h` : `${Math.round(h / 24)} d`;
+}
+
+/** fushid's note of a row's setup run (`worktrees.setup_note`). */
+interface SetupNote {
+  /** The header's base words (`#begin`'s `from`). */
+  from: string;
+  /** The next step to run. */
+  next: number;
+  done: Array<{ name: string; ms: number; scripts?: boolean }>;
+  /** The step to run once with install scripts on (the owner's tap). */
+  scriptsOnce?: number;
+  /** A re-run in an open session (the owner's [Run setup] tap). */
+  rerun?: boolean;
+  /** The step a re-run stopped at. */
+  failed?: number;
+  /** What the owner's card waits on. */
+  wait?: {
+    kind: CardKind;
+    step: number;
+    scriptsStep?: number;
+    stepOk?: boolean;
+    reason: string;
+    /** The stopped step's outcome, for the failure card a [Keep off] tap posts. */
+    run: Omit<StepRun, "ms">;
+  };
+}
+
+function setupNoteOf(row: Pick<WorktreeRow, "setupNote">): SetupNote {
+  try {
+    const n = JSON.parse(row.setupNote ?? "{}") as Partial<SetupNote>;
+    return { from: n.from ?? "", next: n.next ?? 0, done: n.done ?? [], ...n } as SetupNote;
+  } catch {
+    return { from: "", next: 0, done: [] };
+  }
+}
+
+const REFUSED_RUN: StepRun = {
+  ok: false,
+  exitCode: null,
+  timedOut: false,
+  aborted: false,
+  tail: [],
+  deniedHosts: [],
+  ms: 0,
+};
+
+function lastIndexWhere<T>(list: readonly T[], f: (x: T) => boolean): number {
+  for (let i = list.length - 1; i >= 0; i--) if (f(list[i] as T)) return i;
+  return -1;
+}
+
+/** One output line as inline code on a card. */
+const codeLine = (l: string): string => `\`${l.replace(/`/g, "'").slice(0, 200)}\``;
+
+const secs = (ms: number): string =>
+  ms < 60_000 ? `${Math.max(1, Math.round(ms / 1000))} s` : `${Math.round(ms / 60_000)} min`;

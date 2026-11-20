@@ -1,0 +1,5 @@
+# The generic knowledge pack (T14): the one thin knowledge skill for owner sessions. Docs come in other
+# packs (an in-house pack's knowledge/ folder); fushid's knowledge_search and knowledge_read read them.
+name: knowledge
+version: 0.1.0
+description: The one thin knowledge skill; the docs come in other packs.

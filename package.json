@@ -1,0 +1,41 @@
+{
+  "name": "fushi",
+  "version": "0.0.0",
+  "description": "Self-hosted agentic ChatOps gateway: an AI teammate in your work chat, with policy enforced outside the model.",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "packageManager": "pnpm@12.17.0",
+  "engines": {
+    "node": ">=26.11 <27"
+  },
+  "bin": {
+    "fushid": "dist/src/daemon/main.js",
+    "fushi": "dist/src/cli/main.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "d=$(mktemp -d \"${TMPDIR:-/tmp}/fushi-test.XXXXXX\") && TMPDIR=\"$d\" node --test --test-timeout=120000 ${FUSHI_TEST_SHARD:+--test-shard=\"$FUSHI_TEST_SHARD\"} ${FUSHI_TEST_JUNIT:+--test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=\"$FUSHI_TEST_JUNIT\"} \"test/**/*.test.ts\"; s=$?; chmod -R u+w \"$d\" 2>/dev/null; rm -rf \"$d\"; exit $s",
+    "test:mac": "d=$(mktemp -d \"${TMPDIR:-/tmp}/fushi-test.XXXXXX\") && TMPDIR=\"$d\" FUSHI_LIVE_LAUNCHD=1 node --test --test-timeout=120000 --test-name-pattern='\\[mac\\]' \"test/**/*.test.ts\"; s=$?; chmod -R u+w \"$d\" 2>/dev/null; rm -rf \"$d\"; exit $s",
+    "test:files": "sh -c '[ $# -gt 0 ] || { echo \"name the test files: pnpm test:files test/a.test.ts ...\" >&2; exit 2; }; d=$(mktemp -d \"${TMPDIR:-/tmp}/fushi-test.XXXXXX\") && TMPDIR=\"$d\" node --test --test-timeout=120000 \"$@\"; s=$?; chmod -R u+w \"$d\" 2>/dev/null; rm -rf \"$d\"; exit $s' test:files",
+    "golden:update": "UPDATE_GOLDEN=1 pnpm test:files test/golden-*.test.ts",
+    "lint": "biome check .",
+    "format": "biome format --write .",
+    "gen:protocol": "node tools/gen-protocol.ts",
+    "vocab:check": "pnpm test:files test/public-vocab.test.ts"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.318",
+    "@larksuiteoapi/node-sdk": "1.76.0",
+    "croner": "10.0.1",
+    "yaml": "2.9.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.4",
+    "@types/node": "26.6.6",
+    "fast-check": "4.10.2",
+    "typescript": "7.0.2"
+  }
+}

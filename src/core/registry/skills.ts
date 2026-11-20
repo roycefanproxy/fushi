@@ -1,0 +1,197 @@
+// Skills and packs (registry migration 11): the owner's update offers for skills sources, each source's
+// last check, and the fingerprints of the programs tool manifests run.
+import type { Db } from "./db.ts";
+
+export type OfferState = "pending" | "pinned" | "declined" | "superseded" | "failed";
+
+/** What an offer's card said: kept so `/fushi skills` and a restart can show it again. */
+export interface OfferSummary {
+  skills: string[];
+  added: string[];
+  removed: string[];
+  scripts: string[];
+  tools: string[];
+  flags: string[];
+  stat: string;
+}
+
+export interface SkillOffer {
+  offerId: string;
+  sourceId: string;
+  fromCommit: string | undefined;
+  toCommit: string;
+  state: OfferState;
+  summary: OfferSummary;
+  reason: string | undefined;
+  chatId: string | undefined;
+  messageId: string | undefined;
+  createdAt: string;
+  decidedAt: string | undefined;
+  decidedBy: string | undefined;
+}
+
+interface OfferRow {
+  offer_id: string;
+  source_id: string;
+  from_commit: string | null;
+  to_commit: string;
+  state: OfferState;
+  summary: string;
+  reason: string | null;
+  chat_id: string | null;
+  message_id: string | null;
+  created_at: string;
+  decided_at: string | null;
+  decided_by: string | null;
+}
+
+const offerOf = (r: OfferRow): SkillOffer => ({
+  offerId: r.offer_id,
+  sourceId: r.source_id,
+  fromCommit: r.from_commit ?? undefined,
+  toCommit: r.to_commit,
+  state: r.state,
+  summary: JSON.parse(r.summary) as OfferSummary,
+  reason: r.reason ?? undefined,
+  chatId: r.chat_id ?? undefined,
+  messageId: r.message_id ?? undefined,
+  createdAt: r.created_at,
+  decidedAt: r.decided_at ?? undefined,
+  decidedBy: r.decided_by ?? undefined,
+});
+
+export function insertOffer(
+  db: Db,
+  o: {
+    offerId: string;
+    sourceId: string;
+    fromCommit?: string;
+    toCommit: string;
+    summary: OfferSummary;
+    at: Date;
+  },
+): SkillOffer {
+  db.prepare(
+    `INSERT INTO skill_offers (offer_id, source_id, from_commit, to_commit, state, summary, created_at)
+     VALUES (?, ?, ?, ?, 'pending', ?, ?)`,
+  ).run(
+    o.offerId,
+    o.sourceId,
+    o.fromCommit ?? null,
+    o.toCommit,
+    JSON.stringify(o.summary),
+    o.at.toISOString(),
+  );
+  return getOffer(db, o.offerId) as SkillOffer;
+}
+
+export function getOffer(db: Db, offerId: string): SkillOffer | undefined {
+  const r = db.prepare("SELECT * FROM skill_offers WHERE offer_id = ?").get(offerId) as OfferRow | undefined;
+  return r ? offerOf(r) : undefined;
+}
+
+/** The offer of this head, unless it was superseded. */
+export function offerFor(db: Db, sourceId: string, toCommit: string): SkillOffer | undefined {
+  const r = db
+    .prepare("SELECT * FROM skill_offers WHERE source_id = ? AND to_commit = ? AND state <> 'superseded'")
+    .get(sourceId, toCommit) as OfferRow | undefined;
+  return r ? offerOf(r) : undefined;
+}
+
+export function offers(db: Db, o: { state?: OfferState; sourceId?: string } = {}): SkillOffer[] {
+  const rows = db
+    .prepare(
+      `SELECT * FROM skill_offers WHERE (? IS NULL OR state = ?) AND (? IS NULL OR source_id = ?)
+       ORDER BY created_at DESC, offer_id`,
+    )
+    .all(o.state ?? null, o.state ?? null, o.sourceId ?? null, o.sourceId ?? null) as unknown as OfferRow[];
+  return rows.map(offerOf);
+}
+
+export function setOfferCard(db: Db, offerId: string, chatId: string, messageId: string): void {
+  db.prepare("UPDATE skill_offers SET chat_id = ?, message_id = ? WHERE offer_id = ?").run(
+    chatId,
+    messageId,
+    offerId,
+  );
+}
+
+/** Decides a pending offer; false when it was decided already. */
+export function decideOffer(
+  db: Db,
+  offerId: string,
+  state: Exclude<OfferState, "pending">,
+  by: string,
+  at: Date,
+  reason?: string,
+): boolean {
+  const r = db
+    .prepare(
+      "UPDATE skill_offers SET state = ?, decided_by = ?, decided_at = ?, reason = ? WHERE offer_id = ? AND state = 'pending'",
+    )
+    .run(state, by, at.toISOString(), reason ?? null, offerId);
+  return Number(r.changes) === 1;
+}
+
+export interface SkillCheck {
+  sourceId: string;
+  checkedAt: string;
+  head: string | undefined;
+  error: string | undefined;
+}
+
+export function lastCheck(db: Db, sourceId: string): SkillCheck | undefined {
+  const r = db.prepare("SELECT * FROM skill_checks WHERE source_id = ?").get(sourceId) as
+    | { source_id: string; checked_at: string; head: string | null; error: string | null }
+    | undefined;
+  return r
+    ? {
+        sourceId: r.source_id,
+        checkedAt: r.checked_at,
+        head: r.head ?? undefined,
+        error: r.error ?? undefined,
+      }
+    : undefined;
+}
+
+export function recordCheck(db: Db, sourceId: string, at: Date, head?: string, error?: string): void {
+  db.prepare(
+    `INSERT INTO skill_checks (source_id, checked_at, head, error) VALUES (?, ?, ?, ?)
+     ON CONFLICT (source_id) DO UPDATE SET checked_at = excluded.checked_at,
+       head = coalesce(excluded.head, skill_checks.head), error = excluded.error`,
+  ).run(sourceId, at.toISOString(), head ?? null, error?.slice(0, 500) ?? null);
+}
+
+export interface ToolFingerprint {
+  program: string;
+  path: string;
+  sha256: string;
+  recordedAt: string;
+  notifiedSha: string | undefined;
+}
+
+export function fingerprint(db: Db, program: string): ToolFingerprint | undefined {
+  const r = db.prepare("SELECT * FROM tool_fingerprints WHERE program = ?").get(program) as
+    | { program: string; path: string; sha256: string; recorded_at: string; notified_sha: string | null }
+    | undefined;
+  return r
+    ? {
+        program: r.program,
+        path: r.path,
+        sha256: r.sha256,
+        recordedAt: r.recorded_at,
+        notifiedSha: r.notified_sha ?? undefined,
+      }
+    : undefined;
+}
+
+export function recordFingerprint(
+  db: Db,
+  f: { program: string; path: string; sha256: string; at: Date; notifiedSha?: string },
+): void {
+  db.prepare(
+    `INSERT INTO tool_fingerprints (program, path, sha256, recorded_at, notified_sha) VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT (program) DO UPDATE SET path = excluded.path, sha256 = excluded.sha256,
+       recorded_at = excluded.recorded_at, notified_sha = coalesce(excluded.notified_sha, tool_fingerprints.notified_sha)`,
+  ).run(f.program, f.path, f.sha256, f.at.toISOString(), f.notifiedSha ?? null);
+}

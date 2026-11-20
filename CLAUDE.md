@@ -1,0 +1,70 @@
+# Agent guide — fushi
+
+All FUSHI notes, docs and design live in this repo. Do not store FUSHI decisions in other repos' memory or in `~/.claude/plans`.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `docs/design/design.html` | The design. **Source of truth.** Published as the "FUSHI Design" artifact: https://claude.ai/artifact/1FMRsdmjsyLHcnRsZTb8kh |
+| `docs/design/design.md` | Markdown copy, regenerated from the HTML. Never edit it by hand |
+| `docs/design/_plan-header.md`, `_plan-acl-admin.md` | Extra blocks merged into `design.md` |
+| `docs/explainers/` | Background pages (agent harness crash course) |
+| `docs/notes/` | Working notes and research |
+| `docs/internal/` | **Gitignored.** Deployment specifics for one installation: the company's platforms and CLIs, regions and compliance rules, the Lark app review, which in-house skills map to which tool manifests. Never move this content into tracked files |
+| `tools/gen-protocol.ts` | Generates `docs/protocol/v1.md` and `protocol/v1.schema.json` from `protocol/v1.ts` |
+| `tools/html2md.py` | Converts `design.html` to markdown (`python3 tools/html2md.py docs/design/design.html`) |
+| `docs/m0/tasks.md` | M0 build order: tasks, acceptance criteria, what needs the owner |
+| `protocol/` | Versioned console protocol: `v1.ts` (zod schemas, the source of truth, and inferred types), `ndjson.ts` (framing), `v1.schema.json` (generated JSON Schema) |
+| `docs/protocol/` | Console protocol reference, `v1.md`, generated from `protocol/v1.ts` |
+| `src/core/` | Generic core: `acl`, `adapter` (the chat adapter contract, intake, membership check, progress card, card tokens), `config`, `secrets`, `registry`, `audit`, `routing`, `sessions`, `manifests` (runner), `replychecks`, `approvals`, `topics`, `workspace`, `scheduler`, `knowledge` (the library, the knowledge tools, privileged-read marks), `packs` (loading packs at start, skill links, the packs' policy), `protocol` (server), `commands` (the owner's `/fushi` commands, T18), `people` (the owner's people notes), `metrics` (usage metrics and the weekly report, T19), `evals` (the eval suite, T17: case schema and store, the live Recorder, the save card; the Matcher, the Replay, the Recording runtime, the code checks and the judge, runs, reports, spot checks, lint and fill) |
+| `src/adapters/` | Chat adapters: `lark`, `fake` (tests), `replay` (an eval replay's chat: the fake platform, every send captured) |
+| `src/daemon/` | `fushid` entry point |
+| `src/cli/` | `fushi` command |
+| `packs/git/` | Generic git pack (tool manifests only) |
+| `packs/knowledge/` | Generic knowledge pack: the one thin knowledge skill (docs come in other packs) |
+| `test/` | `node:test` tests, including fast-check property tests |
+
+## Commands
+
+Node 26 LTS, pinned in `.node-version` / `.nvmrc` and `engines` (engine-strict). pnpm, pinned in `packageManager`. **No mise and no corepack in this project.**
+
+| Purpose | Command |
+|---|---|
+| Install | `pnpm install` (lockfile `pnpm-lock.yaml` is committed) |
+| Typecheck | `pnpm typecheck` |
+| Test | `pnpm test` (`node --test` on the `.ts` files directly; fast-check for property tests) |
+| Test some files | `pnpm test:files test/a.test.ts test/b.test.ts` (the same temp-folder wrapper as `pnpm test`: a fresh `$TMPDIR`, removed afterwards) |
+| Lint | `pnpm lint` |
+| Format | `pnpm format` |
+| Build | `pnpm build` (outputs to `dist/`) |
+| Goldens | `pnpm golden:update` (rewrites `test/golden/`: `UPDATE_GOLDEN=1` over `test/golden-*.test.ts`) |
+| Protocol reference | `pnpm gen:protocol` (regenerates `docs/protocol/v1.md` and `protocol/v1.schema.json`; a test fails when they are stale) |
+| Public-vocabulary guard | `pnpm vocab:check` (local only: scans the tree and this branch's commit messages for the terms in an untracked list, `FUSHI_PRIVATE_VOCAB_FILE` or `~/.config/fushi-dev/private-vocab.txt`; skips without it) |
+
+Before pushing, run `pnpm typecheck`, `pnpm lint` and only the test files covering what you changed (`pnpm test:files test/<file>.test.ts …`, never a bare `node --test`: the tests make temp folders and leave them, and only the wrapper's fresh `$TMPDIR` takes them away), plus `pnpm test:mac` only if you touched code that `[mac]` tests cover. The full suite runs once, in the PR's CI: don't run `pnpm test` locally "to be safe", only to reproduce a CI failure.
+
+`node --test` runs the files in parallel; a file can also run its own tests concurrently with a `concurrency` option on a `describe` (the deploy, release, coding-setup and evals-replay files do). Tests in such a describe must not share mutable state: each makes its own temp dir and world, nothing is reassigned in `beforeEach`, no fixed paths. A test that needs another's result stays in a sequential `describe`. `test/test-concurrency.test.ts` checks the `beforeEach` case. Opt a file in only if its tests wait (on spawned processes, I/O, real timers): concurrency inside one process doesn't speed up CPU-bound tests.
+
+Goldens (`test/golden/`, written by `test/golden-*.test.ts` through `test/support/golden.ts`) pin behaviour as it is on `main`: the manifest runner's and setup's Seatbelt profiles, and every profile's session options (sandbox, permissions, tools, hooks, env keys, model, the system prompt's shape) over a fixed matrix. Paths, the user, ports and times are placeholders, unordered lists are sorted, so a golden is the same on every machine. A refactor proves it changed no behaviour by leaving them alone: CI's lint job (`tools/golden-guard.sh`) fails a PR whose diff touches `test/golden/` unless it carries the `golden-update` label. Use the label only for a deliberate behaviour change, reviewed as one: run `pnpm golden:update`, read the golden diff, say in the PR why each change is intended. Never regenerate goldens to make a failing refactor pass.
+
+Supply-chain settings live in `pnpm-workspace.yaml`: dependency build scripts blocked (empty allowlist), releases younger than 7 days held back, engine-strict, exact versions. Prefer Node built-ins (`node:sqlite`, `node:test`, fetch, WebSocket) over adding packages.
+
+Stub modules carry a one-line comment naming their task in `docs/m0/tasks.md`; update the task's status when you implement it.
+
+## Changing the design
+
+1. Edit `docs/design/design.html` as a whole: keep sections coherent, terms per the glossary, stage tags (M0 / M1 / External / Later) correct. History goes only in the decision log.
+2. Render it headless at 1280px and 390px, light and dark, and look at every diagram and changed section before publishing.
+3. Republish to the existing artifact URL (never a new URL).
+4. Regenerate `docs/design/design.md`: `_plan-header.md`, then the converter output with `_plan-acl-admin.md` inserted before "### What enforces it [M0]".
+
+## Changing the console protocol
+
+Edit `protocol/v1.ts` (every field gets a `.describe(...)`, shared types a `.meta({ id })`), then run `pnpm gen:protocol`; the regenerated files belong to the same change. Never edit `docs/protocol/v1.md` or `protocol/v1.schema.json` by hand. Overview prose, examples and the list of unspecified points live in `tools/gen-protocol.ts`.
+
+## Rules
+
+- This repo holds the generic core, chat adapters and the generic pack only. Integrations arrive as packs (skills plus tool manifests); corporate in-house packs stay out of this repo, and internal endpoints, platform names and workflows stay out of tracked files (put deployment specifics in `docs/internal/`).
+- Commit or push only when the owner asks.
+- Every change reaches `main` through a pull request, squash-merged (the repo allows only squash merges; `main` has a linear history). Its title becomes the commit's subject, `<title> (#N)`, and the release notes' line, so write it as a commit subject. `tools/release.sh` checks that the squash commit has the files CI tested ([runbook](docs/runbook.md#release)).

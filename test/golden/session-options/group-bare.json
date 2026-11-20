@@ -1,0 +1,267 @@
+{
+  "abortController": "<AbortController>",
+  "cwd": "<home>/fushi/personas/fushi/sessions/<session>/cwd",
+  "tools": [],
+  "disallowedTools": [],
+  "strictMcpConfig": true,
+  "permissionPrompts": "host",
+  "model": "sonnet",
+  "effort": "medium",
+  "thinking": {
+    "type": "adaptive"
+  },
+  "maxTurns": 30,
+  "includePartialMessages": true,
+  "includeHookEvents": false,
+  "forwardSubagentText": false,
+  "persistSession": true,
+  "perTaskStopAffordance": false,
+  "verbatimPrompts": false,
+  "enableFileCheckpointing": false,
+  "promptSuggestions": false,
+  "plugins": [],
+  "spawnClaudeCodeProcess": "<function>",
+  "stderr": "<function>",
+  "allowedTools": [
+    "mcp__fushi__misrouted",
+    "mcp__fushi__reply",
+    "mcp__fushi__session_note"
+  ],
+  "additionalDirectories": [],
+  "settingSources": [],
+  "permissionMode": "dontAsk",
+  "skills": [],
+  "agents": {},
+  "settings": {
+    "syncClaudeAiSkills": false,
+    "disableSkillShellExecution": true,
+    "autoMemoryEnabled": false,
+    "autoDreamEnabled": false,
+    "permissions": {
+      "deny": [
+        "Agent",
+        "Bash",
+        "Edit",
+        "NotebookEdit",
+        "Read",
+        "WebFetch",
+        "WebSearch",
+        "Write"
+      ]
+    }
+  },
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "allowUnsandboxedCommands": false,
+    "autoAllowBashIfSandboxed": false,
+    "filesystem": {
+      "allowWrite": [],
+      "denyWrite": [
+        "<home>/.aws",
+        "<home>/.azure",
+        "<home>/.bash_it",
+        "<home>/.bash_login",
+        "<home>/.bash_logout",
+        "<home>/.bash_profile",
+        "<home>/.bashrc",
+        "<home>/.bunfig.toml",
+        "<home>/.cargo/bin",
+        "<home>/.cargo/config",
+        "<home>/.cargo/config.toml",
+        "<home>/.claude",
+        "<home>/.claude.json",
+        "<home>/.condarc",
+        "<home>/.config/containers",
+        "<home>/.config/direnv",
+        "<home>/.config/fish",
+        "<home>/.config/gcloud",
+        "<home>/.config/gh",
+        "<home>/.config/git",
+        "<home>/.config/nvim",
+        "<home>/.config/pip",
+        "<home>/.config/pnpm",
+        "<home>/.config/starship.toml",
+        "<home>/.config/tmux",
+        "<home>/.config/zsh",
+        "<home>/.direnvrc",
+        "<home>/.docker",
+        "<home>/.exrc",
+        "<home>/.gemrc",
+        "<home>/.git-credentials",
+        "<home>/.gitconfig",
+        "<home>/.gvimrc",
+        "<home>/.inputrc",
+        "<home>/.kube",
+        "<home>/.local/bin",
+        "<home>/.local/bin/fushi",
+        "<home>/.netrc",
+        "<home>/.npmrc",
+        "<home>/.oh-my-zsh",
+        "<home>/.pip",
+        "<home>/.profile",
+        "<home>/.pypirc",
+        "<home>/.ssh",
+        "<home>/.terraformrc",
+        "<home>/.tmux.conf",
+        "<home>/.vim",
+        "<home>/.vimrc",
+        "<home>/.vscode",
+        "<home>/.yarnrc",
+        "<home>/.yarnrc.yml",
+        "<home>/.zim",
+        "<home>/.zlogin",
+        "<home>/.zlogout",
+        "<home>/.zprezto",
+        "<home>/.zprofile",
+        "<home>/.zsh",
+        "<home>/.zshenv",
+        "<home>/.zshrc",
+        "<home>/Library/Application Support/Code/User",
+        "<home>/Library/Application Support/Cursor/User",
+        "<home>/Library/LaunchAgents",
+        "<home>/Library/Preferences/pnpm",
+        "<home>/Library/Services",
+        "<home>/bin",
+        "<home>/fushi",
+        "<home>/fushi/caches",
+        "<home>/fushi/claude",
+        "<home>/fushi/evals",
+        "<home>/fushi/packs",
+        "<home>/fushi/personas/fushi/.claude",
+        "<home>/fushi/personas/fushi/CLAUDE.md",
+        "<home>/fushi/personas/fushi/acl.yaml",
+        "<home>/fushi/personas/fushi/config.yaml",
+        "<home>/fushi/personas/fushi/lock.yaml",
+        "<home>/fushi/personas/fushi/memory",
+        "<home>/fushi/personas/fushi/repos",
+        "<home>/fushi/registry",
+        "<home>/fushi/releases",
+        "<home>/fushi/repos",
+        "<home>/fushi/repos.yaml",
+        "<home>/fushi/run",
+        "<home>/fushi/secrets",
+        "<home>/fushi/sources",
+        "<home>/fushi/worktrees",
+        "<home>/go/bin"
+      ],
+      "denyRead": [
+        "<home>/fushi/backups",
+        "<home>/fushi/claude",
+        "<home>/fushi/evals",
+        "<home>/fushi/logs",
+        "<home>/fushi/registry",
+        "<home>/fushi/run",
+        "<home>/fushi/secrets"
+      ]
+    },
+    "network": {
+      "allowedDomains": [],
+      "strictAllowlist": true
+    }
+  },
+  "mcpServers": {
+    "fushi": {
+      "type": "sdk",
+      "name": "fushi",
+      "tools": [
+        "misrouted",
+        "reply",
+        "session_note"
+      ]
+    }
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          "preToolUse"
+        ],
+        "timeout": 86700,
+        "onFailure": "block"
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          "postToolUse"
+        ],
+        "timeout": 30,
+        "onFailure": "block"
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "hooks": [
+          "postToolUse"
+        ],
+        "timeout": 30,
+        "onFailure": "block"
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          "<anonymous>"
+        ],
+        "timeout": 30
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          "<anonymous>"
+        ],
+        "timeout": 30
+      }
+    ],
+    "PostCompact": [
+      {
+        "hooks": [
+          "<anonymous>"
+        ],
+        "timeout": 30
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          "<anonymous>"
+        ],
+        "timeout": 30
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          "<anonymous>"
+        ],
+        "timeout": 30
+      }
+    ]
+  },
+  "systemPrompt": {
+    "type": "custom",
+    "prompt": [
+      {
+        "sha256": "2650bb173e6d279d",
+        "chars": 2116,
+        "lines": 12
+      },
+      {
+        "sha256": "05473d0ae387c160",
+        "chars": 315,
+        "lines": 2
+      }
+    ],
+    "snapshot": true
+  },
+  "env": {
+    "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS": "1",
+    "CLAUDE_CODE_TMPDIR": "<home>/fushi/personas/fushi/sessions/<session>/tmp",
+    "CLAUDE_CONFIG_DIR": "<home>/fushi/claude",
+    "HOME": "<home>",
+    "LANG": "en_US.UTF-8",
+    "PATH": "<PATH>"
+  }
+}

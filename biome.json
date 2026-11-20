@@ -1,0 +1,77 @@
+{
+  "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+  "files": {
+    "includes": [
+      "**",
+      "!dist",
+      "!docs",
+      "!node_modules",
+      "!pnpm-lock.yaml",
+      "!**/*.md",
+      "!protocol/v1.schema.json",
+      "!test/golden"
+    ]
+  },
+  "formatter": {
+    "enabled": true,
+    "indentStyle": "space",
+    "indentWidth": 2,
+    "lineWidth": 110
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended",
+      "style": {
+        "noRestrictedImports": {
+          "level": "error",
+          "options": {
+            "paths": {
+              "child_process": "Start child processes through spawnProcess in src/core/process/spawn.ts.",
+              "node:child_process": "Start child processes through spawnProcess in src/core/process/spawn.ts.",
+              "@anthropic-ai/claude-agent-sdk": "Only src/runtimes/claude/ talks to the Claude Agent SDK; the core uses the runtime port (src/core/runtime/port.ts)."
+            }
+          }
+        }
+      }
+    }
+  },
+  "assist": {
+    "enabled": true,
+    "actions": {
+      "source": {
+        "organizeImports": "on"
+      }
+    }
+  },
+  "overrides": [
+    {
+      "includes": ["src/core/process/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": "off"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/runtimes/claude/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "child_process": "Start child processes through spawnProcess in src/core/process/spawn.ts.",
+                  "node:child_process": "Start child processes through spawnProcess in src/core/process/spawn.ts."
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

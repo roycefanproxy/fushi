@@ -1,0 +1,14 @@
+; argv: /usr/bin/sandbox-exec -p <profile> metrics-cli query --service=checkout
+; env: ALL_PROXY=http://127.0.0.1:<port>
+; env: HTTPS_PROXY=http://127.0.0.1:<port>
+; env: HTTP_PROXY=http://127.0.0.1:<port>
+; env: NODE_USE_ENV_PROXY=1
+; env: NO_PROXY=
+; env: all_proxy=http://127.0.0.1:<port>
+; env: http_proxy=http://127.0.0.1:<port>
+; env: https_proxy=http://127.0.0.1:<port>
+; env: no_proxy=
+(version 1)
+(allow default)
+(deny network*)
+(allow network-outbound (remote ip "localhost:<port>"))

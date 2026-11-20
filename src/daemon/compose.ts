@@ -1,0 +1,2409 @@
+// fushid's composition root: builds every component once, in dependency order, so each one is handed what
+// it needs already built. Where a component has to reach one built after it, it goes through a small
+// interface instead of a variable assigned later:
+//
+//   - the lifecycle's state (LifecycleState) is built first and read by the audit log, the sessions, the
+//     router's model and the console's `daemon.status`; the Daemon, built last, is its only writer;
+//   - the running chat adapter is a slot (LiveAdapter) the adapter spec fills when the Daemon starts it;
+//   - upward calls are notices and questions (./notices.ts): the config loader's refused ACL edit (the
+//     owner's DM hears it), a decided memory approval (the session manager), FUSHI's own sent messages
+//     (the router); `secrets.set` asks the Daemon to reload, a session's "misrouted" asks the router.
+//
+// Steps: (1) state, audit and the adapter slot; (2) the outbox (T9), fushid's sends and the owner's DM; (3) approvals,
+// persona memory, the session manager and the router (T6, T7); (4) the console (T2); (5) the controls
+// card, the intake and the history read (T5); (6) the adapter spec, from the module map's configured adapter;
+// (7) the lifecycle (T3). The chat adapters and the runtime come from the static module map in the options
+// (genericity §4.0): fushid's entry point passes the built-in one (./modules.ts), tests their own.
+import { createHash } from "node:crypto";
+import { readdirSync, realpathSync, statSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import pkg from "../../package.json" with { type: "json" };
+import { userLevelState } from "../core/acl/userlevel.ts";
+import { AlertPoll } from "../core/adapter/alertpoll.ts";
+import { awayLine, startBackfill } from "../core/adapter/backfill.ts";
+import { ChatLog } from "../core/adapter/chatlog.ts";
+import type { AdapterModule, ChatAdapter as ChatPlatformAdapter } from "../core/adapter/contract.ts";
+import { ControlsCard } from "../core/adapter/controls.ts";
+import { ImageReader } from "../core/adapter/images.ts";
+import { ImageSender } from "../core/adapter/imagesend.ts";
+import { platformImageTool, platformSvgTool, sandboxedRunner } from "../core/adapter/imagetool.ts";
+import { Intake, unwiredHandlers } from "../core/adapter/intake.ts";
+import {
+  ChatOut,
+  chatSendAudit,
+  checkBeforeSend,
+  SEND_MEMBERSHIP_MAX_AGE_MS,
+} from "../core/adapter/membership.ts";
+import { OwnerDm } from "../core/adapter/owner.ts";
+import { RegistryAdapterStore } from "../core/adapter/store.ts";
+import { ApprovalDesk, Approvals, OsNotifier, redactor } from "../core/approvals/index.ts";
+import { AuditLog } from "../core/audit/index.ts";
+import { OwnerCommandHandler, type VoiceSettings } from "../core/commands/index.ts";
+import { type LoadedConfig, type Paths, PersonaConfigSource } from "../core/config/load.ts";
+import type { Acl, ResolvedRepo } from "../core/config/schema.ts";
+import { setPersonaConfig } from "../core/config/write.ts";
+import { EvalCards, EvalStore, evalControl, Recorder } from "../core/evals/index.ts";
+import { WriteGrants } from "../core/grants/index.ts";
+import { KnowledgeAccess } from "../core/knowledge/access.ts";
+import { visible } from "../core/knowledge/library.ts";
+import { KnowledgeMarks } from "../core/knowledge/marks.ts";
+import { KnowledgeRefs } from "../core/knowledge/refs.ts";
+import type { RepoGit } from "../core/knowledge/reporead.ts";
+import { ServiceHints, ServiceIndex } from "../core/knowledge/services.ts";
+import { runTool } from "../core/manifests/run.ts";
+import type { ToolSpec } from "../core/manifests/schema.ts";
+import { reportLines, UsageReports } from "../core/metrics/index.ts";
+import { HostAccess } from "../core/network/access.ts";
+import { floorNote } from "../core/network/hosts.ts";
+import {
+  AlertPersons,
+  BUNDLED_PACKS,
+  bundledPacksDir,
+  LockSource,
+  linkSkills,
+  loadPacks,
+  materialise,
+  type PackLoad,
+  Policy,
+  packNotice,
+  packTopicPolicy,
+  REPO_PLUGIN,
+  readSnapshot,
+  realSourceGit,
+  repoSnapshotDir,
+  SkillSets,
+  SkillSources,
+  type SnapshotInfo,
+  skillsLines,
+  skillsStatus,
+  ToolFingerprints,
+} from "../core/packs/index.ts";
+import { PeopleAccess, PeopleNotes } from "../core/people/index.ts";
+import { ShellEnv } from "../core/process/shellenv.ts";
+import { EventHub } from "../core/protocol/hub.ts";
+import {
+  chatMessage,
+  type Db,
+  getGroup,
+  getSession,
+  isStopped,
+  listSessions,
+  liveGrants,
+  MIGRATIONS,
+  type OpenEvent,
+  queuedForSession,
+  recordAdapter,
+  recordChatMessage,
+  schemaFloor,
+  setUnreact,
+  stickerKnown,
+} from "../core/registry/index.ts";
+import {
+  builtinIdentifiers,
+  checkGroupText,
+  compileIdentifiers,
+  Outbox,
+  outboxChatPort,
+  outboxOut,
+  SessionReads,
+} from "../core/replychecks/index.ts";
+import { type ResearchCardAsk, ResearchCards } from "../core/research/card.ts";
+import { researchOffLine, researchReadiness, tellCompanyDomainsAliasOnce } from "../core/research/config.ts";
+import { type ResearchAsk, Researcher } from "../core/research/researcher.ts";
+import { ChatRouter, EpisodeRefresher, recordingChatPort } from "../core/routing/index.ts";
+import { Scheduler } from "../core/scheduler/index.ts";
+import { loadSecrets } from "../core/secrets/file.ts";
+import {
+  approvalControl,
+  memoryControl,
+  PersonaMemory,
+  SessionManager,
+  type SessionSkills,
+  sessionControl,
+  sessionPlace,
+  sessionStopHooks,
+} from "../core/sessions/index.ts";
+import { trustedFolders } from "../core/sessions/manager-env.ts";
+import { offers } from "../core/sessions/profile-registry.ts";
+import { FUSHI_TOOLS } from "../core/sessions/profiles.ts";
+import { FRAMES_TIMEOUT_MS, findFfmpeg, StickerFrames } from "../core/stickers/frames.ts";
+import { StickerLibrary } from "../core/stickers/library.ts";
+import { StickerUpdates } from "../core/stickers/update.ts";
+import { TopicLinker } from "../core/topics/index.ts";
+import type { TopicPolicy } from "../core/topics/policy.ts";
+import { readRelease, type UpgradeState } from "../core/upgrade/files.ts";
+import { Trial, trialExitCode } from "../core/upgrade/trial.ts";
+import { downForSwitch, takeShutdownWhy, Upgrades } from "../core/upgrade/upgrades.ts";
+import {
+  CloneBook,
+  Clones,
+  CodeHost,
+  CodingDesk,
+  DiskGuard,
+  gateCall,
+  gateRefusal,
+  platformSetupRunner,
+  RepoSource,
+  reportTreeRefusals,
+  spawnGit,
+  Trees,
+  withGateNote,
+} from "../core/workspace/index.ts";
+import { Workspace } from "../core/workspace/workspace.ts";
+import { adapterNames, type Modules, neverPassedOf, pickAdapter } from "./adapters.ts";
+import { type Console, chatDirectory, reportControls, wireConsole } from "./console.ts";
+import { evalRuns } from "./evals.ts";
+import { type AdapterSpec, Daemon, LifecycleState } from "./lifecycle.ts";
+import { LogRotator } from "./logs.ts";
+import { type DaemonNotices, noLifecycle } from "./notices.ts";
+import { type BeginOptions, Shutdown, type ShutdownOutcome, type ShutdownStep } from "./shutdown.ts";
+import { GITHUB_TOKEN_SECRET, type GitHubPlace, prepareRunner, releasesFor } from "./upgrade.ts";
+
+export interface ComposeOptions {
+  /** The chat adapters and the runtime (./adapters.ts): fushid's built-in map (./modules.ts), or a test's. */
+  modules: Modules;
+  paths: Paths;
+  config: LoadedConfig;
+  db: Db;
+  notices: DaemonNotices;
+  /** Messages sent before this are listed, never answered, even when the platform redelivers them live. */
+  startedAt: Date;
+  log: (message: string) => void;
+  /** T16: the checkout's commit, for `daemon.status`. */
+  commit?: string;
+  /** The release fushid runs (`v0.3.0`) or `dev <commit>`, for `daemon.status`. */
+  version?: string;
+  /**
+   * The folder fushid's code runs from (its slot): with it, a start from an upgrade's `next` runs on trial
+   * (upgrade walkthrough §2.7). Tests may shorten the trial's clocks.
+   */
+  slot?: { root: string; via?: "next" | "current"; confirmMs?: number; giveUpMs?: number };
+  /** Tests only: a fake GitHub's origins for upgrades, in place of api.github.com and codeload.github.com. */
+  github?: GitHubPlace;
+  /** What opening the registry did (a backup, a newer registry run on): audited at start. */
+  opened?: readonly OpenEvent[];
+  /** T16: capture the owner's login-shell environment for sessions (fushid only; tests leave it off). */
+  shellEnv?: boolean;
+  /** T16: rotate `logs/fushid.{out,err}.log` (fushid only). */
+  rotateLogs?: boolean;
+  /** T16: called once a shutdown ends (fushid exits with the code); 130 on a second signal. */
+  exit?: (code: number, outcome?: ShutdownOutcome) => void;
+  /** T16: the shutdown's hard deadline; default 15 s. */
+  shutdownDeadlineMs?: number;
+  /**
+   * T17 G5: the clock of every component built here that keeps one (default the wall clock); `Date.now()`
+   * stays where code only measures durations.
+   */
+  now?: () => Date;
+}
+
+export interface Fushid {
+  daemon: Daemon;
+  console: Console;
+  /** T16: the clean shutdown (`daemon.shutdown`, SIGTERM, SIGINT): begun once, within its deadline. */
+  stopper: Shutdown;
+  /** Begins the clean shutdown (or joins the one running): see `shutdownSteps` for the order. */
+  shutdown(by?: string, options?: BeginOptions): Promise<ShutdownOutcome>;
+  /** Skills and packs: re-reads the packs now if a pack, the lock or the list changed (the 15 s watch). */
+  watchPacks(): void;
+  /** The exit code to use: an unpromoted trial never exits 0 but for the owner's shutdown (trial.ts). */
+  exitCode(code: number): number;
+}
+
+/**
+ * A start compose refuses before building anything: the configured adapter isn't in the module map, or the
+ * registry records another one. fushid exits as for any refused start (78).
+ */
+export class StartRefused extends Error {
+  override name = "StartRefused";
+}
+
+/** Why a start on `active` is refused on a registry that records `recorded`, and what fixes it. */
+function adapterMismatch(
+  recorded: string,
+  active: string,
+  o: Pick<ComposeOptions, "config" | "modules">,
+): string {
+  const set = o.config.persona.adapter;
+  const why = `its internal IDs wouldn't resolve (switching adapters isn't supported yet)`;
+  const fix = `set \`adapter: ${recorded}\` in config.yaml`;
+  if (set === undefined)
+    return `the registry belongs to the ${recorded} adapter and config.yaml sets no \`adapter:\`, so this build's default, ${active}, applied: ${why}. To start, ${fix}`;
+  const orDefault = o.modules.defaultAdapter === recorded ? ", or remove the key to use the default" : "";
+  return `the registry belongs to the ${recorded} adapter and config.yaml sets \`adapter: ${set}\`: ${why}. To start, ${fix}${orDefault}`;
+}
+
+/** The running chat adapter: set while the lifecycle has it started, cleared when it stops. */
+export class LiveAdapter {
+  #current: ChatPlatformAdapter | undefined;
+  readonly current = (): ChatPlatformAdapter | undefined => this.#current;
+
+  set(adapter: ChatPlatformAdapter): void {
+    this.#current = adapter;
+  }
+
+  clear(): void {
+    this.#current = undefined;
+  }
+}
+
+/** What every step reads: built in step 1. */
+interface Base extends ComposeOptions {
+  /** The active adapter (config.yaml's `adapter:`, or the map's default). */
+  adapter: AdapterModule;
+  /** Every adapter name in the map: the prefixes an internal ID may carry. */
+  adapterNames: readonly string[];
+  /** Names never passed to a child: FUSHI's own and every adapter module's. */
+  neverPassed: readonly RegExp[];
+  lifecycle: LifecycleState;
+  audit: AuditLog;
+  live: LiveAdapter;
+  acl: () => Acl;
+  /** `/fushi voice` and `/fushi stickers` (config.yaml's `voice`), kept in memory. */
+  voice: VoiceSettings;
+  /** The owner's people notes (`people.yaml`). */
+  people: PeopleNotes;
+  /** The persona config, re-read when config.yaml changes (live keys only). */
+  personaLive: PersonaConfigSource;
+  /** T16: the owner's login-shell environment for sessions, when fushid captures it. */
+  shell: ShellEnv | undefined;
+  /** Upgrades (src/core/upgrade), built after the sessions: the start hold's reason and its DM line. */
+  upgradeLate: {
+    hold?: () => string | undefined;
+    startHeld?: (sessionId: string) => void;
+    heldBrief?: (briefId: string) => void;
+  };
+}
+
+/** config.yaml's `voice` keys as loaded, changed by the owner's commands (written first, then kept). */
+function voiceSettings(file: string, initial: { on: boolean; stickers: boolean }): VoiceSettings {
+  const now = { ...initial };
+  return {
+    get: () => ({ ...now }),
+    set: (key, value) => {
+      setPersonaConfig(file, ["voice", key], value);
+      now[key] = value;
+    },
+  };
+}
+
+/** Builds fushid without starting anything: `daemon.start()` does that. */
+export function compose(o: ComposeOptions): Fushid {
+  // 0. The adapter: the configured one must be in the map, and the registry must record it (recorded here at
+  // the first start), since every internal ID it holds names that adapter.
+  const pick = pickAdapter(o.modules, o.config.persona.adapter);
+  if (!pick.ok) throw new StartRefused(pick.reason);
+  const recorded = recordAdapter(o.db, pick.module.name);
+  if (!recorded.ok) throw new StartRefused(adapterMismatch(recorded.recorded, pick.module.name, o));
+  // 1. The lifecycle's state, the audit log (redacting the loaded secrets) and the running adapter's slot.
+  const lifecycle = new LifecycleState();
+  const audit0 = new AuditLog(o.db, {
+    ...(o.now ? { now: o.now } : {}),
+    secretValues: () => lifecycle.secrets.values(),
+  });
+  const base: Base = {
+    ...o,
+    adapter: pick.module,
+    adapterNames: adapterNames(o.modules),
+    neverPassed: neverPassedOf(o.modules),
+    lifecycle,
+    audit: audit0,
+    upgradeLate: {},
+    live: new LiveAdapter(),
+    acl: () => o.config.aclSource.current(),
+    voice: voiceSettings(o.paths.personaConfigFile, o.config.persona.voice),
+    people: new PeopleNotes({
+      ...(o.now ? { now: o.now } : {}),
+      file: join(o.paths.personaDir, "people.yaml"),
+      db: o.db,
+      audit: audit0,
+    }),
+    personaLive: new PersonaConfigSource(o.paths.personaConfigFile, o.config.persona, (err) =>
+      o.log(`persona config: ${err.message}; the last good one stays`),
+    ),
+    shell: undefined,
+  };
+  const { db, notices, audit, live, acl, log } = base;
+  // T16 Q7: sessions start from the owner's login shell, filtered; `process.*` in config.yaml read live.
+  if (o.shellEnv) {
+    base.shell = new ShellEnv({
+      config: () => base.personaLive.current().process,
+      pass: () => base.personaLive.current().sessions.env.pass,
+      secrets: () => lifecycle.secrets,
+      neverPassed: base.neverPassed,
+      notify: (text) => notices.publish("owner.notice", { text }),
+      log,
+    });
+    void base.shell.start();
+  }
+  // T16 Q4: fushid rotates the files launchd writes its output to; sizes read live.
+  const rotator = o.rotateLogs
+    ? new LogRotator({ dir: o.paths.logsDir, limits: () => base.personaLive.current().logs, log })
+    : undefined;
+  rotator?.start();
+
+  // 2. Every send is an outbox row (T9) in front of ChatOut (the form fallback and the membership check).
+  // Every notice to the owner (the controls card; T18's stopped confirmation and arrived-while-away
+  // summary, T10's approval cards) goes through OwnerDm as an `owner_notice`, which a stop doesn't drop:
+  // to the owner's ID until the owner's DM is recorded.
+  const chatOut = new ChatOut({
+    adapter: live.current,
+    acl,
+    ...chatSendAudit(audit),
+    onCardFailed: (chatId, op, reason) =>
+      audit.write({ actor: "fushid", kind: "card.op", decision: "failed", reason, refs: { chatId, op } }),
+  });
+  const outbox = new Outbox({
+    ...(o.now ? { now: o.now } : {}),
+    db,
+    out: chatOut,
+    audit,
+    resendWithinMs: () => o.config.persona.replies.resendWithinMinutes * 60_000,
+    notifyOwner: (text) => notices.publish("owner.notice", { text }),
+    log,
+  });
+  const ownerNotices = outboxOut(outbox, "owner_notice");
+  const ownerDm = new OwnerDm({
+    ...(o.now ? { now: o.now } : {}),
+    db,
+    adapter: live.current,
+    out: ownerNotices,
+    acl,
+    audit,
+    log,
+  });
+  notices.on("owner.notice", ({ text }) => void ownerDm.send({ form: "text", text }));
+  notices.on("acl.refused", ({ message }) => {
+    void ownerDm.send({
+      form: "text",
+      text: `An ACL edit was refused; the last good ACL stays in force.\n${message.slice(0, 500)}`,
+    });
+  });
+
+  // 3. Sessions and routing, on the console's event hub.
+  const hub = new EventHub(db, o.now ? { now: o.now } : {});
+  const s = sessionsAndRouting(base, hub, outbox, ownerDm, chatOut, ownerNotices);
+
+  // 4. The console: `daemon.status` reads the lifecycle's state; `secrets.set` asks the Daemon to reload.
+  // The trial (upgrade walkthrough §2.7): a start from `next` promotes itself after a minute connected, or
+  // gives up and restarts onto `current`.
+  const trial = o.slot
+    ? new Trial({
+        home: o.paths.home,
+        appDir: o.paths.appDir,
+        root: o.slot.root,
+        commit: o.commit,
+        ...(o.slot.via ? { via: o.slot.via } : {}),
+        ...(o.slot.confirmMs !== undefined ? { confirmMs: o.slot.confirmMs } : {}),
+        ...(o.slot.giveUpMs !== undefined ? { giveUpMs: o.slot.giveUpMs } : {}),
+        ...(o.now ? { now: o.now } : {}),
+        promoted: (st) => {
+          audit.write({
+            actor: "fushid",
+            kind: "upgrade.promoted",
+            decision: "done",
+            refs: { id: st.id, to: st.to.tag, ...(st.downMs !== undefined ? { downMs: st.downMs } : {}) },
+          });
+          consoleSide.reporter.changed();
+          upgradeHooks.promoted?.(st);
+        },
+        gaveUp: (st) => {
+          audit.write({
+            actor: "fushid",
+            kind: "upgrade.result",
+            decision: "not_confirmed",
+            refs: { id: st.id, to: st.to.tag },
+            ...(st.reason ? { reason: st.reason } : {}),
+          });
+          void stopper.begin("trial", { restart: true, refs: { id: st.id } });
+        },
+        log,
+      })
+    : undefined;
+  /** Filled by the upgrades (src/core/upgrade): what the trial's promotion reports. */
+  const upgradeHooks: { promoted?: (st: UpgradeState) => void } = {};
+  const consoleSide = wireConsole({
+    paths: o.paths,
+    db,
+    serverVersion: pkg.version,
+    ...(o.commit ? { commit: o.commit } : {}),
+    ...(o.version ? { version: o.version } : {}),
+    ...(trial ? { trial: () => trial.active() } : {}),
+    upgrade: () => upgrades.openState(),
+    releaseCheck: () => upgrades.releaseCheck(),
+    releases: {
+      fetch: async () => {
+        const r = upgrades.releases();
+        if (typeof r === "string") return { ok: false, text: `No releases: ${r}.` };
+        const f = await r.fetch();
+        await upgrades.refreshReleaseCheck();
+        return {
+          ok: f.ok,
+          text: f.ok
+            ? `scanned ${r.repo} on GitHub${f.moved.length > 0 ? `; moved and refused: ${f.moved.map((m) => m.tag).join(", ")}` : ""}.`
+            : `couldn't scan GitHub: ${f.reason ?? "?"}.`,
+        };
+      },
+    },
+    shutdown: {
+      active: () => stopper.active(),
+      request: (by, options) => stopper.request(by, options?.restart ? { restart: true } : {}),
+    },
+    ...(base.shell ? { env: () => base.shell?.report() as ReturnType<ShellEnv["report"]> } : {}),
+    hub,
+    lifecycle,
+    secretsChanged: () => notices.ask("secrets.changed", {}, noLifecycle),
+    audit,
+    startedAt: o.startedAt,
+    log,
+    // Safeguards §5: whether `research` is offered (`fushi doctor` warns when it isn't).
+    ...(s.research ? { research: () => s.research } : {}),
+    // T14: what loaded at start, for `daemon.status` (`fushi status`).
+    packs: () => ({
+      loaded: s.packs.load.packs.map((p) => ({
+        name: p.name,
+        version: p.version,
+        tools: p.tools.length,
+        skills: p.skills.length,
+        docs: p.docs,
+        alertSources: p.alertSources,
+      })),
+      refused: s.packs.load.refused.map((r) => ({ name: r.name, reason: r.reason })),
+    }),
+    stopHooks: sessionStopHooks(s.sessions, s.scheduler),
+    // Skills and packs: `fushi skills`.
+    skills: () => ({ ...skillsOf(s), lines: s.skillSources.sourceLines() }),
+    // T19: `fushi stats`.
+    // Repo clones: `fushi repos`, `fushi repos fetch`.
+    repos: {
+      list: async () => {
+        const rows = (await s.clones.list()).map((r) => {
+          const why = s.repos.refused().find((x) => x.repo === r.id)?.reason;
+          return why ? { ...r, readOnly: why } : r;
+        });
+        return { repos: rows, lines: s.clones.lines(rows) };
+      },
+      fetch: async (id, by) => (s.repos.get(id) ? s.clones.fetchNow(id, by) : undefined),
+    },
+    stats: (p) => {
+      const r = s.usageReports.current(p.last === true);
+      return { ...r, lines: reportLines(r, p.last ? "Last week" : "This week so far") };
+    },
+    // T17: `fushi eval list|show|cause|delete|forget`.
+    evals: evalControl({
+      store: s.evalStore,
+      cards: s.evalCards,
+      audit,
+      recording: s.evalsRecording,
+      runs: s.evals,
+      tools: () => s.packs.load.tools,
+      repos: () => s.repos.current(),
+      // `fushi eval fill`: a live case's recorded gaps through the real runner, the owner's own act.
+      fill: {
+        store: s.evalStore,
+        tools: () => s.packs.load.tools,
+        repos: () => s.repos.current(),
+        audit,
+        runTool,
+        runOptions: () => ({ secrets: lifecycle.secrets }),
+      },
+      ...(o.now ? { now: o.now } : {}),
+    }),
+    ports: {
+      sessions: sessionControl(s.sessions),
+      memory: memoryControl(s.memory),
+      approvals: approvalControl(s.approvals),
+      // T15: the chats the `fushi` command names (`chats.list`, and `chatName` on results).
+      chats: chatDirectory({ acl, db, ownerDmChatId: () => ownerDm.chatId() }),
+      jobs: s.scheduler.control(),
+      logins: s.scheduler.loginControl(),
+    },
+  });
+  // T13: a start ticks the scheduler at once (nothing skipped while stopped is caught up).
+  consoleSide.killSwitch.onChange((state) => {
+    s.scheduler.killSwitchChanged(state);
+    s.clones.killSwitch(state.stopped);
+    // Setup (coordinator §2.9): a running setup step is killed; its card says so.
+    s.coding.killSwitch(state.stopped);
+    // T17: the kill switch stops an eval run (it ends `stopped`, with a partial report).
+    if (state.stopped) s.evals.stop();
+  });
+
+  // 5. The controls card (Stop/Start: the owner's verified click is the kill switch), the intake and the
+  // history read.
+  const card = new ControlsCard({
+    ...(o.now ? { now: o.now } : {}),
+    db,
+    adapter: live.current,
+    owner: ownerDm,
+    out: ownerNotices,
+    acl,
+    view: () => {
+      const st = consoleSide.status();
+      // "waiting for you" counts every pending approval: held calls, group asks, briefs, memory writes.
+      const activity = s.sessions.activity();
+      return {
+        // A shutdown edits the card to "Down" itself (its "controls card" step).
+        state: st.state === "shutting_down" ? "running" : st.state,
+        sessions: { ...activity, waiting: s.approvals.pending().length },
+        ...(st.stoppedAt === undefined ? {} : { stoppedAt: st.stoppedAt }),
+      };
+    },
+    audit,
+    log,
+  });
+  const stopRenewing = card.renewEvery();
+  // Turns starting, waiting, ending and warm processes closing change the card's counts.
+  const offActivity = s.sessions.onActivity(() => card.changed());
+  const offApprovals = s.approvals.listen({
+    requested: () => card.changed(),
+    resolved: () => card.changed(),
+  });
+  // T10: expiry on the wall clock each minute (a timer can fire late after the Mac slept). T17: the save
+  // cards due (an incident episode quiet for the chat window) go, and open ones past 7 days expire.
+  const sweeper = setInterval(() => {
+    s.desk.sweep();
+    s.researchCards?.sweep();
+    void s.evalCards.tick().catch((err: unknown) => log(`evals: tick: ${(err as Error).message}`));
+  }, 60_000);
+  sweeper.unref();
+  // T11: archive, nudges, card and share expiry, hourly and at start; skipped while stopped. Never a delete.
+  const topicSweep = () => {
+    if (isStopped(db)) return;
+    try {
+      s.linker.sweep();
+    } catch (err) {
+      log(`topics: sweep failed: ${(err as Error).message}`);
+    }
+  };
+  // T17: unsaved eval recordings past their 14 days go on the same hourly sweep (stopped or not).
+  const hourly = () => {
+    s.recorder.sweep();
+    topicSweep();
+  };
+  const topicSweeper = setInterval(hourly, 60 * 60_000);
+  topicSweeper.unref();
+  hourly();
+  // T12: the disk guard and the MR watch each minute (a wake checks every MR once), the idle sweep hourly,
+  // and at start the worktree rows reconciled (only recorded ones are touched).
+  const codingTick = setInterval(
+    () => void s.coding.tick().catch((err: unknown) => log(`coding: tick: ${(err as Error).message}`)),
+    60_000,
+  );
+  codingTick.unref();
+  const codingSweep = setInterval(
+    () => void s.coding.sweep().catch((err: unknown) => log(`coding: sweep: ${(err as Error).message}`)),
+    60 * 60_000,
+  );
+  codingSweep.unref();
+  void s.coding.reconcile().catch((err: unknown) => log(`coding: reconcile: ${(err as Error).message}`));
+  // Repo clones: reconciled at start (half clones deleted, stray keep refs dropped, every repo due a fetch),
+  // then each minute: first clones, the scheduled fetch, removals; the kill switch stops them.
+  const clonesTick = setInterval(
+    () => void s.clones.tick().catch((err: unknown) => log(`clones: tick: ${(err as Error).message}`)),
+    60_000,
+  );
+  clonesTick.unref();
+  void s.clones
+    .reconcile()
+    .then(() => s.clones.tick())
+    .catch((err: unknown) => log(`clones: start: ${(err as Error).message}`));
+  // Skills and packs: packs, the lock and the list re-read when they change (no restart); every pinned
+  // snapshot written at start (then the packs reload so `{source:}` resolves), and the update check hourly.
+  const packWatch = setInterval(() => s.packs.watch(), 15_000);
+  packWatch.unref();
+  // Knowledge §2.8: docs read from repos and the service index follow each repo's read commit (a fetch,
+  // a clone becoming ready): checked each minute, and once at start.
+  const knowledgeTick = () => {
+    void s.packs.access
+      .prepare()
+      .catch((err: unknown) => log(`knowledge: refresh: ${(err as Error).message}`));
+    void s.serviceIndex
+      .refresh(true)
+      .catch((err: unknown) => log(`services: refresh: ${(err as Error).message}`));
+  };
+  const knowledgeWatch = setInterval(knowledgeTick, 60_000);
+  knowledgeWatch.unref();
+  knowledgeTick();
+  const skillsCheck = setInterval(
+    () => void s.skillSources.tick().catch((err: unknown) => log(`skills: tick: ${(err as Error).message}`)),
+    60 * 60_000,
+  );
+  skillsCheck.unref();
+  void s.skillSources
+    .ensurePinned()
+    .then((problems) => {
+      if (problems.length > 0)
+        void ownerDm.send({
+          form: "text",
+          text: `Some pinned skills sources have no snapshot, so their skills and tools are left out: ${problems.join("; ").slice(0, 800)}`,
+        });
+      s.packs.reload();
+      return s.skillSources.tick();
+    })
+    .catch((err: unknown) => log(`skills: start: ${(err as Error).message}`));
+  const handlers = unwiredHandlers(log);
+  // T10: an approval card's click (owner-only, token redeemed) decides it.
+  handlers.approvals = { decide: (i) => s.desk.click(i) };
+  // T6: intake hands the router every allowed message.
+  handlers.router = s.router;
+  // T18: the owner's commands, the controls card's Stop and Start, setup and Stop card clicks, the group
+  // events and the away list. A pick from the away list goes back through the intake (decided again).
+  // Upgrades (upgrade walkthrough §2): `/fushi upgrade` and `/fushi status`, the drain and its hold, the
+  // switch, the reports at start.
+  const liveRelease = readRelease(o.slot?.root ?? "");
+  const upgrades = new Upgrades({
+    ...(o.now ? { now: o.now } : {}),
+    db,
+    audit,
+    home: o.paths.home,
+    appDir: o.paths.appDir,
+    live: {
+      root: o.slot?.root ?? "",
+      commit: liveRelease?.commit ?? o.commit ?? "unknown",
+      version: o.version ?? "unknown",
+      ...(liveRelease?.tag && /^v\d+\.\d+\.\d+/.test(liveRelease.tag) ? { tag: liveRelease.tag } : {}),
+    },
+    schema: () => ({ code: MIGRATIONS.length, floor: schemaFloor(db) }),
+    releases: releasesFor({
+      db,
+      home: o.paths.home,
+      repo: () => base.personaLive.current().upgrade.github,
+      token: () => lifecycle.secrets.get(GITHUB_TOKEN_SECRET),
+      ...(o.github ? { place: o.github } : {}),
+      audit,
+      ...(o.now ? { now: o.now } : {}),
+    }),
+    prepare: prepareRunner({
+      root: o.slot?.root ?? "",
+      paths: o.paths,
+      repo: () => base.personaLive.current().upgrade.github,
+      token: () => lifecycle.secrets.get(GITHUB_TOKEN_SECRET),
+      ...(o.github ? { place: o.github } : {}),
+      minFreeGiB: () => base.personaLive.current().coding.diskPauseGiB,
+    }),
+    staleConfig: () =>
+      base.personaLive.current().upgrade.repo !== undefined
+        ? "Note: `upgrade.repo` in config.yaml isn't used any more (releases come from GitHub, `upgrade.github`); remove it."
+        : undefined,
+    sessions: s.sessions,
+    starter: s.coding,
+    scheduler: s.scheduler,
+    owner: ownerDm,
+    out: ownerNotices,
+    ownerId: () => acl().owner.id,
+    restart: (refs) => void stopper.begin("upgrade", { restart: true, refs }),
+    daemon: () => ({ state: consoleSide.status().state, startedAt: o.startedAt }),
+    onTrial: () => trial?.active() ?? false,
+    logDir: join(o.paths.logsDir, "upgrade"),
+    log,
+  });
+  base.upgradeLate.hold = () => upgrades.holdReason();
+  base.upgradeLate.heldBrief = (briefId) => void upgrades.heldBrief(briefId);
+  base.upgradeLate.startHeld = (sessionId) => {
+    const row = getSession(db, sessionId);
+    void upgrades.held(row ? sessionPlace(row) : "a coding session");
+  };
+  upgradeHooks.promoted = (st) => void upgrades.promoted(st);
+  consoleSide.killSwitch.onChange((st) => {
+    if (st.stopped) void upgrades.stopped();
+  });
+  // The allowlisted groups as `post_to_group` and `/fushi send` name them: the ACL handle and the name from
+  // the groups table (as the chat shows it).
+  const postGroups = () =>
+    acl().chats.map((c) => {
+      const name = getGroup(db, c.id)?.name || undefined;
+      return {
+        chatId: c.id,
+        kind: c.kind,
+        ...(name ? { name } : {}),
+        ...(c.handle ? { handle: c.handle } : {}),
+      };
+    });
+  const commands = new OwnerCommandHandler({
+    ...(o.now ? { now: o.now } : {}),
+    db,
+    audit,
+    acl,
+    aclFile: o.paths.aclFile,
+    adapters: base.adapterNames,
+    adapter: live.current,
+    owner: ownerDm,
+    out: ownerNotices,
+    // ✅ on the command where it was given: fushid's own (out while stopped, and in post_only groups as
+    // the answer to the owner's instruction); never taken off again by a turn's end or a stop.
+    ack: (chatId, messageId) =>
+      void outbox
+        .send(
+          { kind: "chat", chatId },
+          { form: "ack", on: messageId, signal: "done" },
+          { origin: "owner_notice", ownerInstructed: true },
+        )
+        .then((r) => {
+          if (r.outboxId !== undefined) setUnreact(db, r.outboxId, null, "none", new Date());
+        })
+        .catch((err: unknown) => log(`owner commands: ack not sent: ${(err as Error).message}`)),
+    killSwitch: consoleSide.killSwitch,
+    sessions: {
+      rows: () => listSessions(db, {}, undefined, 10_000).filter((r) => r.status !== "closed"),
+      liveState: (id) => s.sessions.liveState(id),
+      stop: (id, by) => {
+        hub.transaction((emit) => s.sessions.stop(id, by, emit));
+      },
+      start: (id, by) => {
+        const waiting = queuedForSession(db, id, ["session_stopped", "busy"]).length;
+        hub.transaction((emit) => s.sessions.resumeStopped(id, by, emit));
+        return waiting;
+      },
+    },
+    picked: (event) => intake.picked(event),
+    memory: s.memory,
+    jobs: s.scheduler.commands(),
+    stickers: { ownerCommand: (i) => s.stickers.ownerCommand(i) },
+    voice: base.voice,
+    people: base.people,
+    ...(base.shell ? { env: () => base.shell?.report() as ReturnType<ShellEnv["report"]> } : {}),
+    // T11: `/fushi topics …`, and pending war-room shares linked when the owner allows the group.
+    topics: { command: (a) => s.linker.command(a), groupAllowed: (chatId) => s.linker.groupAllowed(chatId) },
+    // T12: `/fushi coding …`.
+    coding: { command: (a, by) => s.coding.command(a, by) },
+    // Repo clones: `/fushi repos [fetch <id>]`.
+    repos: {
+      command: (a, by) =>
+        s.clones.command(a, by, (id) => s.repos.refused().find((r) => r.repo === id)?.reason),
+    },
+    // A group the owner's change made polled for alerts starts from now.
+    aclChanged: () => alertPoll.aclChanged(),
+    // Skills and packs: `/fushi skills …`.
+    skills: { command: (a, by) => skillsCommand(s, a, by) },
+    // Write grants: `/fushi grants [revoke <n>]`.
+    grants: { command: async (a, by) => s.writeGrants.command(a, by) },
+    // Knowledge §2.8: `/fushi knowledge overrides | reset <n|doc>`, the owner's class overrides.
+    knowledge: { command: (a, by) => s.packs.refs.command(a, by) },
+    // Upgrades: `/fushi upgrade [vX.Y.Z|cancel]`, `/fushi status`.
+    upgrade: { command: (a, by) => upgrades.command(a, by), status: () => upgrades.status() },
+    // T19: `/fushi stats [last]`.
+    stats: { command: (a) => s.usageReports.command(a) },
+    // Safeguards §2.5: `/fushi send <group>` forwards one of FUSHI's DM messages, verbatim, as the owner's
+    // instruction (a `post_only` group takes it), through the outbox and its membership check.
+    // Safeguards §4 step 4: `/fushi new` closes our DM's conversations that read outside content.
+    conversations: { closeMarked: (chatId, by) => s.router.closeMarked(chatId, by) },
+    send: {
+      db,
+      groups: postGroups,
+      secrets: () => lifecycle.secrets.values(),
+      send: async (chatId, message) => {
+        const r = await outbox.send({ kind: "chat", chatId }, message, {
+          origin: "fushid",
+          ownerInstructed: true,
+        });
+        return r.ok ? { ok: true, ...(r.sent?.messageId ? { messageId: r.sent.messageId } : {}) } : r;
+      },
+    },
+    // T17: `/fushi evals on|off`: config.yaml's `evals.record`, which the Recorder and the cards read live.
+    evals: {
+      recording: s.evalsRecording,
+      setRecording: (on) => {
+        setPersonaConfig(o.paths.personaConfigFile, ["evals", "record"], on);
+      },
+    },
+    // Safeguards §5: `/fushi research` sends a question a session wrote to the researcher, as the owner's
+    // instruction; the answer goes back to that session as a fushid turn (outside content: it marks it).
+    ...(s.researcher
+      ? {
+          research: {
+            db,
+            offered: (sessionId: string) => {
+              const row = getSession(db, sessionId);
+              return row !== undefined && offers(row.profile, "research");
+            },
+            ask: (a: ResearchAsk) => (s.researcher as Researcher).ask(a),
+            deliver: (sessionId: string, text: string, dedupId: string) => {
+              const row = getSession(db, sessionId);
+              if (!row) return "gone" as const;
+              const now = (o.now ?? (() => new Date()))().toISOString();
+              const r = s.sessions.resumeFor(sessionId, {
+                dedupId,
+                chatId: row.chatId,
+                chatKind: "dm",
+                sender: "fushid",
+                senderIsOwner: false,
+                text,
+                receivedAt: now,
+              });
+              return r === "gone" ? ("gone" as const) : ("delivered" as const);
+            },
+            later: (text: string) => void ownerDm.send({ form: "text", text }),
+          },
+        }
+      : {}),
+    log,
+  });
+  commands.startSweeper();
+  handlers.commands = commands;
+  const liveWindowMs = () => (o.config.persona.routing.chatWindowMinutes ?? 30) * 60_000;
+  const intake = new Intake({
+    ...(o.now ? { now: o.now } : {}),
+    db,
+    audit,
+    acl,
+    adapter: live.current,
+    ...handlers,
+    // A blocked-host card's click (owner-only, token checked): T7 host access.
+    hosts: { decide: (i) => void s.hosts.decide(i) },
+    // A write grant card's click (owner-only, token checked): owner sessions' folders.
+    grants: { decide: (i) => void s.writeGrants.decide(i) },
+    // Sticker sightings (the first is described) and the owner's sticker-card clicks (owner-only, token checked).
+    stickers: { sighted: (x) => s.stickers.sighted(x), click: (i) => void s.stickers.click(i) },
+    // Topic cards (T11): suggestions, Merge or Relate, nudges, deletes (owner-only, token checked).
+    topics: { click: (i) => s.linker.click(i) },
+    // Coding cards (T12): a dirty worktree's cleanup, an idle session, a failed start.
+    coding: { click: (i) => s.coding.click(i) },
+    repos: { click: (i) => s.clones.click(i) },
+    // Upgrades: the confirm card and the deadline question.
+    upgrade: { click: (i) => upgrades.click(i) },
+    // Skills and packs: an update card's Pin or Not now.
+    skills: { click: (i) => void s.skillSources.click(i) },
+    // Knowledge §2.8: a repo-read doc's change notice: Keep or Make owner-only.
+    knowledge: { click: (i) => void s.packs.refs.click(i) },
+    // T19: the weekly report's offer card and its time-saved question.
+    metrics: { click: (i) => void s.usageReports.click(i) },
+    // T17: the save card's taps, and the owner's 👎 on a reply (its episode's card at once).
+    evals: { click: (i) => void s.evalCards.click(i), rated: (r) => s.evalCards.rated(r) },
+    // The owner's reply to a brief's card: its changes (T10); to a saved eval case's card: its cause (T17).
+    // Safeguards §5: to a research card: the questions as they should be (they run as the owner's words).
+    ownerReplies: {
+      take: (m) =>
+        s.desk.ownerReply(m) || s.evalCards.ownerReply(m) || (s.researchCards?.ownerReply(m) ?? false),
+    },
+    // Safeguards §5: a tainted owner session's research card: Run all or No (owner-only, token checked).
+    ...(s.researchCards ? { research: { click: (i) => void s.researchCards?.click(i) } } : {}),
+    startedAt: o.startedAt,
+    liveWindowMs,
+    ownerDmKnown: () => void card.ensure(),
+    log,
+  });
+  // A platform may not reliably redeliver what was sent while nobody was connected: read it when the adapter
+  // first connects and after each drop; each message younger than the chat window is handled live, older
+  // ones go to the away list.
+  const history = startBackfill({
+    ...(o.now ? { now: o.now } : {}),
+    db,
+    acl,
+    adapter: live.current,
+    intake,
+    config: {
+      lookBackMs: o.config.persona.backfill.lookBackHours * 60 * 60 * 1000,
+      maxPerChat: o.config.persona.backfill.maxMessagesPerChat,
+    },
+    audit,
+    log,
+    liveWindowMs,
+    notify: (summary) => {
+      log(`away list: ${awayLine(summary)}`);
+      commands.arrivedWhileAway(summary);
+    },
+    after: () => consoleSide.reporter.sync(),
+  });
+  // Where the platform doesn't push other bots' messages, the groups with an alert source are polled for them
+  // (T5; AlertPoll reads `capabilities.botMessagesPushed`).
+  const alertPoll = new AlertPoll({
+    ...(o.now ? { now: o.now } : {}),
+    db,
+    acl,
+    adapter: live.current,
+    intake,
+    pollSeconds: () => base.personaLive.current().alerts.pollSeconds,
+    liveWindowMs,
+    lookBackMs: () => o.config.persona.backfill.lookBackHours * 60 * 60 * 1000,
+    history,
+    startedAt: o.startedAt,
+    notify: (text) => notices.publish("owner.notice", { text }),
+    log,
+  });
+  alertPoll.start();
+
+  // 6. The configured adapter, made by the lifecycle once its secrets are set.
+  const chat: AdapterSpec = {
+    name: base.adapter.name,
+    requiredSecrets: base.adapter.requiredSecrets,
+    create(secrets, link) {
+      const adapter = base.adapter.create({
+        secrets,
+        store: new RegistryAdapterStore(db),
+        sink: intake.sink,
+        link: {
+          connected: () => {
+            link.connected();
+            trial?.connected();
+            history.connected();
+            void card.ensure();
+            // Approval cards owed while the adapter was down, and card edits that failed (T10).
+            void s.desk.connected();
+            // The allowlisted groups' member names, for naming senders without the directory.
+            void adapter.warmMemberNames?.(acl().chats.map((c) => c.id));
+            // Groups FUSHI is in that nothing records: their setup cards (first setup, T18).
+            void commands.connected();
+            // Job runs waiting for the chat after a start or a wake go now (T13).
+            s.scheduler.connected();
+            // T19: the weekly report's offer, once ever, when the owner's DM is known.
+            void s.usageReports.offer().catch((err: unknown) => log(`metrics: ${(err as Error).message}`));
+            // Sends left waiting by the last fushid: under an hour old resent with their own key, older dropped.
+            void outbox.resumeAtStart().catch((err: unknown) => log(`outbox: ${(err as Error).message}`));
+            // Messages queued for busy sessions before a restart go out once the chat is back.
+            s.sessions.deliverQueued();
+            // The upgrade's lines a start owes (the last switch's outcome), once the chat can take them.
+            void upgrades.connected().catch((err: unknown) => log(`upgrade: ${(err as Error).message}`));
+            // A parked spare for the routing model, so the first unclear message doesn't wait for a start;
+            // one that failed while the network was down (or the Mac asleep) is retried now.
+            s.routeModel.rewarm?.();
+          },
+          disconnected: (error) => {
+            trial?.disconnected();
+            history.disconnected();
+            link.disconnected(error);
+          },
+        },
+        log,
+      });
+      live.set(adapter);
+      return {
+        start: () => adapter.start(),
+        stop: async () => {
+          live.clear();
+          await adapter.stop();
+        },
+        connection: () => adapter.connection(),
+      };
+    },
+  };
+
+  // 7. The lifecycle. A session that ran when the last fushid died is idle again (its process group is
+  // killed) before anything can reach it.
+  s.sessions.reconcileAtStart();
+  s.router.start();
+  // T13: runs a dead fushid left going are failed, never redone; then the 5 s tick (catch up once).
+  s.scheduler.start();
+  for (const e of o.opened ?? [])
+    audit.write({
+      actor: "fushid",
+      kind: e.kind === "backup" ? "registry.backup" : "registry.newer",
+      decision: e.kind === "backup" ? "done" : "running",
+      refs:
+        e.kind === "backup"
+          ? { file: e.file, from: e.from, to: e.to }
+          : { registry: e.registry, code: e.code, floor: e.floor },
+    });
+  const onTrial = trial?.start();
+  void upgrades.atStart().catch((err: unknown) => log(`upgrade: at start: ${(err as Error).message}`));
+  audit.write({
+    actor: "fushid",
+    kind: "daemon.started",
+    decision: "started",
+    refs: {
+      ...(o.slot ? { slot: o.slot.root, via: o.slot.via ?? "current" } : {}),
+      trial: onTrial !== undefined,
+      ...(onTrial ? { upgrade: onTrial.id } : {}),
+    },
+  });
+  const daemon = new Daemon({
+    console: consoleSide.server,
+    adapters: [chat],
+    loadSecrets: () => loadSecrets(o.paths.secretsDir, o.paths.secretsFile),
+    audit,
+    state: lifecycle,
+  });
+  notices.answer("secrets.changed", () => daemon.secretsChanged());
+  // Before the start: its last change (limited → running once the adapter connected) must reach the card.
+  reportControls(consoleSide, daemon, card);
+
+  // T16: the clean shutdown (design §15): stop new work, end running work keeping the sessions, keep
+  // unsent replies, the controls card marked down while the chat is still connected, then the chat and the
+  // console, then the registry. One hard deadline over all of it (./shutdown.ts).
+  const shutdownSteps = (by: string, options: BeginOptions): ShutdownStep[] => [
+    {
+      name: "stop new work",
+      run: () => {
+        trial?.stop();
+        upgrades.close();
+        // `daemon.status` says shutting_down; every other console request is refused from here on.
+        consoleSide.reporter.changed();
+        stopRenewing();
+        commands.close();
+        alertPoll.stop();
+        offActivity();
+        offApprovals();
+        clearInterval(sweeper);
+        // The scheduler stops first: runs going end `shutdown`; missed slots follow "catch up once".
+        s.scheduler.stop();
+        s.evals.stop();
+        clearInterval(topicSweeper);
+        clearInterval(codingTick);
+        clearInterval(codingSweep);
+        clearInterval(packWatch);
+        clearInterval(knowledgeWatch);
+        clearInterval(skillsCheck);
+        s.desk.close();
+        base.shell?.stop();
+        rotator?.stop();
+      },
+    },
+    {
+      // Waiting sends stay `pending`: the next start sends those still under an hour old.
+      name: "keep unsent replies",
+      run: () => outbox.close(),
+    },
+    {
+      name: "stop routing",
+      run: () => {
+        s.refresher.stop();
+        s.router.stop();
+        s.routeModel.close?.();
+        s.summaryModel.close?.();
+      },
+    },
+    {
+      // Interrupted, tools killed, each card and SDK session ID saved; at most 10 s of the deadline.
+      name: "sessions",
+      run: (deadline) =>
+        s.sessions.shutdown(new Date(Math.min(deadline.getTime() - 3_000, Date.now() + 10_000))),
+    },
+    {
+      // Before the chat connection closes: the edit needs it (a departure from §15's order).
+      name: "controls card",
+      run: (deadline) =>
+        card.shutdown(
+          Math.max(0, Math.min(3_000, deadline.getTime() - Date.now() - 1_000)),
+          options.restart ? downForSwitch(o.paths.home) : undefined,
+        ),
+    },
+    { name: "chat and console", run: () => daemon.stop() },
+    {
+      name: "registry",
+      run: () => {
+        audit.write({
+          actor: by === "console" ? "console" : "fushid",
+          kind: "daemon.shutdown",
+          decision: "done",
+          refs: {
+            by: by === "console" ? "owner" : by,
+            ...(options.restart ? { restart: true } : {}),
+            ...(options.refs ?? {}),
+          },
+        });
+        db.close();
+      },
+    },
+  ];
+  const stopper = new Shutdown({
+    steps: shutdownSteps,
+    log,
+    ...(o.shutdownDeadlineMs === undefined ? {} : { deadlineMs: o.shutdownDeadlineMs }),
+    ...(o.exit ? { exit: o.exit } : {}),
+  });
+
+  return {
+    daemon,
+    console: consoleSide,
+    stopper,
+    shutdown: (by = "owner", options = {}) => stopper.begin(by, options),
+    watchPacks: () => s.packs.watch(),
+    exitCode: (code) => trialExitCode(code, trial?.active() ?? false, stopper.by()),
+  };
+}
+
+/**
+ * Step 3 (T7, T6): approvals, persona memory, the session manager and the router. The session manager
+ * comes before the router, which delivers to it; what the sessions tell the router goes by notices.
+ * Sessions send through the outbox (T9); after each turn the episode's label and summary are refreshed.
+ * T10's approval desk comes first: the sessions' `ask_owner` and `brief` go to it. T13's scheduler comes
+ * before both: the desk shows its job cards and the sessions call its tools; it starts runs, resumes
+ * follow-ups and records job approvals through questions the session manager and the desk answer.
+ */
+function sessionsAndRouting(
+  b: Base,
+  hub: EventHub,
+  outbox: Outbox,
+  ownerDm: OwnerDm,
+  chatOut: ChatOut,
+  ownerNotices: Pick<ChatOut, "edit">,
+) {
+  const { db, notices, audit, paths, config, lifecycle, live, acl, log } = b;
+  // Taken once, before the trial or anything else rewrites state.json: an upgrade's restart is named only
+  // in the start right after it (§2.9).
+  const shutdownWhy = takeShutdownWhy(paths.home);
+  // What the cards and the console show of an approval: known secret values and credential-looking values
+  // masked (the recorded action stays exact).
+  const redact = redactor(() => lifecycle.secrets.values());
+  const approvals = new Approvals({ ...(b.now ? { now: b.now } : {}), db, hub, audit, redact });
+  const notifier = new OsNotifier({ secrets: () => lifecycle.secrets, log });
+  // T12 Q9: the repo registry, re-read when repos.yaml changes (like the ACL); Q6: the persona config's
+  // owner-maintained docHosts, re-read when config.yaml changes. Neither waits for a restart.
+  // Repo clones (repo-clones.md): FUSHI's own clone of each repo with a remote; the registry reads a clone
+  // once it is ready (a clone's state change reloads it).
+  const cloneBook = new CloneBook(db);
+  const repos = new RepoSource({
+    file: paths.reposFile,
+    paths,
+    audit,
+    notify: (text) => void ownerDm.send({ form: "text", text }),
+    clones: cloneBook,
+  });
+  // Safeguards §2.3: `readOwnerMemory` is retired (coding sessions read only their own places): logged once.
+  const ownerMemory = repos
+    .current()
+    .filter((r) => r.readOwnerMemory)
+    .map((r) => r.id);
+  if (ownerMemory.length > 0)
+    log(
+      `repos.yaml: readOwnerMemory is retired and ignored (${ownerMemory.join(", ")}): coding sessions read only their own places`,
+    );
+  const repoGit = spawnGit({ secrets: () => lifecycle.secrets });
+  const clones = new Clones({
+    ...(b.now ? { now: b.now } : {}),
+    db,
+    book: cloneBook,
+    audit,
+    git: repoGit,
+    paths,
+    repos: () => repos.current(),
+    everyMinutes: () => repos.fetchConfig().everyMinutes,
+    disk: new DiskGuard({ limits: () => b.personaLive.current().coding }),
+    owner: ownerDm,
+    out: ownerNotices,
+    ownerId: () => acl().owner.id,
+    log,
+  });
+  const personaLive = b.personaLive;
+  // T14: the packs the persona config lists, loaded once at start: their tool manifests (sessions, the desk
+  // and the scheduler read them), skills (linked into the persona's skills folder), policy and docs.
+  // Knowledge read from registered repos (knowledge.md §2.8): tracked files at each repo's read commit,
+  // through git's read hardening and no transport.
+  const knowledgeGit = realSourceGit({ secrets: () => lifecycle.secrets, readOnly: true });
+  const packs = installedPacks(b, ownerDm, {
+    repos: () => repos.current(),
+    git: knowledgeGit,
+    out: ownerNotices,
+  });
+  const serviceIndex = new ServiceIndex({ git: knowledgeGit, repos: () => repos.current(), log });
+  const serviceHints = new ServiceHints({
+    db,
+    index: serviceIndex,
+    repos: () => repos.current(),
+    docVisible: (id, profile, chatId) => {
+      const d = packs.access.library().get(id);
+      return d !== undefined && visible(d, packs.access.viewer(profile, chatId));
+    },
+  });
+  const manifest = (): readonly ToolSpec[] => packs.load.tools;
+  // Skills and packs: the sources' mirrors and pinned snapshots, the daily check and its DM cards, pins.
+  const sourceGit = realSourceGit({ secrets: () => lifecycle.secrets });
+  const skillSources = new SkillSources({
+    db,
+    audit,
+    git: sourceGit,
+    sourcesDir: paths.sourcesDir,
+    lockFile: paths.lockFile,
+    lock: packs.lock,
+    config: () => personaLive.current().skills,
+    scripts: () => packs.load.scripts,
+    validate: packs.validate,
+    owner: ownerDm,
+    out: ownerNotices,
+    ownerId: () => acl().owner.id,
+    changed: () => packs.reload(),
+    log,
+  });
+  // Undeclared hosts a tool tried: blocked by the runner; the owner hears once per tool and host per run.
+  const blockedToldOwner = new Set<string>();
+  // The Gate before every typed tool that reads a repo (repo-clones.md §2.3): the scheduler's checks and the
+  // desk's approved actions run through here; the session manager runs it itself.
+  const runManifestTool = async (
+    spec: ToolSpec,
+    input: unknown,
+    ctx: { sessionId: string; signal: AbortSignal },
+  ) => {
+    const g = await gateCall(clones, spec, input);
+    if (!g.ok) {
+      audit.write({
+        actor: ctx.sessionId,
+        kind: "tool.call",
+        decision: "refused",
+        reason: "gate",
+        refs: { tool: spec.name, dataClass: spec.dataClass },
+      });
+      return gateRefusal(spec, g.reason);
+    }
+    return withGateNote(await runUngated(spec, input, ctx), g.note);
+  };
+  const runUngated = (spec: ToolSpec, input: unknown, ctx: { sessionId: string; signal: AbortSignal }) =>
+    runTool(spec, input, {
+      repos: { repos: [...repos.current()] },
+      secrets: lifecycle.secrets,
+      audit,
+      actor: ctx.sessionId,
+      signal: ctx.signal,
+      // A passthrough tool's `writable` folders are checked against these (src/core/manifests/run.ts).
+      homes: { home: homedir(), fushiHome: paths.home },
+      blockedHosts: (tool, hosts, worked) => {
+        const fresh = hosts.filter((h) => !blockedToldOwner.has(`${tool} ${h}`));
+        if (fresh.length === 0) return;
+        for (const h of fresh) blockedToldOwner.add(`${tool} ${h}`);
+        notices.publish("owner.notice", {
+          text: `${tool} tried to reach ${fresh.join(", ")}, which its pack doesn't declare: blocked${worked ? "; the tool still worked" : ", and the tool failed (it may need that host)"}. Declare it in the pack's tools.yaml if it should be allowed.`,
+        });
+      },
+    });
+  const groupName = async (chatId: string): Promise<string | undefined> => {
+    const a = live.current();
+    if (!a) return undefined;
+    try {
+      return (await a.groupMetadata(chatId, acl().owner.tenantId)).name || undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  // T13: timed jobs, follow-ups and login reminders. It reaches the sessions and the desk, built after it,
+  // through questions they answer below.
+  const scheduler = new Scheduler({
+    ...(b.now ? { now: b.now } : {}),
+    db,
+    hub,
+    audit,
+    held: () => b.upgradeLate.hold?.() !== undefined,
+    sessions: {
+      start: (spec) =>
+        notices.ask("scheduler.startRun", spec, () => {
+          throw new Error("the session manager isn't running");
+        }),
+      resumeFor: (sessionId, turn) =>
+        notices.ask("scheduler.resume", { sessionId, turn }, () => "gone" as const),
+      kill: (sessionId, by, emit) =>
+        notices.ask("scheduler.closeRun", { sessionId, by, emit }, () => undefined),
+    },
+    requestJob: (from, action, reason) =>
+      notices.ask("scheduler.requestJob", { from, action, reason }, () => {
+        throw new Error("the approval desk isn't running");
+      }),
+    acl,
+    ownerDmChat: () => ownerDm.chatId(),
+    connected: () => live.current()?.connection().connected === true,
+    checkDestination: async (chatId, ownerSetUp) => {
+      const a = live.current();
+      if (!a) return { ok: false, reason: "adapter-not-running" };
+      return checkBeforeSend({ kind: "chat", chatId }, acl(), a, SEND_MEMBERSHIP_MAX_AGE_MS, {
+        ownerInstructed: ownerSetUp,
+      });
+    },
+    chatName: groupName,
+    notifyOwner: (text) => void ownerDm.send({ form: "text", text }),
+    // A job card shown in its group passes the drafting session's group reply checks.
+    groupCheck: (text, sessionId) => {
+      const r = config.persona.replies;
+      const c = checkGroupText(text, {
+        read: new SessionReads({ db, minChars: () => r.overlapMinChars }).has(sessionId),
+        overlapLines: r.overlapLines,
+        overlapMinChars: r.overlapMinChars,
+        identifiers: [...builtinIdentifiers(b.adapterNames), ...compileIdentifiers(r.identifierPatterns)],
+        secrets: lifecycle.secrets.values(),
+      });
+      return c.ok ? { ok: true } : { ok: false, reason: c.reason };
+    },
+    manifest,
+    runTool: runManifestTool,
+    logins: () => config.persona.logins,
+    // T19: the weekly usage report, a built-in job run in code.
+    builtin: (_action, run) =>
+      notices.ask("scheduler.builtin", { slot: run.slot }, () =>
+        Promise.resolve({ ok: false as const, error: "the usage reports aren't running" }),
+      ),
+    log,
+  });
+  // T19: the weekly usage report (its offer card, the run, the time-saved card) and `/fushi stats`.
+  const usageReports: UsageReports = new UsageReports({
+    ...(b.now ? { now: b.now } : {}),
+    db,
+    audit,
+    acl,
+    owner: ownerDm,
+    out: ownerNotices,
+    createJob: (j) => scheduler.createBuiltin(j),
+    hasJob: () =>
+      db
+        .prepare(
+          "SELECT 1 FROM jobs WHERE action = 'usage_report' AND status IN ('active', 'paused') LIMIT 1",
+        )
+        .get() !== undefined,
+    timeZone: () => Intl.DateTimeFormat().resolvedOptions().timeZone,
+    log,
+  });
+  notices.answer("scheduler.builtin", (q) => usageReports.run(q.slot));
+  // T10: approval cards in the owner's DM, the OS notification when they can't go, group asks and briefs.
+  const desk = new ApprovalDesk({
+    ...(b.now ? { now: b.now } : {}),
+    db,
+    approvals,
+    audit,
+    owner: ownerDm,
+    out: ownerNotices,
+    ownerId: () => acl().owner.id,
+    connected: () => live.current()?.connection().connected === true,
+    notify: () => void notifier.notify(),
+    addNote: (sessionId, note) => notices.publish("approval.outcome", { sessionId, note }),
+    groupLine: async (chatId, replyTo, text) => {
+      const r = await outbox.send(
+        { kind: "chat", chatId, ...(replyTo ? { replyTo } : {}) },
+        { form: "text", text },
+        { origin: "fushid" },
+      );
+      if (!r.ok) log(`approvals: group line not sent: ${r.reason}`);
+    },
+    chatLabel: (chatId) => {
+      if (chatId === ownerDm.chatId()) return "the owner's DM";
+      const c = acl().chats.find((x) => x.id === chatId);
+      return c ? `a ${c.kind} group (${chatId})` : chatId;
+    },
+    repos: () => repos.current(),
+    ownerTool: (name) => manifest().find((t) => t.name === name),
+    runTool: runManifestTool,
+    // T13: a job card goes into the group the job posts to (the owner asked for it there).
+    jobs: {
+      destination: (action) => scheduler.cardDestination(action),
+      card: (action) => scheduler.cardLines(action),
+      check: (text, sessionId) => scheduler.cardCheck(text, sessionId),
+      approved: (a, action, by) => scheduler.approved(a, action, by),
+    },
+    groupCard: async (chatId, message, o) => {
+      const r = await outbox.send({ kind: "chat", chatId }, message, {
+        origin: "fushid",
+        ownerInstructed: o.ownerInstructed,
+      });
+      return r.ok ? { ok: true, sent: r.sent } : { ok: false, reason: r.reason };
+    },
+    // T12: the approved brief's coding session (the coding desk, below).
+    coding: { start: (b) => coding.start(b) },
+    redact,
+    // 2026-11-18: a workspace change's card, as the request was planned.
+    workspaceCard: (input) => workspace.card(input),
+    log,
+  });
+  // Blocked-host cards (T7): the owner's tap widens the allowlist; fushid writes config.yaml, never a session.
+  const hosts = new HostAccess({
+    ...(b.now ? { now: b.now } : {}),
+    db,
+    audit,
+    configFile: paths.personaConfigFile,
+    companyHosts: config.persona.sessions.companyHosts,
+    hostKinds: config.persona.sessions.hostKinds,
+    owner: ownerDm,
+    out: ownerNotices,
+    ownerId: () => acl().owner.id,
+    sessions: {
+      addNote: (sessionId, note) => notices.publish("approval.outcome", { sessionId, note }),
+      widened: (sessionId) => notices.publish("session.networkWidened", { sessionId }),
+    },
+    // Safeguards §3: the session's mark as the registry holds it (set before the tool that read the outside
+    // content returns); a session the registry doesn't know counts as marked.
+    outside: (sessionId) => getSession(db, sessionId)?.outsideContent ?? true,
+    log,
+  });
+  // The network floor (safeguards §3): a host no kind covers counts as multi-tenant and leaves every
+  // sandbox; the owner is told which, once per start, to classify them in config.yaml (a host under
+  // `company.domains` gets its own line, and a company host outside them is named: a possible typo).
+  {
+    const kinds = config.persona.sessions.hostKinds;
+    const listed = [
+      ...config.persona.sessions.companyHosts,
+      ...config.persona.sessions.docHosts,
+      ...repos.current().flatMap((r) => r.hosts),
+    ];
+    const text = floorNote(listed, kinds, {
+      domains: config.persona.company.domains,
+      companyHosts: config.persona.sessions.companyHosts,
+    });
+    if (text !== undefined) {
+      log(`network floor: ${text}`);
+      notices.publish("owner.notice", { text });
+    }
+  }
+  // Write grants (owner sessions, 2026-11-18): the owner's tap on a grant card widens an owner session's
+  // write scope; fushid records the grant, never a session.
+  const writeGrants = new WriteGrants({
+    ...(b.now ? { now: b.now } : {}),
+    db,
+    audit,
+    owner: ownerDm,
+    out: ownerNotices,
+    ownerId: () => acl().owner.id,
+    home: homedir(),
+    fushiHome: paths.home,
+    scopeChanged: (sessionId) => notices.publish("session.writeScopeChanged", { sessionId }),
+    // Safeguards §3: a grant tapped after the session was marked is decided again.
+    outside: (sessionId) => getSession(db, sessionId)?.outsideContent ?? true,
+    // Safeguards §4: the owner's trusted folders, which no session writes.
+    trusted: () => trustedFolders({ persona: config.persona, paths }, homedir()),
+    log,
+  });
+  // The workspace tools (2026-11-18): live facts about FUSHI's repos and trees for sessions, and the repo
+  // changes an owner session asks for, made by fushid after the owner's tap.
+  const workspace = new Workspace({
+    repos,
+    clones,
+    coding: {
+      treeFacts: () => coding.treeFacts(),
+      closeTree: (worktreeId, by) => coding.closeTree(worktreeId, by),
+    },
+    reposFile: paths.reposFile,
+    fushiHome: paths.home,
+    companyHosts: () => hosts.companyHosts(),
+    sessionWritable: () => [
+      "/tmp",
+      tmpdir(),
+      paths.sessionsDir,
+      paths.shellTmpDir,
+      paths.worktreesDir,
+      ...liveGrants(db).map((g) => g.folder),
+    ],
+  });
+  // The sticker library (src/core/stickers): each sticker described once from its frames by the small
+  // model on the router's host options; a real person in one asks the owner, by a card in their DM.
+  const tmpDir = join(paths.runDir, "tmp", paths.persona);
+  // Safeguards §2.8: one image tool for every decode (`view_image`'s and `send_image`'s), `sips` under its
+  // Seatbelt sandbox, which never reads FUSHI's runtime home (its secrets, registry and persona) but the
+  // call's own temp folder.
+  const imageToolOptions = { secrets: () => lifecycle.secrets, readDenies: [realpathHome(paths.home)] };
+  const imageTool = platformImageTool(imageToolOptions);
+  // The same sandbox for the sticker library's ffmpeg and `sips` (other people's animated stickers).
+  const imageRunner = sandboxedRunner({ ...imageToolOptions, timeoutMs: FRAMES_TIMEOUT_MS });
+  const stickers = new StickerLibrary({
+    ...(b.now ? { now: b.now } : {}),
+    db,
+    audit,
+    adapter: live.current,
+    frames: new StickerFrames({
+      tmpDir,
+      secrets: () => lifecycle.secrets,
+      ffmpeg: findFfmpeg(),
+      run: imageRunner,
+    }),
+    model: b.modules.runtime.stickerModel({
+      secrets: () => lifecycle.secrets,
+      never: b.neverPassed,
+      configDir: paths.claudeConfigDir,
+      cwd: join(paths.personaDir, "router"),
+      onStderr: (t) => log(`sticker model: ${t.trim().slice(0, 300)}`),
+      log,
+    }),
+    owner: ownerDm,
+    out: ownerNotices,
+    ownerId: () => acl().owner.id,
+    ownerTenant: () => acl().owner.tenantId,
+    chatName: async (chatId) => {
+      const a = live.current();
+      if (!a) return undefined;
+      try {
+        const m = await a.membership(chatId, { maxAgeMs: 60_000 });
+        if (m.kind === "dm") return m.peerId === acl().owner.id ? "your DM" : "a DM";
+        return (await a.groupMetadata(chatId, acl().owner.tenantId)).name || undefined;
+      } catch {
+        return undefined;
+      }
+    },
+    // "Also OK to send in": the allowlisted groups FUSHI is in, by name; none with people from outside.
+    groups: async () => {
+      const a = live.current();
+      if (!a) return [];
+      const out: Array<{ chatId: string; name: string }> = [];
+      for (const c of acl().chats) {
+        try {
+          const meta = await a.groupMetadata(c.id, acl().owner.tenantId);
+          if (meta.outsideMembers === 0) out.push({ chatId: c.id, name: meta.name || c.id });
+        } catch {}
+      }
+      return out;
+    },
+    log,
+  });
+  const memory = new PersonaMemory({
+    ...(b.now ? { now: b.now } : {}),
+    db,
+    dir: paths.memoryDir,
+    approvals,
+    repos: () => repos.current(),
+    secrets: () => lifecycle.secrets,
+    adapters: b.adapterNames,
+    styleMaxChars: config.persona.sessions.styleEntryMaxChars,
+    audit,
+    onApprovalOutcome: (sessionId, note) => notices.publish("approval.outcome", { sessionId, note }),
+  });
+  const ownSends = {
+    recordOwn: (chatId: string, messageId: string, sessionId: string | undefined, text: string) =>
+      notices.publish("chat.ownSent", { chatId, messageId, sessionId, text }),
+  };
+  // T11: topics. The Linker is the only code that creates, links, merges or relates topics; sessions only
+  // read, add and suggest. T14: the packs' policy behind the TopicPolicy port (alert keys, ID anchors).
+  const topicPolicy = packs.topicPolicy;
+  const linker = new TopicLinker({
+    ...(b.now ? { now: b.now } : {}),
+    db,
+    audit,
+    acl,
+    config: () => config.persona.topics,
+    episodeIdleDays: () => config.persona.routing.episodeIdleDays,
+    policy: topicPolicy,
+    owner: ownerDm,
+    out: ownerNotices,
+    sessions: { addNote: (sessionId, note) => sessions.addNote(sessionId, note) },
+    chatName: (chatId) => getGroup(db, chatId)?.name || undefined,
+    log,
+  });
+  const personNames = async (
+    ids: readonly string[],
+    chatId: string,
+  ): Promise<ReadonlyMap<string, string>> => {
+    const a = live.current();
+    const names = new Map<string, string>();
+    const name =
+      a?.capabilities.memberNames && a.personName
+        ? a.personName.bind(a)
+        : a?.capabilities.contactLookup && a.lookupPerson
+          ? async (id: string) => (await a.lookupPerson?.(id))?.name
+          : undefined;
+    if (!name) return names;
+    await Promise.all(
+      ids.slice(0, 20).map(async (id) => {
+        const n = await name(id, { chatId }).catch(() => undefined);
+        if (n) names.set(id, n);
+      }),
+    );
+    return names;
+  };
+  // T17: the eval suite's store, the live Recorder (session turns' typed-tool calls only: the scheduler's
+  // and the desk's runs pass no tap) and the save card. `evals.record` is read live.
+  const evalsRecording = () => personaLive.current().evals.record;
+  const evalStore = new EvalStore(paths.evalsDir);
+  const recorder = new Recorder({
+    ...(b.now ? { now: b.now } : {}),
+    store: evalStore,
+    enabled: evalsRecording,
+    audit,
+    notifyOwner: (text) => void ownerDm.send({ form: "text", text }),
+    log,
+  });
+  const evalCards = new EvalCards({
+    ...(b.now ? { now: b.now } : {}),
+    db,
+    audit,
+    acl,
+    owner: ownerDm,
+    out: ownerNotices,
+    store: evalStore,
+    enabled: evalsRecording,
+    quietMs: () => (personaLive.current().routing.chatWindowMinutes ?? 30) * 60_000,
+    chatInfo: (chatId) => {
+      const name = getGroup(db, chatId)?.name;
+      return name ? { name } : {};
+    },
+    personNames,
+    adapters: b.adapterNames,
+    log,
+  });
+  const sessionSkills: SessionSkills = {
+    forSession: (i) => packs.sets.forSession(i),
+    mismatch: ({ sessionId, profile, problems }) =>
+      void ownerDm.send({
+        form: "text",
+        text: `Session ${sessionId} (${profile}) was ended before its first turn: it loaded what its lock doesn't list (${problems.join("; ").slice(0, 600)}).`,
+      }),
+  };
+  // T17 phase B: eval runs, inside fushid on their own temporary registries (Q1), started over the console.
+  const evals = evalRuns({
+    db,
+    hub,
+    audit,
+    store: evalStore,
+    paths,
+    persona: () => config.persona,
+    tools: manifest,
+    repos: () => repos.current(),
+    secrets: () => lifecycle.secrets,
+    runtime: b.modules.runtime,
+    adapters: b.adapterNames,
+    neverPassed: b.neverPassed,
+    memory,
+    library: () => packs.access.library(),
+    topicPolicy: packs.topicPolicy,
+    packDirs: () => packs.dirs,
+    skills: sessionSkills,
+    packs: () => packs.load.packs.map((p) => ({ name: p.name, version: p.version, hash: p.hash })),
+    lock: () => packs.lock.current().stamp,
+    readRoots: () => [
+      paths.sourcesDir,
+      bundledPacksDir(),
+      join(paths.home, "packs"),
+      join(paths.personaClaudeDir, "skills"),
+    ],
+    ...(b.commit ? { commit: b.commit } : {}),
+    log,
+  });
+  const people = new PeopleAccess({
+    notes: b.people,
+    adapter: live.current,
+    groups: () => acl().chats.map((c) => c.id),
+  });
+  // Safeguards §5: the quarantined researcher, a throwaway run per question on the runtime module's research
+  // model (no sessions row): its web public only, its caps counted in the audit log.
+  const researchModel = b.modules.runtime.researchModel?.({
+    secrets: () => lifecycle.secrets,
+    never: b.neverPassed,
+    configDir: paths.claudeConfigDir,
+    cwd: join(paths.personaDir, "research"),
+    onStderr: (t) => log(`research model: ${t.trim().slice(0, 300)}`),
+    log,
+  });
+  // Offered only once the owner turned it on and named the company's domains (its fetches run inside the
+  // company network); otherwise the owner hears why once (per reason), and `fushi doctor` says it.
+  const researchReady = researchReadiness(config.persona);
+  // The deprecated `research.companyDomains` is read as part of `company.domains`; the owner hears once to
+  // move it.
+  if (config.persona.research.companyDomains !== undefined) {
+    log("config: research.companyDomains is deprecated, read as part of company.domains");
+    tellCompanyDomainsAliasOnce({
+      db,
+      audit,
+      persona: config.persona,
+      tell: (text) => notices.publish("owner.notice", { text }),
+    });
+  }
+  if (!researchReady.offered && researchModel) {
+    log(`research: not offered: ${researchReady.missing}`);
+    const told = db
+      .prepare("SELECT 1 FROM audit WHERE kind = 'research.off' AND reason = ? LIMIT 1")
+      .get(researchReady.missing);
+    if (!told) {
+      audit.write({ actor: "fushid", kind: "research.off", decision: "told", reason: researchReady.missing });
+      notices.publish("owner.notice", { text: researchOffLine(researchReady.missing) });
+    }
+  }
+  const researcher =
+    researchModel && researchReady.offered
+      ? new Researcher({
+          ...(b.now ? { now: b.now } : {}),
+          db,
+          audit,
+          model: researchModel,
+          web: () => ({
+            companyDomains: config.persona.company.domains,
+            companyHosts: config.persona.sessions.companyHosts,
+            privateHosts: config.persona.sessions.hostKinds.private,
+            credentialedHosts: config.persona.sessions.hostKinds.credentialed,
+          }),
+          secrets: () => lifecycle.secrets.values(),
+        })
+      : undefined;
+  // Safeguards §5: a tainted owner session's own research questions, on one card in the owner's DM; on Run
+  // all each runs through the researcher and the answers go back to that session as a fushid turn.
+  const researchCards = researcher
+    ? new ResearchCards({
+        ...(b.now ? { now: b.now } : {}),
+        db,
+        audit,
+        owner: ownerDm,
+        out: ownerNotices,
+        ownerId: () => acl().owner.id,
+        secrets: () => lifecycle.secrets.values(),
+        ask: (a) => researcher.ask(a),
+        room: (sessionId, chatId, n) => researcher.room(sessionId, chatId, n),
+        open: (sessionId) => {
+          const row = getSession(db, sessionId);
+          return (
+            row !== undefined &&
+            row.status !== "closed" &&
+            row.status !== "stopped" &&
+            offers(row.profile, "research")
+          );
+        },
+        deliver: (sessionId, text, dedupId) => {
+          const row = getSession(db, sessionId);
+          if (!row) return "gone";
+          const r = sessions.resumeFor(sessionId, {
+            dedupId,
+            chatId: row.chatId,
+            chatKind: "dm",
+            sender: "fushid",
+            senderIsOwner: false,
+            text,
+            receivedAt: (b.now ?? (() => new Date()))().toISOString(),
+          });
+          return r === "gone" ? "gone" : "delivered";
+        },
+        log,
+      })
+    : undefined;
+  const sessions = new SessionManager({
+    ...(b.now ? { now: b.now } : {}),
+    ...(b.shell ? { sessionEnv: (profile, mark) => b.shell?.forSession(profile, mark) } : {}),
+    // T20: sessions run on the module map's runtime (the Claude Agent SDK), behind the runtime port.
+    runtime: b.modules.runtime.sessions(),
+    adapters: b.adapterNames,
+    neverPassed: b.neverPassed,
+    db,
+    hub,
+    topics: linker,
+    audit,
+    approvals,
+    memory,
+    paths,
+    persona: config.persona,
+    repos: () => repos.current(),
+    secrets: () => lifecycle.secrets,
+    manifest,
+    // Repo clones: the Gate before a typed tool reads a repo (a missing commit fetched, `fresh` refs).
+    gate: (spec, args) => gateCall(clones, spec, args),
+    // T17: each session call's typed-tool input and raw output, recorded by data class.
+    recorder,
+    // `chat_history`: the session's own chat, through the adapter's history read.
+    chatLog: new ChatLog({ ...(b.now ? { now: b.now } : {}), db, acl, adapter: live.current }),
+    // Safeguards §5: `research`, from people's own messages; who sent one is the ACL's answer.
+    ...(researcher
+      ? {
+          research: {
+            ask: (a) => researcher.ask(a),
+            cardLine: (sessionId) => researcher.cardLine(sessionId),
+            ...(researchCards ? { card: (a: ResearchCardAsk) => researchCards.ask(a) } : {}),
+            from: (chatId, sender) =>
+              sender === acl().owner.id
+                ? "owner"
+                : acl().alertSources.some(
+                      (x) => x.id === sender && (x.chats === "all" || x.chats.includes(chatId)),
+                    )
+                  ? "alert"
+                  : "person",
+          },
+        }
+      : {}),
+    // Images: a turn's own are attached, others open with `view_image`; temp files under run/tmp/<persona>.
+    images: new ImageReader({
+      tool: imageTool,
+      adapter: live.current,
+      acl,
+      tmpDir,
+      secrets: () => lifecycle.secrets,
+      audit,
+      stickers: {
+        has: (ref) => stickers.has(ref),
+        image: (chatId, ref, signal) => stickers.image(chatId, ref, signal),
+      },
+    }),
+    // Safeguards §2.8: `send_image`, an owner session's image into its DM, re-encoded by the platform's
+    // image tool (macOS `sips`) under run/tmp/<persona>, uploaded through the adapter's `images` facet; an
+    // SVG checked by fushid and rendered by resvg in the same sandbox first.
+    imageSend: new ImageSender({
+      adapter: live.current,
+      tool: imageTool,
+      svg: platformSvgTool({ ...imageToolOptions, log }),
+      tmpDir,
+      audit,
+    }),
+    // Stickers read as the library describes them; the send rule on every sticker a session sends.
+    stickers,
+    // `chat_history` names the people in it: the chat's member list (and FUSHI's other groups'), then the
+    // directory, all cached by the adapter.
+    personNames,
+    chat: recordingChatPort(
+      outboxChatPort(outbox, () => live.current()?.capabilities, chatOut),
+      () => ownSends,
+    ),
+    notifyOwner: (text) => void ownerDm.send({ form: "text", text }),
+    networkHosts: (sessionId) => hosts.sessionHosts(sessionId),
+    networkFloor: (sessionId, list) => hosts.floor(sessionId, list),
+    hostBlocked: (blocked) => void hosts.blocked(blocked),
+    writeGrants,
+    workspace,
+    groupAsks: desk,
+    // T12: coding sessions' `draft_mr`, close hook, card lines, live web hosts and the repo's own settings.
+    coding: {
+      draftMr: (sessionId, a, signal) => coding.draftMr(sessionId, a, signal),
+      pushBranch: (sessionId, signal, tip) => coding.pushBranch(sessionId, signal, tip),
+      pushCard: (sessionId) => coding.pushCard(sessionId),
+      draftCheck: (sessionId) => coding.draftCheck(sessionId),
+      requestSetup: (sessionId) => coding.requestSetup(sessionId),
+      closed: (sessionId, by) => coding.closed(sessionId, by),
+      cardLines: (sessionId) => coding.cardLines(sessionId),
+      docHosts: () => personaLive.current().sessions.docHosts,
+      repoHosts: (id) => repos.get(id)?.hosts ?? [],
+      repoWritable: (id) => repos.get(id)?.writable ?? [],
+      touched: (sessionId) => coding.touched(sessionId),
+      baseCommit: (sessionId) => coding.baseCommit(sessionId),
+      commitsSince: (sessionId, from) => coding.commitsSince(sessionId, from),
+    },
+    // Names from the groups table (as the platform shows them) and the ACL handle, so `post_to_group` matches by name.
+    groups: () =>
+      acl().chats.map((c) => {
+        const name = getGroup(db, c.id)?.name || undefined;
+        return {
+          chatId: c.id,
+          kind: c.kind,
+          ...(name ? { name } : {}),
+          ...(c.handle ? { handle: c.handle } : {}),
+        };
+      }),
+    stickerKnown: (ref) => stickerKnown(db, ref),
+    // `/fushi voice off` and `/fushi stickers off` (T18): config.yaml's `voice`, as the owner last set it.
+    voiceOff: () => !b.voice.get().on,
+    // The owner's people notes: everything for owner sessions, name/role/team of members for group ones.
+    people,
+    // `sticker_update`: owner sessions change a sticker of their chat on the owner's own instruction.
+    stickerUpdates: new StickerUpdates({ db, audit, library: stickers, people }),
+    stickersOff: () => !b.voice.get().stickers,
+    // T14: the knowledge tools and marks, the packs' folders for the sandbox, the policy's person checks.
+    knowledge: packs.access,
+    // Knowledge §2.8: where a named service lives, once per service per session, and `service_lookup`.
+    services: serviceHints,
+    packDirs: () => packs.dirs,
+    // Skills and packs: each session's explicit skills from the lock; a session that loaded others is ended.
+    skills: sessionSkills,
+    userLevel: (chatId) => userLevelState(db, acl(), chatId).allowed,
+    policyIdentifiers: () => packs.load.policy.personPatterns(),
+    alertPersons: () => packs.persons.values(),
+    turnDone: (t) => notices.publish("session.turnDone", { episodeId: t.episodeId, lastReply: t.lastReply }),
+    // T13: job runs end with their turn; the scheduler's tools; a stop or kill cancels follow-ups.
+    turnEnded: (t) => {
+      void scheduler.turnEnded(t).catch((err: unknown) => log(`scheduler: ${(err as Error).message}`));
+      // T17: an incident-context turn makes its episode's save card due after the quiet time.
+      evalCards.turnEnded(t);
+    },
+    scheduling: {
+      jobDraft: (ctx, a) => scheduler.jobDraft(ctx, a),
+      followUp: (ctx, a) => scheduler.followUp(ctx, a),
+      followUpCancel: (ctx, a) => scheduler.followUpCancel(ctx, a),
+      jobResult: (ctx, a) => scheduler.jobResult(ctx, a),
+    },
+    followUps: {
+      cancelForSession: (sessionId, reason, emit) => scheduler.cancelForSession(sessionId, reason, emit),
+    },
+    // The 👀 ack comes off when the turn that handles the message ends (and at a stop or kill).
+    clearAcks: (scope, reason, after) => void outbox.clearAcks(scope, reason, after),
+    // Upgrades (§2.6, §2.9): a coding turn held for the upgrade, a message dropped after a second crash,
+    // and why the last fushid shut down, for the resume note.
+    startHeld: (sessionId) => b.upgradeLate.startHeld?.(sessionId),
+    ownerLine: (text) => void ownerDm.send({ form: "text", text }),
+    shutdownWhy: () => shutdownWhy,
+    onMisrouted: (sessionId, reason, dedupId) =>
+      notices.ask(
+        "session.misrouted",
+        { sessionId, reason, ...(dedupId !== undefined ? { dedupId } : {}) },
+        () => "noted; the router isn't running",
+      ),
+    log,
+  });
+  notices.on("approval.outcome", ({ sessionId, note }) => sessions.addNote(sessionId, note));
+  // T12: the coding desk. Its lines in the owner's DM quote-reply the coding episode's header where given,
+  // and are recorded with that episode, so a reply to one reaches the coding session.
+  const dmLine = async (text: string, replyTo?: string) => {
+    const chatId = ownerDm.chatId();
+    const r =
+      chatId === undefined
+        ? await ownerDm.send({ form: "text", text })
+        : await outbox.send(
+            { kind: "chat", chatId, ...(replyTo ? { replyTo } : {}) },
+            { form: "text", text },
+            { origin: "fushid" },
+          );
+    if (r.ok && replyTo) {
+      const episodeId = chatMessage(db, r.sent.chatId, replyTo)?.episodeId;
+      if (episodeId)
+        recordChatMessage(db, {
+          chatId: r.sent.chatId,
+          messageId: r.sent.messageId,
+          episodeId,
+          sender: "fushi",
+          fromFushi: true,
+          sentAt: new Date(),
+          text,
+        });
+    }
+    return r.ok ? { ok: true as const, sent: r.sent } : { ok: false as const, reason: r.reason };
+  };
+  const coding = new CodingDesk({
+    db,
+    hub,
+    audit,
+    upgradeHold: () => b.upgradeLate.hold?.(),
+    upgradeHeldBrief: (briefId) => b.upgradeLate.heldBrief?.(briefId),
+    repos,
+    // A git command in a coding tree whose .git could point elsewhere: refused, audited, told once.
+    trees: new Trees({ git: repoGit, refused: reportTreeRefusals({ audit, tell: (line) => dmLine(line) }) }),
+    clones,
+    host: new CodeHost({ tools: manifest, run: runManifestTool }),
+    disk: new DiskGuard({ limits: () => personaLive.current().coding }),
+    sessions: {
+      start: (spec) => sessions.start(spec),
+      kill: (sessionId, by, emit) => sessions.kill(sessionId, by, emit),
+      setCodingHold: (held, reason) => sessions.setCodingHold(held, reason),
+      addNote: (sessionId, note) => sessions.addNote(sessionId, note),
+    },
+    owner: ownerDm,
+    dmLine,
+    out: ownerNotices,
+    ownerId: () => acl().owner.id,
+    config: () => {
+      const p = personaLive.current();
+      return { maxCodingSessions: p.sessions.maxCodingSessions, coding: p.coding };
+    },
+    personaPrefix: `${paths.persona}/`,
+    // Setup (coordinator §2.9): steps under their own write-limited sandbox (macOS only in M0).
+    setup: {
+      runner: platformSetupRunner({ secrets: () => lifecycle.secrets }),
+      git: repoGit,
+      cachesDir: paths.cachesDir,
+      home: homedir(),
+      fushiHome: paths.home,
+    },
+    // Skills and packs: the repo's skills folder and root instructions at the base commit, from git objects.
+    repoSnapshot: async (repo, base) => {
+      await materialise({
+        git: sourceGit,
+        gitDir: repo.gitDir,
+        dir: repoSnapshotDir(paths.sourcesDir, repo.id, base),
+        id: `repo:${repo.id}`,
+        plugin: REPO_PLUGIN,
+        commit: base,
+        ...(repo.skillsDir ? { path: repo.skillsDir } : { tree: false }),
+        instructions: true,
+      });
+    },
+    log,
+  });
+  notices.answer("scheduler.startRun", (spec) => sessions.start(spec));
+  notices.answer("scheduler.resume", (q) => sessions.resumeFor(q.sessionId, q.turn));
+  notices.answer("scheduler.closeRun", (q) => sessions.kill(q.sessionId, q.by, q.emit));
+  notices.answer("scheduler.requestJob", (q) => desk.job(q.from, q.action, q.reason));
+  notices.on("session.networkWidened", ({ sessionId }) => sessions.widenNetwork(sessionId));
+  notices.on("session.writeScopeChanged", ({ sessionId }) => sessions.writeScopeChanged(sessionId));
+  // The small routing model on a prewarmed spare (a person waits for its decision), FUSHI's own config
+  // folder, the basics-only env. One spare at most, recycled after 20 minutes parked and replaced unclaimed
+  // when its host options change; a failed or short-lived spare backs off a minute (plain queries meanwhile).
+  const routeModel = b.modules.runtime.routeModel({
+    use: "router",
+    secrets: () => lifecycle.secrets,
+    never: b.neverPassed,
+    configDir: paths.claudeConfigDir,
+    cwd: join(paths.personaDir, "router"),
+    onStderr: (t) => log(`router model: ${t.trim().slice(0, 300)}`),
+    spare: true,
+    log,
+  });
+  const router = new ChatRouter({
+    ...(b.now ? { now: b.now } : {}),
+    db,
+    audit,
+    acl,
+    config: () => config.persona.routing,
+    sessions,
+    model: routeModel,
+    chat: {
+      // Asks, "Closed: …" and the 👀 acks: fushid's own rows, through the membership check.
+      send: async (chatId, message, opts) => {
+        const r = await outbox.send(
+          { kind: "chat", chatId, ...(opts.replyTo ? { replyTo: opts.replyTo } : {}) },
+          message,
+          { origin: "fushid" },
+        );
+        return r.ok ? { ok: true, messageId: r.sent.messageId } : { ok: false, reason: r.reason };
+      },
+      unack: (chatId, messageId) =>
+        void outbox.clearAcks({ kind: "messages", chatId, messageIds: [messageId] }, "routed without a turn"),
+    },
+    // T14: the packs' ID patterns and alert keys come through the topic policy below (one source of anchors).
+    anchorPatterns: () => [],
+    topics: {
+      policy: topicPolicy,
+      prepare: (m) => linker.prepare(m),
+      routed: (m, episodeId, prep) => linker.routed(m, episodeId, prep),
+      alertOnly: (m) => linker.alertOnly(m),
+      share: (m, shared) => linker.share(m, shared),
+      ownerLine: (i) => linker.ownerLine(i),
+      ownerCreate: (i) => linker.ownerCreate(i),
+    },
+    // A quoted message the registry doesn't hold: read through the adapter, same chat only.
+    readMessage: async (chatId, messageId, chatKind) =>
+      live.current()?.readMessage(chatId, messageId, { chatKind }),
+    log,
+  });
+  notices.on("chat.ownSent", (m) => router.recordOwn(m.chatId, m.messageId, m.sessionId, m.text));
+  notices.answer("session.misrouted", (q) => router.misrouted(q.sessionId, q.reason, q.dedupId));
+  // The episode's label and summary after each turn (the router reads both): the same small model through
+  // the router's mechanism, on plain queries (no parked spare), coalesced and never awaited by a turn.
+  const summaryModel = b.modules.runtime.routeModel({
+    use: "summary",
+    secrets: () => lifecycle.secrets,
+    never: b.neverPassed,
+    configDir: paths.claudeConfigDir,
+    cwd: join(paths.personaDir, "router"),
+    onStderr: (t) => log(`summary model: ${t.trim().slice(0, 300)}`),
+    spare: false,
+    log,
+  });
+  const refresher = new EpisodeRefresher({ db, model: summaryModel, audit, log });
+  notices.on("session.turnDone", (t) => refresher.turnDone(t));
+  return {
+    approvals,
+    desk,
+    hosts,
+    writeGrants,
+    memory,
+    sessions,
+    routeModel,
+    summaryModel,
+    refresher,
+    router,
+    stickers,
+    packs,
+    serviceIndex,
+    linker,
+    scheduler,
+    coding,
+    skillSources,
+    usageReports,
+    repos,
+    clones,
+    evalStore,
+    recorder,
+    evalCards,
+    evalsRecording,
+    evals,
+    runManifestTool,
+    researcher,
+    researchCards,
+    // `daemon.status`'s `research`: only where the runtime can research at all.
+    research: researchModel
+      ? researchReady.offered
+        ? { offered: true }
+        : { offered: false, missing: researchReady.missing }
+      : undefined,
+  };
+}
+
+type Wired = ReturnType<typeof sessionsAndRouting>;
+
+/** Skills and packs: what `/fushi skills` and `fushi skills` show. */
+function skillsOf(s: Wired) {
+  return skillsStatus({
+    lock: s.packs.lock.current(),
+    ...(() => {
+      const why = s.packs.lock.invalid();
+      return why ? { lockInvalid: why } : {};
+    })(),
+    packSkills: s.packs.load.skills.map((sk) => sk.name),
+    sets: s.packs.sets,
+    sources: s.skillSources,
+    codingRepos: s.repos
+      .current()
+      .filter((r) => r.allow === "code")
+      .map((r) => r.id),
+  });
+}
+
+/** `/fushi skills [pin <source> <commit> | check]`. */
+async function skillsCommand(s: Wired, args: readonly string[], by: string): Promise<string> {
+  const [verb, ...rest] = args;
+  if (verb === undefined) return skillsLines(skillsOf(s), s.skillSources.sourceLines()).join("\n");
+  if (verb === "pin" && rest.length === 2)
+    return s.skillSources.pin(rest[0] as string, rest[1] as string, by);
+  if (verb === "check" && rest.length <= 1) {
+    const ids = rest.length === 1 ? rest : s.skillSources.configured();
+    if (ids.length === 0) return "No skills sources in the persona config (`skills.sources`).";
+    const lines: string[] = [];
+    for (const id of ids) lines.push(await s.skillSources.check(id as string));
+    return lines.join("\n");
+  }
+  return "Usage: `/fushi skills` · `/fushi skills pin <source> <commit>` · `/fushi skills check [<source>]`";
+}
+
+/**
+ * T14: the packs the persona config lists (a bad pack refused whole, fushid running without it), their
+ * skills linked into the persona's skills folder, and what reads them: the knowledge tools and marks, the
+ * policy's anchors and person fields. Skills and packs: loaded again whenever a pack, the lock or the
+ * persona config's list changes (live, never a restart); manifests resolve `{source:<id>}` to the lock's
+ * pinned snapshots; each session's explicit skill set comes from the lock; the programs tools run are
+ * fingerprinted. The owner is told what loaded when an in-house pack is configured or anything was left out.
+ */
+function installedPacks(
+  b: Base,
+  ownerDm: OwnerDm,
+  fromRepos: {
+    repos: () => readonly ResolvedRepo[];
+    git: RepoGit;
+    out: Pick<ChatOut, "edit">;
+  },
+) {
+  const { db, audit, paths, acl, log } = b;
+  const bundled = bundledPacksDir();
+  const homePacks = join(paths.home, "packs");
+  const notify = (text: string) => void ownerDm.send({ form: "text", text });
+  let reloadSoon = (): void => {};
+  const lock = new LockSource({
+    file: paths.lockFile,
+    onInvalid: (message) => {
+      audit.write({ actor: "fushid", kind: "lock.invalid", decision: "kept", reason: message.slice(0, 500) });
+      notify(`lock.yaml doesn't parse, so the last good lock stays in force: ${message.slice(0, 400)}`);
+    },
+    onChange: (next, before) => {
+      audit.write({
+        actor: "fushid",
+        kind: "lock.changed",
+        decision: "loaded",
+        refs: {
+          pins: Object.fromEntries(next.pins),
+          before: Object.fromEntries(before.pins),
+          kinds: Object.keys(next.skills),
+        },
+      });
+      reloadSoon();
+    },
+  });
+  const state: { load: PackLoad; notice: string; stamp: string } = {
+    load: undefined as unknown as PackLoad,
+    notice: "",
+    stamp: "",
+  };
+  const sets = new SkillSets({
+    lock: () => lock.current(),
+    sourcesDir: paths.sourcesDir,
+    packSkills: () => state.load.skills.map((sk) => sk.name),
+    personaSkillsDir: join(paths.personaClaudeDir, "skills"),
+    repoSnapshot: (repoId, base) => readSnapshot(repoSnapshotDir(paths.sourcesDir, repoId, base)),
+    tampered: (info) => {
+      audit.write({ actor: "fushid", kind: "skills.tampered", decision: "refused", refs: { dir: info.dir } });
+      notify(`A skills snapshot changed after fushid wrote it, so it isn't used: ${info.dir}`);
+    },
+  });
+  const secretValues = (): Iterable<string> => {
+    try {
+      return loadSecrets(paths.secretsDir, paths.secretsFile)?.values() ?? [];
+    } catch {
+      return [];
+    }
+  };
+  const doLoad = (override?: { id: string; snap: SnapshotInfo }): PackLoad =>
+    loadPacks({
+      names: b.personaLive.current().packs,
+      bundledDir: bundled,
+      homeDir: homePacks,
+      reservedTools: new Set(Object.values(FUSHI_TOOLS).flat()),
+      handles: new Set(acl().chats.flatMap((c) => (c.handle ? [c.handle] : []))),
+      secrets: secretValues(),
+      identifiers: [
+        ...builtinIdentifiers(b.adapterNames),
+        ...compileIdentifiers(b.personaLive.current().replies.identifierPatterns),
+      ],
+      sources: {
+        dir: paths.sourcesDir,
+        resolve: (id) => {
+          if (override?.id === id) return override.snap;
+          const pin = lock.current().pins.get(id);
+          return pin ? sets.snapshot(id, pin) : undefined;
+        },
+      },
+    });
+  const persons = new AlertPersons();
+  const isAlertSource = (sender: string, chatId: string) =>
+    acl().alertSources.some((a) => a.id === sender && (a.chats === "all" || a.chats.includes(chatId)));
+  const fingerprints = new ToolFingerprints({ db, audit, notify });
+  let topicPolicy = packTopicPolicy(new Policy([]), { persons });
+  const apply = (load: PackLoad, first: boolean) => {
+    const before = first ? undefined : state.load;
+    state.load = load;
+    for (const p of load.packs) {
+      const was = before?.packs.find((x) => x.name === p.name);
+      if (was?.hash === p.hash) continue;
+      audit.write({
+        actor: "fushid",
+        kind: "packs.loaded",
+        decision: "loaded",
+        refs: {
+          pack: p.name,
+          version: p.version,
+          hash: p.hash,
+          tools: p.tools.length,
+          skills: p.skills.length,
+          docs: p.docs,
+          alertSources: p.alertSources,
+          ...(p.executables.length > 0 ? { executables: p.executables.slice(0, 20) } : {}),
+          ...(p.scripts.length > 0 ? { scripts: p.scripts.slice(0, 20) } : {}),
+          refusedDocs: load.refusedDocs.filter((d) => d.id.startsWith(`${p.name}/`)).map((d) => d.id),
+          unmatchedAudience: load.unmatchedAudience.filter((u) => u.id.startsWith(`${p.name}/`)),
+          ...(first ? {} : { live: true }),
+        },
+      });
+    }
+    for (const r of load.refused)
+      if (!before?.refused.some((x) => x.name === r.name && x.reason === r.reason))
+        audit.write({
+          actor: "fushid",
+          kind: "packs.refused",
+          decision: "refused",
+          reason: r.reason,
+          refs: { pack: r.name },
+        });
+    try {
+      // The app folder too: a link into another version's slot (`app/<sha>/packs/…`) is fushid's, moved to
+      // this slot's packs now; left alone, it breaks when the deploy prunes that slot (live bug, 2026-11-15).
+      const links = linkSkills(join(paths.personaClaudeDir, "skills"), load.skills, [
+        bundled,
+        homePacks,
+        paths.appDir,
+      ]);
+      if (links.linked.length + links.removed.length + links.shadowed.length > 0)
+        audit.write({ actor: "fushid", kind: "packs.skills", decision: "linked", refs: { ...links } });
+    } catch (err) {
+      log(`packs: skills not linked: ${(err as Error).message}`);
+    }
+    try {
+      persons.rebuild(db, load.policy, isAlertSource);
+    } catch (err) {
+      log(`packs: alert person fields not rebuilt: ${(err as Error).message}`);
+    }
+    topicPolicy = packTopicPolicy(load.policy, { persons });
+    try {
+      fingerprints.check(load.tools);
+    } catch (err) {
+      log(`packs: tool fingerprints not checked: ${(err as Error).message}`);
+    }
+    const names = b.personaLive.current().packs;
+    const inHouse = names.some((n) => n !== "git" && n !== "knowledge");
+    const problems =
+      load.refused.length + load.refusedDocs.length + load.docNotes.length + load.unmatchedAudience.length;
+    const notice = packNotice(load);
+    if (notice !== "" && notice !== state.notice && (inHouse || problems > 0))
+      notify(first ? notice : `Packs reloaded.\n${notice}`);
+    state.notice = notice;
+  };
+  /** What a reload depends on: the list, the lock, and every file of the listed home packs. */
+  const stampNow = () => {
+    const names = b.personaLive.current().packs;
+    const parts = [names.join(","), lock.current().stamp];
+    for (const n of names) if (!BUNDLED_PACKS.has(n)) parts.push(treeStamp(join(homePacks, n)));
+    return parts.join("|");
+  };
+  apply(doLoad(), true);
+  state.stamp = stampNow();
+  const reload = () => {
+    state.stamp = stampNow();
+    apply(doLoad(), false);
+  };
+  let queued = false;
+  reloadSoon = () => {
+    if (queued) return;
+    queued = true;
+    queueMicrotask(() => {
+      queued = false;
+      if (stampNow() !== state.stamp) reload();
+    });
+  };
+  const watch = () => {
+    try {
+      if (stampNow() !== state.stamp) reload();
+    } catch (err) {
+      log(`packs: reload failed: ${(err as Error).message}`);
+    }
+  };
+  // Knowledge §2.8: `from` docs and repos' own docs read at each repo's read commit; change notices.
+  const refs = new KnowledgeRefs({
+    db,
+    audit,
+    git: fromRepos.git,
+    repos: fromRepos.repos,
+    checks: () => ({
+      secrets: secretValues(),
+      identifiers: [
+        ...builtinIdentifiers(b.adapterNames),
+        ...compileIdentifiers(b.personaLive.current().replies.identifierPatterns),
+        ...state.load.policy.personPatterns(),
+      ],
+    }),
+    owner: ownerDm,
+    out: fromRepos.out,
+    ownerId: () => acl().owner.id,
+    ...(b.now ? { now: b.now } : {}),
+    log,
+  });
+  const access = new KnowledgeAccess({
+    library: () => state.load.library,
+    marks: new KnowledgeMarks(db),
+    audit,
+    acl,
+    outsideMembers: (chatId) => getGroup(db, chatId)?.outsideMembers ?? 0,
+    refs,
+  });
+  /** The dry validation before a pin: the tools that use `id` load with `snap` exactly as they do now. */
+  const validate = (id: string, snap: SnapshotInfo): string[] => {
+    const now = state.load;
+    const next = doLoad({ id, snap });
+    const problems: string[] = [];
+    const using = new Set(now.scripts.filter((x) => x.source === id).map((x) => x.tool));
+    for (const r of next.refused)
+      if (!now.refused.some((x) => x.name === r.name)) problems.push(`pack ${r.name}: ${r.reason}`);
+    for (const t of using) if (!next.tools.some((x) => x.name === t)) problems.push(`tool ${t} doesn't load`);
+    return problems;
+  };
+  return {
+    get load() {
+      return state.load;
+    },
+    access,
+    refs,
+    persons,
+    lock,
+    sets,
+    validate,
+    reload,
+    watch,
+    get dirs() {
+      return { bundled, knowledge: state.load.knowledgeDirs };
+    },
+    // T11's TopicPolicy port, backed by the packs' policy in force (alert keys, ID patterns, war rooms; person fields kept).
+    topicPolicy: {
+      idAnchors: (text: string) => topicPolicy.idAnchors(text),
+      alertKeys: (a: Parameters<TopicPolicy["alertKeys"]>[0]) => topicPolicy.alertKeys(a),
+      warRoom: (s: Parameters<NonNullable<TopicPolicy["warRoom"]>>[0]) => topicPolicy.warRoom?.(s),
+    } satisfies TopicPolicy,
+  };
+}
+
+/** A cheap stamp of a folder's files (names, sizes, mtimes); "missing" when it isn't there. */
+function treeStamp(dir: string): string {
+  const parts: string[] = [];
+  const visit = (abs: string, depth: number) => {
+    if (depth > 12 || parts.length > 10_000) return;
+    let entries: import("node:fs").Dirent[];
+    try {
+      entries = readdirSync(abs, { withFileTypes: true });
+    } catch {
+      parts.push(`${abs}:missing`);
+      return;
+    }
+    for (const e of entries) {
+      const a = join(abs, e.name);
+      if (e.isDirectory()) visit(a, depth + 1);
+      else
+        try {
+          const st = statSync(a, { bigint: true });
+          parts.push(`${a}:${st.size}:${st.mtimeNs}`);
+        } catch {}
+    }
+  };
+  visit(dir, 0);
+  return createHash("sha256").update(parts.sort().join("\n")).digest("hex").slice(0, 16);
+}
+
+/** The runtime home by its real path (Seatbelt judges real paths); as given when it can't be resolved. */
+function realpathHome(home: string): string {
+  try {
+    return realpathSync(home);
+  } catch {
+    return home;
+  }
+}

@@ -1,0 +1,486 @@
+// Host access (T7; owner-approved 2026-11-12): the owner's one-tap answer when a session's sandboxed command
+// was refused a host outside the allowlist. The guard reads Claude Code's own signal (./violations.ts) and
+// hands the hosts here; fushid (never the model) sends the owner a card in the owner's DM:
+//
+//   A session tried to reach `<host>` (from `Bash: curl`) · [Allow for sessions] [Allow for this session] [Deny]
+//
+// at most one per host per hour (HOST_CARD_INTERVAL_MS). The buttons carry a `host` card token (owner-only
+// click, single use, checked against the registry by the intake). Their effects:
+//   allow_all      fushid adds the host to `sessions.companyHosts` in the persona's config.yaml (an atomic
+//                  write that keeps the file's comments, checked against the schema first, audited); every
+//                  session started after it gets the host, the requesting session from its next turn;
+//   allow_session  the requesting session alone gets the host, from its next turn until it ends ("allow
+//                  once" as the owner asked for it is not offered: the SDK sandbox's allowlist is fixed when
+//                  the session's Claude Code process starts, so the narrowest safe grant is the session);
+//   deny           audited; the session is told not to retry.
+// A credentialed host (`sessions.hostKinds.credentialed`: an API that takes the owner's own login) gets a
+// card with Deny only, and no tap can allow it: in an owner session's sandbox, any process could call it with
+// the credentials a CLI keeps in the home. It is reached only through manifest tools (safeguards §3).
+// In each case the session gets a note for its next turn; when allowed, its warm process is closed (after the
+// running turn) so the next one starts with the widened allowlist. Changing the allowlist from chat is this
+// card only: FUSHI never changes its own config on the model's initiative (the floor).
+import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { parse as parseYaml } from "yaml";
+import { bindCardToken, issueCardToken } from "../adapter/cards.ts";
+import type { ApprovalOutcome, CardButton, OutboundMessage } from "../adapter/contract.ts";
+import type { ChatOut } from "../adapter/membership.ts";
+import type { OwnerDm } from "../adapter/owner.ts";
+import type { AuditLog } from "../audit/index.ts";
+import { PersonaConfig } from "../config/schema.ts";
+import { addPersonaConfigItem } from "../config/write.ts";
+import {
+  type Db,
+  decideHostRequest,
+  getHostRequest,
+  type HostRequest,
+  insertHostRequest,
+  lastHostRequestAt,
+  sessionAllowedHosts,
+  setHostRequestCard,
+} from "../registry/index.ts";
+import {
+  checkHostPattern,
+  coveredBy,
+  type HostKinds,
+  hostFloor,
+  isConnectableHost,
+  matchesAny,
+  normaliseHost,
+} from "./hosts.ts";
+
+export const HOST_CHOICES = ["allow_all", "allow_session", "deny"] as const;
+export type HostChoice = (typeof HOST_CHOICES)[number];
+/** One card per host per this long. */
+export const HOST_CARD_INTERVAL_MS = 60 * 60 * 1000;
+
+const BUTTONS: CardButton[] = [
+  { label: "Allow for sessions", choice: "allow_all", style: "primary" },
+  { label: "Allow for this session", choice: "allow_session" },
+  { label: "Deny", choice: "deny", style: "danger" },
+];
+/**
+ * A tainted session's card (safeguards §3): no lasting allow. "This call" is all a tainted session may be
+ * given, and the sandbox can't be widened for one call, so only the denial is offered.
+ */
+const TAINTED_CHOICES = ["deny"] as const;
+const TAINTED_BUTTONS: CardButton[] = [{ label: "Deny", choice: "deny", style: "danger" }];
+/** Why a card offers no allow: the session read outside content, or the host takes the owner's login. */
+type CardLimit = "tainted" | "credentialed" | undefined;
+
+export interface HostBlocked {
+  sessionId: string;
+  hosts: readonly string[];
+  /** The sanitised tool, e.g. `Bash: curl` or `code-search › Bash: curl`; never an argument. */
+  source: string;
+}
+
+export interface HostAccessOptions {
+  db: Db;
+  audit: Pick<AuditLog, "write">;
+  /** The persona's config.yaml (`sessions.companyHosts`). */
+  configFile: string;
+  /** `sessions.companyHosts` as loaded at start. */
+  companyHosts: readonly string[];
+  /** `sessions.hostKinds` as loaded at start (the network floor, safeguards §3). */
+  hostKinds?: HostKinds;
+  owner: Pick<OwnerDm, "sendCard">;
+  /** Edits the card once decided (shown resolved, no buttons). */
+  out?: Pick<ChatOut, "edit">;
+  ownerId: () => string;
+  /**
+   * A session's outside-content mark now (safeguards §3): a marked session's card offers no allow, a tap
+   * after the mark allows nothing, and its hosts are the company hosts only.
+   */
+  outside(sessionId: string): boolean;
+  /** The requesting session: its next turn's note, and its process restarted with the new allowlist. */
+  sessions: { addNote(sessionId: string, note: string): void; widened(sessionId: string): void };
+  now?: () => Date;
+  newId?: () => string;
+  intervalMs?: number;
+  log?: (message: string) => void;
+}
+
+export class HostAccess {
+  readonly #o: HostAccessOptions;
+  readonly #now: () => Date;
+  #company: string[];
+  #private: string[];
+  readonly #multiTenant: readonly string[];
+  readonly #credentialed: readonly string[];
+  #chain: Promise<void> = Promise.resolve();
+
+  constructor(options: HostAccessOptions) {
+    this.#o = options;
+    this.#now = options.now ?? (() => new Date());
+    this.#company = [...options.companyHosts];
+    this.#private = [...(options.hostKinds?.private ?? [])];
+    this.#multiTenant = [...(options.hostKinds?.multiTenant ?? [])];
+    this.#credentialed = [...(options.hostKinds?.credentialed ?? [])];
+    // Credentialed wins (safeguards §3): a host listed under both kinds is never private.
+    this.#private = this.#private.filter((h) => !coveredBy(h, this.#credentialed));
+  }
+
+  /** The host kinds now (with any host the owner allowed for sessions from a card, private by that tap). */
+  hostKinds(): HostKinds {
+    return { private: this.#private, multiTenant: this.#multiTenant, credentialed: this.#credentialed };
+  }
+
+  /**
+   * The network floor of a session's hosts (safeguards §3): what its sandbox may reach (`allowed`: private
+   * hosts, and the hosts the owner allowed for it alone on a card) and what it denies (`denied`: every
+   * multi-tenant host). A tainted session's own hosts were dropped from `hosts` already.
+   */
+  floor(sessionId: string, hosts: readonly string[]): { allowed: string[]; denied: string[] } {
+    const own = this.#tainted(sessionId) ? [] : sessionAllowedHosts(this.#o.db, sessionId);
+    const f = hostFloor(hosts, this.hostKinds(), own);
+    return { allowed: f.allowed, denied: f.denied };
+  }
+
+  /** The company hosts now (with any the owner added from a card). */
+  companyHosts(): readonly string[] {
+    return this.#company;
+  }
+
+  /**
+   * What a session's sandbox and risk checks allow: the company hosts and its own allowed hosts. A tainted
+   * session's never include its own (safeguards §3): what the owner allowed it before the mark stays off.
+   */
+  sessionHosts(sessionId: string): string[] {
+    if (this.#tainted(sessionId)) return [...this.#company];
+    return [...new Set([...this.#company, ...sessionAllowedHosts(this.#o.db, sessionId)])];
+  }
+
+  /** The session read outside content (its outside-content mark now). */
+  #tainted(sessionId: string): boolean {
+    return this.#o.outside(sessionId);
+  }
+
+  /** A session's sandboxed command was refused these hosts: a card per host not carded within the hour. */
+  blocked(b: HostBlocked): Promise<void> {
+    const next = this.#chain.then(() => this.#blocked(b));
+    this.#chain = next.catch((err: unknown) => this.#log(`blocked host: ${(err as Error).message}`));
+    return this.#chain;
+  }
+
+  async #blocked(b: HostBlocked): Promise<void> {
+    for (const raw of b.hosts) {
+      const host = normaliseHost(raw);
+      if (!isConnectableHost(host)) continue;
+      const refs = { host, sessionId: b.sessionId, source: b.source };
+      if (matchesAny(host, this.#multiTenant)) {
+        // Multi-tenant (safeguards §3): never in a sandbox, whatever a tap says, so no card.
+        this.#audit("network.host_blocked", "multi_tenant", refs);
+        this.#o.sessions.addNote(
+          b.sessionId,
+          `${host} is multi-tenant (others can receive what it's sent): no session's sandbox reaches it. Use a pack tool for it; don't retry from the shell.`,
+        );
+        continue;
+      }
+      const credentialed = coveredBy(host, this.#credentialed);
+      if (credentialed) {
+        // Credentialed (safeguards §3): never in a sandbox, so the card below offers only Deny.
+        this.#o.sessions.addNote(
+          b.sessionId,
+          `${host} takes the owner's own login: no session's sandbox reaches it, and the owner can't allow it from a card. Use a pack tool for it; don't retry from the shell.`,
+        );
+      } else if (matchesAny(host, this.sessionHosts(b.sessionId))) {
+        // A company host the floor keeps out of the sandbox (safeguards §3): multi-tenant, or not classified.
+        if (!matchesAny(host, this.floor(b.sessionId, this.sessionHosts(b.sessionId)).allowed)) {
+          this.#audit("network.host_blocked", "not_private", refs);
+          this.#o.sessions.addNote(
+            b.sessionId,
+            `${host} is a company host your sandbox doesn't reach: it isn't classified private (outsiders may read what it receives). Use a pack tool for it, or tell the owner; don't retry from the shell.`,
+          );
+          continue;
+        }
+        // Allowed, yet refused: not something a tap can fix (a deny rule, a port), so no card.
+        this.#audit("network.host_blocked", "already_allowed", refs);
+        continue;
+      }
+      const last = lastHostRequestAt(this.#o.db, host);
+      const now = this.#now();
+      if (last && now.getTime() - Date.parse(last) < (this.#o.intervalMs ?? HOST_CARD_INTERVAL_MS)) {
+        this.#audit("network.host_blocked", "rate_limited", refs);
+        continue;
+      }
+      const requestId = this.#o.newId?.() ?? `host_${randomBytes(8).toString("hex")}`;
+      insertHostRequest(this.#o.db, {
+        requestId,
+        host,
+        sessionId: b.sessionId,
+        source: b.source,
+        createdAt: now.toISOString(),
+      });
+      const last_: { token?: ReturnType<typeof issueCardToken> } = {};
+      const limit: CardLimit = credentialed
+        ? "credentialed"
+        : this.#tainted(b.sessionId)
+          ? "tainted"
+          : undefined;
+      const r = await this.#o.owner.sendCard((chatId) => {
+        last_.token = issueCardToken(this.#o.db, {
+          purpose: "host",
+          refId: requestId,
+          chatId,
+          choices: limit ? TAINTED_CHOICES : HOST_CHOICES,
+          now,
+        });
+        return card(host, b.source, last_.token, limit);
+      });
+      if (!r.ok || !last_.token) {
+        this.#audit(
+          "network.host_blocked",
+          "card_failed",
+          { ...refs, requestId },
+          r.ok ? undefined : r.reason,
+        );
+        continue;
+      }
+      bindCardToken(this.#o.db, last_.token, r.sent.messageId);
+      setHostRequestCard(this.#o.db, requestId, r.sent.chatId, r.sent.messageId);
+      this.#audit("network.host_blocked", "card_sent", {
+        ...refs,
+        requestId,
+        messageId: r.sent.messageId,
+        ...(credentialed ? { kind: "credentialed" } : {}),
+      });
+    }
+  }
+
+  /** The owner's click on a host card; the intake already checked the owner and the token. */
+  async decide(i: { requestId: string; choice: string; by: string }): Promise<void> {
+    const req = getHostRequest(this.#o.db, i.requestId);
+    const refs = { requestId: i.requestId, choice: i.choice };
+    if (!req) return this.#audit("network.host_decision", "ignored", refs, "unknown request", i.by);
+    if (req.status !== "pending")
+      return this.#audit("network.host_decision", "ignored", refs, "decided already", i.by);
+    if (!(HOST_CHOICES as readonly string[]).includes(i.choice))
+      return this.#audit("network.host_decision", "ignored", refs, "unknown choice", i.by);
+    const choice = i.choice as HostChoice;
+    const at = this.#now();
+    const r = { ...refs, host: req.host, sessionId: req.sessionId, source: req.source };
+    // Decided again with the session's state now (safeguards §3): a session marked since the card was sent
+    // gets no lasting allow, whatever the card offered.
+    if (choice !== "deny" && this.#tainted(req.sessionId)) {
+      decideHostRequest(this.#o.db, req.requestId, "denied", i.by, at);
+      this.#audit("network.host_allowed", "refused_tainted", r, "the session read outside content", i.by);
+      this.#o.sessions.addNote(
+        req.sessionId,
+        `${req.host} stays blocked: this session has read outside content, so no host is allowed for it. Say what you couldn't reach.`,
+      );
+      await this.#resolve(
+        req,
+        `Not allowed: the session read outside content since this card was sent, so ${req.host} isn't allowed for it`,
+        "denied",
+      );
+      return;
+    }
+    // A credentialed host (safeguards §3) is never allowed, whatever the card or the token said.
+    if (choice !== "deny" && this.#isCredentialed(req.host)) {
+      decideHostRequest(this.#o.db, req.requestId, "denied", i.by, at);
+      this.#audit(
+        "network.host_allowed",
+        "refused_credentialed",
+        r,
+        "the host takes the owner's login",
+        i.by,
+      );
+      this.#o.sessions.addNote(
+        req.sessionId,
+        `${req.host} stays blocked: it takes the owner's own login, so no session's sandbox reaches it. Use a pack tool for it.`,
+      );
+      await this.#resolve(
+        req,
+        `Not allowed: ${req.host} is a credentialed host (sessions.hostKinds.credentialed), reached only through pack tools`,
+        "denied",
+      );
+      return;
+    }
+    let resolved: string;
+    let outcome: ApprovalOutcome = "approved";
+    if (choice === "allow_all") {
+      try {
+        const { added } = addCompanyHost(this.#o.configFile, req.host);
+        if (!this.#company.includes(req.host)) this.#company.push(req.host);
+        if (!this.#private.includes(req.host)) this.#private.push(req.host);
+        decideHostRequest(this.#o.db, req.requestId, "allowed_all", i.by, at);
+        this.#audit(
+          "network.host_allowed",
+          "allowed_all",
+          { ...r, file: this.#o.configFile, added },
+          undefined,
+          i.by,
+        );
+      } catch (err) {
+        const why = (err as Error).message.slice(0, 300);
+        this.#audit("network.host_allowed", "failed", { ...r, file: this.#o.configFile }, why, i.by);
+        await this.#resolve(req, `Not changed: config.yaml could not be updated (${why})`, "cancelled");
+        return;
+      }
+      this.#o.sessions.addNote(
+        req.sessionId,
+        `The owner allowed ${req.host} for every session (added to the company hosts). Your sandbox has it from your next turn: retry what was blocked.`,
+      );
+      this.#o.sessions.widened(req.sessionId);
+      resolved = `Allowed for sessions: ${req.host} is now a company host`;
+    } else if (choice === "allow_session") {
+      decideHostRequest(this.#o.db, req.requestId, "allowed_session", i.by, at);
+      this.#audit("network.host_allowed", "allowed_session", r, undefined, i.by);
+      this.#o.sessions.addNote(
+        req.sessionId,
+        `The owner allowed ${req.host} for this session only. Your sandbox has it from your next turn: retry what was blocked.`,
+      );
+      this.#o.sessions.widened(req.sessionId);
+      resolved = `Allowed for this session only: ${req.host}`;
+    } else {
+      decideHostRequest(this.#o.db, req.requestId, "denied", i.by, at);
+      this.#audit("network.host_allowed", "denied", r, undefined, i.by);
+      this.#o.sessions.addNote(
+        req.sessionId,
+        `The owner denied access to ${req.host}. Don't retry it; say what you couldn't reach.`,
+      );
+      resolved = `Denied: ${req.host}`;
+      outcome = "denied";
+    }
+    await this.#resolve(req, resolved, outcome);
+  }
+
+  /** Whether a credentialed pattern covers the host: as loaded at start, or as config.yaml says now. */
+  #isCredentialed(host: string): boolean {
+    return (
+      coveredBy(host, this.#credentialed) ||
+      coveredBy(host, readHostKinds(this.#o.configFile).credentialed ?? [])
+    );
+  }
+
+  /** Edits the card to its outcome, with no buttons and a token dead on issue. */
+  async #resolve(req: HostRequest, resolved: string, outcome: ApprovalOutcome): Promise<void> {
+    const out = this.#o.out;
+    if (!out || req.chatId === undefined || req.messageId === undefined) return;
+    const token = issueCardToken(this.#o.db, {
+      purpose: "host",
+      refId: req.requestId,
+      chatId: req.chatId,
+      choices: [],
+      ttlMs: 0,
+      now: this.#now(),
+    });
+    try {
+      const r = await out.edit(
+        req.chatId,
+        req.messageId,
+        {
+          ...card(req.host, req.source, token, this.#limit(req)),
+          buttons: [],
+          resolved,
+          outcome,
+        },
+        { dmWith: this.#o.ownerId() },
+      );
+      if (!r.ok) this.#log(`card ${req.messageId} not resolved: ${r.reason}`);
+    } catch (err) {
+      this.#log(`card ${req.messageId} not resolved: ${(err as Error).message}`);
+    }
+  }
+
+  #limit(req: HostRequest): CardLimit {
+    if (coveredBy(req.host, this.#credentialed)) return "credentialed";
+    return this.#tainted(req.sessionId) ? "tainted" : undefined;
+  }
+
+  #audit(
+    kind: string,
+    decision: string,
+    refs: Record<string, unknown>,
+    reason?: string,
+    actor = "fushid",
+  ): void {
+    this.#o.audit.write({ actor, kind, decision, refs, ...(reason === undefined ? {} : { reason }) });
+  }
+
+  #log(message: string): void {
+    this.#o.log?.(`host access: ${message}`);
+  }
+}
+
+function card(
+  host: string,
+  source: string,
+  token: ReturnType<typeof issueCardToken>,
+  limit: CardLimit,
+): OutboundMessage & {
+  form: "approval";
+} {
+  if (limit === "credentialed")
+    return {
+      form: "approval",
+      title: "A session was refused a credentialed host",
+      summary: `A session tried to reach \`${host}\` (from \`${source}\`), a host that takes your own login.`,
+      action: host,
+      reasons: [
+        "It is listed under sessions.hostKinds.credentialed, so no allow is offered: in a session's sandbox, any process could call it with the login a CLI keeps in your home, around every command rule.",
+        "Sessions reach it only through pack tools, which run each call behind their own proxy.",
+      ],
+      token,
+      buttons: TAINTED_BUTTONS,
+    };
+  if (limit === "tainted")
+    return {
+      form: "approval",
+      title: "A session was refused a host",
+      summary: `A session tried to reach \`${host}\` (from \`${source}\`), which isn't in the company hosts.`,
+      action: host,
+      reasons: [
+        "This session read outside content, so no allow is offered: its sandbox can't be widened for one call, and a lasting allow could carry what it read out.",
+        "If this host is needed, add it to sessions.companyHosts at the terminal, or ask in a fresh session.",
+      ],
+      token,
+      buttons: TAINTED_BUTTONS,
+    };
+  return {
+    form: "approval",
+    title: "A session was refused a host",
+    summary: `A session tried to reach \`${host}\` (from \`${source}\`), which isn't in the company hosts.`,
+    action: host,
+    reasons: [
+      "Allow for sessions: added to sessions.companyHosts in config.yaml as a private host (sessions.hostKinds.private), for every session from now on.",
+      "Allow for this session: this session only, until it ends.",
+      "Allow only a host outsiders can't read: a package registry, code host or SaaS API where others can receive data belongs in sessions.hostKinds.multiTenant, reached through pack tools.",
+    ],
+    token,
+    buttons: BUTTONS,
+  };
+}
+
+/**
+ * Adds `host` to `sessions.companyHosts` in the persona's config.yaml: the YAML document is edited in place
+ * (comments kept), the result must pass the PersonaConfig schema, and it replaces the file atomically (a
+ * temp file in the same folder, fsynced, renamed over it, the file's mode kept). `added` is false when the
+ * host was listed already.
+ */
+export function addCompanyHost(file: string, host: string): { added: boolean; hosts: string[] } {
+  const c = checkHostPattern(host);
+  if (!c.ok) throw new Error(`not a host pattern: ${c.reason}`);
+  const kinds = readHostKinds(file);
+  if (matchesAny(host, kinds.multiTenant))
+    throw new Error(`${host} is listed as multi-tenant in sessions.hostKinds: change that at the terminal`);
+  // Safeguards §3: a credentialed host is never private, whatever pattern covers it.
+  if (coveredBy(host, kinds.credentialed ?? []))
+    throw new Error(
+      `${host} is listed as credentialed in sessions.hostKinds: it is reached only through pack tools`,
+    );
+  const r = addPersonaConfigItem(file, ["sessions", "companyHosts"], host);
+  // The owner's tap says outsiders can't read it (safeguards §3): the sandbox may reach it.
+  addPersonaConfigItem(file, ["sessions", "hostKinds", "private"], host);
+  return { added: r.added, hosts: [...r.after.sessions.companyHosts] };
+}
+
+/** `sessions.hostKinds` as config.yaml holds it now (empty when the file is missing). */
+function readHostKinds(file: string): HostKinds {
+  try {
+    return PersonaConfig.parse(parseYaml(readFileSync(file, "utf8")) ?? {}).sessions.hostKinds;
+  } catch {
+    return { private: [], multiTenant: [], credentialed: [] };
+  }
+}
