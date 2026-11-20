@@ -1,6 +1,8 @@
 // Argument validation and argv building for manifest tools (T8). Pure: nothing here runs a process.
 // The runner (run.ts) starts the argv through the shared spawn helper, never a shell.
 
+import { type AliasLookup, aliasSource } from "./aliases.ts";
+import type { EnumAliases, EnumArgSpec } from "./args.ts";
 import { checkPassthrough } from "./passthrough.ts";
 import {
   type DataClass,
@@ -21,6 +23,18 @@ export interface BuildContext {
   repos: RepoSet;
   /** Clock for `{arg:ago}` placeholders. */
   now: Date;
+  /**
+   * The alias tables of enum arguments that declare `aliases` (skills walkthrough §4c). Without it such an
+   * argument takes its values only.
+   */
+  aliases?: AliasLookup;
+}
+
+/** An alias a call gave, replaced by its canonical value before the tool ran. */
+export interface Aliased {
+  arg: string;
+  from: string;
+  to: string;
 }
 
 export interface BuiltCall {
@@ -41,6 +55,8 @@ export interface BuiltCall {
   lines?: { from: number; to?: number };
   /** Validated arguments, for the audit row. */
   args: Record<string, string | number>;
+  /** The aliases the call gave, each replaced by its canonical value (in `args` and the argv). */
+  aliased?: Aliased[];
   /** The tool's output shaping (a reducer, field projection), applied before the session sees it. */
   output?: OutputSpec;
   /**
@@ -79,6 +95,7 @@ export function buildCall(tool: ToolSpec, rawArgs: unknown, ctx: BuildContext): 
 
   const values = new Map<string, Exclude<Checked, { ok: false }>>();
   const audit: Record<string, string | number> = {};
+  const aliased: Aliased[] = [];
   for (const [name, spec] of Object.entries(tool.args)) {
     let raw = input[name];
     if (raw === undefined || raw === null) {
@@ -86,6 +103,13 @@ export function buildCall(tool: ToolSpec, rawArgs: unknown, ctx: BuildContext): 
       if (!("default" in spec) || spec.default === undefined) continue;
       raw = spec.default;
     }
+    if (spec.type === "enum" && spec.aliases && typeof raw === "string" && !spec.values.includes(raw)) {
+      const r = resolveAlias(name, { ...spec, aliases: spec.aliases }, raw, ctx.aliases);
+      if ("refused" in r) return refuse(tool.name, r.refused);
+      aliased.push({ arg: name, from: raw, to: r.value });
+      raw = r.value;
+    }
+    // An alias's value is checked like any other: nothing outside `values` gets through.
     const checked = checkValue(spec, raw);
     if (!checked.ok) return refuse(tool.name, `argument "${name}" ${checked.reason}`);
     if (checked.kind === "repo") {
@@ -140,6 +164,7 @@ export function buildCall(tool: ToolSpec, rawArgs: unknown, ctx: BuildContext): 
     okExitCodes: tool.okExitCodes,
     hosts: tool.hosts,
     args: audit,
+    ...(aliased.length > 0 ? { aliased } : {}),
     ...(tool.output ? { output: tool.output } : {}),
     // Its declared folders, as a passthrough tool's (without them, the runner's default sandbox).
     ...(tool.writable ? { writes: { dirs: [...tool.writable] } } : {}),
@@ -214,6 +239,41 @@ function buildPassthrough(tool: ToolSpec, input: Record<string, unknown>): Built
     ...(tool.output ? { output: tool.output } : {}),
     writes: { dirs: [...(tool.writable ?? [])] },
   };
+}
+
+/**
+ * An enum argument's value that isn't one of its values, looked up as an alias: its canonical value, or a
+ * refusal that lists the values and says aliases are taken (and why none could be used, when so).
+ */
+function resolveAlias(
+  name: string,
+  spec: EnumArgSpec & { aliases: EnumAliases },
+  raw: string,
+  lookup: AliasLookup | undefined,
+): { value: string } | { refused: string } {
+  const state = lookup?.table(spec);
+  const source = state?.source ?? aliasSource(spec.aliases);
+  const expected = `must be one of: ${spec.values.join(", ")}, or a known alias of one from ${source}`;
+  if (raw.length > 200 || /[\p{Cc}\p{Cf}]/u.test(raw)) return { refused: `argument "${name}" ${expected}` };
+  if (state === undefined)
+    return { refused: `argument "${name}" ${expected} (aliases aren't available here)` };
+  if ("unavailable" in state)
+    return {
+      refused: `argument "${name}" ${expected} (its aliases are unavailable now: ${state.unavailable})`,
+    };
+  const hit = state.get(raw);
+  if (hit === undefined) return { refused: `argument "${name}" ${expected}; "${raw}" is neither` };
+  if ("ambiguous" in hit)
+    return {
+      refused: `argument "${name}": "${raw}" is an alias of more than one value (${hit.ambiguous.join(", ")}) in ${source}, so it is refused; give the value itself`,
+    };
+  return { value: hit.value };
+}
+
+/** Says which aliases a call gave: "region: `dc-a1` → `region-b`". */
+export function aliasNote(aliased: readonly Aliased[] | undefined): string | undefined {
+  if (!aliased || aliased.length === 0) return undefined;
+  return aliased.map((a) => `${a.arg}: \`${a.from}\` → \`${a.to}\``).join("; ");
 }
 
 /** A checked enum or text value, for a guard; undefined for an absent argument or another kind. */

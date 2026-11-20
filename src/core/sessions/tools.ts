@@ -9,6 +9,7 @@
 import { z } from "zod";
 import { SEND_IMAGE_SVG_MAX_BYTES } from "../adapter/svg.ts";
 import type { AskOwnerInput, AskResult } from "../approvals/desk.ts";
+import { aliasSource } from "../manifests/aliases.ts";
 import { globalsOf } from "../manifests/passthrough.ts";
 import type { ToolResult } from "../manifests/run.ts";
 import type { ArgSpec, ToolSpec } from "../manifests/schema.ts";
@@ -1335,7 +1336,7 @@ export function buildFushiServer(o: FushiToolsOptions): FushiServer {
     tools.push(
       tool(
         spec.name,
-        spec.description,
+        descriptionOf(spec),
         shapeOf(spec),
         async (args) => {
           const r = await o.runManifest(spec, args);
@@ -1386,15 +1387,34 @@ function shapeOf(spec: ToolSpec): Record<string, z.ZodType> {
   const shape: Record<string, z.ZodType> = {};
   for (const [name, arg] of Object.entries(spec.args)) {
     let t: z.ZodType = argType(arg);
-    if (arg.description) t = t.describe(arg.description);
+    if (arg.description && !(arg.type === "enum" && arg.aliases)) t = t.describe(arg.description);
     shape[name] = arg.optional || ("default" in arg && arg.default !== undefined) ? t.optional() : t;
   }
   return shape;
 }
 
+/** A manifest tool's description, saying which of its arguments also take an alias (skills §4c). */
+function descriptionOf(spec: ToolSpec): string {
+  const lines = Object.entries(spec.args).flatMap(([name, a]) =>
+    a.type === "enum" && a.aliases
+      ? [`\`${name}\` also takes a known alias of one of its values, from ${aliasSource(a.aliases)}.`]
+      : [],
+  );
+  return lines.length > 0 ? `${spec.description}\n\n${lines.join(" ")}` : spec.description;
+}
+
 function argType(arg: ArgSpec): z.ZodType {
   switch (arg.type) {
     case "enum":
+      // An alias isn't one of the values: the runner resolves it, and refuses anything else.
+      if (arg.aliases)
+        return z
+          .string()
+          .min(1)
+          .max(200)
+          .describe(
+            `${arg.description ? `${arg.description} ` : ""}One of: ${arg.values.join(", ")}, or a known alias of one from ${aliasSource(arg.aliases)}.`,
+          );
       return z.enum(arg.values as [string, ...string[]]);
     case "int":
       return z.int().min(arg.min).max(arg.max);

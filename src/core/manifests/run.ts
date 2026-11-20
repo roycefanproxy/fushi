@@ -15,7 +15,8 @@ import { hardenGit } from "../process/git-safe.ts";
 import { type CapturedStream, type SpawnResult, spawnProcess } from "../process/spawn.ts";
 import type { Secrets } from "../secrets/file.ts";
 import { grantRefusal } from "../sessions/writescope.ts";
-import { type BuiltCall, buildCall, capOutput, type RepoSet, selectLines } from "./build.ts";
+import { type ArgAliases, hasAliases } from "./aliases.ts";
+import { aliasNote, type BuiltCall, buildCall, capOutput, type RepoSet, selectLines } from "./build.ts";
 import { shapeOutput } from "./reduce.ts";
 import { platformSandbox, type RunnerSandbox } from "./sandbox.ts";
 import type { DataClass, ToolSpec } from "./schema.ts";
@@ -71,6 +72,11 @@ export interface RunOptions {
   homes?: { home: string; fushiHome: string };
   /** Where a write-scoped call's per-call temp folder is made; the OS temp folder by default. */
   tmpRoot?: string;
+  /**
+   * The alias tables of enum arguments that declare `aliases` (skills walkthrough §4c), refreshed before
+   * such a tool's call. Without them those arguments take their values only.
+   */
+  aliases?: ArgAliases;
 }
 
 /** One call that ran, for the eval Recorder: the input, the raw output, and what the session was served. */
@@ -119,7 +125,18 @@ const REASON_STDERR_CHARS = 1000;
 /** Validates `rawArgs`, runs the tool and audits the call. Throws only when the audit row can't be written. */
 export async function runTool(tool: ToolSpec, rawArgs: unknown, options: RunOptions): Promise<ToolResult> {
   const now = options.now?.() ?? new Date();
-  const built = buildCall(tool, rawArgs, { repos: options.repos, now });
+  if (options.aliases && hasAliases(tool.args)) {
+    try {
+      await options.aliases.refresh();
+    } catch {
+      // The last tables read stay; a table never read says it is unavailable.
+    }
+  }
+  const built = buildCall(tool, rawArgs, {
+    repos: options.repos,
+    now,
+    ...(options.aliases ? { aliases: options.aliases } : {}),
+  });
   if (!built.ok) {
     options.audit.write({
       actor: options.actor,
@@ -268,6 +285,13 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
     options.blockedHosts?.(call.tool, denied, summary === undefined);
   }
 
+  // The session hears which aliases it gave and the values they ran as.
+  const aliases = aliasNote(call.aliased);
+  if (aliases !== undefined) {
+    result.note = result.note === undefined ? aliases : `${aliases}; ${result.note}`;
+    if (result.reason !== undefined) result.reason = `${result.reason} (${aliases})`;
+  }
+
   options.audit.write({
     actor: options.actor,
     kind: TOOL_AUDIT_KIND,
@@ -277,6 +301,7 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
       tool: call.tool,
       dataClass: call.dataClass,
       args: call.args,
+      ...(call.aliased ? { aliased: call.aliased } : {}),
       env: call.env,
       exitCode: result.exitCode,
       timedOut: result.timedOut,

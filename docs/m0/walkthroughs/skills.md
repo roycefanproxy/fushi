@@ -2,7 +2,7 @@
 
 Status: **core built offline (2026-11-15)**, per the owner's decisions of 2026-11-14 on skills, sources, the lock and per-chat user-level data. It replaces T14's "packs load at start; a change takes a restart" and T12's "the repo's `.claude` from the owner's checkout". The company pack itself (its manifests, the owner-session skills it names, its knowledge) lives outside this repo.
 
-Code: `src/core/packs/{git,sources,lock,skillsets,updates,fingerprints,status,report}.ts`, `src/core/manifests/reduce.ts`, `src/core/acl/userlevel.ts`, the profile builder (`src/core/sessions/profiles.ts`), the session manager's post-start check, registry migration 11.
+Code: `src/core/packs/{git,sources,lock,skillsets,updates,fingerprints,status,report}.ts`, `src/core/manifests/reduce.ts`, `src/core/manifests/aliases.ts` and `src/core/knowledge/aliases.ts` (§4c), `src/core/acl/userlevel.ts`, the profile builder (`src/core/sessions/profiles.ts`), the session manager's post-start check, registry migration 11.
 
 ## 1. The rules
 
@@ -126,6 +126,47 @@ A typed tool (named `args`, no `passthrough`) may declare `writable` too, and **
 | Validation | the same as a passthrough tool's: 1 to 8 unique folders, each absolute or `~/`, no quotes, backslashes, control characters or `.`/`..` segments, never `~/` or `/`. At call time a folder is refused when it is the home, FUSHI's home, outside the home, or holds or sits in a never-writable place (`~/.ssh`, all of `~/Library`, …), as written or through a link |
 | What runs | the runner's write scope, exactly as for a passthrough tool (`BuiltCall.writes`): the command writes only in a per-call temp folder (its cwd and `TMPDIR`, removed after the call) and the declared folders, never a `.git` or a bare `<name>.git` in them. Linux can't enforce this, so the call is refused there |
 | Without it | the tool keeps the runner's default profile, as before (writes not restricted), so existing packs load and run unchanged. Before declaring it, check that the command still works without writing its usual caches elsewhere |
+
+## 4c. Enum arguments that take aliases
+
+A pack's tool may take an enum (`region: [region-a, region-b, region-c]`) while people and alerts name something finer that maps to one value (a data-centre name such as `dc-a1`). When the mapping lives in a file of a registered repo, the argument can declare it, and the tool takes the alias directly:
+
+```yaml
+args:
+  region:
+    type: enum
+    values: [region-a, region-b, region-c]
+    description: The region to check.
+    aliases:
+      from: { repo: acme_monorepo, path: mapping/acme_mapping.yaml }   # a tracked YAML or JSON file
+      each: "groups[].members[]"   # where the entries are
+      value: "name"                # in an entry: its canonical value, one of `values`
+      names: ["dcs[]"]             # in an entry: its alias names (a string or a list of strings at each path)
+```
+
+```yaml
+# mapping/acme_mapping.yaml in acme_monorepo
+groups:
+  - members:
+      - { name: region-a, dcs: [dc-a1, dc-a2] }
+      - { name: region-b, dcs: [dc-b1] }
+```
+
+Field paths are the service index's (knowledge.md §2.8): `.`-separated keys, `[]` after a key for every item of that list, and a path may open with `[]` alone when the file itself is a list (`each: "[]"`). `value` and `names` are read inside each entry; `names` takes up to 8 paths (`["dcs[]", "legacy.dc"]`).
+
+| | |
+|---|---|
+| Resolution | at call time, a value that isn't one of `values` is looked up as an alias, without regard to case, and replaced by its canonical value before the tool runs: the argv, the `{if:}` guards, the audit row's `args` and a recording all see the canonical value. The values themselves also match in any case (`REGION-B` runs as `region-b`) |
+| What the session hears | the result's note names each alias: ``region: `dc-a1` → `region-b` ``; the audit row keeps the pair under `aliased` |
+| Unknown | refused as before, listing the values and saying aliases are taken: `must be one of: region-a, region-b, region-c, or a known alias of one from acme_monorepo:mapping/acme_mapping.yaml; "dc-zz" is neither` |
+| Ambiguous | an alias that names two values (an alias that is spelled like another value counts) is a warning when the mapping is read, the owner told once per version of the file, and a call that gives it is refused, naming both values |
+| Never outside `values` | only entries whose canonical value is one of `values` count (the others are left out, with a warning), and the resolved value is checked against `values` again before anything runs. A default must be a value, not an alias |
+| Read from | the tracked file at the repo's read commit (`refs/remotes/origin/<defaultBranch>` as last fetched, `src/core/knowledge/reporead.ts`), from git objects only: never the working tree, a local commit or uncommitted work; a link is followed once, inside the repo; at most 512 KiB |
+| Freshness | the repo's read commit is looked up at most every 5 s, before an aliased tool's call, and on the daemon's knowledge tick (each minute and at start); when it moved, the file is read again and the tables rebuilt |
+| Unavailable | a repo that isn't registered or not fetched yet, a file that isn't there at the commit, or one that doesn't parse: that argument's aliases are unavailable (its refusal says why), the owner hears once until it reads again, and the enum still takes its values |
+| The session's schema | an aliased enum is offered as text, with a description listing the values "or a known alias of one from `<repo>:<path>`", and the tool's description says the argument takes aliases |
+
+Code: `src/core/manifests/aliases.ts` (the table), `src/core/manifests/build.ts` (resolution), `src/core/knowledge/aliases.ts` (the index read from repos), `src/core/config/fieldpath.ts` (field paths).
 
 ## 5. User-level data per chat
 

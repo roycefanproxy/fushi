@@ -27,6 +27,7 @@ export type ToolOptions = Pick<
   | "secrets"
   | "baseEnv"
   | "runTool"
+  | "aliases"
   | "gate"
   | "recorder"
   | "userLevel"
@@ -306,6 +307,7 @@ export async function runManifest(
       actor: live.sessionId,
       signal,
       ...(o.baseEnv ? { baseEnv: o.baseEnv } : {}),
+      ...(o.aliases ? { aliases: o.aliases } : {}),
       ...(record ? { record } : {}),
     });
     // The Gate's note never reaches a recording: the Recorder saw the result before it.

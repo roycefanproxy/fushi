@@ -69,7 +69,7 @@ export const PASSTHROUGH_DATA_CLASSES: ReadonlySet<DataClass> = new Set(["user-l
 const FORBIDDEN_ENV =
   /^(?:LD_|DYLD_)|^(?:NODE_OPTIONS|PYTHONSTARTUP|PYTHONPATH|PERL5OPT|RUBYOPT|BASH_ENV|ENV)$/;
 
-export { ArgSpec, type ArgType } from "./args.ts";
+export { ArgSpec, type ArgType, EnumAliases, type EnumArgSpec } from "./args.ts";
 
 /**
  * Types whose values have a fixed shape with no separators; only these, and a separator-free pattern

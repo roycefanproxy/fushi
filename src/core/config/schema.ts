@@ -3,6 +3,7 @@
 import { z } from "zod";
 import { checkHostPattern, coveredBy, hostPatternList } from "../network/hosts.ts";
 import { DEFAULT_GITHUB_REPO, GITHUB_REPO } from "../upgrade/github.ts";
+import { FIELD_PATH } from "./fieldpath.ts";
 import { internalId } from "./ids.ts";
 
 /** A persona's ID is part of every path and of its branch prefix. */
@@ -843,14 +844,7 @@ export const RepoEntry = z
           .max(200)
           .regex(/^[A-Za-z0-9._*?/{},-]+$/, "a glob of repo-relative paths")
           .refine((p) => !p.startsWith("/") && !p.split("/").some((x) => x === ".."), "relative, no .."),
-        name: z
-          .string()
-          .min(1)
-          .max(200)
-          .regex(
-            /^[A-Za-z0-9_-]+(?:\[\])?(?:\.[A-Za-z0-9_-]+(?:\[\])?)*$/,
-            "a field path like resources[].name",
-          ),
+        name: z.string().min(1).max(200).regex(FIELD_PATH, "a field path like resources[].name"),
       })
       .strict()
       .optional(),

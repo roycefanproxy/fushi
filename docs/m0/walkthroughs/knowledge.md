@@ -395,7 +395,7 @@ Local note: the retry table below is per region.
 
 **A repo's own entry docs** (`repos.yaml`, `knowledge`): each listed tracked file is a doc `repo/<repo>/<path without .md>` (pack name `repo`, which no pack may take), titled from the item's `title`, else the file's front matter `title`, else its first heading, else its path; the front matter's `description` is its summary; `owner` is the repo's name. Owner-only unless the item says `class: group-safe`. The index gets a `## repo <repo>` section listing them, filtered like any other.
 
-**The service index** (`repos.yaml`, `services: {files, name}`): at the read commit, the tracked files matching `files` (a glob, `**`, `*`, `{a,b}`; YAML or JSON, ≤ 512 KiB each, at most 5,000), and in each the strings at the field path `name` (`resources[].name`: `[]` takes every item of a list). Each name maps to `repo:folder`, the folder holding its file, with `<folder>/AGENTS.md` when the commit has one. Rebuilt when the read commit (or the declaration) moves: at most every 5 s on use, and each minute.
+**The service index** (`repos.yaml`, `services: {files, name}`): at the read commit, the tracked files matching `files` (a glob, `**`, `*`, `{a,b}`; YAML or JSON, ≤ 512 KiB each, at most 5,000), and in each the strings at the field path `name` (`resources[].name`: `[]` takes every item of a list; a path may open with `[]` alone when the file is a list, `[].name`). Each name maps to `repo:folder`, the folder holding its file, with `<folder>/AGENTS.md` when the commit has one. Rebuilt when the read commit (or the declaration) moves: at most every 5 s on use, and each minute.
 
 | Use | Rule |
 |---|---|

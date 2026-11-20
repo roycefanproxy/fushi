@@ -5,7 +5,8 @@
 // served as that failure; a miss fails "not recorded for this eval" and is a coverage gap. Every call
 // writes its `tool.call` row on the replay's own registry, as the live runner does.
 import type { AuditLog } from "../audit/index.ts";
-import { type BuiltCall, buildCall } from "../manifests/build.ts";
+import { hasAliases } from "../manifests/aliases.ts";
+import { aliasNote, type BuiltCall, buildCall } from "../manifests/build.ts";
 import { type RunOptions, serveRecorded, TOOL_AUDIT_KIND, type ToolResult } from "../manifests/run.ts";
 import type { ToolSpec } from "../manifests/schema.ts";
 import { type Coverage, clampToNow, type Gap, type Match, matchCall } from "./match.ts";
@@ -35,7 +36,12 @@ const REASON_STDERR_CHARS = 1000;
 export function replayRunner(o: ReplayRunnerOptions) {
   return async (tool: ToolSpec, rawArgs: unknown, options: RunOptions): Promise<ToolResult> => {
     const now = o.now();
-    const built = buildCall(tool, rawArgs, { repos: options.repos, now });
+    if (options.aliases && hasAliases(tool.args)) await options.aliases.refresh().catch(() => undefined);
+    const built = buildCall(tool, rawArgs, {
+      repos: options.repos,
+      now,
+      ...(options.aliases ? { aliases: options.aliases } : {}),
+    });
     if (!built.ok) {
       o.audit.write({
         actor: options.actor,
@@ -119,14 +125,16 @@ function serve(call: BuiltCall, rec: Recording, covered: boolean): ToolResult {
     timedOut: rec.timedOut,
   };
   const notes: string[] = [];
+  // As the live runner says it: the aliases first, then the shaping's note.
+  const aliases = aliasNote(call.aliased);
   if (covered && rec.windowText) notes.push(`recorded for ${rec.windowText.start} to ${rec.windowText.end}`);
   if (rec.coarse) notes.push(COARSE_NOTE);
   const stderr = call.output?.reduce ? "" : rec.stderr.trim().slice(0, REASON_STDERR_CHARS);
   const failed = (summary: string): ToolResult => ({
     ...base,
     outcome: rec.timedOut ? "timedOut" : "failed",
-    reason: stderr === "" ? summary : `${summary}: ${stderr}`,
-    ...(notes.length > 0 ? { note: notes.join("; ") } : {}),
+    reason: `${stderr === "" ? summary : `${summary}: ${stderr}`}${aliases ? ` (${aliases})` : ""}`,
+    ...(notes.length > 0 || aliases ? { note: [aliases, ...notes].filter(Boolean).join("; ") } : {}),
   });
   if (rec.timedOut) return failed(`timed out after ${call.timeoutMs} ms and was killed`);
   if (rec.exitCode === null) return failed("killed by a signal");
@@ -134,6 +142,7 @@ function serve(call: BuiltCall, rec: Recording, covered: boolean): ToolResult {
   const shaped = serveRecorded(call, rec.stdout, rec.served);
   if ("failed" in shaped) return failed(shaped.failed);
   if (shaped.note !== undefined) notes.unshift(shaped.note);
+  if (aliases !== undefined) notes.unshift(aliases);
   return {
     ...base,
     text: shaped.text,

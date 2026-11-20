@@ -8,6 +8,7 @@
 // reads stay with the code tools.
 import { posix } from "node:path";
 import { parse } from "yaml";
+import { valuesAt } from "../config/fieldpath.ts";
 import type { ResolvedRepo } from "../config/schema.ts";
 import type { Db } from "../registry/index.ts";
 import { offers, profileDef, type SessionProfile } from "../sessions/profile-registry.ts";
@@ -31,6 +32,8 @@ export interface RepoKnowledge {
   docId: string;
 }
 
+export { valuesAt } from "../config/fieldpath.ts";
+
 const MAX_FILES = 5_000;
 const MAX_FILE_BYTES = 512 * 1024;
 const MAX_NAMES = 50_000;
@@ -42,25 +45,6 @@ const LOOKUP_MAX = 20;
 const TOKEN = /[A-Za-z0-9_][A-Za-z0-9_.-]*/g;
 const TOKEN_ONLY = /^[A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_])?$/;
 const NAME_CHAR = /[A-Za-z0-9_]/;
-
-/** The values at a field path such as `resources[].name` (`[]`: every item of a list). */
-export function valuesAt(data: unknown, fieldPath: string): unknown[] {
-  let cur: unknown[] = [data];
-  for (const seg of fieldPath.split(".")) {
-    const each = seg.endsWith("[]");
-    const key = each ? seg.slice(0, -2) : seg;
-    const next: unknown[] = [];
-    for (const v of cur) {
-      if (v === null || typeof v !== "object" || Array.isArray(v)) continue;
-      const x = (v as Record<string, unknown>)[key];
-      if (each) {
-        if (Array.isArray(x)) next.push(...x);
-      } else if (x !== undefined) next.push(x);
-    }
-    cur = next;
-  }
-  return cur;
-}
 
 /** The static folder in front of a glob's first wildcard (`services/**\/X.yaml` → `services`), or "". */
 export function globPrefix(glob: string): string {

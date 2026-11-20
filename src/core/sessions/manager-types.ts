@@ -16,6 +16,7 @@ import type { RecordContext } from "../evals/recorder.ts";
 import type { WriteGrants } from "../grants/index.ts";
 import type { KnowledgeAccess } from "../knowledge/access.ts";
 import type { ServiceHints } from "../knowledge/services.ts";
+import type { ArgAliases } from "../manifests/aliases.ts";
 import type { RunRecord, runTool } from "../manifests/run.ts";
 import type { ToolSpec } from "../manifests/schema.ts";
 import type { SkillSet } from "../packs/skillsets.ts";
@@ -192,6 +193,11 @@ export interface SessionManagerOptions {
    * own runner, answering from recordings; live leaves it out.
    */
   runTool?: typeof runTool;
+  /**
+   * The alias tables of enum arguments that declare `aliases` (skills walkthrough §4c), given to the
+   * manifest runner: an alias runs as its canonical value. Without them those arguments take values only.
+   */
+  aliases?: ArgAliases;
   /**
    * Repo clones (repo-clones.md §2.3): the Gate, run before a typed tool with a `repo` argument. A refusal
    * is served as the runner's; its note goes ahead of the runner's. An eval replay passes none.

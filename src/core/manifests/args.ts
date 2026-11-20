@@ -1,6 +1,8 @@
 // Argument specs of tool manifests (T8): one schema per argument type. Its own module so the schema
 // (./schema.ts) and the value checks (./values.ts) share it without importing each other.
 import { z } from "zod";
+import { FIELD_PATH } from "../config/fieldpath.ts";
+import { REPO_ID, REPO_PATH } from "../config/schema.ts";
 
 const DURATION = /^[1-9][0-9]{0,8}[smhdw]$/;
 
@@ -10,6 +12,33 @@ const common = {
   optional: z.boolean().default(false),
 };
 
+const FieldPath = z.string().min(1).max(200).regex(FIELD_PATH, "a field path like groups[].members[]");
+
+/**
+ * Where an enum argument's aliases are (skills walkthrough §4c): a tracked YAML or JSON file of a
+ * registered repo, read at the repo's read commit. `each` finds the entries; in each entry, `value` is the
+ * one canonical value (one of the enum's `values`) and every `names` path holds alias names (a string or a
+ * list of strings). A call that gives an alias runs with its canonical value.
+ */
+export const EnumAliases = z
+  .object({
+    from: z
+      .object({
+        repo: z.string().regex(REPO_ID, "a registered repo id"),
+        path: REPO_PATH.refine((p) => /\.(?:ya?ml|json)$/i.test(p), "a .yaml, .yml or .json file"),
+      })
+      .strict(),
+    each: FieldPath,
+    value: FieldPath,
+    names: z
+      .array(FieldPath)
+      .min(1)
+      .max(8)
+      .refine((n) => new Set(n).size === n.length, "names paths must be unique"),
+  })
+  .strict();
+export type EnumAliases = z.infer<typeof EnumAliases>;
+
 const EnumArg = z
   .object({
     type: z.literal("enum"),
@@ -18,6 +47,7 @@ const EnumArg = z
       .min(1)
       .refine((v) => new Set(v).size === v.length, "enum values must be unique"),
     default: z.string().optional(),
+    aliases: EnumAliases.optional(),
     ...common,
   })
   .strict();
@@ -75,4 +105,5 @@ export const ArgSpec = z.discriminatedUnion("type", [
   CommitArg,
 ]);
 export type ArgSpec = z.infer<typeof ArgSpec>;
+export type EnumArgSpec = Extract<ArgSpec, { type: "enum" }>;
 export type ArgType = ArgSpec["type"];

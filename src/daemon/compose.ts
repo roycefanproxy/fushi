@@ -46,6 +46,7 @@ import { setPersonaConfig } from "../core/config/write.ts";
 import { EvalCards, EvalStore, evalControl, Recorder } from "../core/evals/index.ts";
 import { WriteGrants } from "../core/grants/index.ts";
 import { KnowledgeAccess } from "../core/knowledge/access.ts";
+import { AliasIndex } from "../core/knowledge/aliases.ts";
 import { visible } from "../core/knowledge/library.ts";
 import { KnowledgeMarks } from "../core/knowledge/marks.ts";
 import { KnowledgeRefs } from "../core/knowledge/refs.ts";
@@ -622,6 +623,9 @@ export function compose(o: ComposeOptions): Fushid {
     void s.serviceIndex
       .refresh(true)
       .catch((err: unknown) => log(`services: refresh: ${(err as Error).message}`));
+    void s.argAliases
+      .refresh(true)
+      .catch((err: unknown) => log(`aliases: refresh: ${(err as Error).message}`));
   };
   const knowledgeWatch = setInterval(knowledgeTick, 60_000);
   knowledgeWatch.unref();
@@ -1202,6 +1206,17 @@ function sessionsAndRouting(
     },
   });
   const manifest = (): readonly ToolSpec[] => packs.load.tools;
+  // Skills §4c: enum arguments that take aliases, from a tracked file of a registered repo at its read commit.
+  const argAliases = new AliasIndex({
+    git: knowledgeGit,
+    repos: () => repos.current(),
+    tools: manifest,
+    notify: (text) => {
+      audit.write({ actor: "fushid", kind: "tool.aliases", decision: "notice", reason: text.slice(0, 300) });
+      void ownerDm.send({ form: "text", text }).catch(() => undefined);
+    },
+    log,
+  });
   // Skills and packs: the sources' mirrors and pinned snapshots, the daily check and its DM cards, pins.
   const sourceGit = realSourceGit({ secrets: () => lifecycle.secrets });
   const skillSources = new SkillSources({
@@ -1251,6 +1266,7 @@ function sessionsAndRouting(
       signal: ctx.signal,
       // A passthrough tool's `writable` folders are checked against these (src/core/manifests/run.ts).
       homes: { home: homedir(), fushiHome: paths.home },
+      aliases: argAliases,
       blockedHosts: (tool, hosts, worked) => {
         const fresh = hosts.filter((h) => !blockedToldOwner.has(`${tool} ${h}`));
         if (fresh.length === 0) return;
@@ -1765,6 +1781,8 @@ function sessionsAndRouting(
     repos: () => repos.current(),
     secrets: () => lifecycle.secrets,
     manifest,
+    // Skills §4c: an alias an enum argument takes runs as its canonical value.
+    aliases: argAliases,
     // Repo clones: the Gate before a typed tool reads a repo (a missing commit fetched, `fresh` refs).
     gate: (spec, args) => gateCall(clones, spec, args),
     // T17: each session call's typed-tool input and raw output, recorded by data class.
@@ -2070,6 +2088,7 @@ function sessionsAndRouting(
     stickers,
     packs,
     serviceIndex,
+    argAliases,
     linker,
     scheduler,
     coding,
