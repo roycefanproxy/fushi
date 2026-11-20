@@ -24,7 +24,7 @@ import type { StreamingChild } from "../process/spawn.ts";
 import type { Emit, EventHub } from "../protocol/hub.ts";
 import type { AckScope, Db, SessionProfile } from "../registry/index.ts";
 import type { IdentifierPattern } from "../replychecks/checks.ts";
-import { MESSAGES_PER_TURN, type TurnInfo, type TurnOut } from "../replychecks/path.ts";
+import { MESSAGES_PER_TURN, type PlatformChecks, type TurnInfo, type TurnOut } from "../replychecks/path.ts";
 import type { ChatPort } from "../replychecks/port.ts";
 import type { ResearchCardAsk, ResearchCardResult } from "../research/card.ts";
 import type { ResearchAnswer, ResearchAsk } from "../research/researcher.ts";
@@ -216,6 +216,11 @@ export interface SessionManagerOptions {
   /** T17 G8: a note for a new session's first turn (the eval replay's time note for owner sessions). */
   startNote?: (profile: SessionProfile) => string | undefined;
   chat?: ChatPort;
+  /**
+   * The running chat adapter's checks (genericity §4.1.1): `fits` before a post, and its extra code lines
+   * and links, added to the reply checks' own. Absent: the core's detectors alone.
+   */
+  platform?: () => PlatformChecks | undefined;
   /** The agent runtime sessions run on (T20; fushid: the Claude Agent SDK, src/runtimes/claude). */
   runtime: AgentRuntime;
   /** The owner's home folder; defaults to the OS user's. */

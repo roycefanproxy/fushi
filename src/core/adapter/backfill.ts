@@ -29,6 +29,13 @@ export interface BackfillConfig {
   maxPerChat: number;
 }
 
+/**
+ * A read from a chat's cursor starts this much before it: a message sent in the cursor's last moments but
+ * recorded after it isn't missed now that history reads are exact to the millisecond (the intake dedups
+ * the ones already taken).
+ */
+export const BACKFILL_OVERLAP_MS = 1_000;
+
 export const BACKFILL_DEFAULTS: BackfillConfig = { lookBackMs: 24 * 60 * 60 * 1000, maxPerChat: 200 };
 
 export interface AwayChatSummary {
@@ -121,7 +128,9 @@ async function readMissed(
   const results: AwayChatSummary[] = [];
   for (const chat of servedChats(o.acl(), cursors)) {
     const cursor = cursors.get(chat.chatId);
-    const since = new Date(Math.max(floor, cursor ? new Date(cursor.lastMessageAt).getTime() : floor));
+    const since = new Date(
+      Math.max(floor, cursor ? new Date(cursor.lastMessageAt).getTime() - BACKFILL_OVERLAP_MS : floor),
+    );
     const r: AwayChatSummary = { chatId: chat.chatId, read: 0, live: 0, queued: 0, alerts: 0, more: false };
     results.push(r);
     if (since.getTime() > o.until.getTime()) continue;

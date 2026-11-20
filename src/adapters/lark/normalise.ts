@@ -2,18 +2,19 @@
 // EventDispatcher hands a handler: the v2 envelope's header fields merged with the event body. Anything
 // that lacks the IDs the core needs is dropped here (returns `undefined`), never passed on half-filled.
 import type * as lark from "@larksuiteoapi/node-sdk";
-import type {
-  Attachment,
-  BotAddedEvent,
-  BotMenuEvent,
-  BotRemovedEvent,
-  CardActionEvent,
-  CardActionValue,
-  CardPurpose,
-  MembersAddedEvent,
-  MentionSpan,
-  MessageEvent,
-  OwnMessage,
+import {
+  type Attachment,
+  type BotAddedEvent,
+  type BotMenuEvent,
+  type BotRemovedEvent,
+  type CardActionEvent,
+  type CardActionValue,
+  type CardPurpose,
+  type MembersAddedEvent,
+  type MentionSpan,
+  type MessageEvent,
+  type OwnMessage,
+  withoutStandIns,
 } from "../../core/adapter/contract.ts";
 import type { ForwardedItem } from "../../core/adapter/forward.ts";
 import { stripMentions } from "./cards.ts";
@@ -73,9 +74,10 @@ export function normaliseMessage(raw: RawMessage, ctx: NormaliseContext): Messag
     botOpenId: ctx.botOpenId,
     ...lookups(ctx),
   });
-  // Each mention key becomes a marker first (stray marker characters in the text dropped), so its place
-  // in the normalised text is known exactly; then the marker becomes `@name` and its span is recorded.
-  let text = body.text.replace(/[\uE000\uE001]/g, "");
+  // Each mention key becomes a marker first (stray marker characters in the text dropped: they are the
+  // core's mention stand-ins too, M7), so its place in the normalised text is known exactly; then the marker
+  // becomes `@name` and its span is recorded.
+  let text = withoutStandIns(body.text);
   const mentions: string[] = [];
   const marked: Array<{ name: string; id?: string }> = [];
   let mentionsBot = false;

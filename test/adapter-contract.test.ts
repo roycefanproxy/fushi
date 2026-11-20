@@ -1,18 +1,32 @@
-// The same contract tests against the fake adapter and the Lark adapter (with a mocked Lark SDK).
+// The same contract tests against the fake adapter and the Lark adapter (with a mocked Lark SDK), and the
+// genericity §4.1.1 ones (`fits`, an exact `readHistory`, detectors that only add, the mention stand-ins)
+// against a minimal fake too: every optional capability off, no extra detectors.
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { FakeAdapter } from "../src/adapters/fake/index.ts";
+import fc from "fast-check";
+import { FAKE_CAPABILITIES, FakeAdapter } from "../src/adapters/fake/index.ts";
 import { LarkAdapter } from "../src/adapters/lark/adapter.ts";
-import type { AdapterEvent, ChatAdapter, MessageEvent } from "../src/core/adapter/contract.ts";
+import {
+  AdapterError,
+  type AdapterEvent,
+  type Capabilities,
+  type ChatAdapter,
+  type MessageEvent,
+  type OutboundMessage,
+  SendRefused,
+} from "../src/core/adapter/contract.ts";
 import { Intake, type RoutedMessage } from "../src/core/adapter/intake.ts";
 import { ChatOut } from "../src/core/adapter/membership.ts";
 import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
+import { hasMention } from "../src/core/commands/parse.ts";
 import { aclSchema } from "../src/core/config/schema.ts";
 import { type Db, openRegistry, stickerKnown, stickerSightings } from "../src/core/registry/index.ts";
+import { codeLine, fencedCodeLine } from "../src/core/replychecks/checks.ts";
+import { heldLinks, stripLinkQueries } from "../src/core/replychecks/links.ts";
 import { FakeLarkPlatform } from "./support/lark-platform.ts";
 
 const HOME = "tenant_home";
@@ -41,16 +55,53 @@ interface Harness {
   thumbsUp(messageId: string, by: string): Promise<void>;
   /** Messages posted (created or replied), as seen by the platform. */
   posts(): number;
+  /** Someone posted `text` at `at` (ms) while nobody listened: in the chat's history only. */
+  history(m: { id: string; chat: string; sender: string; at: number; text: string }): void;
 }
 
 function tempDb(): Db {
   return openRegistry(join(mkdtempSync(join(tmpdir(), "fushi-contract-")), "registry", "fushi.sqlite"));
 }
 
-async function fakeHarness(): Promise<Harness> {
+/**
+ * Every capability a platform may lack, off: no threads, quotes, cards, buttons, edits, reactions,
+ * stickers, notices, pins, history, DMs by person, progress cards or attachment reads, and none of the
+ * optional ones (sticker reads, the directory, member names, image sends; other bots' messages as the
+ * default, pushed). A membership lookup stays: without it no group is served at all.
+ */
+const MINIMAL: Capabilities = {
+  threads: false,
+  quoteReply: false,
+  mentions: false,
+  cards: false,
+  cardButtons: false,
+  editInPlace: false,
+  reactions: false,
+  stickers: false,
+  askerOnly: false,
+  membershipLookup: true,
+  botMenu: false,
+  topNotice: false,
+  pins: false,
+  historyRead: false,
+  dmByPersonId: false,
+  progressCards: false,
+  attachmentRead: false,
+  stickerRead: false,
+  contactLookup: false,
+  memberNames: false,
+  botMessagesPushed: true,
+  imageSend: false,
+};
+
+async function fakeHarness(capabilities?: Capabilities): Promise<Harness> {
   const db = tempDb();
   const events: AdapterEvent[] = [];
-  const adapter = new FakeAdapter({ store: new RegistryAdapterStore(db), sink: (e) => events.push(e) });
+  const adapter = new FakeAdapter({
+    store: new RegistryAdapterStore(db),
+    sink: (e) => events.push(e),
+    ...(capabilities ? { capabilities } : {}),
+  });
   await adapter.start();
   const id = (p: string) => `fake:${p}`;
   return {
@@ -94,7 +145,28 @@ async function fakeHarness(): Promise<Harness> {
     },
     thumbsUp: async (messageId, by) => adapter.deliverReaction({ messageId, by, emoji: "thumbsup" }),
     posts: () => adapter.sent.filter((s) => s.op === "create" || s.op === "reply").length,
+    history: (m) =>
+      void adapter.postWhileDown({
+        id: m.id,
+        chat: m.chat,
+        sender: m.sender,
+        tenant: HOME,
+        text: m.text,
+        sentAt: new Date(m.at),
+      }),
   };
+}
+
+/** The fake with every optional capability off (`MINIMAL`) and no extra detectors. */
+async function minimalHarness(): Promise<Harness> {
+  const h = await fakeHarness(MINIMAL);
+  // Nothing of the full fake's capabilities is left on.
+  for (const k of Object.keys(FAKE_CAPABILITIES) as Array<keyof Capabilities>)
+    assert.ok(k in MINIMAL, `MINIMAL sets ${k}`);
+  assert.equal(h.adapter.images, undefined);
+  assert.equal(h.adapter.extraCodeLines, undefined);
+  assert.equal(h.adapter.extraLinks, undefined);
+  return h;
 }
 
 async function larkHarness(): Promise<Harness> {
@@ -152,6 +224,8 @@ async function larkHarness(): Promise<Harness> {
       });
     },
     posts: () => platform.calls.filter((c) => c.api === "message.create" || c.api === "message.reply").length,
+    history: (m) =>
+      platform.postWhileDown({ id: m.id, chat: m.chat, at: m.at, sender: { union: m.sender }, text: m.text }),
   };
 }
 
@@ -353,6 +427,144 @@ for (const [name, make] of [
         ok: false,
         reason: "chat-not-allowlisted",
       });
+    });
+  });
+}
+
+/** A card none of these platforms takes as one send: ten sections of 11,000 characters each. */
+const HUGE: OutboundMessage = {
+  form: "details",
+  title: "T",
+  summary: "S",
+  sections: Array.from({ length: 10 }, (_, i) => ({ title: `s${i}`, body: "x".repeat(11_000) })),
+};
+
+/** Reply texts the detectors run over: fences, indented code, nested lists, links with queries, prose. */
+const PIECES = [
+  "plain prose",
+  "```",
+  "~~~js",
+  "    indented code",
+  "\tx = 1",
+  "- a list item",
+  "    - a nested one",
+  "> ```",
+  "https://a.example/p?q=1#f",
+  "see www.b.example/x?y=2 there",
+  "c.example?z=3",
+  "[t](https://d.example/a?b=1)",
+  "inline `code` is fine",
+  "",
+];
+const replyText = fc.array(fc.constantFrom(...PIECES), { maxLength: 8 }).map((ls) => ls.join("\n"));
+
+for (const [name, make] of [
+  ["fake", () => fakeHarness()],
+  ["lark", larkHarness],
+  ["minimal fake", minimalHarness],
+] as const) {
+  describe(`adapter contract (genericity §4.1.1): ${name}`, () => {
+    it("strips the core's mention stand-ins (private-use U+E000 and U+E001) from text", async () => {
+      const h = await make();
+      h.addGroup("oc_team", { on_bob: HOME });
+      await h.message({
+        id: "om_pu",
+        chat: "oc_team",
+        sender: "on_bob",
+        text: "a\uE000b\uE0013c \uE0000\uE001 d",
+      });
+      const e = h.events.at(-1) as MessageEvent;
+      assert.equal(e.type, "message");
+      assert.doesNotMatch(e.text, /[\uE000\uE001]/u);
+      assert.match(e.text, /^ab3c\s+0\s+d$/);
+      // So no typed text passes for a mention while a command is parsed.
+      assert.equal(hasMention(e.text), false);
+    });
+
+    it("`fits` refuses what the platform would, the send refuses it too, and asking sends nothing", async () => {
+      const h = await make();
+      const { out, id } = wire(h);
+      h.addGroup("oc_team", { on_bob: HOME });
+      const small: OutboundMessage[] = [
+        { form: "text", text: "a short answer" },
+        { form: "details", title: "T", summary: "S", sections: [{ title: "a", body: "b" }] },
+        { form: "react", on: id("om_x"), emoji: "thanks" },
+      ];
+      for (const m of small) assert.deepEqual(h.adapter.fits(m), { ok: true }, m.form);
+      const no = h.adapter.fits(HUGE);
+      assert.equal(no.ok, false);
+      assert.ok(!no.ok && no.reason.length > 0);
+      // Pure: nothing went out, and the same question gets the same answer.
+      assert.deepEqual(h.adapter.fits(HUGE), no);
+      assert.equal(h.posts(), 0);
+      await assert.rejects(h.adapter.send({ kind: "chat", chatId: id("oc_team") }, HUGE), SendRefused);
+      assert.equal(h.posts(), 0);
+      const sent = await out.send({ kind: "chat", chatId: id("oc_team") }, { form: "text", text: "fits" });
+      assert.ok(sent.ok);
+      assert.equal(h.posts(), 1);
+    });
+
+    it("`readHistory` is exact to the millisecond; `limit` counts only what was sent in the window", async () => {
+      const h = await make();
+      h.addGroup("oc_team", { on_bob: HOME });
+      const T = Date.parse("2026-11-12T08:00:00.000Z");
+      for (const [n, dt] of [
+        ["a", 0],
+        ["b", 400],
+        ["c", 999],
+        ["d", 1000],
+        ["e", 1500],
+      ] as const)
+        h.history({ id: `om_${n}`, chat: "oc_team", sender: "on_bob", at: T + dt, text: n });
+      const read = (since: number, until: number, o: { limit?: number; order?: "oldest" } = {}) =>
+        h.adapter.readHistory(`${h.prefix}:oc_team`, {
+          chatKind: "group",
+          since: new Date(T + since),
+          until: new Date(T + until),
+          limit: o.limit ?? 10,
+          ...(o.order ? { order: o.order } : {}),
+        });
+      if (!h.adapter.capabilities.historyRead) {
+        await assert.rejects(read(0, 2000), AdapterError);
+        return;
+      }
+      const texts = async (since: number, until: number) =>
+        (await read(since, until)).messages.map((m) => m.text);
+      assert.deepEqual(await texts(400, 999), ["b", "c"]);
+      assert.deepEqual(await texts(1, 1000), ["b", "c", "d"]);
+      assert.deepEqual(await texts(999, 999), ["c"]);
+      assert.deepEqual(await texts(1001, 1499), []);
+      const newest = await read(0, 999, { limit: 1 });
+      assert.deepEqual(
+        newest.messages.map((m) => m.text),
+        ["c"],
+      );
+      assert.equal(newest.more, true);
+      const oldest = await read(401, 1500, { limit: 2, order: "oldest" });
+      assert.deepEqual(
+        oldest.messages.map((m) => m.text),
+        ["c", "d"],
+      );
+      assert.equal(oldest.more, true);
+      for (const m of [...newest.messages, ...oldest.messages]) assert.ok(m.sentAt);
+    });
+
+    it("an adapter's detectors only add to the core's: a code line or a link the core finds stays found", async () => {
+      const h = await make();
+      const a = h.adapter;
+      const lines = a.extraCodeLines ? (t: string) => a.extraCodeLines?.(t) ?? [] : undefined;
+      const links = a.extraLinks ? (t: string) => a.extraLinks?.(t) ?? [] : undefined;
+      fc.assert(
+        fc.property(replyText, (t) => {
+          const core = fencedCodeLine(t);
+          const both = codeLine(t, lines);
+          if (core !== undefined) assert.ok(both !== undefined && both.line <= core, t);
+          const stripped = stripLinkQueries(t, links);
+          assert.ok(stripped.stripped >= stripLinkQueries(t).stripped, t);
+          assert.equal(stripLinkQueries(stripped.text).stripped, 0, t);
+          assert.ok(heldLinks(t, new Set(), links).changed >= heldLinks(t, new Set()).changed, t);
+        }),
+      );
     });
   });
 }

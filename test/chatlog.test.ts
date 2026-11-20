@@ -12,7 +12,7 @@ import { contentText } from "../src/core/adapter/content.ts";
 import { FORWARD_UNREADABLE } from "../src/core/adapter/forward.ts";
 import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
 import { aclSchema } from "../src/core/config/schema.ts";
-import { openRegistry } from "../src/core/registry/index.ts";
+import { openRegistry, recordChatMessage } from "../src/core/registry/index.ts";
 
 const NOW = new Date("2026-11-13T10:00:00.000Z");
 const HOME = "home";
@@ -116,6 +116,70 @@ describe("chat_history reads", () => {
     assert.ok(big.ok);
     assert.equal(big.entries.length, CHAT_LOG_LIMIT);
     assert.equal(big.more, true);
+  });
+
+  it("around FUSHI's own message whose registry time lags the platform's (300 ms, 1.5 s): the anchor is kept, in order", async () => {
+    for (const lag of [300, 1_500]) {
+      const s = setup();
+      const at = min(15).getTime();
+      const own = await s.send("own reply");
+      // The router records FUSHI's message with the local clock after the send returned: later than the platform's.
+      recordChatMessage(s.db, {
+        chatId: f("team"),
+        messageId: own,
+        sender: "fushi",
+        fromFushi: true,
+        sentAt: new Date(at + lag),
+        text: "own reply",
+      });
+      // Someone answered between the platform's time and the registry's.
+      s.adapter.postWhileDown({
+        id: "quick",
+        chat: "team",
+        sender: "bob",
+        tenant: HOME,
+        text: "quick",
+        sentAt: new Date(at + lag / 2),
+      });
+      const around = await s.log.read(f("team"), "group", { around: own, limit: 3 });
+      assert.ok(around.ok);
+      assert.deepEqual(
+        around.entries.map((e) => e.messageId),
+        [f("t4"), own, f("quick")],
+        `lag ${lag}`,
+      );
+      const before = await s.log.read(f("team"), "group", { before: own, limit: 5 });
+      assert.ok(before.ok);
+      assert.deepEqual(
+        before.entries.map((e) => e.messageId),
+        [f("t1"), f("t2"), f("t3"), f("t4")],
+        `lag ${lag}`,
+      );
+    }
+  });
+
+  it("around an anchor the window misses: it is read back by its ID and kept", async () => {
+    const s = setup();
+    // The registry's time for someone's message is off (after the next one); the platform keeps its own, so
+    // the read from the registry's time on doesn't hold it.
+    recordChatMessage(s.db, {
+      chatId: f("team"),
+      messageId: f("t3"),
+      sender: f("alertbot"),
+      fromFushi: false,
+      sentAt: new Date(min(17).getTime() + 1),
+      text: "t3",
+    });
+    const around = await s.log.read(f("team"), "group", { around: f("t3"), limit: 3 });
+    assert.ok(around.ok);
+    assert.deepEqual(
+      around.entries.map((e) => e.messageId),
+      [f("t4"), f("t3")],
+    );
+    assert.ok(
+      s.adapter.messageReads.some((r) => r.messageId === "t3"),
+      "read by its ID",
+    );
   });
 
   it("refuses an anchor from another chat, both anchors at once, and a post_only chat", async () => {

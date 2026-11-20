@@ -8,7 +8,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { FakeAdapter, type FakeMessage, fakeId as f } from "../src/adapters/fake/index.ts";
-import { type AwaySummary, awayLine, backfill, startBackfill } from "../src/core/adapter/backfill.ts";
+import {
+  type AwaySummary,
+  awayLine,
+  BACKFILL_OVERLAP_MS,
+  backfill,
+  startBackfill,
+} from "../src/core/adapter/backfill.ts";
 import type { AdapterEvent } from "../src/core/adapter/contract.ts";
 import { Intake, type OwnerCommands, type RoutedMessage } from "../src/core/adapter/intake.ts";
 import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
@@ -140,7 +146,7 @@ describe("history read at start", () => {
     const summary = await s.run();
     assert.ok(summary);
     const team = s.adapter.historyReads.find((r) => r.chat === "team");
-    assert.equal(team?.since.toISOString(), ago(3 * HOUR).toISOString());
+    assert.equal(team?.since.toISOString(), ago(3 * HOUR + BACKFILL_OVERLAP_MS).toISOString());
     assert.equal(team?.until.toISOString(), NOW.toISOString());
     assert.deepEqual(s.queued(), [
       [f("team"), "a", "arrived_while_down", false],
@@ -366,7 +372,8 @@ describe("history read at start", () => {
     assert.equal(s.adapter.historyReads.filter((r) => r.chat === "team").length, 1);
     assert.equal(
       s.adapter.historyReads.find((r) => r.chat === "team")?.since.toISOString(),
-      ago(3 * HOUR).toISOString(),
+      ago(3 * HOUR + BACKFILL_OVERLAP_MS).toISOString(),
+      "from the old cursor, less the overlap",
     );
     assert.deepEqual(
       s.summaries.map((x) => x.queued),
@@ -706,7 +713,7 @@ describe("missed messages by their own age", () => {
     assert.deepEqual(s.summaries, []);
     // Only the team chat's history from its cursor was read again.
     const read = s.adapter.historyReads.filter((r) => r.chat === "team").at(-1);
-    assert.equal(read?.since.toISOString(), at(MIN).toISOString());
+    assert.equal(read?.since.toISOString(), at(MIN - BACKFILL_OVERLAP_MS).toISOString());
     assert.equal(read?.until.toISOString(), at(6 * MIN).toISOString());
     assert.equal(backfillAudit(s).at(-1)?.decision, "handled");
   });

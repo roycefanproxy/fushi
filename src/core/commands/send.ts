@@ -33,6 +33,8 @@ export interface ForwardOptions {
   groups: () => readonly PostGroup[];
   /** Known secret values: a forward holding one is refused. */
   secrets: () => Iterable<string>;
+  /** The running adapter's extra links (`ChatAdapter.extraLinks`): stripped too, after the core's. */
+  extraLinks?: () => ((text: string) => readonly string[]) | undefined;
   /** Sends to a group as the owner's instruction (the outbox and its membership check). */
   send: (
     chatId: string,
@@ -53,17 +55,20 @@ const MD_LINK = /\[([^\]\n]*)\]\((https?:\/\/[^\s)]+)\)/g;
  * markdown link whose text isn't its URL shown as `text (URL)`, then link query strings and fragments
  * stripped. Nothing else changes. Pure.
  */
-export function normaliseForward(text: string): string {
+export function normaliseForward(text: string, extraLinks?: (text: string) => readonly string[]): string {
   const plain = text.replace(INVISIBLE, "").replace(SPACES, " ").replace(LINE_BREAKS, "\n");
   const shown = plain.replace(MD_LINK, (_whole, label: string, url: string) =>
     label.trim() === "" || label.trim() === url ? url : `${label} (${url})`,
   );
-  return stripLinkQueries(shown).text;
+  return stripLinkQueries(shown, extraLinks).text;
 }
 
 /** The forward: the quoted message's form and every text field, normalised (never a `mention`). */
-function normalised(m: Exclude<ForwardMessage, { form: "image" }>): ForwardMessage {
-  return mapText(m, normaliseForward);
+function normalised(
+  m: Exclude<ForwardMessage, { form: "image" }>,
+  extraLinks?: (text: string) => readonly string[],
+): ForwardMessage {
+  return mapText(m, (t) => normaliseForward(t, extraLinks));
 }
 
 export type ForwardOutcome =
@@ -114,7 +119,9 @@ export async function forwardMessage(
   // An image goes on as the same upload (re-encoded, and scaled down for a tainted session, before it
   // reached the DM: safeguards §2.8); it has no text to normalise or check. The owner saw it.
   const out: ForwardMessage =
-    message.form === "image" ? { form: "image", image: message.image } : normalised(message);
+    message.form === "image"
+      ? { form: "image", image: message.image }
+      : normalised(message, o.extraLinks?.());
   // Safeguards §2.8: the owner is told when the image came from a conversation that had read outside content.
   const tainted = message.form === "image" && message.outside === true;
   if (out.form !== "image") {

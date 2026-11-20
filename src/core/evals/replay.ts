@@ -383,6 +383,7 @@ export async function runVariant(
       outboxChatPort(outbox, () => chat.adapter.capabilities, chatOut),
       () => router,
     ),
+    platform: () => chat.adapter,
     now,
     topics: linker,
     ...(knowledge ? { knowledge } : {}),

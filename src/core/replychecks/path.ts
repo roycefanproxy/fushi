@@ -6,7 +6,7 @@
 // secrets). A blocked reply goes back to the session with a reason it can act on, at most `maxRewrites`
 // times; then fushid sends a fallback note to the asker. Everything sent goes through the chat port (the
 // outbox in fushid), which keeps the gap between messages and the stop flag.
-import type { OutboundMessage, ReactEmoji } from "../adapter/contract.ts";
+import type { ChatAdapter, OutboundMessage, ReactEmoji } from "../adapter/contract.ts";
 import type { AuditLog } from "../audit/index.ts";
 import type { PersonaConfig } from "../config/schema.ts";
 import {
@@ -174,9 +174,18 @@ export interface ReplySegments {
   after(): void;
 }
 
+/**
+ * What the reply path asks the running chat adapter, beside sending (genericity §4.1.1): whether the
+ * platform takes a message (`fits`), and the code lines and links its renderer adds to the core's own
+ * detectors (`extraCodeLines`, `extraLinks`, a union: they only add).
+ */
+export type PlatformChecks = Pick<ChatAdapter, "fits" | "extraCodeLines" | "extraLinks">;
+
 export interface ReplyPathOptions {
   db: Db;
   chat: () => ChatPort | undefined;
+  /** The running adapter's checks; absent (or no adapter running): the core's detectors alone, no `fits`. */
+  platform?: () => PlatformChecks | undefined;
   reads: SessionReads;
   config: () => RepliesConfig;
   secrets: () => Iterable<string>;
@@ -349,13 +358,14 @@ export class TurnOut {
     if (!this.stripsLinks) return { m, stripped: 0, held: 0 };
     const hold = this.style !== "compact" && this.info.outside?.() === true;
     const read = hold ? (this.info.readUrls?.() ?? new Set<string>()) : undefined;
+    const links = this.#extraLinks();
     let stripped = 0;
     let held = 0;
     const out = mapText(m, (t) => {
-      const r = stripLinkQueries(t);
+      const r = stripLinkQueries(t, links);
       stripped += r.stripped;
       if (!read) return r.text;
-      const h = heldLinks(r.text, read);
+      const h = heldLinks(r.text, read, links);
       held += h.changed;
       return h.text;
     });
@@ -420,7 +430,8 @@ export class TurnOut {
    * `post_to_group`: an owner session posting to an allowlisted group on the owner's own instruction in
    * this turn, with no card (the Rule of Two, safeguards §2.4), after the group reply checks over every text
    * field; its links lose their query strings. The post is a text, or a `details` card (`postMessage`: never
-   * both, never over POST_CARD_MAX_CHARS). A session that read outside content posts to no group (§2.5):
+   * both, never over POST_CARD_MAX_CHARS, and never one the platform wouldn't take: the adapter's `fits`,
+   * refused before sending, never cut). A session that read outside content posts to no group (§2.5):
    * the refusal tells it to write the text as a reply, and the turn ends with fushid's line about `/fushi
    * send`. A blocked post counts toward the turn's rewrites; past them the owner is told it wasn't posted.
    * Posted, the owner's DM gets fushid's line, and for a card the same card after it, so the owner sees
@@ -445,7 +456,15 @@ export class TurnOut {
       return { ok: false, reason: "this post was blocked too often this turn; the owner was told" };
     const built = postMessage(req);
     if (!built.ok) return built;
-    const m = mapText(built.message, (t) => stripLinkQueries(t).text);
+    const links = this.#extraLinks();
+    const m = mapText(built.message, (t) => stripLinkQueries(t, links).text);
+    // The platform's own limit (genericity §4.1.1, L8): a post it wouldn't take is refused, never cut.
+    const fit = this.#o.platform?.()?.fits(m) ?? { ok: true };
+    if (!fit.ok)
+      return {
+        ok: false,
+        reason: `this post doesn't fit the chat platform (${fit.reason}). Shorten it, or post it as more than one`,
+      };
     const all = joinedText(m);
     const check = this.#check(all, group.chatId);
     const person = check.ok ? this.#personCheck(all) : check;
@@ -801,15 +820,23 @@ export class TurnOut {
     return this.#check(text);
   }
 
+  /** The running adapter's extra links (`extraLinks`), bound to it; the core's finder works without them. */
+  #extraLinks(): ((text: string) => readonly string[]) | undefined {
+    const p = this.#o.platform?.();
+    return p?.extraLinks ? (t) => p.extraLinks?.(t) ?? [] : undefined;
+  }
+
   /** The group checks for a text going to `chatId` (relaxed where the chat allows user-level data). */
   #check(text: string, chatId?: string): CheckResult {
     const c = this.#o.config();
+    const p = this.#o.platform?.();
     const ctx = {
       read: this.#o.reads.has(this.info.sessionId),
       overlapLines: c.overlapLines,
       overlapMinChars: c.overlapMinChars,
       identifiers: this.#o.identifiers(),
       secrets: this.#o.secrets(),
+      ...(p?.extraCodeLines ? { extraCodeLines: (t: string) => p.extraCodeLines?.(t) ?? [] } : {}),
     };
     if (chatId === undefined || this.#o.userLevel?.(chatId) !== true) return checkGroupText(text, ctx);
     const r = checkGroupText(text, { ...ctx, userLevel: true });

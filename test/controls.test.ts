@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { FakeAdapter, fakeId as f } from "../src/adapters/fake/index.ts";
-import { backfill } from "../src/core/adapter/backfill.ts";
+import { BACKFILL_OVERLAP_MS, backfill } from "../src/core/adapter/backfill.ts";
 import type {
   AdapterEvent,
   Capabilities,
@@ -321,7 +321,8 @@ describe("controls card", () => {
       s.adapter.historyReads.map((h) => [h.chat, h.chatKind, h.since.toISOString()]),
       [
         ["team", "group", new Date(NOW.getTime() + 120_000 - 24 * 60 * 60 * 1000).toISOString()],
-        ["dm", "dm", NOW.toISOString()],
+        // From the DM's cursor, less the overlap.
+        ["dm", "dm", new Date(NOW.getTime() - BACKFILL_OVERLAP_MS).toISOString()],
       ],
     );
     assert.equal(summary?.queued, 1);

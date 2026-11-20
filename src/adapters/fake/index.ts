@@ -18,6 +18,7 @@ import {
   type ConnectionState,
   type ContactAccess,
   type EventSink,
+  type Fit,
   type GroupListing,
   type GroupMetadata,
   type HistoryOptions,
@@ -42,6 +43,7 @@ import {
   type SendTarget,
   type Sent,
   type UploadImageType,
+  withoutStandIns,
 } from "../../core/adapter/contract.ts";
 import {
   FORWARD_UNREADABLE,
@@ -79,6 +81,52 @@ export const FAKE_CAPABILITIES: Capabilities = {
   // The `images` facet: uploads kept in memory (`uploads`).
   imageSend: true,
 };
+
+/**
+ * The fake platform's limits (`fits`): simple ones, none of them a real platform's. `send` and `edit` refuse
+ * what doesn't fit, as a real platform would.
+ */
+export interface FakeLimits {
+  /** A text message's characters at most. */
+  textChars: number;
+  /** A card's characters at most, counted as its JSON (every field, tokens included). */
+  cardChars: number;
+  /** A card's buttons at most (a setup list's every row's together). */
+  buttons: number;
+}
+
+export const FAKE_LIMITS: FakeLimits = { textChars: 100_000, cardChars: 100_000, buttons: 100 };
+
+/** Buttons on a message: its own, or every row's of a setup list. */
+function buttonCount(m: OutboundMessage): number {
+  if (m.form === "setup_list") return m.rows.reduce((n, r) => n + (r.resolved ? 0 : r.buttons.length), 0);
+  return "buttons" in m && Array.isArray(m.buttons) ? m.buttons.length : 0;
+}
+
+/** `FakeAdapter.fits` under `limits`: pure. */
+export function fakeFits(m: OutboundMessage, limits: FakeLimits): Fit {
+  switch (m.form) {
+    case "ack":
+    case "react":
+    case "sticker":
+    case "image":
+      return { ok: true };
+    case "text":
+      return m.text.length <= limits.textChars
+        ? { ok: true }
+        : {
+            ok: false,
+            reason: `the text has ${m.text.length} characters, over the fake's ${limits.textChars}`,
+          };
+  }
+  const chars = JSON.stringify(m).length;
+  if (chars > limits.cardChars)
+    return { ok: false, reason: `the card has ${chars} characters, over the fake's ${limits.cardChars}` };
+  const buttons = buttonCount(m);
+  if (buttons > limits.buttons)
+    return { ok: false, reason: `the card has ${buttons} buttons, over the fake's ${limits.buttons}` };
+  return { ok: true };
+}
 
 export const fakeId = (platformId: string) => `${FAKE_PREFIX}:${platformId}`;
 
@@ -131,6 +179,17 @@ export interface FakeAdapterOptions {
   now?: () => Date;
   /** The internal-ID prefix (default `fake`): a second fake adapter under another name (`fake2`). */
   prefix?: string;
+  /** The platform's limits (`fits`); FAKE_LIMITS where not given. */
+  limits?: Partial<FakeLimits>;
+  /**
+   * Detectors a renderer of this platform adds (`extraCodeLines`, `extraLinks`): absent by default, as on
+   * a platform whose markup the core's own detectors cover. Tests set them, a hostile one too: the core
+   * takes their union with its own.
+   */
+  detectors?: {
+    codeLines?: (text: string) => readonly number[];
+    links?: (text: string) => readonly string[];
+  };
 }
 
 /** A message someone posts on the fake platform, in platform IDs. */
@@ -177,6 +236,9 @@ export interface FakeMessage {
 export class FakeAdapter implements ChatAdapter {
   readonly name: string;
   readonly capabilities: Capabilities;
+  readonly limits: FakeLimits;
+  readonly extraCodeLines?: (text: string) => readonly number[];
+  readonly extraLinks?: (text: string) => readonly string[];
   readonly chats = new Map<string, FakeChat>();
   /** Platform message ID → platform chat ID. */
   readonly messages = new Map<string, string>();
@@ -264,6 +326,10 @@ export class FakeAdapter implements ChatAdapter {
     this.#o = options;
     this.name = options.prefix ?? FAKE_PREFIX;
     this.capabilities = { ...FAKE_CAPABILITIES, ...options.capabilities };
+    this.limits = { ...FAKE_LIMITS, ...options.limits };
+    const d = options.detectors;
+    if (d?.codeLines) this.extraCodeLines = d.codeLines;
+    if (d?.links) this.extraLinks = d.links;
     // A facet is present exactly when its capability is set (genericity §4.1.4).
     if (this.capabilities.imageSend === true)
       this.images = {
@@ -376,7 +442,9 @@ export class FakeAdapter implements ChatAdapter {
     const chat = this.chats.get(m.chat);
     if (!chat) throw new Error(`fake: no chat ${m.chat}`);
     this.messages.set(m.id, m.chat);
-    const marked = m.forwarded === undefined ? this.#mentionsIn((m.text ?? "").trim()) : undefined;
+    // The core's mention stand-ins are dropped before mentions are marked (M7), as a real adapter does.
+    const marked =
+      m.forwarded === undefined ? this.#mentionsIn(withoutStandIns(m.text ?? "").trim()) : undefined;
     const text =
       m.forwarded === undefined
         ? (marked?.text ?? "")
@@ -497,6 +565,8 @@ export class FakeAdapter implements ChatAdapter {
     if (message.form === "sticker" && !this.#o.store.stickerKnown(message.sticker)) {
       throw new SendRefused("sticker not in the sticker library");
     }
+    const fit = this.fits(message);
+    if (!fit.ok) throw new SendRefused(fit.reason);
     if (message.form === "image") {
       if (!this.capabilities.imageSend) throw new SendRefused("images not supported");
       if (!this.uploads.has(this.toPlatform(message.image)))
@@ -557,8 +627,15 @@ export class FakeAdapter implements ChatAdapter {
     });
   }
 
+  /** Under the fake platform's limits (`limits`). Pure. */
+  fits(message: OutboundMessage): Fit {
+    return fakeFits(message, this.limits);
+  }
+
   async edit(chatId: string, messageId: string, message: OutboundMessage): Promise<void> {
     if (!this.capabilities.editInPlace) throw new SendRefused("edits not supported");
+    const fit = this.fits(message);
+    if (!fit.ok) throw new SendRefused(fit.reason);
     const own = this.#o.store.ownMessage(messageId);
     if (!own || own.chatId !== chatId) throw new SendRefused("not FUSHI's message in this chat");
     if (

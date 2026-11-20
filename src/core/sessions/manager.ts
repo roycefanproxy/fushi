@@ -253,6 +253,7 @@ export class SessionManager implements SessionsForRouter {
     this.#replies = new ReplyPath({
       db: options.db,
       chat: () => options.chat,
+      ...(options.platform ? { platform: options.platform } : {}),
       reads: this.#reads,
       config: () => options.persona.replies,
       secrets: () => options.secrets().values(),

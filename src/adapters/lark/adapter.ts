@@ -42,6 +42,7 @@ import {
   type ConnectionState,
   type ContactAccess,
   type EventSink,
+  type Fit,
   type GroupListing,
   type GroupMetadata,
   type HistoryOptions,
@@ -74,6 +75,7 @@ import {
   forwardTranscript,
 } from "../../core/adapter/forward.ts";
 import {
+  fitsLark,
   IMAGE_KEY,
   progressCard,
   progressSummaryCard,
@@ -90,6 +92,7 @@ import {
   isForwardItem,
   isOwnItem,
   itemAttachments,
+  larkTime,
   type NormaliseContext,
   normaliseBotAdded,
   normaliseBotMenu,
@@ -838,6 +841,11 @@ export class LarkAdapter implements ChatAdapter {
     return sent;
   }
 
+  /** Whether Lark takes `message` as one send, rendered as `send` renders it (`fitsLark`). Pure. */
+  fits(message: OutboundMessage): Fit {
+    return fitsLark(message, toPlatform, (p) => this.#openIdOf(p));
+  }
+
   /** One platform send of a rendered message: to a person, as a quote-reply, or into the chat. */
   async #post(
     target: SendTarget,
@@ -1180,10 +1188,28 @@ export class LarkAdapter implements ChatAdapter {
    * The newest `limit` messages sent in the chat between `since` and `until`, oldest first, normalised like
    * live ones (FUSHI's own left out). The list names people by open_id; one unknown is looked up by reading
    * that message once with union IDs (`im.v1.message.get`), and a sender still unknown is skipped.
+   * Exact to the millisecond (the contract): Lark's window is in whole seconds, so the read asks for the
+   * whole seconds around `[since, until]` and drops what was sent outside it before counting `limit`.
    */
   async readHistory(chatId: string, o: HistoryOptions): Promise<HistoryRead> {
     const chat = toPlatform(chatId);
     if (this.#botOpenId === undefined) this.#botOpenId = await this.#botInfo();
+    const from = o.since.getTime();
+    const to = o.until.getTime();
+    let untimed = 0;
+    /**
+     * Sent inside the window. An item without a readable time can't be shown to be in it: it is left out
+     * here, before `limit` and `more` count it (someone's counts as skipped, as normalising would skip it).
+     */
+    const inWindow = (item: HistoryItem) => {
+      const at = larkTime(item.create_time);
+      if (at === undefined) {
+        if (!isOwnItem(item, this.#o.appId)) untimed++;
+        return false;
+      }
+      const t = Date.parse(at);
+      return t >= from && t <= to;
+    };
     const items: HistoryItem[] = [];
     let more = false;
     let pageToken: string | undefined;
@@ -1195,8 +1221,8 @@ export class LarkAdapter implements ChatAdapter {
           params: {
             container_id_type: "chat",
             container_id: chat,
-            start_time: String(Math.floor(o.since.getTime() / 1000)),
-            end_time: String(Math.floor(o.until.getTime() / 1000)),
+            start_time: String(Math.floor(from / 1000)),
+            end_time: String(Math.ceil(to / 1000)),
             sort_type: o.order === "oldest" ? "ByCreateTimeAsc" : "ByCreateTimeDesc",
             page_size: Math.min(HISTORY_PAGE_MAX, o.limit - items.length),
             ...(token ? { page_token: token } : {}),
@@ -1204,7 +1230,7 @@ export class LarkAdapter implements ChatAdapter {
         }),
       );
       const d = res.data;
-      for (const item of d?.items ?? []) {
+      for (const item of (d?.items ?? []).filter(inWindow)) {
         if (items.length < o.limit) items.push(item);
         else more = true;
       }
@@ -1250,7 +1276,7 @@ export class LarkAdapter implements ChatAdapter {
       if (e.contentType === "forward") await this.#expandForward(e, raw.message.message_id);
       messages.push(e);
     }
-    return { messages, ...(o.includeOwn ? { own } : {}), more, skipped };
+    return { messages, ...(o.includeOwn ? { own } : {}), more, skipped: skipped + untimed };
   }
 
   /**

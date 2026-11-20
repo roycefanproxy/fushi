@@ -1,8 +1,11 @@
 // Link previews (safeguards §3): a chat client that previews a link fetches it, so a link FUSHI posts can
-// carry data out in its query string or fragment to whoever serves the preview. The Lark send API has no
-// per-message switch for previews (a message is its receiver, type and content only), so FUSHI strips the
-// query string and the fragment from every link in a reply to a group, a group post, and a DM reply from a
-// session that read outside content. What stays is the scheme, host and path: the page a person can open.
+// carry data out in its query string or fragment to whoever serves the preview. FUSHI relies on no
+// platform's switch for previews: it strips the query string and the fragment from every link in a reply to
+// a group, a group post, and a DM reply from a session that read outside content, whatever the adapter. What
+// stays is the scheme, host and path: the page a person can open. The finders here are the core's own and
+// conservative; an adapter may add links its renderer makes (`ChatAdapter.extraLinks`), never remove one:
+// its links are handled after the core's pass, on the core's output.
+import type { ExtraDetector } from "./checks.ts";
 
 /** A URL with a scheme, or a bare `www.` host, up to whitespace or a closing bracket or quote. */
 const LINK = /\b(?:https?:\/\/|www\.)[^\s<>"'`)\]]+/gi;
@@ -12,22 +15,59 @@ const LINK = /\b(?:https?:\/\/|www\.)[^\s<>"'`)\]]+/gi;
  */
 const BARE = /\b((?:[a-z0-9-]+\.)+[a-z]{2,}(?:\/[^\s<>"'`)\]?#]*)?)([?#][^\s<>"'`)\]]+)/gi;
 
-/** `text` with every link's query string and fragment removed, and how many links were changed. */
-export function stripLinkQueries(text: string): { text: string; stripped: number } {
+/**
+ * `text` with every link's query string and fragment removed, and how many links were changed: the core's
+ * finder first, then each link `extra` (the adapter's) names in what is left, wherever it appears, then the
+ * core's finder once more, so text an adapter's cut joined into a new link (`example.c?Xom?q=…` with the
+ * link `c?X`) loses its query too.
+ */
+export function stripLinkQueries(
+  text: string,
+  extra?: ExtraDetector<string>,
+): { text: string; stripped: number } {
+  const first = coreStrip(text);
+  if (!extra) return first;
+  let out = first.text;
+  let stripped = first.stripped;
+  for (const link of adapterLinks(out, extra)) {
+    const at = link.search(/[?#]/);
+    const parts = out.split(link);
+    // No query or fragment to cut, or gone with a longer link cut before it.
+    if (at < 0 || parts.length < 2) continue;
+    stripped += parts.length - 1;
+    out = parts.join(link.slice(0, at));
+  }
+  const again = coreStrip(out);
+  return { text: again.text, stripped: stripped + again.stripped };
+}
+
+/** The core's own pass: every link it finds (`LINK`, `BARE`) without its query and fragment. */
+function coreStrip(text: string): { text: string; stripped: number } {
   let stripped = 0;
-  const cut = (url: string): string => {
+  const once = text.replace(LINK, (url) => {
     const at = url.search(/[?#]/);
     if (at < 0) return url;
     stripped++;
     return url.slice(0, at);
-  };
-  const once = text.replace(LINK, (url) => cut(url));
+  });
   const out = once.replace(BARE, (whole, base: string) => {
     if (/^\d+(\.\d+)+$/.test(base)) return whole;
     stripped++;
     return base;
   });
   return { text: out, stripped };
+}
+
+/**
+ * The links `extra` (an adapter's) names in `text`, each once, longest first: only strings in the text, and
+ * none holding whitespace (no link does; cutting one would join the text around it).
+ */
+function adapterLinks(text: string, extra: ExtraDetector<string> | undefined): string[] {
+  if (!extra) return [];
+  const found = new Set<string>();
+  for (const l of extra(text))
+    if (typeof l === "string" && l !== "" && !/\s/u.test(l) && text.includes(l)) found.add(l);
+  return [...found].sort((a, b) => b.length - a.length);
 }
 
 /** The note a session gets when its reply's links lost their queries. */
@@ -108,12 +148,28 @@ export function defang(url: string): string {
 }
 
 /**
+ * `defang`, for a link only an adapter's renderer makes: where `defang` changes nothing (a dotless host,
+ * `intranet/page`), every `/` and `:` as `[/]` and `[:]`; with neither, the whole of it in brackets.
+ */
+function defangAny(link: string): string {
+  const d = defang(link);
+  if (d !== link) return d;
+  const sep = link.replace(/[/:]/g, (c) => `[${c}]`);
+  return sep !== link ? sep : `[${link}]`;
+}
+
+/**
  * A marked session's DM text with its links held to what it read: a markdown link as `text (URL)`, then
  * every link not in `read` (as `linkKey` gives them) defanged: any scheme, and bare hosts (a dotted name
- * that isn't a file name's ending, or with a port or path; an IP literal with a port or path). How many
- * links were changed.
+ * that isn't a file name's ending, or with a port or path; an IP literal with a port or path). Then each
+ * link `extra` (the adapter's) names in what is left, unless it is one the session read. How many links
+ * were changed.
  */
-export function heldLinks(text: string, read: ReadonlySet<string>): { text: string; changed: number } {
+export function heldLinks(
+  text: string,
+  read: ReadonlySet<string>,
+  extra?: ExtraDetector<string>,
+): { text: string; changed: number } {
   let changed = 0;
   const shown = text.replace(MD_LINK, (_whole, label: string, target: string) => {
     if (label.trim() === target) return target;
@@ -151,7 +207,16 @@ export function heldLinks(text: string, read: ReadonlySet<string>): { text: stri
       return defang(whole);
     },
   );
-  return { text: out, changed };
+  let held = out;
+  for (const link of adapterLinks(held, extra)) {
+    if (keep(link) || keep(`https://${link}`) || keep(`http://${link}`)) continue;
+    const parts = held.split(link);
+    if (parts.length < 2) continue;
+    const safe = defangAny(link);
+    changed += parts.length - 1;
+    held = parts.join(safe);
+  }
+  return { text: held, changed };
 }
 
 /** The note a session gets when its reply's links were held (safeguards §2.5). */

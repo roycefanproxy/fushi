@@ -133,20 +133,47 @@ export function renderMessage(
 }
 
 /**
+ * A card's request body in bytes as Lark takes it: the content is a JSON string inside it (escaped again),
+ * with the receiver, the type and the idempotency key at their longest.
+ */
+export function cardBodyBytes(content: string): number {
+  const body = { receive_id: "x".repeat(64), msg_type: "interactive", content, uuid: "x".repeat(50) };
+  return Buffer.byteLength(JSON.stringify(body), "utf8");
+}
+
+/**
  * A card message, refused when Lark would refuse it (a card's request body is at most 30 KB,
  * CARD_MAX_BYTES), so nothing is cut to fit.
  */
 function interactive(card: object): RenderedMessage {
   const content = JSON.stringify(card);
-  // The body as it is sent: the content is a JSON string inside it (escaped again), with the receiver, the
-  // type and the idempotency key at their longest.
-  const body = { receive_id: "x".repeat(64), msg_type: "interactive", content, uuid: "x".repeat(50) };
-  const bytes = Buffer.byteLength(JSON.stringify(body), "utf8");
+  const bytes = cardBodyBytes(content);
   if (bytes > CARD_MAX_BYTES)
     throw new SendRefused(
       `the card is ${Math.ceil(bytes / 1024)} KB as Lark takes it, over its 30 KB limit: shorten it`,
     );
   return { msgType: "interactive", content };
+}
+
+/**
+ * The adapter's `fits` (genericity §4.1.1): whether Lark takes `message` as one send, rendered exactly as
+ * `renderMessage` renders it. A card fits when its request body is at most CARD_MAX_BYTES; a text always
+ * fits (a post over POST_MAX_BYTES goes as a plain text message); a reaction isn't a message and always
+ * fits. Anything else `renderMessage` refuses (an image handle of the wrong shape) doesn't. Pure.
+ */
+export function fitsLark(
+  message: OutboundMessage,
+  stickerKey: (ref: string) => string,
+  openIdOf: (personId: string) => string | undefined,
+): { ok: true } | { ok: false; reason: string } {
+  if (message.form === "ack" || message.form === "react") return { ok: true };
+  try {
+    renderMessage(message, stickerKey, openIdOf);
+    return { ok: true };
+  } catch (err) {
+    if (err instanceof SendRefused) return { ok: false, reason: err.message };
+    throw err;
+  }
 }
 
 type CardMessage = Extract<
@@ -310,8 +337,8 @@ export function renderCard(message: CardMessage): object {
 
 /**
  * Lark refuses a card whose request body is over 30 KB ("卡片及富文本消息请求体最大不能超过30KB", the send
- * message docs; error 230025); `interactive` refuses one before sending. The core sends at most this many
- * setup rows a card (`SETUP_LIST_ROWS`).
+ * message docs; error 230025); `interactive` refuses one before sending, and the adapter's `fits` says so
+ * before the core sends (it splits a setup list until each part fits).
  */
 export const CARD_MAX_BYTES = 30 * 1024;
 

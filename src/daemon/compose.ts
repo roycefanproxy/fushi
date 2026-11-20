@@ -800,6 +800,11 @@ export function compose(o: ComposeOptions): Fushid {
         });
         return r.ok ? { ok: true, ...(r.sent?.messageId ? { messageId: r.sent.messageId } : {}) } : r;
       },
+      // Genericity §4.1.1: the adapter's extra links lose their queries too, after the core's.
+      extraLinks: () => {
+        const a = live.current();
+        return a?.extraLinks ? (t) => a.extraLinks?.(t) ?? [] : undefined;
+      },
     },
     // T17: `/fushi evals on|off`: config.yaml's `evals.record`, which the Recorder and the cards read live.
     evals: {
@@ -1307,6 +1312,7 @@ function sessionsAndRouting(
         overlapMinChars: r.overlapMinChars,
         identifiers: [...builtinIdentifiers(b.adapterNames), ...compileIdentifiers(r.identifierPatterns)],
         secrets: lifecycle.secrets.values(),
+        extraCodeLines: (t) => live.current()?.extraCodeLines?.(t) ?? [],
       });
       return c.ok ? { ok: true } : { ok: false, reason: c.reason };
     },
@@ -1815,6 +1821,8 @@ function sessionsAndRouting(
       outboxChatPort(outbox, () => live.current()?.capabilities, chatOut),
       () => ownSends,
     ),
+    // Genericity §4.1.1: the platform's own limit (`fits`) and its detectors, added to the reply checks'.
+    platform: () => live.current(),
     notifyOwner: (text) => void ownerDm.send({ form: "text", text }),
     networkHosts: (sessionId) => hosts.sessionHosts(sessionId),
     networkFloor: (sessionId, list) => hosts.floor(sessionId, list),

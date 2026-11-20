@@ -44,10 +44,10 @@ export function mapText(m: SessionText, f: (text: string) => string): SessionTex
 // ─── `post_to_group`: a text, or a card ───────────────────────────────────────
 
 /**
- * The most characters a card post holds, its title, summary and every section's title and body together.
- * It keeps the whole card on the knowledge hold's approval card (whose action shows at most 4,000
- * characters) and the rendered card under Lark's 30 KB, even when every character is escaped or CJK. A card
- * over it is refused, never cut.
+ * The most characters a card post holds, its title, summary and every section's title and body together:
+ * the core's policy, which keeps the whole card readable on the knowledge hold's approval card (whose action
+ * shows at most 4,000 characters). A card over it is refused, never cut. Whether the platform takes the
+ * rendered card is the adapter's to say (`ChatAdapter.fits`), asked before the post goes.
  */
 export const POST_CARD_MAX_CHARS = 3_000;
 /** The most sections a card post has. */

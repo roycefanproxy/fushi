@@ -678,7 +678,10 @@ export interface LookupOptions {
   maxAgeMs?: number;
 }
 
-/** One history read: the newest (or, with `order: "oldest"`, the oldest) `limit` messages sent in `[since, until]`. */
+/**
+ * One history read: the newest (or, with `order: "oldest"`, the oldest) `limit` messages sent in `[since,
+ * until]`, both ends included, to the millisecond (`ChatAdapter.readHistory`).
+ */
 export interface HistoryOptions {
   /** The chat's kind, as the core knows it (allowlisted groups, the owner's DM). */
   chatKind: ChatKind;
@@ -768,6 +771,28 @@ export interface ChatAdapter {
   /** Sends one message; throws SendRefused for a send the adapter won't make, AdapterError on failure. */
   send(target: SendTarget, message: OutboundMessage, options?: SendOptions): Promise<Sent>;
   /**
+   * Whether the platform takes `message` as one send, as this adapter would render it (escaped, with its
+   * chrome): its byte budget, length, block or button limits. Pure: no I/O, no state changed. A message it
+   * says fits isn't refused by `send` for its size; one it says doesn't is. The core splits or refuses a
+   * message that doesn't fit, before sending; it never cuts one. The core's own caps (a post card's
+   * characters, a setup list's rows) are policy and stay in the core: this answers only for the platform.
+   */
+  fits(message: OutboundMessage): Fit;
+  /**
+   * Lines (1-based) of `text` its renderer shows as code beyond the core's own detector
+   * (src/core/replychecks/checks.ts `fencedCodeLine`). Union: the group code check holds a reply when the
+   * core's detector or this one finds a line, so an adapter may only add lines, never remove one; numbers
+   * outside the text's lines are ignored. Pure. Absent: the core's detector alone.
+   */
+  extraCodeLines?(text: string): readonly number[];
+  /**
+   * Links its renderer makes in `text` beyond the core's own finder (src/core/replychecks/links.ts), each as
+   * it appears in the text. Union: they lose their query strings and fragments (or are defanged) as the
+   * core's do, so an adapter may only add links, never remove one; a string not in the text is ignored.
+   * Pure. Absent: the core's finder alone.
+   */
+  extraLinks?(text: string): readonly string[];
+  /**
    * Removes a reaction FUSHI added (`Sent.reaction`, capability `reactions`); throws AdapterError on
    * failure. Only FUSHI's own reactions can be removed.
    */
@@ -784,7 +809,12 @@ export interface ChatAdapter {
    * adapter without it lists only the groups the registry knows.
    */
   listGroups?(): Promise<GroupListing[]>;
-  /** The chat's recent messages (capability `historyRead`); throws AdapterError on failure or without it. */
+  /**
+   * The chat's recent messages (capability `historyRead`); throws AdapterError on failure or without it.
+   * Exact: every message returned (and every one of FUSHI's own) was sent in `[since, until]` to the
+   * millisecond, and `limit` counts only those. An adapter whose platform takes a coarser window reads
+   * wider and trims; the core never trims after it.
+   */
   readHistory(chatId: string, options: HistoryOptions): Promise<HistoryRead>;
   /**
    * One message of `chatId` by its ID (capability `historyRead`): undefined when it isn't in that chat (the
@@ -865,6 +895,21 @@ export interface ChatAdapter {
    * last shown. Never removed. Throws AdapterError when the replacement failed.
    */
   closeProgress(handle: ProgressHandle, summary: ProgressSummary): Promise<void>;
+}
+
+/** `ChatAdapter.fits`: the platform takes the message as one send, or why not (shown to whoever wrote it). */
+export type Fit = { ok: true } | { ok: false; reason: string };
+
+/**
+ * The core's stand-ins for a mention while it parses an owner command (src/core/commands/parse.ts): U+E000
+ * and U+E001, private-use characters nobody types. An adapter drops them from every message's text before
+ * it marks mentions (`MessageEvent.text`, M7), so no typed text can pass for a mention.
+ */
+const MENTION_STAND_INS = /[\uE000\uE001]/g;
+
+/** `text` without the core's mention stand-ins (`MENTION_STAND_INS`): what an adapter hands the core. */
+export function withoutStandIns(text: string): string {
+  return text.replace(MENTION_STAND_INS, "");
 }
 
 /** What the adapter keeps in the registry: FUSHI's own messages and the stickers it may send. */

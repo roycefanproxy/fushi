@@ -1,6 +1,6 @@
 // The parts of a test's own module map: a fake chat adapter under any prefix, a scripted runtime. Nothing
 // here loads the Lark adapter (test/compose-second-adapter.test.ts checks it).
-import { FakeAdapter } from "../../src/adapters/fake/index.ts";
+import { FakeAdapter, type FakeAdapterOptions } from "../../src/adapters/fake/index.ts";
 import type { AdapterCreateOptions, AdapterModule } from "../../src/core/adapter/contract.ts";
 import type { RuntimeModule } from "../../src/core/runtime/module.ts";
 import { type Script, ScriptedRuntime } from "./scripted-runtime.ts";
@@ -12,7 +12,13 @@ export interface FakeModule extends AdapterModule {
 
 export function fakeAdapterModule(
   prefix: string,
-  o: { requiredSecrets?: readonly string[]; secretEnvPatterns?: readonly RegExp[] } = {},
+  o: {
+    requiredSecrets?: readonly string[];
+    secretEnvPatterns?: readonly RegExp[];
+    /** The fake platform's limits (`fits`) and its renderer's extra detectors. */
+    limits?: FakeAdapterOptions["limits"];
+    detectors?: FakeAdapterOptions["detectors"];
+  } = {},
 ): FakeModule {
   const made: FakeModule["made"] = [];
   return {
@@ -26,6 +32,8 @@ export function fakeAdapterModule(
         store: options.store,
         sink: options.sink,
         link: options.link,
+        ...(o.limits ? { limits: o.limits } : {}),
+        ...(o.detectors ? { detectors: o.detectors } : {}),
       });
       made.push({ adapter, options });
       return adapter;

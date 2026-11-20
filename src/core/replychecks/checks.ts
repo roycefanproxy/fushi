@@ -51,7 +51,7 @@ export function readLineHashes(text: string, minChars: number): string[] {
 const FENCE = /^\s{0,3}(`{3,}|~{3,})/;
 /** A block quote's or a list item's marker, which a fence may follow: `> `, `- `, `* `, `+ `, `1. `, `1) `. */
 const CONTAINER = /^\s{0,3}(?:>\s?|(?:[-*+]|\d{1,9}[.)])(?:\s+|$))/;
-/** Four leading spaces or a tab before text: Lark markdown shows the line as code. */
+/** Four leading spaces or a tab before text: markdown renderers show the line as code. */
 const INDENTED = /^(?: {4,}|\t)\s*\S/;
 /** A list item's marker after the indent: a nested list item (four spaces a level), not code. */
 const LIST_ITEM = /^\s*(?:[-*+]|\d{1,9}[.)])\s/;
@@ -68,9 +68,10 @@ function afterContainers(line: string): string {
 }
 
 /**
- * The first line (1-based) that Lark markdown shows as code, if any: a fence (``` or ~~~), at the line's
- * start or after block-quote and list markers (`> ```, `- ````), or a line indented by four spaces or a
- * tab that isn't a nested list item.
+ * The core's own code detector, conservative on purpose: the first line (1-based) that markdown shows as
+ * code, if any: a fence (``` or ~~~), at the line's start or after block-quote and list markers (`> ```,
+ * `- ````), or a line indented by four spaces or a tab that isn't a nested list item. An adapter may add
+ * lines its renderer shows as code (`codeLine`), never remove one.
  */
 export function fencedCodeLine(text: string): number | undefined {
   const lines = text.split(/\r?\n/);
@@ -80,6 +81,30 @@ export function fencedCodeLine(text: string): number | undefined {
     if (INDENTED.test(line) && !LIST_ITEM.test(line)) return i + 1;
   }
   return undefined;
+}
+
+/** An adapter's extra detector (`ChatAdapter.extraCodeLines`, `extraLinks`): what it adds to the core's. */
+export type ExtraDetector<T> = (text: string) => readonly T[];
+
+/**
+ * The first line of `text` shown as code: the union of the core's detector (`fencedCodeLine`) and the
+ * adapter's `extra` (genericity §4.1.1). The core's runs first and on its own, so whatever `extra` returns
+ * can only add a line, never take the core's away; a number that isn't one of the text's lines is ignored.
+ * `by` says whose line it is (the core's wins a tie).
+ */
+export function codeLine(
+  text: string,
+  extra?: ExtraDetector<number>,
+): { line: number; by: "core" | "adapter" } | undefined {
+  const core = fencedCodeLine(text);
+  const count = text.split(/\r?\n/).length;
+  let added: number | undefined;
+  for (const n of extra?.(text) ?? []) {
+    if (!Number.isInteger(n) || n < 1 || n > count) continue;
+    if (added === undefined || n < added) added = n;
+  }
+  if (core !== undefined && (added === undefined || core <= added)) return { line: core, by: "core" };
+  return added === undefined ? undefined : { line: added, by: "adapter" };
 }
 
 /**
@@ -148,6 +173,8 @@ export interface GroupCheckContext {
    * (raw log lines) pass; code blocks, contact details (emails, phone numbers) and secrets are still blocked.
    */
   userLevel?: boolean;
+  /** The adapter's extra code lines (`ChatAdapter.extraCodeLines`): added to the core's, never instead. */
+  extraCodeLines?: ExtraDetector<number> | undefined;
 }
 
 /**
@@ -155,14 +182,20 @@ export interface GroupCheckContext {
  * session read; a person-identifying pattern; a known secret value. The first failing check wins.
  */
 export function checkGroupText(text: string, c: GroupCheckContext): CheckResult {
-  const fence = fencedCodeLine(text);
-  if (fence !== undefined)
+  const code = codeLine(text, c.extraCodeLines);
+  if (code !== undefined) {
+    const fence = code.line;
+    const shows =
+      code.by === "core"
+        ? "a fence, or a line indented by four spaces, shows as code"
+        : "this chat platform shows that line as code";
     return {
       ok: false,
       check: "code_block",
       line: fence,
-      reason: `code block at line ${fence}: group replies carry no code (a fence, or a line indented by four spaces, shows as code). Rewrite it as prose with file:line links or generalized pseudo-code, without indenting lines`,
+      reason: `code block at line ${fence}: group replies carry no code (${shows}). Rewrite it as prose with file:line links or generalized pseudo-code, without indenting lines`,
     };
+  }
   const run = c.userLevel ? undefined : overlapRun(text, c.read, c.overlapLines, c.overlapMinChars);
   if (run)
     return {

@@ -1,8 +1,8 @@
 // Genericity §6.1 (PR 1): no chat platform by name outside its adapter. Every file under src/ but
 // src/adapters/lark/ is scanned, code and comments alike, for `lark` or `feishu` in any case. A hit fails
 // unless the allowlist below names that file and that exact line, with its reason; an allowlist entry that
-// no longer matches fails too, so the list only shrinks. PR 2 (adapters say what fits, read history exactly,
-// add to core's detectors) empties it but for the module map.
+// no longer matches fails too, so the list only shrinks. Since PR 2 (adapters say what fits, read history
+// exactly, add to core's detectors) it holds the module map's lines only.
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -21,8 +21,6 @@ interface Allowed {
   why: string;
 }
 
-const PR2 = "PR 2 moves this platform limit behind the adapter contract (genericity §3.1)";
-
 const ALLOWED: readonly Allowed[] = [
   {
     file: "src/daemon/modules.ts",
@@ -38,41 +36,6 @@ const ALLOWED: readonly Allowed[] = [
     file: "src/daemon/modules.ts",
     line: 'defaultAdapter: "lark",',
     why: "the built-in module map: a config.yaml without `adapter:` runs on it, as before the key",
-  },
-  {
-    file: "src/core/replychecks/checks.ts",
-    line: "/** Four leading spaces or a tab before text: Lark markdown shows the line as code. */",
-    why: `L7: ${PR2} (the adapter adds code lines to core's detector)`,
-  },
-  {
-    file: "src/core/replychecks/checks.ts",
-    line: "* The first line (1-based) that Lark markdown shows as code, if any: a fence (``` or ~~~), at the line's",
-    why: `L7: ${PR2}`,
-  },
-  {
-    file: "src/core/replychecks/fields.ts",
-    line: "* characters) and the rendered card under Lark's 30 KB, even when every character is escaped or CJK. A card",
-    why: `L8: ${PR2} (\`fits\`)`,
-  },
-  {
-    file: "src/core/commands/index.ts",
-    line: "/** Rows on one summary card (Lark refuses a card over 30 KB); a longer list goes as several cards. */",
-    why: `L9: ${PR2} (the setup list splits until each part fits)`,
-  },
-  {
-    file: "src/core/commands/parse.ts",
-    line: "// A mention's stand-in while a command is parsed: one word of private-use characters nobody types (the Lark",
-    why: `L10: ${PR2} (a contract MUST, M7)`,
-  },
-  {
-    file: "src/core/adapter/chatlog.ts",
-    line: "// Lark's window is in whole seconds: read a few more and cut at the anchor's millisecond.",
-    why: `L11: ${PR2} (an exact \`readHistory\`)`,
-  },
-  {
-    file: "src/core/replychecks/links.ts",
-    line: "// carry data out in its query string or fragment to whoever serves the preview. The Lark send API has no",
-    why: `L13: ${PR2} (the adapter adds links to core's finder)`,
   },
 ];
 
@@ -112,6 +75,10 @@ describe("no Lark in core (genericity §6.1)", () => {
       [],
       "name the platform only in src/adapters/lark/ (or allowlist the line, with why)",
     );
+  });
+
+  it("allowlists the module map only", () => {
+    assert.deepEqual([...new Set(ALLOWED.map((a) => a.file))], ["src/daemon/modules.ts"]);
   });
 
   it("every allowlist entry still matches a line and says why", () => {

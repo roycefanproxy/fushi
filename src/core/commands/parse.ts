@@ -37,8 +37,9 @@ export function parseCommand(text: string, inDm: boolean): ParsedCommand | undef
   return { verb, args: words.slice(1), rest: body.slice(first.length).trim() };
 }
 
-// A mention's stand-in while a command is parsed: one word of private-use characters nobody types (the Lark
-// adapter drops them from message text), numbered by the mention's place in the message's spans.
+// A mention's stand-in while a command is parsed: one word of private-use characters nobody types (every
+// adapter drops them from message text: the contract's `withoutStandIns`, M7), numbered by the mention's
+// place in the message's spans.
 const MARK = /\uE000(\d+)\uE001/g;
 const ONE_MARK = /^\uE000(\d+)\uE001$/;
 

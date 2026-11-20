@@ -8,7 +8,7 @@ import type { Acl } from "../config/schema.ts";
 import { chatMessage, type Db, isCommandMessage } from "../registry/index.ts";
 import { cut, PersonLabels, shortTime } from "../sessions/prompt.ts";
 import { contentText } from "./content.ts";
-import type { ChatAdapter, ChatKind, MessageEvent, OwnMessage } from "./contract.ts";
+import type { ChatAdapter, ChatKind, MessageEvent, OwnMessage, ReadBack } from "./contract.ts";
 import { FORWARD_CAPS, FORWARD_SLACK_CHARS } from "./forward.ts";
 import { isRunningQuestion, OWNER_COMMAND } from "./intake.ts";
 
@@ -19,6 +19,11 @@ export const CHAT_LOG_TEXT_CHARS = 500;
 export const CHAT_LOG_FORWARD_CHARS = FORWARD_CAPS.chars + FORWARD_SLACK_CHARS * FORWARD_CAPS.depth;
 /** How far back a read goes from its anchor (or now). */
 export const CHAT_LOG_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000;
+/**
+ * A read around an anchor asks for this many more messages than it keeps: the owner's commands and
+ * fushid's answers to them are left out after the read (`#entries`), and the rest still fill the page.
+ */
+const CHAT_LOG_SLACK = 5;
 
 export interface ChatLogQuery {
   /** Messages sent before this one (its message ID, as a turn or an earlier read shows it). */
@@ -94,23 +99,25 @@ export class ChatLog {
         });
         return { ok: true, entries: this.#entries(chatId, r.messages, r.own ?? []), more: r.more };
       }
-      const at = await this.#sentAt(adapter, chatId, chatKind, anchorId);
-      if (at === undefined) return { ok: false, reason: `no message ${anchorId} in this chat` };
+      const anchor = await this.#anchor(adapter, chatId, chatKind, anchorId);
+      if (anchor === undefined) return { ok: false, reason: `no message ${anchorId} in this chat` };
+      const at = anchor.at;
       const t = at.getTime();
       const beforeN = q.around === undefined ? limit : Math.floor((limit - 1) / 2);
-      // Lark's window is in whole seconds: read a few more and cut at the anchor's millisecond.
+      // The adapter's read is exact to the millisecond (the contract): what was sent before the anchor's
+      // millisecond, then what was sent from it on.
       const prior =
         beforeN === 0
           ? { messages: [], own: [], more: false }
           : await adapter.readHistory(chatId, {
               chatKind,
               since: new Date(t - back),
-              until: at,
-              limit: beforeN + 5,
+              until: new Date(t - 1),
+              limit: beforeN + CHAT_LOG_SLACK,
               includeOwn: true,
             });
       const earlier = this.#entries(chatId, prior.messages, prior.own ?? []).filter(
-        (e) => e.messageId !== anchorId && time(e) < t,
+        (e) => e.messageId !== anchorId,
       );
       const before = beforeN === 0 ? [] : earlier.slice(-beforeN);
       const more = prior.more || earlier.length > before.length;
@@ -120,32 +127,52 @@ export class ChatLog {
         chatKind,
         since: at,
         until: now,
-        limit: afterN + 5,
+        limit: afterN + CHAT_LOG_SLACK,
         order: "oldest",
         includeOwn: true,
       });
-      const after = this.#entries(chatId, next.messages, next.own ?? [])
-        .filter((e) => e.messageId === anchorId || time(e) >= t)
-        .filter((e) => !before.some((b) => b.messageId === e.messageId))
-        .slice(0, afterN);
+      const read = this.#entries(chatId, next.messages, next.own ?? []);
+      // The anchor itself always leads the rest, read by ID when the window missed it (a time the registry
+      // took after the send returned can be later than the platform's).
+      let self = read.find((e) => e.messageId === anchorId);
+      if (self === undefined) {
+        const got = anchor.read ?? (await adapter.readMessage(chatId, anchorId, { chatKind }));
+        if (got && got.message.chatId === chatId)
+          self =
+            got.kind === "other"
+              ? this.#entries(chatId, [got.message], [])[0]
+              : this.#entries(chatId, [], [got.message])[0];
+      }
+      const rest = read.filter(
+        (e) => e.messageId !== anchorId && !before.some((b) => b.messageId === e.messageId),
+      );
+      const after = [...(self ? [self] : []), ...rest].slice(0, afterN);
       return { ok: true, entries: [...before, ...after], more };
     } catch (err) {
       return { ok: false, reason: `the history read failed: ${(err as Error).message.slice(0, 200)}` };
     }
   }
 
-  /** When the anchor was sent: the registry's record, else the platform's (same chat only). */
-  async #sentAt(
+  /**
+   * When the anchor was sent (same chat only): the platform's time for one of FUSHI's own (the registry
+   * took its time after the send returned, later than the platform's), else the registry's record, else
+   * the platform's. `read`: the anchor as the platform gave it back, where it was read.
+   */
+  async #anchor(
     adapter: ChatAdapter,
     chatId: string,
     chatKind: ChatKind,
     messageId: string,
-  ): Promise<Date | undefined> {
+  ): Promise<{ at: Date; read?: ReadBack } | undefined> {
     const row = chatMessage(this.#o.db, chatId, messageId);
-    if (row) return new Date(row.sentAt);
-    const got = await adapter.readMessage(chatId, messageId, { chatKind });
-    if (!got || got.message.chatId !== chatId || !got.message.sentAt) return undefined;
-    return new Date(got.message.sentAt);
+    if (row && !row.fromFushi) return { at: new Date(row.sentAt) };
+    // FUSHI's own: a failed read back falls back to the registry's time (a read for any other anchor throws).
+    const got = row
+      ? await adapter.readMessage(chatId, messageId, { chatKind }).catch(() => undefined)
+      : await adapter.readMessage(chatId, messageId, { chatKind });
+    if (got && got.message.chatId === chatId && got.message.sentAt)
+      return { at: new Date(got.message.sentAt), read: got };
+    return row ? { at: new Date(row.sentAt) } : undefined;
   }
 
   /** People's and FUSHI's messages as entries, oldest first, this chat's only, each once. */

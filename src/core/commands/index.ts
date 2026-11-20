@@ -19,11 +19,12 @@
 import { randomBytes } from "node:crypto";
 import type { JobSummary } from "../../../protocol/v1.ts";
 import type { AwaySummary } from "../adapter/backfill.ts";
-import { bindCardToken, issueCardToken, STOP_CARD_REF_PREFIX } from "../adapter/cards.ts";
+import { bindCardToken, issueCardToken, STOP_CARD_REF_PREFIX, tokenHash } from "../adapter/cards.ts";
 import {
   ANSWER_FIELD,
   type BotAddedEvent,
   type CardButton,
+  type CardToken,
   type ChatAdapter,
   type GroupMetadata,
   type MessageEvent,
@@ -97,8 +98,27 @@ export const AWAY_LIST_LINES = 30;
 export const FIRST_SETUP_GROUPS = 50;
 /** This many groups needing a decision at once get one summary card (`setup_list`), not a card each. */
 export const SETUP_LIST_MIN = 3;
-/** Rows on one summary card (Lark refuses a card over 30 KB); a longer list goes as several cards. */
+/**
+ * Rows on one summary card at most: the core's own cap, so a card stays easy to read and decide. A longer
+ * list goes as several cards, and a part the adapter says the platform wouldn't take (`fits`) holds fewer.
+ */
 export const SETUP_LIST_ROWS = 10;
+/** A setup list row's choices, as its token records them. */
+const SETUP_CHOICES = ["allow_oncall", "allow_team", "ignore", "leave"] as const;
+
+/**
+ * A stand-in for a setup row's token while a part is sized (`fits`): a real token's shape (its hash, a
+ * nonce of the same length), recorded nowhere, so no button can carry it.
+ */
+function probeToken(chatId: string): CardToken {
+  return {
+    purpose: "setup",
+    refId: chatId,
+    hash: tokenHash("setup", chatId, SETUP_CHOICES),
+    nonce: "0".repeat(32),
+  };
+}
+
 /** FUSHI added to groups this close together (a burst redelivered after fushid was down) is decided together. */
 export const SETUP_BATCH_MS = 3000;
 /** A setup card's buttons work this long (`/fushi groups <n>` reissues). */
@@ -1300,8 +1320,7 @@ export class OwnerCommandHandler implements OwnerCommands {
       return;
     }
     const filled = await Promise.all(items.map(async (it) => ({ ...it, meta: await this.#withAdder(it) })));
-    const parts: SetupItem[][] = [];
-    for (let k = 0; k < filled.length; k += SETUP_LIST_ROWS) parts.push(filled.slice(k, k + SETUP_LIST_ROWS));
+    const parts = this.#setupParts(filled);
     for (const [n, part] of parts.entries()) {
       const at = this.#now();
       for (const it of part) revokeTokensOf(this.#o.db, "setup", it.chatId, at);
@@ -1331,6 +1350,32 @@ export class OwnerCommandHandler implements OwnerCommands {
           at,
         });
     }
+  }
+
+  /**
+   * The setup list in parts, in order: at most SETUP_LIST_ROWS rows each, and fewer while the running
+   * adapter says a part's card wouldn't fit (genericity §4.1.1, L9). A part is sized with stand-in tokens of
+   * a real token's shape and its numbering at its widest, so the card sent is no bigger than the one asked
+   * about. A single row that doesn't fit goes alone (the send refuses it, and says so).
+   */
+  #setupParts(filled: readonly SetupItem[]): SetupItem[][] {
+    const adapter = this.#o.adapter();
+    const widest = { index: filled.length, of: filled.length };
+    const fits = (part: readonly SetupItem[]) =>
+      adapter === undefined ||
+      adapter.fits({
+        form: "setup_list",
+        rows: part.map((it) => this.#setupRowWith(it.meta, probeToken(it.chatId))),
+        part: widest,
+      }).ok;
+    const parts: SetupItem[][] = [];
+    for (let k = 0; k < filled.length; ) {
+      let n = Math.min(SETUP_LIST_ROWS, filled.length - k);
+      while (n > 1 && !fits(filled.slice(k, k + n))) n--;
+      parts.push(filled.slice(k, k + n));
+      k += n;
+    }
+    return parts;
   }
 
   async #withAdder(it: SetupItem): Promise<GroupMetadata> {
@@ -1374,6 +1419,21 @@ export class OwnerCommandHandler implements OwnerCommands {
 
   /** One summary row with its own token (a click decides only that group). */
   #setupRow(chatId: string, meta: GroupMetadata, target: string): SetupListRow {
+    return this.#setupRowWith(
+      meta,
+      issueCardToken(this.#o.db, {
+        purpose: "setup",
+        refId: chatId,
+        chatId: target,
+        choices: SETUP_CHOICES,
+        ttlMs: SETUP_TOKEN_TTL_MS,
+        now: this.#now(),
+      }),
+    );
+  }
+
+  /** A setup list's row for `meta` with `token` on its buttons. */
+  #setupRowWith(meta: GroupMetadata, token: CardToken): SetupListRow {
     const s = this.#suggest(meta);
     const warning = this.#outsideWarning(meta);
     return {
@@ -1381,14 +1441,7 @@ export class OwnerCommandHandler implements OwnerCommands {
       suggestedKind: s.kind,
       ...(s.why ? { suggestedWhy: s.why } : {}),
       ...(warning ? { warning } : {}),
-      token: issueCardToken(this.#o.db, {
-        purpose: "setup",
-        refId: chatId,
-        chatId: target,
-        choices: ["allow_oncall", "allow_team", "ignore", "leave"],
-        ttlMs: SETUP_TOKEN_TTL_MS,
-        now: this.#now(),
-      }),
+      token,
       buttons: this.#setupButtons(s.kind, meta.outsideMembers, true),
     };
   }
