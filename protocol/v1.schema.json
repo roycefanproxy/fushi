@@ -4534,6 +4534,67 @@
             "required": ["name", "reason"]
           }
         },
+        "taint": {
+          "description": "The owner's taint per pack tool (config.yaml `sessions.taint`, read at start; safeguards §4); absent when none is configured.",
+          "type": "object",
+          "properties": {
+            "active": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "key": {
+                    "type": "string",
+                    "description": "`<pack>/<tool>`, e.g. `acme/logs_query`."
+                  },
+                  "mode": {
+                    "type": "string",
+                    "enum": ["mark", "clean"],
+                    "description": "`mark`: the tool's result marks every session; `clean`: it keeps an owner session clean."
+                  },
+                  "dataClass": {
+                    "type": "string",
+                    "description": "The tool's declared data class, unchanged by the override."
+                  },
+                  "hash": {
+                    "type": "string",
+                    "description": "The tool's manifest hash as loaded (what a `clean` override pins)."
+                  }
+                },
+                "required": ["key", "mode", "dataClass", "hash"]
+              },
+              "description": "Overrides in force, sorted by key."
+            },
+            "problems": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "key": {
+                    "type": "string",
+                    "description": "`<pack>/<tool>`, as config.yaml has it."
+                  },
+                  "kind": {
+                    "type": "string",
+                    "enum": ["pack_not_loaded", "tool_missing", "hash_mismatch", "clean_passthrough"],
+                    "description": "Why it isn't in force: its pack isn't loaded, the pack has no such tool (renamed or removed), the tool's manifest hash isn't the pinned one, or `clean` names a passthrough tool."
+                  },
+                  "detail": {
+                    "type": "string",
+                    "description": "What is wrong and what to do, in a line."
+                  },
+                  "hash": {
+                    "description": "The tool's manifest hash as loaded, when the tool is.",
+                    "type": "string"
+                  }
+                },
+                "required": ["key", "kind", "detail"]
+              },
+              "description": "Overrides not in force (each fails closed: the tool marks by its data class)."
+            }
+          },
+          "required": ["active", "problems"]
+        },
         "research": {
           "description": "The quarantined researcher (safeguards §5); absent from a daemon whose runtime has no research model.",
           "type": "object",

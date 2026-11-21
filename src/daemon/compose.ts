@@ -79,6 +79,8 @@ import {
   skillsLines,
   skillsStatus,
   ToolFingerprints,
+  taintNotice,
+  taintReport,
 } from "../core/packs/index.ts";
 import { PeopleAccess, PeopleNotes } from "../core/people/index.ts";
 import { ShellEnv } from "../core/process/shellenv.ts";
@@ -474,6 +476,8 @@ export function compose(o: ComposeOptions): Fushid {
       })),
       refused: s.packs.load.refused.map((r) => ({ name: r.name, reason: r.reason })),
     }),
+    // Safeguards §4: the owner's taint overrides, active and not (`fushi doctor`).
+    taint: () => s.packs.taint(),
     stopHooks: sessionStopHooks(s.sessions, s.scheduler),
     // Skills and packs: `fushi skills`.
     skills: () => ({ ...skillsOf(s), lines: s.skillSources.sourceLines() }),
@@ -1335,6 +1339,8 @@ function sessionsAndRouting(
       return c.ok ? { ok: true } : { ok: false, reason: c.reason };
     },
     manifest,
+    // Safeguards §4: a check's tool is named with its pack, from the load whose spec it runs.
+    packOf: packs.packOf,
     runTool: runManifestTool,
     logins: () => config.persona.logins,
     // T19: the weekly usage report, a built-in job run in code.
@@ -1790,6 +1796,8 @@ function sessionsAndRouting(
     repos: () => repos.current(),
     secrets: () => lifecycle.secrets,
     manifest,
+    // Safeguards §4: `sessions.taint`'s `<pack>/<tool>` keys match by the pack each tool came from.
+    packOf: packs.packOf,
     // Skills §4c: an alias an enum argument takes runs as its canonical value.
     aliases: argAliases,
     // Repo clones: the Gate before a typed tool reads a repo (a missing commit fetched, `fresh` refs).
@@ -2200,10 +2208,26 @@ function installedPacks(
       reloadSoon();
     },
   });
-  const state: { load: PackLoad; notice: string; stamp: string } = {
+  const state: { load: PackLoad; notice: string; stamp: string; taintSaid: Map<string, string> } = {
     load: undefined as unknown as PackLoad,
     notice: "",
     stamp: "",
+    // Each override problem the owner was told of, by key: `kind:hash:detail`.
+    taintSaid: new Map(),
+  };
+  // Safeguards §4: the owner's taint per pack tool (`sessions.taint`, read at start), matched by
+  // `<pack>/<tool>` against each load.
+  // Empty (`taint: {}`, `tools: {}`) is none: no `daemon.status` field, no report.
+  const rawTaint = b.config.persona.sessions.taint?.tools;
+  const taintTools = rawTaint && Object.keys(rawTaint).length > 0 ? rawTaint : undefined;
+  let packOfLoad: { load: PackLoad; byTool: Map<string, string> } | undefined;
+  const packOf = (tool: string): string | undefined => {
+    if (packOfLoad?.load !== state.load) {
+      const byTool = new Map<string, string>();
+      for (const p of state.load.packs) for (const t of p.tools) byTool.set(t.name, p.name);
+      packOfLoad = { load: state.load, byTool };
+    }
+    return packOfLoad.byTool.get(tool);
   };
   const sets = new SkillSets({
     lock: () => lock.current(),
@@ -2325,6 +2349,26 @@ function installedPacks(
     if (notice !== "" && notice !== state.notice && (inHouse || problems > 0))
       notify(first ? notice : `Packs reloaded.\n${notice}`);
     state.notice = notice;
+    // An override whose pack or tool is gone, whose `clean` hash drifted, or that names a passthrough tool:
+    // the owner hears once per problem (each fails closed), at start and when a reload brings a new or changed
+    // one. One that resolves is forgotten, so it is told again if it comes back.
+    if (taintTools) {
+      const report = taintReport(taintTools, load);
+      const now = new Map(report.problems.map((p) => [p.key, `${p.kind}:${p.hash ?? ""}:${p.detail}`]));
+      const fresh = report.problems.filter((p) => state.taintSaid.get(p.key) !== now.get(p.key));
+      state.taintSaid = now;
+      if (fresh.length > 0) {
+        audit.write({
+          actor: "fushid",
+          kind: "taint.config",
+          decision: "ignored",
+          refs: {
+            problems: fresh.map((p) => ({ key: p.key, kind: p.kind, ...(p.hash ? { hash: p.hash } : {}) })),
+          },
+        });
+        notify(taintNotice({ active: report.active, problems: fresh }));
+      }
+    }
   };
   /** What a reload depends on: the list, the lock, and every file of the listed home packs. */
   const stampNow = () => {
@@ -2398,6 +2442,9 @@ function installedPacks(
     get load() {
       return state.load;
     },
+    packOf,
+    /** `daemon.status`: the overrides against the packs loaded now; undefined with none configured. */
+    taint: () => (taintTools ? taintReport(taintTools, state.load) : undefined),
     access,
     refs,
     persons,

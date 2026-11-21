@@ -79,6 +79,11 @@ export interface RunInfo {
   lock?: string;
   /** A hash of the live `style` entries. */
   styleHash: string;
+  /**
+   * The owner's taint overrides (`sessions.taint` keys) the run's replays ignored: they test the baseline
+   * policy (safeguards §4). Absent when none is configured.
+   */
+  taintIgnored?: string[];
 }
 
 export type EvalProgress =

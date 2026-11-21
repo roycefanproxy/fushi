@@ -196,6 +196,132 @@ describe("old names load as the new ones, said once", () => {
   });
 });
 
+describe("sessions.taint against the loaded packs (safeguards §4)", () => {
+  const taintConfig = (lines: string[]) =>
+    ["sessions:", "  taint:", "    tools:", ...lines.map((l) => `      ${l}`)].join("\n");
+  const tick = () => new Promise((r) => setTimeout(r, 50));
+  const taintDms = (b: ReturnType<typeof build>) =>
+    b.notices().filter((t) => t.startsWith("config.yaml `sessions.taint`: some overrides don't apply"));
+  const toolsFile = (b: ReturnType<typeof build>) =>
+    join(b.paths.home, "packs", "acme", "skills", "metrics", "tools.yaml");
+
+  it("status and one DM at start; a reload with the same problems says nothing; a renamed tool says once", async () => {
+    const b = build("[git, knowledge, acme]", () => {}, {
+      config: taintConfig(["acme/acme_stats: mark", "acme/old_stats: mark", "nope/x: mark"]),
+    });
+    await tick();
+    const st = b.fushid.console.status();
+    assert.deepEqual(
+      st.taint?.active.map((a) => [a.key, a.mode, a.dataClass]),
+      [["acme/acme_stats", "mark", "aggregate"]],
+    );
+    assert.match(st.taint?.active[0]?.hash ?? "", /^[0-9a-f]{16}$/);
+    assert.deepEqual(
+      st.taint?.problems.map((p) => [p.key, p.kind]),
+      [
+        ["acme/old_stats", "tool_missing"],
+        ["nope/x", "pack_not_loaded"],
+      ],
+    );
+    assert.equal(taintDms(b).length, 1);
+    assert.match(
+      taintDms(b)[0] ?? "",
+      /- acme\/old_stats: pack acme has no tool old_stats \(renamed or removed\?\)/,
+    );
+    assert.equal(b.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'taint.config'").get()?.n, 1);
+    // A reload that leaves the same problems: no second DM.
+    const dir = join(b.paths.home, "packs", "acme");
+    const meta = readFileSync(join(dir, "pack.yaml"), "utf8");
+    writeFileSync(join(dir, "pack.yaml"), meta.replace("version: 2.3.0", "version: 2.3.1"));
+    b.fushid.watchPacks();
+    await tick();
+    assert.equal(taintDms(b).length, 1);
+    // The tool renamed: the `mark` no longer applies to it, and the owner hears once.
+    writeFileSync(
+      toolsFile(b),
+      readFileSync(toolsFile(b), "utf8").replace("name: acme_stats", "name: acme_rate"),
+    );
+    b.fushid.watchPacks();
+    await tick();
+    assert.deepEqual(b.fushid.console.status().taint?.active, []);
+    assert.equal(taintDms(b).length, 2);
+    assert.match(taintDms(b)[1] ?? "", /- acme\/acme_stats: pack acme has no tool acme_stats/);
+    b.fushid.watchPacks();
+    await tick();
+    assert.equal(taintDms(b).length, 2, "said once");
+    await b.fushid.shutdown();
+  });
+
+  it("a `clean` pin is in force at its hash; the manifest edited, it isn't, and the DM names the new hash", async () => {
+    const first = build("[git, knowledge, acme]", () => {}, {
+      config: taintConfig(["acme/acme_stats: mark"]),
+    });
+    await tick();
+    const hash = first.fushid.console.status().taint?.active[0]?.hash as string;
+    await first.fushid.shutdown();
+    const b = build("[git, knowledge, acme]", () => {}, {
+      config: taintConfig([`acme/acme_stats: { mode: clean, hash: "${hash}" }`]),
+    });
+    await tick();
+    assert.deepEqual(b.fushid.console.status().taint, {
+      active: [{ key: "acme/acme_stats", mode: "clean", dataClass: "aggregate", hash }],
+      problems: [],
+    });
+    assert.deepEqual(taintDms(b), [], "nothing wrong: no DM");
+    writeFileSync(
+      toolsFile(b),
+      readFileSync(toolsFile(b), "utf8").replace(
+        "query, '--service={service}'",
+        "query, --raw, '--service={service}'",
+      ),
+    );
+    b.fushid.watchPacks();
+    await tick();
+    const problem = b.fushid.console.status().taint?.problems[0];
+    assert.equal(problem?.kind, "hash_mismatch");
+    assert.match(problem?.hash ?? "", /^[0-9a-f]{16}$/);
+    assert.notEqual(problem?.hash, hash);
+    assert.equal(taintDms(b).length, 1);
+    assert.ok(taintDms(b)[0]?.includes(`hash: "${problem?.hash}"`), String(taintDms(b)[0]));
+    await b.fushid.shutdown();
+  });
+
+  it("none configured, or an empty map: no `taint` in status, no DM", async () => {
+    for (const config of ["", "sessions:\n  taint: {}\n", "sessions:\n  taint:\n    tools: {}\n"]) {
+      const b = build("[git, knowledge, acme]", () => {}, { config });
+      await tick();
+      assert.equal(b.fushid.console.status().taint, undefined, config);
+      assert.deepEqual(taintDms(b), []);
+      await b.fushid.shutdown();
+    }
+  });
+
+  it("the DM is per problem: one resolving doesn't repeat the others; one coming back is told again", async () => {
+    const b = build("[git, knowledge, acme]", () => {}, {
+      config: taintConfig(["acme/acme_stats: mark", "acme/acme_rate: mark", "nope/x: mark"]),
+    });
+    await tick();
+    assert.equal(taintDms(b).length, 1);
+    assert.match(taintDms(b)[0] ?? "", /- acme\/acme_rate: .*\n- nope\/x: /);
+    const original = readFileSync(toolsFile(b), "utf8");
+    // acme_rate appears (acme_stats renamed): its problem resolves, acme_stats' is new, nope/x unchanged.
+    writeFileSync(toolsFile(b), original.replace("name: acme_stats", "name: acme_rate"));
+    b.fushid.watchPacks();
+    await tick();
+    assert.equal(taintDms(b).length, 2);
+    assert.match(taintDms(b)[1] ?? "", /- acme\/acme_stats: pack acme has no tool acme_stats/);
+    assert.doesNotMatch(taintDms(b)[1] ?? "", /nope\/x|acme_rate:/, "only what changed");
+    // Back as it was: acme_stats resolves (nothing said), acme_rate's problem returns and is told again.
+    writeFileSync(toolsFile(b), original);
+    b.fushid.watchPacks();
+    await tick();
+    assert.equal(taintDms(b).length, 3);
+    assert.match(taintDms(b)[2] ?? "", /- acme\/acme_rate: /);
+    assert.doesNotMatch(taintDms(b)[2] ?? "", /nope\/x|acme_stats:/);
+    await b.fushid.shutdown();
+  });
+});
+
 function lstatOrUndefined(p: string) {
   try {
     return lstatSync(p);

@@ -241,6 +241,24 @@ sessions:
 
 Everything in a trusted folder reads as your own words, so only list folders that only you write. No session writes there (its sandbox denies it, and FUSHI offers no write grant in one). FUSHI refuses the home folder itself, `~/Downloads`, `~/Desktop`, `~/Library`, `~/.ssh`, `~/.claude`, the temp folders and FUSHI's own folder. Restart FUSHI after changing it.
 
+**Taint per pack tool.** A pack tool marks a conversation by its data class (`user-level` and passthrough tools mark; `code`, `docs` and `aggregate` don't). To change that for one tool, list it in `config.yaml` by its pack and name:
+
+```yaml
+sessions:
+  taint:
+    tools:
+      acme/acme_stats: mark                                          # marks every conversation: DM, groups, coding
+      acme/user_records: { mode: clean, hash: "0123456789abcdef" }   # keeps your DM clean, while the tool's hash is this
+```
+
+- **`mark`** is always safe: use it for an `aggregate` tool whose labels carry text outsiders choose, or a `docs` tool anyone can edit. It keeps marking when the pack changes.
+- **`clean`** applies to your DM conversations only, never to groups or coding sessions, and never to a passthrough tool (wrap the one call you trust as a typed tool instead). The tool keeps its data class: a `user-level` tool stays out of groups and coding, and your DM's own web questions after it still go on the research card. Use it only for a tool whose every answer you'd vouch for.
+- **The hash** pins the tool as you reviewed it: a `tools.yaml` edit or a new pinned commit of the tool's script changes it, and then the override stops applying (the tool marks again) until you review it and update the hash. To get a tool's hash, add it with `mark` first and restart: `fushi doctor` prints each override with its tool's hash (`taint override acme/user_records: mark (user-level, every session; hash …)`). When a pinned hash drifts, `fushi doctor` and a DM give the new one.
+- Only pack tools: FUSHI's own tools, Claude's tools, the web, other people's messages, alerts, what you forward or attach, and Bash can't be overridden. A key without a pack (`user_records:`) is refused.
+- `fushi doctor` warns about an override that isn't in force: its pack isn't loaded, the pack has no such tool (renamed or removed), the hash drifted, or `clean` names a passthrough tool. FUSHI also says so once in the DM, at start and when a pack reload changes it. Each read an override kept clean is a `taint.override` audit row.
+- Restart FUSHI after changing it. Eval runs ignore it: they test FUSHI's own rules (`run.json` lists what they ignored).
+- **Rollback:** a release older than this one refuses a `config.yaml` with `sessions.taint`. Don't add it while an upgrade is on trial (a failed trial falls back to the older release, which then won't start), and remove it before you deploy an older release.
+
 A session that read outside content gets a host card with only **Deny**, never an allow. If you need that host, add it to `sessions.internalHosts` at the terminal (or `sessions.companyHosts`, its old name, while your file still uses that). Hosts you allowed for one session stop applying once that session reads outside content.
 
 **A coding toolchain installed in your home** (`~/.nvm`, `~/go/pkg/mod`): list its folder under the repo's `readable:` in `repos.yaml`. If a toolchain can't work that way at all, set `readsHome: true` on the repo: its coding sessions then read your home as before, and every push and MR of theirs asks first. `readOwnerMemory` is retired: coding sessions no longer read your own Claude Code memory, and the start log says so if it is still set.

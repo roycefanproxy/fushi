@@ -74,6 +74,17 @@ export function medianTurnCost(db: Db, now = new Date()): number | undefined {
     : ((costs[mid - 1] as number) + (costs[mid] as number)) / 2;
 }
 
+/**
+ * The persona an eval replay runs with (safeguards §4): the live one without the owner's taint overrides
+ * (`sessions.taint`), so a replay tests the baseline policy; `taintIgnored` lists their keys for run.json.
+ */
+export function replayPersona(live: PersonaConfig): { persona: PersonaConfig; taintIgnored: string[] } {
+  const taintIgnored = Object.keys(live.sessions.taint?.tools ?? {}).sort();
+  if (live.sessions.taint === undefined) return { persona: live, taintIgnored };
+  const { taint: _ignored, ...sessions } = live.sessions;
+  return { persona: { ...live, sessions }, taintIgnored };
+}
+
 export function evalRuns(w: EvalWiring): EvalRuns {
   const styles = () =>
     w.memory
@@ -81,7 +92,7 @@ export function evalRuns(w: EvalWiring): EvalRuns {
       .filter((f) => f.type === "style")
       .map((f) => ({ title: f.title, text: f.text }));
   const parts = (): ReplayParts => {
-    const persona = w.persona();
+    const { persona, taintIgnored } = replayPersona(w.persona());
     const onStderr = (what: string) => (t: string) => w.log(`eval ${what}: ${t.trim().slice(0, 300)}`);
     const modelInput = (what: string) => ({
       secrets: w.secrets,
@@ -123,6 +134,7 @@ export function evalRuns(w: EvalWiring): EvalRuns {
         packs: w.packs(),
         ...(lock ? { lock } : {}),
         styleHash: styleHash(styles()),
+        ...(taintIgnored.length > 0 ? { taintIgnored } : {}),
       },
       close: () => routeModel.close?.(),
     };

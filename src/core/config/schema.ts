@@ -135,6 +135,12 @@ export type AclChat = Acl["chats"][number];
 export type AclAlertSource = Acl["alertSources"][number];
 
 /**
+ * A `sessions.taint.tools` key: `<pack>/<tool>`, by src/core/manifests/schema.ts `PACK_NAME` and `TOOL_NAME`
+ * (written out: that module imports this one through ./args.ts; test/taint-config.test.ts keeps them equal).
+ */
+export const TAINT_KEY = /^[a-z][a-z0-9-]{0,63}\/[a-z][a-z0-9_]{0,63}$/;
+
+/**
  * The persona config, `personas/<persona>/config.yaml` (optional; every field has a default). Read at
  * startup. `backfill` caps the history read at start (T5): messages sent while fushid was down.
  */
@@ -336,6 +342,37 @@ export const PersonaConfig = z
          * `~/.claude`, or FUSHI's runtime home (checked at load).
          */
         trustedFolders: z.array(trustedFolder).max(20).default([]),
+        /**
+         * The owner's taint per pack tool (safeguards §4, owner decision 2026-11-21), read at start. Each key
+         * is `<pack>/<tool>`, a pack manifest tool only (FUSHI's and Claude's own tools, the web, messages,
+         * alerts, carried marks, Bash: never). `mark`: the tool's result marks the session in every profile,
+         * whatever its data class. `{ mode: clean, hash }`: its result keeps an owner session clean while
+         * the tool's manifest hash (as loaded; `fushi doctor` shows it) is `hash`; ignored in groups and
+         * coding sessions, on a passthrough tool and on another hash (the tool marks by its class again).
+         * Absent by default; an older release refuses the key.
+         */
+        taint: z
+          .object({
+            tools: z
+              .record(
+                z
+                  .string()
+                  .regex(TAINT_KEY, "`<pack>/<tool>`: a pack's name, a slash and one of its tools' names"),
+                z.union([
+                  z.literal("mark"),
+                  z
+                    .object({
+                      mode: z.literal("clean"),
+                      hash: z.string().regex(/^[0-9a-f]{16}$/, "the tool's manifest hash: 16 hex digits"),
+                    })
+                    .strict(),
+                ]),
+              )
+              .refine((t) => Object.keys(t).length <= 100, "at most 100 tools")
+              .default({}),
+          })
+          .strict()
+          .optional(),
         /**
          * What a session's environment takes from the owner's (safeguards §3, owner decision 2026-11-20).
          * Variables whose name looks like a credential (src/core/process/envshape.ts: a token, secret,

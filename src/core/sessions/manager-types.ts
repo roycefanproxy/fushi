@@ -29,7 +29,7 @@ import { MESSAGES_PER_TURN, type PlatformChecks, type TurnInfo, type TurnOut } f
 import type { ChatPort } from "../replychecks/port.ts";
 import type { ResearchCardAsk, ResearchCardResult } from "../research/card.ts";
 import type { ResearchAnswer, ResearchAsk } from "../research/researcher.ts";
-import type { SessionIntegrity } from "../risk/outside.ts";
+import type { RanTool, SessionIntegrity } from "../risk/outside.ts";
 import type { FileStamp } from "../risk/trust.ts";
 import type { AgentRuntime, RuntimeSession, TurnContent, TurnInput } from "../runtime/port.ts";
 import type { Secrets } from "../secrets/file.ts";
@@ -129,11 +129,12 @@ export interface ScheduleContext {
 
 /**
  * A scheduler tool's answer. `read`: it carries a manifest tool's output (`follow_up`'s check, run now: its
- * output, or its failure's start of stderr), by that tool's spec; the session is marked for it as for calling
- * that tool itself (safeguards §4, §5), before the model reads the answer.
+ * output, or its failure's start of stderr), by the spec that ran (taken before the check, from the same pack
+ * load); the session is marked for it as for calling that tool itself (safeguards §4, §5), before the model
+ * reads the answer.
  */
 export type ScheduleToolResult = ({ ok: true; text: string } | { ok: false; reason: string }) & {
-  read?: { tool: string; dataClass: ToolSpec["dataClass"]; passthrough?: true };
+  read?: RanTool;
 };
 
 /** The scheduler's session tools (T13): `job_draft`, `follow_up`, `follow_up_cancel`, `job_result`. */
@@ -195,6 +196,12 @@ export interface SessionManagerOptions {
    */
   neverPassed: readonly RegExp[];
   manifest?: () => readonly ToolSpec[];
+  /**
+   * The pack each manifest tool came from, by the tool's name (tool names are unique across the loaded
+   * packs): what `sessions.taint`'s `<pack>/<tool>` keys match (src/core/packs/taint.ts). Without it no
+   * override applies.
+   */
+  packOf?: (tool: string) => string | undefined;
   /**
    * Runs a session's typed-tool call (T17 G1); defaults to the manifest runner. The eval replay passes its
    * own runner, answering from recordings; live leaves it out.

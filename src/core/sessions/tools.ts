@@ -23,6 +23,7 @@ import {
   type ReplyRequest,
 } from "../replychecks/path.ts";
 import { RESEARCH_CARD_LIMITS, RESEARCH_LIMITS } from "../research/model.ts";
+import type { ManifestToolRule, TaintOverride } from "../risk/outside.ts";
 import type { ToolDef, ToolOutput } from "../runtime/port.ts";
 import {
   STICKER_CHANGE,
@@ -209,6 +210,13 @@ export interface FushiToolsOptions {
   workspaceFetch?(args: { repo: string }): Promise<{ ok: boolean; text: string }>;
   /** Manifest tools whose `profiles` include this session's profile. */
   manifest: readonly ToolSpec[];
+  /**
+   * The owner's taint override of a manifest tool for this session (`sessions.taint`,
+   * src/core/packs/taint.ts `toolTaint`), kept on its `manifestTools` entry for the mark. None: no override.
+   */
+  taintOf?(spec: ToolSpec): TaintOverride | undefined;
+  /** The pack a manifest tool came from, by its name (kept on its `manifestTools` entry). */
+  packOf?(tool: string): string | undefined;
   runManifest(spec: ToolSpec, args: unknown): Promise<ToolResult>;
 }
 
@@ -266,8 +274,11 @@ export interface FushiServer {
   codeTools: string[];
   /** Manifest tools declared `risky: true`, by their `mcp__fushi__` name (for the classifier). */
   riskyTools: Set<string>;
-  /** Manifest tools by their `mcp__fushi__` name, with their data class (for the outside-content mark). */
-  manifestTools: Map<string, { dataClass: ToolSpec["dataClass"]; passthrough?: boolean }>;
+  /**
+   * Manifest tools by their `mcp__fushi__` name, with their data class and the owner's override (for the
+   * outside-content mark).
+   */
+  manifestTools: Map<string, ManifestToolRule>;
 }
 
 const extras = { alwaysLoad: true } as const;
@@ -1334,7 +1345,7 @@ export function buildFushiServer(o: FushiToolsOptions): FushiServer {
   const names = [...own].filter((n) => !(n in wired) || wired[n] !== undefined).map(mcpName);
   const codeTools: string[] = [];
   const riskyTools = new Set<string>();
-  const manifestTools = new Map<string, { dataClass: ToolSpec["dataClass"]; passthrough?: boolean }>();
+  const manifestTools = new Map<string, ManifestToolRule>();
   for (const spec of o.manifest) {
     // A code-host role tool (T12) is fushid's to run, never a session's.
     if (!spec.profiles.includes(def.keys.manifest) || own.has(spec.name) || spec.role) continue;
@@ -1355,9 +1366,13 @@ export function buildFushiServer(o: FushiToolsOptions): FushiServer {
     );
     const name = mcpName(spec.name);
     names.push(name);
+    const taint = o.taintOf?.(spec);
+    const pack = o.packOf?.(spec.name);
     manifestTools.set(name, {
       dataClass: spec.dataClass,
       ...(spec.passthrough ? { passthrough: true } : {}),
+      ...(pack !== undefined ? { pack } : {}),
+      ...(taint ? { taint } : {}),
     });
     if (spec.risky) riskyTools.add(name);
     if (spec.dataClass === "code") codeTools.push(name);

@@ -5,6 +5,7 @@
 
 import { isForwardText } from "../adapter/forward.ts";
 import { imagePlaceholder, TURN_IMAGES_MAX } from "../adapter/images.ts";
+import { ranRule } from "../packs/taint.ts";
 import {
   enqueueTaken,
   fushiLineMark,
@@ -23,7 +24,7 @@ import type { Live, SessionManagerOptions } from "./manager-types.ts";
 import { mcpName } from "./profiles.ts";
 import { type ComposedTurn, type QuoteEntry, shortTime, type TurnImage } from "./prompt.ts";
 import { typedUrls } from "./ruleoftwo.ts";
-import { markPrivate } from "./taint.ts";
+import { auditTrusted, type MarkOptions, markPrivate } from "./taint.ts";
 
 /** What the intake functions read of the manager's options. */
 export type IntakeOptions = Pick<SessionManagerOptions, "db" | "images" | "shutdownWhy">;
@@ -56,7 +57,11 @@ export function queuedRow(
  * text of a scheduled turn; a forward, an attachment, a card or a sticker the owner sent marks, and so does
  * every quoted message but the owner's own typed one and a FUSHI message a clean session wrote.
  */
-export function takeIn(o: Pick<IntakeOptions, "db">, live: Live, m: ComposedTurn): void {
+export function takeIn(
+  o: Pick<IntakeOptions, "db"> & Pick<MarkOptions, "audit"> & Partial<Pick<SessionManagerOptions, "persona">>,
+  live: Live,
+  m: ComposedTurn,
+): void {
   // A scheduled turn (T13) is fushid's own text from the owner-approved job or the follow-up's note;
   // a condition follow-up's tool output (or its failure's stderr) is marked like the tool's own result.
   const source: ContentSource = m.scheduled
@@ -66,7 +71,32 @@ export function takeIn(o: Pick<IntakeOptions, "db">, live: Live, m: ComposedTurn
     : m.alert
       ? { kind: "alert" }
       : { kind: "message", senderIsOwner: m.senderIsOwner };
-  const rules = { manifestTools: live.server.manifestTools };
+  // A condition's output is judged by the spec that ran it (`RanTool`, from the pack load the check used) and
+  // the owner's override for this profile (`sessions.taint`); a turn an older release queued names only the
+  // tool, and the session's own entries judge it.
+  const out = m.scheduled?.output;
+  const rules =
+    out?.dataClass !== undefined && out.hash !== undefined && source.kind === "tool"
+      ? {
+          manifestTools: new Map([
+            [
+              source.tool,
+              ranRule(
+                {
+                  tool: out.tool,
+                  dataClass: out.dataClass,
+                  ...(out.passthrough ? { passthrough: true as const } : {}),
+                  ...(out.pack !== undefined ? { pack: out.pack } : {}),
+                  hash: out.hash,
+                },
+                o.persona?.sessions.taint?.tools,
+                live.profile,
+              ),
+            ],
+          ]),
+        }
+      : { manifestTools: live.server.manifestTools };
+  const wasClean = !live.integrity.outside;
   live.integrity = markOutside(live.integrity, source, rules);
   // Safeguards §5: and a private read (a `docs` tool's output), as the guard records the tool's own call.
   const priv = privateSource(source, rules);
@@ -104,6 +134,9 @@ export function takeIn(o: Pick<IntakeOptions, "db">, live: Live, m: ComposedTurn
         ? { kind: "carried", source: "a quoted FUSHI message" }
         : { kind: "message", senderIsOwner: false },
     );
+  // Safeguards §4: a read the owner's `clean` override kept clean, audited only if the whole turn left the
+  // session clean (its carried mark, a forward or a quote didn't mark it).
+  if (wasClean && !live.integrity.outside) auditTrusted(o, live, source, rules);
   see(live, [...(m.messageId ? [m.messageId] : []), ...(m.quoteChain ?? []).map((q) => q.messageId)]);
 }
 

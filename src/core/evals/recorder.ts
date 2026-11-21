@@ -4,9 +4,8 @@
 // aggregate or docs tool; a shaped tool keeps the text the session was served, a user-level one nothing. Only session turns are recorded (the session
 // manager's `#runManifest` asks for the tap), never the scheduler's condition checks or the desk's approved
 // actions. A recording never fails or delays the call: the write is queued and every failure only logged.
-import { createHash } from "node:crypto";
 import type { AuditLog } from "../audit/index.ts";
-import { canonicalJson } from "../canonical.ts";
+import { manifestHash } from "../manifests/hash.ts";
 import type { RunRecord } from "../manifests/run.ts";
 import type { ToolSpec } from "../manifests/schema.ts";
 import type { SessionProfile } from "../registry/index.ts";
@@ -180,9 +179,7 @@ export class Recorder {
 }
 
 /** A stable hash of a tool's manifest entry, so a replay can tell the tool changed since. */
-export function manifestHash(spec: ToolSpec): string {
-  return createHash("sha256").update(canonicalJson(spec)).digest("hex").slice(0, 16);
-}
+export { manifestHash };
 
 /** The recording's fields by `dataClass` (§2.3). */
 export function recordingOf(spec: ToolSpec, ctx: RecordContext, r: RunRecord): LiveRecording {

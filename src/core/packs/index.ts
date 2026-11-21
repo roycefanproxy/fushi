@@ -11,5 +11,6 @@ export * from "./skills.ts";
 export * from "./skillsets.ts";
 export * from "./sources.ts";
 export * from "./status.ts";
+export * from "./taint.ts";
 export * from "./topics.ts";
 export * from "./updates.ts";

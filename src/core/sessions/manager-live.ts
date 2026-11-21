@@ -11,6 +11,8 @@
 // `tools.fushi`, so the server built once serves every variant).
 import { join } from "node:path";
 import type { AskOwnerInput } from "../approvals/desk.ts";
+import type { ToolSpec } from "../manifests/schema.ts";
+import { ranRule, toolTaint } from "../packs/taint.ts";
 import {
   anyFactMark,
   factMark,
@@ -158,8 +160,13 @@ export function fushiToolsFor(
       t.profiles.includes(def.keys.manifest) &&
       (t.dataClass !== "user-level" || def.userLevel === "allowed" || o.userLevel?.(row.chatId) === true),
   );
+  // Safeguards §4: the owner's taint per pack tool (`sessions.taint`, read at start), for this profile.
+  const taintTools = o.persona.sessions.taint?.tools;
+  const taintOf = (spec: ToolSpec) => toolTaint(taintTools, o.packOf?.(spec.name), spec, profile);
   return {
     profile,
+    ...(o.packOf ? { packOf: o.packOf } : {}),
+    ...(taintTools ? { taintOf } : {}),
     reply: (a) => calls.reply(live(), a),
     ...(has("post_to_group")
       ? {
@@ -430,10 +437,13 @@ export function fushiToolsFor(
               const r = await sched.followUp(calls.scheduleCtx(live(), row), a);
               // Safeguards §4, §5: its check ran the manifest tool now, and the answer carries what it read:
               // marked by that tool's spec, as calling it would, before the model reads it.
+              // Judged by the spec that ran (`r.read`, taken from one pack load before the check), with the
+              // owner's override for this profile (`sessions.taint`): never the session's own entry, which a
+              // pack reload may have left behind.
               if (r.read) {
-                const { tool, ...spec } = r.read;
-                const name = mcpName(tool);
-                markRead(o, live(), { kind: "tool", tool: name }, { manifestTools: new Map([[name, spec]]) });
+                const name = mcpName(r.read.tool);
+                const rule = ranRule(r.read, taintTools, profile);
+                markRead(o, live(), { kind: "tool", tool: name }, { manifestTools: new Map([[name, rule]]) });
               }
               return r;
             },

@@ -20,6 +20,7 @@ import type { OutboundMessage } from "../src/core/adapter/contract.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
 import { PersonaConfig } from "../src/core/config/schema.ts";
 import { buildCall } from "../src/core/manifests/build.ts";
+import { manifestHash } from "../src/core/manifests/hash.ts";
 import { parseToolsYaml } from "../src/core/manifests/schema.ts";
 import { ToolFingerprints } from "../src/core/packs/fingerprints.ts";
 import { realSourceGit } from "../src/core/packs/git.ts";
@@ -39,6 +40,7 @@ import {
   verifySnapshot,
 } from "../src/core/packs/sources.ts";
 import { skillsLines, skillsStatus } from "../src/core/packs/status.ts";
+import { taintReport, toolTaint } from "../src/core/packs/taint.ts";
 import { SkillSources } from "../src/core/packs/updates.ts";
 import { type Db, offers, openRegistry } from "../src/core/registry/index.ts";
 import { skill, TempRepo, git as tgit } from "./support/gitrepo.ts";
@@ -340,7 +342,7 @@ describe("skills and packs 6: {source:<id>} in tool manifests", () => {
       identifiers: IDENTIFIERS,
       sources: { dir: h.sourcesDir, resolve: (id) => (id === "team" ? info : undefined) },
     };
-    return { h, info, c1, o };
+    return { h, info, c1, o, repo };
   }
 
   it("resolves to the pinned snapshot's file, run by an interpreter; records the script", async () => {
@@ -358,6 +360,27 @@ describe("skills and packs 6: {source:<id>} in tool manifests", () => {
     ]);
     const built = buildCall(load.tools[0] as never, {}, { repos: { repos: [] }, now: new Date() });
     assert.equal(built.ok, true);
+  });
+
+  it("a new pinned commit changes the tool's manifest hash, so a `clean` pin (sessions.taint) stops applying", async () => {
+    const { h, o, repo } = await setup('[python3, -I, "{source:team}/skills/alpha/scripts/run.py", --json]');
+    const before = loadPacks(o);
+    const hash1 = manifestHash(before.tools[0] as never);
+    const pin = { "acme/run_alpha": { mode: "clean" as const, hash: hash1 } };
+    assert.equal(toolTaint(pin, "acme", before.tools[0] as never, "owner")?.mode, "clean");
+    // The source moves on and the lock pins its new commit: same tools.yaml, a new resolved path.
+    const c2 = await repo.commit({ "skills/alpha/scripts/run.py": { exec: "import lib\nprint('[1]')\n" } });
+    const info2 = await snapshotOf(h, repo, c2);
+    const after = loadPacks({ ...o, sources: { dir: h.sourcesDir, resolve: () => info2 } });
+    assert.deepEqual(after.refused, []);
+    const hash2 = manifestHash(after.tools[0] as never);
+    assert.notEqual(hash2, hash1);
+    assert.equal(toolTaint(pin, "acme", after.tools[0] as never, "owner"), undefined);
+    const report = taintReport(pin, after);
+    assert.deepEqual(
+      report.problems.map((p) => [p.kind, p.hash]),
+      [["hash_mismatch", hash2]],
+    );
   });
 
   for (const [what, command, reason] of [

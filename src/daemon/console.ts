@@ -41,6 +41,8 @@ export interface ConsoleOptions {
   ports?: Pick<ConsoleServices, "sessions" | "jobs" | "logins" | "approvals" | "memory" | "chats">;
   /** T14's loaded and refused packs, reported in `daemon.status`. */
   packs?: () => PackReport;
+  /** Safeguards §4: the owner's taint overrides (`sessions.taint`), reported in `daemon.status`. */
+  taint?: () => DaemonStatus["taint"];
   /**
    * Services that need the event hub (T7's session manager and approvals): built once the hub exists,
    * before the kill switch and the handlers; their stop hooks and ports join the static ones.
@@ -107,6 +109,7 @@ export function wireConsole(w: ConsoleWiring): Console {
       db: w.db,
       snapshot: lifecycle.snapshot,
       ...(w.packs ? { packs: w.packs } : {}),
+      ...(w.taint ? { taint: w.taint } : {}),
       ...(w.research ? { research: w.research } : {}),
       ...(w.configRenamed ? { configRenamed: w.configRenamed } : {}),
       ...(w.commit ? { commit: w.commit } : {}),

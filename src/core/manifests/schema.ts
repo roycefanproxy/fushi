@@ -72,6 +72,10 @@ export const FORBIDDEN_PROGRAMS: ReadonlySet<string> = new Set([
 ]);
 
 const NAME = /^[a-z][a-z0-9_]{0,63}$/;
+/** A tool's name: lower_snake_case, starting with a letter. */
+export const TOOL_NAME = NAME;
+/** A pack's name: lowercase letters, digits and dashes, starting with a letter. */
+export const PACK_NAME = /^[a-z][a-z0-9-]{0,63}$/;
 const ARG_NAME = /^[a-zA-Z][a-zA-Z0-9]{0,31}$/;
 const ENV_VAR = /^[A-Z_][A-Z0-9_]{0,127}$/;
 /** A `writable` folder: absolute or `~/`, without quotes or backslashes (a Seatbelt string would need them escaped). */
@@ -611,7 +615,7 @@ export type ToolsFile = z.infer<typeof ToolsFile>;
 
 export const PackFile = z
   .object({
-    name: z.string().regex(/^[a-z][a-z0-9-]{0,63}$/, "lowercase letters, digits and dashes"),
+    name: z.string().regex(PACK_NAME, "lowercase letters, digits and dashes"),
     version: z.string().regex(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, "semantic version"),
     description: z.string().min(1).max(500),
   })

@@ -15,6 +15,7 @@ import { AuditLog } from "../src/core/audit/index.ts";
 import { resolvePaths } from "../src/core/config/load.ts";
 import { aclSchema, PersonaConfig } from "../src/core/config/schema.ts";
 import { KillSwitch } from "../src/core/killswitch/index.ts";
+import { manifestHash } from "../src/core/manifests/hash.ts";
 import type { ToolResult } from "../src/core/manifests/run.ts";
 import { parseToolsYaml } from "../src/core/manifests/schema.ts";
 import { buildHandlers } from "../src/core/protocol/handlers.ts";
@@ -175,7 +176,14 @@ interface Card {
   message: Extract<OutboundMessage, { form: "approval" }>;
 }
 
-function world(o: { logins?: LoginConfig[]; manifest?: string } = {}) {
+function world(
+  o: {
+    logins?: LoginConfig[];
+    manifest?: string;
+    persona?: Record<string, unknown>;
+    packOf?: (t: string) => string;
+  } = {},
+) {
   const home = join(mkdtempSync(join(tmpdir(), "fushi-sched-")), "home");
   const paths = resolvePaths(join(home, "fushi"));
   mkdirSync(paths.personaDir, { recursive: true });
@@ -202,7 +210,11 @@ function world(o: { logins?: LoginConfig[]; manifest?: string } = {}) {
   const toolOutput: { next: () => ToolResult | Error } = {
     next: () => ok("running"),
   };
-  const manifest = parseToolsYaml(o.manifest ?? CI_TOOL).tools;
+  // A pack reload, as fushid's: `reload` swaps the specs (and the packs they came from) both read.
+  const packs = {
+    manifest: parseToolsYaml(o.manifest ?? CI_TOOL).tools,
+    packOf: o.packOf,
+  };
   let mgr: SessionManager;
   let sched: Scheduler;
   const desk = new ApprovalDesk({
@@ -288,7 +300,8 @@ function world(o: { logins?: LoginConfig[]; manifest?: string } = {}) {
       });
       return c.ok ? { ok: true } : { ok: false, reason: c.reason };
     },
-    manifest: () => manifest,
+    manifest: () => packs.manifest,
+    packOf: (t: string) => packs.packOf?.(t),
     runTool: async (spec, input) => {
       toolCalls.push({ tool: spec.name, input });
       const r = toolOutput.next();
@@ -309,10 +322,11 @@ function world(o: { logins?: LoginConfig[]; manifest?: string } = {}) {
     approvals,
     memory,
     paths,
-    persona: PersonaConfig.parse({}),
+    persona: PersonaConfig.parse(o.persona ?? {}),
     repos: () => [],
     secrets: () => secrets,
-    manifest: () => manifest,
+    manifest: () => packs.manifest,
+    packOf: (t: string) => packs.packOf?.(t),
     chat,
     runtime: claudeRuntime({ sdk }),
     home,
@@ -398,6 +412,10 @@ function world(o: { logins?: LoginConfig[]; manifest?: string } = {}) {
         tenantId: TENANT,
         value: { ...card.message.token, choice },
       }),
+    reload: (yaml: string, packOf?: (t: string) => string) => {
+      packs.manifest = parseToolsYaml(yaml).tools;
+      if (packOf) packs.packOf = packOf;
+    },
     ran: (jobId?: string) =>
       events
         .filter((e) => e.event === "job.ran")
@@ -1162,6 +1180,261 @@ describe("scheduler: a condition's output marks the session like its tool's own 
     assert.deepEqual(getSession(w.db, ul.sid)?.outsideSources, [
       "user-level data from mcp__fushi__user_records",
     ]);
+  });
+});
+
+describe("scheduler: the owner's taint overrides (sessions.taint) hold for a condition's output too (safeguards §4)", () => {
+  const hash = manifestHash(
+    parseToolsYaml(CLASSED_TOOLS).tools.find((t) => t.name === "user_records") as never,
+  );
+  const taintWorld = () =>
+    world({
+      manifest: CLASSED_TOOLS,
+      persona: {
+        sessions: {
+          taint: { tools: { "acme/ci_status": "mark", "acme/user_records": { mode: "clean", hash } } },
+        },
+      },
+      packOf: () => "acme",
+    });
+  const marks = (w: World, sid: string) => {
+    const s = getSession(w.db, sid);
+    return { outside: s?.outsideContent, sources: s?.outsideSources, privateRead: s?.privateRead };
+  };
+  const trusted = (w: World) =>
+    (
+      w.db.prepare("SELECT actor, refs FROM audit WHERE kind = 'taint.override'").all() as Array<{
+        actor: string;
+        refs: string;
+      }>
+    ).map(
+      (r) =>
+        ({ actor: r.actor, ...(JSON.parse(r.refs) as Record<string, unknown>) }) as Record<string, unknown>,
+    );
+  const watch = (q: FakeQuery, tool: string) =>
+    q.tool("follow_up", {
+      note: "tell me",
+      condition: { tool, input: { id: "1" }, check: { path: "status", op: "equals", value: "passed" } },
+    });
+
+  it("the check run now (`markRead`): `mark` marks an aggregate tool's answer; `clean` keeps a user-level one clean, a private read, audited", async () => {
+    const w = taintWorld();
+    w.toolOutput.next = () => ok('{"status":"passed"}');
+    const a = await talk(w, "T-ci", dmMsg("tell me when ci_status 1 passes"));
+    assert.match((await watch(a.q, "ci_status")).text, /It already holds/);
+    assert.deepEqual(marks(w, a.sid), {
+      outside: true,
+      sources: ["aggregate data from mcp__fushi__ci_status (sessions.taint: mark)"],
+      privateRead: undefined,
+    });
+    const b = await talk(w, "T-ul", dmMsg("tell me when user_records 1 passes"));
+    assert.match((await watch(b.q, "user_records")).text, /It already holds/);
+    assert.deepEqual(marks(w, b.sid), {
+      outside: false,
+      sources: [],
+      privateRead: "user-level data (user_records)",
+    });
+    assert.deepEqual(trusted(w), [
+      { actor: b.sid, pack: "acme", tool: "user_records", dataClass: "user-level", hash, sessionId: b.sid },
+    ]);
+  });
+
+  it("a check that holds later (`takeIn`): the delivered output is judged by the same overrides", async () => {
+    const w = taintWorld();
+    const watching = async (episode: string, tool: string) => {
+      const { q, sid } = await talk(w, episode, dmMsg(`tell me when ${tool} 1 passes`));
+      await endTurn(w, q, sid);
+      insertJob(w.db, {
+        jobId: `f-${tool}`,
+        kind: "followup",
+        label: "tell me",
+        schedule: new Date(T0 + DAY).toISOString(),
+        timezone: TZ,
+        task: "tell me",
+        destinationChatId: DM,
+        sessionId: sid,
+        condition: {
+          tool,
+          input: { id: "1" },
+          check: { path: "status", op: "equals", value: "passed" },
+          everyMinutes: 5,
+        },
+        ownerSetUp: true,
+        createdBy: OWNER,
+        nextRunAt: new Date(T0 + 5 * MIN).toISOString(),
+        at: w.now(),
+      });
+      return { q, sid, prompts: q.prompts.length };
+    };
+    const ul = await watching("T-ul", "user_records");
+    w.toolOutput.next = () => ok('{"status":"passed"}');
+    w.clock.now = 5 * MIN;
+    await w.sched.tick();
+    await until(() => ul.q.prompts.length > ul.prompts);
+    assert.match(promptOf(ul.q, ul.prompts), /<<<data: user_records output/);
+    assert.deepEqual(marks(w, ul.sid), {
+      outside: false,
+      sources: [],
+      privateRead: "user-level data (user_records)",
+    });
+    assert.deepEqual(
+      trusted(w).map((r) => [r.actor, r.tool]),
+      [[ul.sid, "user_records"]],
+    );
+    await endTurn(w, ul.q, ul.sid);
+    const ci = await watching("T-ci", "ci_status");
+    const queries = w.sdk.queries.length;
+    w.clock.now = 10 * MIN;
+    await w.sched.tick();
+    // Marked as it takes the turn: the owner session restarts as its tainted variant, which reads it.
+    await until(() => w.sdk.queries.length > queries && w.sdk.last.prompts.length > 0);
+    assert.equal(ci.q.prompts.length, ci.prompts, "the clean variant never read it");
+    assert.deepEqual(getSession(w.db, ci.sid)?.outsideSources, [
+      "aggregate data from mcp__fushi__ci_status (sessions.taint: mark)",
+    ]);
+  });
+});
+
+describe("scheduler: a pack reload under a warm session: a condition's output is judged by the spec that ran (safeguards §4)", () => {
+  const specs = parseToolsYaml(CLASSED_TOOLS).tools;
+  const hash = manifestHash(specs.find((t) => t.name === "user_records") as never);
+  const config = {
+    sessions: {
+      taint: { tools: { "acme/ci_status": "mark", "acme/user_records": { mode: "clean", hash } } },
+    },
+  };
+  /** user_records' manifest edited (its `clean` pin no longer matches). */
+  const edited = CLASSED_TOOLS.replace('command: [echo, "{id}"]', 'command: [echo, "--all", "{id}"]');
+  /** user_records now a passthrough tool. */
+  const passthrough = `${CLASSED_TOOLS.split("  - name: user_records")[0]}  - name: user_records
+    description: The records CLI.
+    command: [/opt/acmecli/bin/acme]
+    timeoutMs: 1000
+    cap: { bytes: 1000, lines: 10 }
+    dataClass: user-level
+    profiles: [owner]
+    passthrough: { allow: [[records, show]] }
+  - name: ci_status${CLASSED_TOOLS.split("  - name: ci_status")[1]}`;
+  const UL = "user-level data from mcp__fushi__user_records";
+  const MARKED = "aggregate data from mcp__fushi__ci_status (sessions.taint: mark)";
+  const scenarios: Array<{
+    what: string;
+    tool: string;
+    reload: (w: World) => void;
+    source: string;
+    packOf?: () => string;
+  }> = [
+    {
+      what: "a `clean` pin's tool edited (hash drift)",
+      tool: "user_records",
+      reload: (w) => w.reload(edited),
+      source: UL,
+    },
+    {
+      what: "a `clean` pin's tool turned passthrough",
+      tool: "user_records",
+      reload: (w) => w.reload(passthrough),
+      source: UL,
+    },
+    {
+      what: "a tool now from the pack a `mark` key names (pack swap)",
+      tool: "ci_status",
+      packOf: () => "other",
+      reload: (w) => w.reload(CLASSED_TOOLS, () => "acme"),
+      source: MARKED,
+    },
+  ];
+  const marked = (w: World, sid: string) => getSession(w.db, sid)?.outsideSources;
+
+  for (const sc of scenarios) {
+    it(`the check run now (\`follow_up\`): ${sc.what} marks`, async () => {
+      const w = world({ manifest: CLASSED_TOOLS, persona: config, packOf: sc.packOf ?? (() => "acme") });
+      w.toolOutput.next = () => ok('{"status":"passed"}');
+      // The session is built (its own entries) before the reload.
+      const { q, sid } = await talk(w, "R-now", dmMsg(`tell me when ${sc.tool} 1 passes`));
+      assert.deepEqual(marked(w, sid), []);
+      sc.reload(w);
+      const r = await q.tool("follow_up", {
+        note: "tell me",
+        condition: {
+          tool: sc.tool,
+          input: { id: "1" },
+          check: { path: "status", op: "equals", value: "passed" },
+        },
+      });
+      assert.match(r.text, /It already holds/);
+      assert.deepEqual(marked(w, sid), [sc.source]);
+      assert.equal(w.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'taint.override'").get()?.n, 0);
+    });
+
+    it(`a check that holds later (\`takeIn\`): ${sc.what} marks`, async () => {
+      const w = world({ manifest: CLASSED_TOOLS, persona: config, packOf: sc.packOf ?? (() => "acme") });
+      const { q, sid } = await talk(w, "R-later", dmMsg(`tell me when ${sc.tool} 1 passes`));
+      await endTurn(w, q, sid);
+      insertJob(w.db, {
+        jobId: `r-${sc.tool}`,
+        kind: "followup",
+        label: "tell me",
+        schedule: new Date(T0 + DAY).toISOString(),
+        timezone: TZ,
+        task: "tell me",
+        destinationChatId: DM,
+        sessionId: sid,
+        condition: {
+          tool: sc.tool,
+          input: { id: "1" },
+          check: { path: "status", op: "equals", value: "passed" },
+          everyMinutes: 5,
+        },
+        ownerSetUp: true,
+        createdBy: OWNER,
+        nextRunAt: new Date(T0 + 5 * MIN).toISOString(),
+        at: w.now(),
+      });
+      sc.reload(w);
+      const prompts = q.prompts.length;
+      const queries = w.sdk.queries.length;
+      w.toolOutput.next = () => ok('{"status":"passed"}');
+      w.clock.now = 5 * MIN;
+      await w.sched.tick();
+      // Marked as it takes the turn: the owner session restarts as its tainted variant, which reads it.
+      await until(() => w.sdk.queries.length > queries && w.sdk.last.prompts.length > 0);
+      assert.equal(q.prompts.length, prompts, "the clean variant never read it");
+      assert.deepEqual(marked(w, sid), [sc.source]);
+      assert.equal(w.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'taint.override'").get()?.n, 0);
+    });
+  }
+
+  it("a turn an older release queued (its output names only the tool): the session's own entries judge it", async () => {
+    const w = world({ manifest: CLASSED_TOOLS, persona: config, packOf: () => "acme" });
+    const { q, sid } = await talk(w, "R-legacy", dmMsg("hello"));
+    await endTurn(w, q, sid);
+    const prompts = q.prompts.length;
+    w.mgr.resumeFor(sid, {
+      ...dmMsg("[follow-up] it holds", { sender: "fushid", senderIsOwner: false }),
+      scheduled: { kind: "followup", jobId: "legacy", ownerSetUp: true, output: { tool: "user_records" } },
+    });
+    await until(() => q.prompts.length > prompts);
+    // The session's entry for user_records carries the `clean` override at its hash: clean, and audited.
+    assert.deepEqual(marked(w, sid), []);
+    assert.equal(getSession(w.db, sid)?.privateRead, "user-level data (user_records)");
+  });
+
+  it("the audit row is written only when the whole turn leaves the session clean", async () => {
+    const w = world({ manifest: CLASSED_TOOLS, persona: config, packOf: () => "acme" });
+    const { q, sid } = await talk(w, "R-quoted", dmMsg("hello"));
+    await endTurn(w, q, sid);
+    const ran = { tool: "user_records", dataClass: "user-level" as const, pack: "acme", hash };
+    w.mgr.resumeFor(sid, {
+      ...dmMsg("[follow-up] it holds", {
+        sender: "fushid",
+        senderIsOwner: false,
+        quoted: { sender: "lark:bob", senderIsOwner: false, text: "someone else's words" },
+      }),
+      scheduled: { kind: "followup", jobId: "q", ownerSetUp: true, output: ran },
+    });
+    await until(() => getSession(w.db, sid)?.outsideContent === true);
+    assert.equal(w.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'taint.override'").get()?.n, 0);
   });
 });
 

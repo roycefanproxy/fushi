@@ -7,6 +7,7 @@ import { attachmentText } from "../adapter/content.ts";
 import type { Attachment } from "../adapter/contract.ts";
 import type { GroupKind } from "../config/schema.ts";
 import type { Dial, SessionProfile } from "../registry/index.ts";
+import type { RanTool } from "../risk/outside.ts";
 import { type PromptRules, profileDef } from "./profile-registry.ts";
 
 /** Fixed in code, never in the persona: a persona's guide can't override these. */
@@ -180,7 +181,11 @@ export interface ComposedTurn {
     kind: "job" | "followup" | "brief";
     jobId: string;
     ownerSetUp: boolean;
-    output?: { tool: string };
+    /**
+     * The tool as it ran (`RanTool`, taken from the pack load whose spec ran the check). A turn queued by an
+     * older release has only `tool`: then the session's own entry judges it.
+     */
+    output?: { tool: string } & Partial<Omit<RanTool, "tool">>;
     /** Safeguards §2.6: the job was seeded by marked text (`JobRow.outsideSource`): the run starts marked. */
     outside?: string;
   };

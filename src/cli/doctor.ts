@@ -109,6 +109,12 @@ export function stateCheck(st: DaemonStatus, now: Date): CheckResult[] {
     warns.push(
       `config.yaml uses \`${r.old}\`, the old name of \`${r.now}\` (read as it): rename it once you won't go back to a release older than this one (an older one refuses the new name)`,
     );
+  // Safeguards §4: the owner's taint per pack tool (`sessions.taint`). The hash is what a `clean` pins.
+  for (const a of st.taint?.active ?? [])
+    infos.push(
+      `taint override ${a.key}: ${a.mode} (${a.dataClass}${a.mode === "clean" ? ", owner sessions only" : ", every session"}; hash ${a.hash})`,
+    );
+  for (const p of st.taint?.problems ?? []) warns.push(`taint override ${p.key} not in force: ${p.detail}`);
   const info = infos.map((detail) => ({ name, level: "ok" as const, detail }));
   if (warns.length === 0) return [{ name, level: "ok", detail: st.state }, ...info];
   return [...warns.map((detail) => ({ name, level: "warn" as const, detail })), ...info];

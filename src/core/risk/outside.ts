@@ -28,15 +28,47 @@ export type ContentSource =
    */
   | { kind: "carried"; source: string };
 
+/**
+ * The owner's override of a manifest tool's taint (`sessions.taint`, src/core/packs/taint.ts `toolTaint`),
+ * resolved for one session: `mark`, its result marks whatever its class; `clean`, it keeps the session clean
+ * (an owner session's non-passthrough tool at its pinned hash only). It never changes the tool's data class.
+ */
+export interface TaintOverride {
+  mode: "mark" | "clean";
+  /** The pack the tool came from, and its manifest hash as loaded (for the audit row). */
+  pack: string;
+  hash: string;
+}
+
+/** A manifest tool as the mark judges it. */
+export interface ManifestToolRule {
+  dataClass: "aggregate" | "user-level" | "code" | "docs";
+  /** A passthrough tool: its output always marks, whatever its class (and a `clean` override never applies). */
+  passthrough?: boolean;
+  /** The pack it came from (`LoadedPack.name`), when known. */
+  pack?: string;
+  /** The owner's override for this session, if any. */
+  taint?: TaintOverride;
+}
+
+/**
+ * A manifest tool as it ran, captured from the pack load whose spec ran it (`follow_up`'s check, a condition
+ * follow-up's): its output that reaches a session later is judged by this, never by the session's own
+ * entry for the name, which a pack reload may have left behind. Plain JSON (a queued turn carries it).
+ */
+export interface RanTool {
+  tool: string;
+  dataClass: ManifestToolRule["dataClass"];
+  passthrough?: true;
+  /** The pack it came from, when known. */
+  pack?: string;
+  /** Its manifest hash as loaded (src/core/manifests/hash.ts). */
+  hash: string;
+}
+
 export interface OutsideRules {
-  /**
-   * Manifest tools by the name the session calls them, with their data class; `passthrough`: a passthrough
-   * tool (its output always marks, whatever its class).
-   */
-  manifestTools?: ReadonlyMap<
-    string,
-    { dataClass: "aggregate" | "user-level" | "code" | "docs"; passthrough?: boolean }
-  >;
+  /** Manifest tools by the name the session calls them. */
+  manifestTools?: ReadonlyMap<string, ManifestToolRule>;
   /** Programs whose output is outside content when an owner session runs them (log or chat CLIs from a pack). */
   outsideCommands?: ReadonlySet<string>;
   /**
@@ -182,11 +214,14 @@ function toolSource(
   if (WEB_TOOLS.has(tool)) return { outside: true, source: `web page (${tool})` };
   const manifest = rules.manifestTools?.get(tool);
   if (manifest) {
-    // Code, curated docs and aggregates are not outside content; user-level data (raw log lines, a user's
-    // records) and a passthrough tool's output (a CLI's free-form answer) are.
-    return manifest.passthrough !== true && CLEAN_DATA_CLASSES.has(manifest.dataClass)
-      ? { outside: false }
-      : { outside: true, source: `${manifest.dataClass} data from ${tool}` };
+    // The owner's override first (safeguards §4, `sessions.taint`): `mark` marks whatever the class;
+    // `clean` keeps the session clean, never for a passthrough tool.
+    if (manifest.taint?.mode === "mark")
+      return { outside: true, source: `${manifest.dataClass} data from ${tool} (sessions.taint: mark)` };
+    if (manifest.taint?.mode === "clean" && manifest.passthrough !== true) return { outside: false };
+    return classMarks(manifest)
+      ? { outside: true, source: `${manifest.dataClass} data from ${tool}` }
+      : { outside: false };
   }
   if (tool === "Bash") {
     if (trusted) return { outside: false };
@@ -207,13 +242,38 @@ function toolSource(
 }
 
 /**
+ * Whether a manifest tool's result marks by its spec alone: user-level data (raw log lines, a user's
+ * records) and a passthrough tool's output (a CLI's free-form answer) do; code, curated docs and aggregates
+ * don't.
+ */
+function classMarks(m: ManifestToolRule): boolean {
+  return m.passthrough === true || !CLEAN_DATA_CLASSES.has(m.dataClass);
+}
+
+/**
+ * The override that kept this read clean (safeguards §4, `sessions.taint`), for its audit row: a `clean`
+ * override on a tool whose spec alone marks. Undefined otherwise. Pure.
+ */
+export function trustedByConfig(
+  source: ContentSource,
+  rules: OutsideRules = {},
+): (TaintOverride & { tool: string; dataClass: ManifestToolRule["dataClass"] }) | undefined {
+  if (source.kind !== "tool") return undefined;
+  const m = rules.manifestTools?.get(source.tool);
+  if (m?.taint?.mode !== "clean" || m.passthrough === true || !classMarks(m)) return undefined;
+  const tool = source.tool.startsWith(FUSHI_PREFIX) ? source.tool.slice(FUSHI_PREFIX.length) : source.tool;
+  return { ...m.taint, tool, dataClass: m.dataClass };
+}
+
+/**
  * The owner's private content a source puts in the session (safeguards §5), named for the research card's
  * header, or undefined: the result of a pack's manifest tool of data class `docs` (internal docs, such as an
  * internal wiki reader), or of a class it doesn't know (fail closed). `code` and `aggregate` don't count
  * (owner decision: code-then-web and metrics-then-web research are everyday flows), and `user-level` marks
- * the session anyway. Not outside content for that (`CLEAN_DATA_CLASSES`): the session stays as clean as it
- * was, but its own web questions go on the research card, since one could carry internal text into a public
- * query. Pure.
+ * the session anyway, unless the owner's `clean` override kept it clean (`sessions.taint`): then it counts
+ * here, as user-level data. Not outside content for that (`CLEAN_DATA_CLASSES`): the session stays as clean
+ * as it was, but its own web questions go on the research card, since one could carry internal text into a
+ * public query. Pure.
  */
 export function privateSource(source: ContentSource, rules: OutsideRules = {}): string | undefined {
   if (source.kind !== "tool") return undefined;
@@ -224,9 +284,13 @@ export function privateSource(source: ContentSource, rules: OutsideRules = {}): 
   switch (c) {
     case "docs":
       return `internal docs (${name})`;
+    case "user-level":
+      // Kept clean by the owner's override, it is still private data (safeguards §5).
+      return manifest.taint?.mode === "clean" && manifest.passthrough !== true
+        ? `user-level data (${name})`
+        : undefined;
     case "code":
     case "aggregate":
-    case "user-level":
       return undefined;
     default: {
       const _unknown: never = c;

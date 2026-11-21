@@ -12,6 +12,7 @@
 //     episode's earlier sessions), and a session that reads it, or starts from it, takes the mark.
 import { readdirSync, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
+import type { AuditLog } from "../audit/index.ts";
 import type { EventHub } from "../protocol/hub.ts";
 import { type Db, updateSession } from "../registry/index.ts";
 import {
@@ -20,6 +21,7 @@ import {
   markOutside,
   type OutsideRules,
   privateSource,
+  trustedByConfig,
 } from "../risk/outside.ts";
 import { bashTrust, type FileStamp, pathTrust, type TrustedPlaces } from "../risk/trust.ts";
 import { summaryOf } from "./manager-helpers.ts";
@@ -29,6 +31,8 @@ import type { Live } from "./manager-types.ts";
 export interface MarkOptions {
   db: Db;
   hub: EventHub;
+  /** For the `taint.override` row of a read the owner's `clean` override kept clean (`sessions.taint`). */
+  audit?: Pick<AuditLog, "write">;
 }
 
 /**
@@ -135,8 +139,9 @@ export async function toolMark(
   places: () => TrustedPlaces,
 ): Promise<void> {
   const source = await toolSourceOf(call.tool, call.input, places);
-  // Safeguards §5: before it runs too, so a question written while it does is carded (fail closed).
-  markRead(o, live, source, rules);
+  // Safeguards §5: before it runs too, so a question written while it does is carded (fail closed). The
+  // result is read after it ran: its override's audit row then.
+  markRead(o, live, source, rules, call.phase === "after");
   if (call.phase === "after" && !call.failed && !live.integrity.outside)
     rememberWrite(live, call.tool, call.input, places);
 }
@@ -145,11 +150,41 @@ export async function toolMark(
  * Marks the session for reading `source` (safeguards §4, `markLive`) and records it as the session's first
  * private read when it is one (§5, `privateSource`): what a tool call's own result does (`toolMark`), and
  * what a manifest tool's output that reaches the session through another tool does (`follow_up`'s check).
+ * A clean session's read that the owner's `clean` override kept clean is audited (`read`: the result is
+ * read now, not only allowed).
  */
-export function markRead(o: MarkOptions, live: Live, source: ContentSource, rules: OutsideRules): void {
+export function markRead(
+  o: MarkOptions,
+  live: Live,
+  source: ContentSource,
+  rules: OutsideRules,
+  read = true,
+): void {
+  const wasClean = !live.integrity.outside;
   markLive(o, live, source, rules);
   const priv = privateSource(source, rules);
   if (priv !== undefined) markPrivate(o, live, priv);
+  if (read && wasClean) auditTrusted(o, live, source, rules);
+}
+
+/**
+ * Safeguards §4: a `taint.override` audit row for a read that stayed clean only because of the owner's
+ * `clean` override (`sessions.taint`); nothing for any other read.
+ */
+export function auditTrusted(
+  o: Pick<MarkOptions, "audit">,
+  live: Pick<Live, "sessionId">,
+  source: ContentSource,
+  rules: OutsideRules,
+): void {
+  const t = trustedByConfig(source, rules);
+  if (!t) return;
+  o.audit?.write({
+    actor: live.sessionId,
+    kind: "taint.override",
+    decision: "clean",
+    refs: { pack: t.pack, tool: t.tool, dataClass: t.dataClass, hash: t.hash, sessionId: live.sessionId },
+  });
 }
 
 /** A clean session's Write or Edit: its file, as it is now, is one the session's later reads trust. */

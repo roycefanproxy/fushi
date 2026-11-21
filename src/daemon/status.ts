@@ -48,6 +48,8 @@ export interface StatusSource {
   snapshot(): Pick<DaemonSnapshot, "limited" | "adapters">;
   /** T14's pack loader; without it `daemon.status` has no `packs` or `packsRefused`. */
   packs?: () => PackReport;
+  /** Safeguards §4: the owner's taint overrides against the packs loaded now; undefined with none configured. */
+  taint?: () => DaemonStatus["taint"];
   /** Safeguards §5: whether `research` is offered, and what's missing when it isn't. */
   research?: () => DaemonStatus["research"];
   /** config.yaml keys still under an old name (read at start). */
@@ -136,6 +138,12 @@ export function daemonStatus(src: StatusSource): DaemonStatus {
     status.packs = packs.loaded.map((p) => ({ ...p }));
     status.packsRefused = packs.refused.map((p) => ({ ...p }));
   }
+  const taint = src.taint?.();
+  if (taint)
+    status.taint = {
+      active: taint.active.map((a) => ({ ...a })),
+      problems: taint.problems.map((p) => ({ ...p })),
+    };
   return status;
 }
 

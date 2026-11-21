@@ -701,6 +701,41 @@ export const DaemonStatus = z
       )
       .optional()
       .describe("Packs listed in the persona config that were not loaded, with why."),
+    taint: z
+      .object({
+        active: z
+          .array(
+            z.object({
+              key: z.string().describe("`<pack>/<tool>`, e.g. `acme/logs_query`."),
+              mode: z
+                .enum(["mark", "clean"])
+                .describe(
+                  "`mark`: the tool's result marks every session; `clean`: it keeps an owner session clean.",
+                ),
+              dataClass: z.string().describe("The tool's declared data class, unchanged by the override."),
+              hash: z.string().describe("The tool's manifest hash as loaded (what a `clean` override pins)."),
+            }),
+          )
+          .describe("Overrides in force, sorted by key."),
+        problems: z
+          .array(
+            z.object({
+              key: z.string().describe("`<pack>/<tool>`, as config.yaml has it."),
+              kind: z
+                .enum(["pack_not_loaded", "tool_missing", "hash_mismatch", "clean_passthrough"])
+                .describe(
+                  "Why it isn't in force: its pack isn't loaded, the pack has no such tool (renamed or removed), the tool's manifest hash isn't the pinned one, or `clean` names a passthrough tool.",
+                ),
+              detail: z.string().describe("What is wrong and what to do, in a line."),
+              hash: z.string().optional().describe("The tool's manifest hash as loaded, when the tool is."),
+            }),
+          )
+          .describe("Overrides not in force (each fails closed: the tool marks by its data class)."),
+      })
+      .optional()
+      .describe(
+        "The owner's taint per pack tool (config.yaml `sessions.taint`, read at start; safeguards §4); absent when none is configured.",
+      ),
     research: z
       .object({
         offered: z

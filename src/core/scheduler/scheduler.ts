@@ -26,6 +26,7 @@ import type { JobCommandResult, JobCommands } from "../commands/jobs.ts";
 import type { Acl } from "../config/schema.ts";
 import type { ToolResult } from "../manifests/run.ts";
 import type { ToolSpec } from "../manifests/schema.ts";
+import { ranTool } from "../packs/taint.ts";
 import type { Emit, EventHub } from "../protocol/hub.ts";
 import type { Keyed } from "../protocol/page.ts";
 import type { HandlerContext } from "../protocol/server.ts";
@@ -63,6 +64,7 @@ import {
   updateJob,
 } from "../registry/index.ts";
 import type { HeldReply } from "../replychecks/path.ts";
+import type { RanTool } from "../risk/outside.ts";
 import type {
   ComposedTurn,
   DeliverResult,
@@ -185,6 +187,11 @@ export interface SchedulerOptions {
   groupCheck?: (text: string, sessionId: string) => { ok: true } | { ok: false; reason: string };
   /** The installed manifest tools (a condition follow-up names one). */
   manifest: () => readonly ToolSpec[];
+  /**
+   * The pack each manifest tool came from (`sessions.taint`'s `<pack>/<tool>` keys): what a check's `RanTool`
+   * names, read with the spec from the same pack load.
+   */
+  packOf?: (tool: string) => string | undefined;
   /** Runs a condition follow-up's check through the manifest runner, as its session, without the model. */
   runTool?: (
     spec: ToolSpec,
@@ -937,13 +944,10 @@ export class Scheduler {
     };
     // One check now: a condition that already holds needs no follow-up. Whatever it answers (the output, its
     // failure's stderr, or only whether it held) comes from the tool: the session is marked as for calling
-    // it (safeguards §4, §5; `read`), never through `follow_up`'s own result.
+    // it (safeguards §4, §5; `read`), never through `follow_up`'s own result. `read` is the spec that runs,
+    // taken now from the same pack load, before the check awaits (a reload can't swap it).
+    const read = ranTool(spec, this.#o.packOf?.(spec.name));
     const first = await this.#check(spec, condition, ctx.sessionId, new AbortController().signal);
-    const read = {
-      tool: spec.name,
-      dataClass: spec.dataClass,
-      ...(spec.passthrough ? { passthrough: true as const } : {}),
-    };
     if (!first.ok) return { ok: false, reason: `the check failed just now: ${first.reason}`, read };
     if (first.matched)
       return {
@@ -1103,6 +1107,8 @@ export class Scheduler {
       return;
     }
     const spec = this.#o.manifest().find((t) => t.name === c.tool);
+    // The spec that runs, as its output's turn is judged (safeguards §4), taken before the check awaits.
+    const ran = spec ? ranTool(spec, this.#o.packOf?.(spec.name)) : undefined;
     const abort = new AbortController();
     this.#checks.set(job.jobId, abort);
     const r = spec
@@ -1133,7 +1139,7 @@ export class Scheduler {
         ].join("\n"),
         "fired",
         at,
-        c.tool,
+        ran,
       );
       return;
     }
@@ -1151,7 +1157,7 @@ export class Scheduler {
           "failed",
           at,
           // The reason holds the start of the tool's stderr: marked like its output.
-          spec ? c.tool : undefined,
+          ran,
         );
         return;
       }
@@ -1177,7 +1183,7 @@ export class Scheduler {
         ].join("\n"),
         "timed_out",
         at,
-        c.tool,
+        ran,
       );
       return;
     }
@@ -1218,7 +1224,7 @@ export class Scheduler {
     text: string,
     ended: "fired" | "timed_out" | "failed",
     slot: Date,
-    outputTool?: string,
+    output?: RanTool,
   ): void {
     const sessionId = job.sessionId as string;
     const origin = job.originMessageId
@@ -1251,7 +1257,7 @@ export class Scheduler {
         kind: "followup",
         jobId: job.jobId,
         ownerSetUp: job.ownerSetUp,
-        ...(outputTool ? { output: { tool: outputTool } } : {}),
+        ...(output ? { output: { ...output } } : {}),
       },
     };
     const r = this.#o.sessions.resumeFor(sessionId, turn);
