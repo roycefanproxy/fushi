@@ -16,6 +16,7 @@ import type { CardButton, OutboundMessage } from "../adapter/contract.ts";
 import type { ChatOut } from "../adapter/membership.ts";
 import type { OwnerDm } from "../adapter/owner.ts";
 import type { AuditLog } from "../audit/index.ts";
+import { memoryNotices, type OnceNotices, withoutCommit } from "../audit/once.ts";
 import type { ResolvedRepo } from "../config/schema.ts";
 import type { Db } from "../registry/index.ts";
 import {
@@ -55,6 +56,11 @@ export interface KnowledgeRefsOptions {
   log?: (message: string) => void;
   /** How long a repo's read commit is used before it is looked up again (default 5 s). */
   commitTtlMs?: number;
+  /**
+   * What the owner was told about docs unavailable or demoted, by slot (default: this process only); fushid
+   * keeps it in the registry, so a restart doesn't tell the same problem again.
+   */
+  notices?: OnceNotices;
 }
 
 interface FileRow {
@@ -197,7 +203,7 @@ export class KnowledgeRefs {
   readonly #resolved = new Map<string, Resolved>();
   readonly #repoDocs = new Map<string, RepoDocs>();
   readonly #commits = new Map<string, { commit: string | undefined; at: number; gitDir: string }>();
-  readonly #told = new Set<string>();
+  readonly #notices: OnceNotices;
   #version = 0;
   #memo: { base: Library; version: number; lib: Library } | undefined;
   #running: Promise<void> | undefined;
@@ -206,6 +212,7 @@ export class KnowledgeRefs {
 
   constructor(o: KnowledgeRefsOptions) {
     this.#o = o;
+    this.#notices = o.notices ?? memoryNotices();
   }
 
   /** The library sessions read: `base` with its `from` docs read, the repos' own docs, the owner's overrides. */
@@ -313,7 +320,9 @@ export class KnowledgeRefs {
         const key = `${commit ?? why}|${JSON.stringify(repo.knowledge)}|${repo.name}`;
         if (this.#repoDocs.get(id)?.key !== key) {
           const r = commit ? await this.#readRepoDocs(repo, commit, key) : { key, docs: [] };
-          if (!commit) this.#tell(`repo:${id}`, why ?? "", `${id}'s knowledge docs are unavailable: ${why}.`);
+          if (!commit)
+            this.#tell(`knowledge-repo:${id}`, why ?? "", `${id}'s knowledge docs are unavailable: ${why}.`);
+          else this.#notices.clear(`knowledge-repo:${id}`);
           this.#repoDocs.set(id, r);
           this.#version++;
           changed.push(...r.docs.filter((d) => d.source && !d.source.unavailable));
@@ -378,10 +387,14 @@ export class KnowledgeRefs {
     const demoted = demotion(text, cls, checks.identifiers);
     if (demoted) {
       cls = "owner-only";
-      this.#tell(`demoted:${d.id}`, commit, `${d.id}: ${demoted}, read from ${repo.id} at ${short(commit)}.`);
-    }
+      this.#tell(
+        `knowledge-demoted:${d.id}`,
+        demoted,
+        `${d.id}: ${demoted}, read from ${repo.id} at ${short(commit)}.`,
+      );
+    } else this.#notices.clear(`knowledge-demoted:${d.id}`);
     const updated = await this.#lastChange(repo, commit, paths);
-    this.#untell(`unavailable:${d.id}`);
+    this.#notices.clear(`knowledge-unavailable:${d.id}`);
     return withBody(
       {
         ...d,
@@ -443,8 +456,12 @@ export class KnowledgeRefs {
         const demoted = demotion(text, cls, checks.identifiers);
         if (demoted) {
           cls = "owner-only";
-          this.#tell(`demoted:${id}`, commit, `${id}: ${demoted}, read from ${repo.id} at ${short(commit)}.`);
-        }
+          this.#tell(
+            `knowledge-demoted:${id}`,
+            demoted,
+            `${id}: ${demoted}, read from ${repo.id} at ${short(commit)}.`,
+          );
+        } else this.#notices.clear(`knowledge-demoted:${id}`);
         if (buf.length > MAX_DOC_BYTES)
           doc = this.#unavailable(
             withBody(base, []),
@@ -454,7 +471,8 @@ export class KnowledgeRefs {
           );
         else if (holdsSecret(text, checks.secrets))
           doc = this.#unavailable(withBody(base, []), "it holds a known secret value", repo.id, commit);
-        else
+        else {
+          this.#notices.clear(`knowledge-unavailable:${id}`);
           doc = withBody(
             {
               ...base,
@@ -466,6 +484,7 @@ export class KnowledgeRefs {
             },
             body,
           );
+        }
       }
       doc ??= this.#unavailable(withBody(base, []), "it couldn't be read", repo.id, commit);
       docs.push(doc);
@@ -483,11 +502,11 @@ export class KnowledgeRefs {
     }
   }
 
-  /** The doc as unavailable: its note, then why; the owner hears once per reason. */
+  /** The doc as unavailable: its note, then why; the owner hears once per reason (whatever the commit). */
   #unavailable(d: Doc, reason: string, repo: string, commit?: string): Doc {
     this.#tell(
-      `unavailable:${d.id}`,
-      reason,
+      `knowledge-unavailable:${d.id}`,
+      withoutCommit(reason, commit),
       `Knowledge doc ${d.id} («${d.title}») is unavailable: ${reason}.`,
     );
     const note = trimBlank(d.note ?? []);
@@ -500,12 +519,9 @@ export class KnowledgeRefs {
     );
   }
 
-  /** One owner line per key and value (a doc unavailable for one reason is told once). */
-  #tell(key: string, value: string, line: string): void {
-    const k = `${key}\0${value}`;
-    if (this.#told.has(k)) return;
-    this.#untell(key);
-    this.#told.add(k);
+  /** One owner line per slot and value (a doc unavailable for one reason is told once, across restarts). */
+  #tell(slot: string, value: string, line: string): void {
+    if (!this.#notices.claim(slot, value)) return;
     this.#o.audit.write({
       actor: "fushid",
       kind: "knowledge.ref",
@@ -518,10 +534,6 @@ export class KnowledgeRefs {
   /** Resolves once the change cards on their way are sent (tests, a clean stop). */
   async idle(): Promise<void> {
     while (this.#sending.size > 0) await Promise.all([...this.#sending]);
-  }
-
-  #untell(key: string): void {
-    for (const t of [...this.#told]) if (t.startsWith(`${key}\0`)) this.#told.delete(t);
   }
 
   /** Docs a session was just given (a search hit, a read): their files' versions recorded, changes noticed. */

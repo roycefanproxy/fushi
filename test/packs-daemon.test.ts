@@ -11,6 +11,7 @@ import { openRegistry } from "../src/core/registry/index.ts";
 import { compose } from "../src/daemon/compose.ts";
 import { BUILT_IN } from "../src/daemon/modules.ts";
 import { daemonNotices } from "../src/daemon/notices.ts";
+import { git, TempRepo } from "./support/gitrepo.ts";
 import { LARK_ADAPTERS } from "./support/modules.ts";
 import { acmeFiles, writePack } from "./support/packs.ts";
 
@@ -23,13 +24,15 @@ const ACL = [
 function build(
   packs: string,
   edit: (f: Record<string, string>) => void = () => {},
-  o: { config?: string; log?: (line: string) => void } = {},
+  o: { config?: string; log?: (line: string) => void; root?: string; repos?: string } = {},
 ) {
-  const root = mkdtempSync(join(tmpdir(), "fushi-pd-"));
+  // A given `root` is the next start of the same fushid: its registry and files as they were.
+  const root = o.root ?? mkdtempSync(join(tmpdir(), "fushi-pd-"));
   const paths = resolvePaths(root, "fushi");
   mkdirSync(paths.personaDir, { recursive: true });
   writeFileSync(paths.aclFile, ACL);
   writeFileSync(paths.personaConfigFile, `packs: ${packs}\n${o.config ?? ""}`);
+  if (o.repos !== undefined) writeFileSync(paths.reposFile, o.repos);
   const files = acmeFiles();
   edit(files);
   writePack(join(root, "packs"), "acme", files);
@@ -52,7 +55,7 @@ function build(
       const p = JSON.parse(r.payload) as { text?: string; message?: { text?: string } };
       return p.text ?? p.message?.text ?? "";
     });
-  return { paths, db, fushid, notices };
+  return { root, paths, db, fushid, notices };
 }
 
 describe("fushid loads its packs at start", () => {
@@ -329,3 +332,143 @@ function lstatOrUndefined(p: string) {
     return undefined;
   }
 }
+
+describe("standing problems are told once per content, across restarts", () => {
+  const tick = () => new Promise((r) => setTimeout(r, 50));
+  const until = async (ok: () => boolean) => {
+    for (let i = 0; i < 100 && !ok(); i++) await tick();
+  };
+
+  it("an alias mapping's warning: one DM over two starts; a changed one, and one back after a clean read, again", async () => {
+    const repo = await TempRepo.create("fushi-pd-aliases-");
+    const mapping = (v: string) =>
+      ["areas:", "  - id: region-a", "    zones: [zone-a1]", `  - id: ${v}`, "    zones: [zone-z1]", ""].join(
+        "\n",
+      );
+    const commit = async (v: string | undefined) => {
+      const c = await repo.commit({
+        "mapping/zones.yaml": v === undefined ? mapping("region-b") : mapping(v),
+      });
+      await git(["update-ref", "refs/remotes/origin/main", c], repo.dir);
+    };
+    const repos = [
+      "repos:",
+      `  - { id: acme_app, gitDir: '${repo.gitDir}', defaultBranch: main, worktreeDir: '${join(repo.dir, ".wt")}', allow: read }`,
+      "",
+    ].join("\n");
+    const aliased = (f: Record<string, string>) => {
+      f["skills/metrics/tools.yaml"] = [
+        (f["skills/metrics/tools.yaml"] ?? "").trimEnd(),
+        "  - name: acme_region",
+        "    description: A region's status.",
+        "    args:",
+        "      region:",
+        "        type: enum",
+        "        values: [region-a, region-b]",
+        "        aliases:",
+        "          from: { repo: acme_app, path: mapping/zones.yaml }",
+        "          each: 'areas[]'",
+        "          value: id",
+        "          names: ['zones[]']",
+        "    command: [/bin/echo, '{region}']",
+        "    timeoutMs: 5000",
+        "    cap: { bytes: 4096, lines: 50 }",
+        "    dataClass: aggregate",
+        "    profiles: [owner]",
+        "",
+      ].join("\n");
+    };
+    let root: string | undefined;
+    const warnings: string[] = [];
+    // One fushid start on the same root (and registry): the start's knowledge tick reads the mapping, done
+    // once it logs the warning (or, for a clean read, clears the record).
+    const start = async (clean = false) => {
+      const lines: string[] = [];
+      const b = build("[git, knowledge, acme]", aliased, {
+        repos,
+        log: (l) => lines.push(l),
+        ...(root ? { root } : {}),
+      });
+      root = b.root;
+      const cleared = () =>
+        b.db
+          .prepare(
+            "SELECT count(*) AS n FROM audit WHERE kind = 'notice.once' AND decision = 'cleared' AND reason LIKE 'alias-warning:%'",
+          )
+          .get()?.n as number;
+      const before = cleared();
+      await until(() =>
+        clean ? cleared() > before : lines.some((l) => l.startsWith("aliases: acme_region's")),
+      );
+      assert.ok(clean ? cleared() > before : true, "the start read the mapping");
+      await tick();
+      warnings.splice(
+        0,
+        warnings.length,
+        ...b.notices().filter((t) => t.startsWith("acme_region's `region` aliases")),
+      );
+      await b.fushid.shutdown();
+    };
+    await commit("region-y");
+    await start();
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0] ?? "", /left out: region-y\.$/);
+    await start();
+    assert.equal(warnings.length, 1, "the same warning at the second start: no second DM");
+    // The mapping's commit moves, the warning's text the same: nothing.
+    await repo.commit({ "README.md": "moved\n" });
+    await commit("region-y");
+    await start();
+    assert.equal(warnings.length, 1, "a commit move with the same text: no DM");
+    await commit("region-x");
+    await start();
+    assert.equal(warnings.length, 2, "a changed warning: a new DM");
+    assert.match(warnings[1] ?? "", /left out: region-x\.$/);
+    await commit(undefined);
+    await start(true);
+    assert.equal(warnings.length, 2, "reads clean: nothing");
+    await commit("region-x");
+    await start();
+    assert.equal(warnings.length, 3, "resolved, then back: told again");
+  });
+
+  it("the taint config's problems: one DM over two starts; resolved, then back, told again", async () => {
+    const config = (lines: string[]) =>
+      ["sessions:", "  taint:", "    tools:", ...lines.map((l) => `      ${l}`)].join("\n");
+    const taintDms = (b: ReturnType<typeof build>) =>
+      b.notices().filter((t) => t.startsWith("config.yaml `sessions.taint`: some overrides don't apply"));
+    const start = async (root: string | undefined, lines: string[]) => {
+      const b = build("[git, knowledge, acme]", () => {}, {
+        config: config(lines),
+        ...(root ? { root } : {}),
+      });
+      await tick();
+      const n = taintDms(b).length;
+      await b.fushid.shutdown();
+      return { root: b.root, n };
+    };
+    const first = await start(undefined, ["acme/acme_stats: mark", "nope/x: mark"]);
+    assert.equal(first.n, 1);
+    assert.equal((await start(first.root, ["acme/acme_stats: mark", "nope/x: mark"])).n, 1, "no second DM");
+    assert.equal((await start(first.root, ["acme/acme_stats: mark"])).n, 1, "resolved: nothing");
+    assert.equal((await start(first.root, ["acme/acme_stats: mark", "nope/x: mark"])).n, 2, "back: again");
+  });
+
+  it("the network floor's note: one DM over two starts; a changed note again", async () => {
+    const floorDms = (b: ReturnType<typeof build>) => b.notices().filter((t) => /isn't classified/.test(t));
+    const start = async (root: string | undefined, hosts: string) => {
+      const b = build("[git, knowledge]", () => {}, {
+        config: `sessions:\n  internalHosts: [${hosts}]\n`,
+        ...(root ? { root } : {}),
+      });
+      await tick();
+      const n = floorDms(b).length;
+      await b.fushid.shutdown();
+      return { root: b.root, n };
+    };
+    const first = await start(undefined, "corp.example");
+    assert.equal(first.n, 1);
+    assert.equal((await start(first.root, "corp.example")).n, 1, "the same note: no second DM");
+    assert.equal((await start(first.root, "corp2.example")).n, 2, "a changed note: told");
+  });
+});

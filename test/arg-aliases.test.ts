@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { z } from "zod";
 import { AuditLog } from "../src/core/audit/index.ts";
+import { auditNotices } from "../src/core/audit/once.ts";
 import { valuesAt } from "../src/core/config/fieldpath.ts";
 import { resolveRepo } from "../src/core/config/load.ts";
 import { RepoEntry, type ResolvedRepo } from "../src/core/config/schema.ts";
@@ -425,6 +426,81 @@ describe("the alias index (§4c)", () => {
       w.told[0] as string,
       /acme_status's `region` aliases from .*1 alias names more than one value.*zone-a1 \(region-a, region-c\)/,
     );
+  });
+
+  it("tells a warning once across restarts: not for a commit move with the same text; again when it changes or comes back", async () => {
+    // A value outside the enum: "entries with a value that isn't one of the argument's values are left out".
+    const outside = (v: string) => MAPPING_YAML.replace("id: region-c", `id: ${v}`);
+    const w = await world({ files: { [MAPPING]: outside("region-y") } });
+    const registry = join(mkdtempSync(join(tmpdir(), "fushi-aliases-once-")), "r.sqlite");
+    // One fushid start: a fresh index on the same registry, refreshed as the daemon's start tick does.
+    const start = async () => {
+      const db = openRegistry(registry);
+      const index = new AliasIndex({
+        git: gitPort,
+        repos: () => w.repos,
+        tools: () => [toolOf()],
+        notify: (l) => w.told.push(l),
+        notices: auditNotices(db, new AuditLog(db)),
+        commitTtlMs: 0,
+      });
+      await index.refresh(true);
+      return { db, index };
+    };
+    const restart = async () => (await start()).db.close();
+    const commit = async (yaml: string) => pushed(w.repo, await w.repo.commit({ [MAPPING]: yaml }));
+    await restart();
+    assert.equal(w.told.length, 1);
+    assert.match(w.told[0] as string, /left out: region-y\.$/);
+    await restart();
+    assert.equal(w.told.length, 1, "the same warning at the next start: no DM");
+    // The mapping's commit moves (another alias added), the warning's text the same: nothing at the move or
+    // the next start.
+    const s = await start();
+    await commit(outside("region-y").replace("zone-a2]", "zone-a2, zone-a3]"));
+    await s.index.refresh(true);
+    s.db.close();
+    await restart();
+    assert.equal(w.told.length, 1, "a commit move with the same text: no DM");
+    await commit(outside("region-x"));
+    await restart();
+    assert.equal(w.told.length, 2, "a changed warning: a new DM");
+    assert.match(w.told[1] as string, /left out: region-x\.$/);
+    await commit(MAPPING_YAML);
+    await restart();
+    assert.equal(w.told.length, 2, "the file reads clean: nothing to say");
+    await commit(outside("region-x"));
+    await restart();
+    assert.equal(w.told.length, 3, "resolved, then back: told again");
+  });
+
+  it("an unavailable mapping is told once across restarts, its reason's commit left out", async () => {
+    const w = await world({ files: { "README.md": "x\n" } });
+    const registry = join(mkdtempSync(join(tmpdir(), "fushi-aliases-once-")), "r.sqlite");
+    const restart = async () => {
+      const db = openRegistry(registry);
+      await new AliasIndex({
+        git: gitPort,
+        repos: () => w.repos,
+        tools: () => [toolOf()],
+        notify: (l) => w.told.push(l),
+        notices: auditNotices(db, new AuditLog(db)),
+        commitTtlMs: 0,
+      }).refresh(true);
+      db.close();
+    };
+    await restart();
+    await restart();
+    assert.equal(w.told.length, 1);
+    assert.match(w.told[0] as string, /mapping\/acme_zones\.yaml isn't a file at [0-9a-f]{12}/);
+    await pushed(w.repo, await w.repo.commit({ "README.md": "y\n" }));
+    await restart();
+    assert.equal(w.told.length, 1, "the same reason at another commit: no DM");
+    await pushed(w.repo, await w.repo.commit({ [MAPPING]: MAPPING_YAML }));
+    await restart();
+    w.repos.length = 0;
+    await restart();
+    assert.equal(w.told.length, 2, "back, then another reason: told");
   });
 });
 

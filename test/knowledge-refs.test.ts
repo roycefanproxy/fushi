@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { OutboundMessage } from "../src/core/adapter/contract.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
+import { auditNotices } from "../src/core/audit/once.ts";
 import { resolveRepo } from "../src/core/config/load.ts";
 import { aclSchema, RepoEntry, type ResolvedRepo } from "../src/core/config/schema.ts";
 import {
@@ -142,11 +143,11 @@ interface World {
 }
 
 let seq = 0;
-async function world(o: { repo?: Record<string, unknown> } = {}): Promise<World> {
-  const shop = await TempRepo.create("fushi-kr-");
-  const c1 = await shop.commit(SHOP, "first");
-  await pushed(shop, c1);
-  const repo = repoOf(shop, o.repo ?? {});
+/** A world; with `after`, the next fushid start of that one: its repo and registry, a fresh KnowledgeRefs. */
+async function world(o: { repo?: Record<string, unknown>; after?: World } = {}): Promise<World> {
+  const shop = o.after?.shop ?? (await TempRepo.create("fushi-kr-"));
+  if (!o.after) await pushed(shop, await shop.commit(SHOP, "first"));
+  const repo = o.after?.repo ?? repoOf(shop, o.repo ?? {});
   const home = tempPacks();
   writePack(home, "acme", packFiles());
   const load = loadPacks({
@@ -159,7 +160,7 @@ async function world(o: { repo?: Record<string, unknown> } = {}): Promise<World>
     identifiers: IDENTIFIERS,
     now: () => NOW,
   });
-  const db = openRegistry(join(mkdtempSync(join(tmpdir(), "fushi-kr-db-")), "r.sqlite"));
+  const db = o.after?.db ?? openRegistry(join(mkdtempSync(join(tmpdir(), "fushi-kr-db-")), "r.sqlite"));
   const audit = new AuditLog(db);
   const texts: string[] = [];
   const cards: World["cards"] = [];
@@ -191,6 +192,7 @@ async function world(o: { repo?: Record<string, unknown> } = {}): Promise<World>
     now: () => NOW,
     newId: () => `kn${++seq}`,
     commitTtlMs: 0,
+    notices: auditNotices(db, audit),
   });
   const access = new KnowledgeAccess({
     library: () => load.library,
@@ -288,6 +290,44 @@ describe("docs from a repo (§2.8)", () => {
     await w.access.prepare();
     assert.equal(w.texts.length, before, "one notice per doc and reason");
     assert.match(read(w, "acme/regions").text, /dc-east-1b/, "the other docs still read");
+  });
+
+  it("an unavailable or demoted doc is told once across restarts and commit moves; resolved, then back, again", async () => {
+    const w = await world();
+    const told = (x: World, re: RegExp) => x.texts.filter((t) => re.test(t)).length;
+    const missing = /acme\/missing .*docs\/none\.md isn't a file/;
+    const demoted = /acme\/regions: loaded as owner-only/;
+    assert.equal(told(w, missing), 1);
+    await pushed(
+      w.shop,
+      await w.shop.commit({ "docs/regions.md": "# Regions\n\nUser 69549232117221959.\n" }),
+    );
+    await w.access.prepare();
+    assert.equal(told(w, demoted), 1);
+    // The next start: the same problems, nothing told.
+    const w2 = await world({ after: w });
+    assert.equal(told(w2, missing), 0, "the same reason at the next start");
+    assert.equal(told(w2, demoted), 0);
+    // The commit moves, the problems the same: nothing.
+    await pushed(w.shop, await w.shop.commit({ "docs/other.md": "moved\n" }));
+    await w2.access.prepare();
+    assert.deepEqual(w2.texts, [], "a commit move with the same problems");
+    // Resolved, then back at the next start: told again.
+    await pushed(
+      w.shop,
+      await w.shop.commit({ "docs/none.md": "now here\n", "docs/regions.md": "# Regions\n" }),
+    );
+    await w2.access.prepare();
+    await pushed(
+      w.shop,
+      await w.shop.commit({
+        "docs/none.md": null,
+        "docs/regions.md": "# Regions\n\nUser 69549232117221959.\n",
+      }),
+    );
+    const w3 = await world({ after: w });
+    assert.equal(told(w3, missing), 1, "a missing file back");
+    assert.equal(told(w3, demoted), 1, "a demotion back");
   });
 
   it("resolves relative links against the file's repo path", () => {

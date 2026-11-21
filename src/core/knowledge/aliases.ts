@@ -5,7 +5,10 @@
 // most every 5 s, before an aliased tool's call, and on the daemon's knowledge tick). A missing repo or
 // file, or one that doesn't parse, makes that argument's aliases unavailable (the enum still takes its
 // values) and the owner hears once; so do the mapping's problems, an alias naming two values among them.
+// Once per distinct content, across restarts (../audit/once.ts): the read commit moving with the same
+// problems says nothing again; a file that reads clean clears it, so its return is told again.
 import { parse } from "yaml";
+import { memoryNotices, type OnceNotices, withoutCommit } from "../audit/once.ts";
 import type { ResolvedRepo } from "../config/schema.ts";
 import {
   type AliasTableState,
@@ -30,6 +33,8 @@ export interface AliasIndexOptions {
   tools: () => readonly ToolSpec[];
   /** Tells the owner, once per state: a mapping unavailable, a mapping's problems. */
   notify?: (line: string) => void;
+  /** What the owner was told, by slot (default: this process only); fushid keeps it in the registry. */
+  notices?: OnceNotices;
   log?: (message: string) => void;
   /** How long a repo's read commit is used before it is looked up again (default 5 s). */
   commitTtlMs?: number;
@@ -37,7 +42,7 @@ export interface AliasIndexOptions {
 
 type SourceState =
   | { key: string; ok: true; commit: string; data: unknown }
-  | { key: string; ok: false; why: string };
+  | { key: string; ok: false; why: string; commit?: string };
 
 interface Use {
   tool: string;
@@ -51,11 +56,12 @@ export class AliasIndex implements ArgAliases {
   readonly #commits = new Map<string, { commit: string | undefined; at: number; gitDir: string }>();
   readonly #sources = new Map<string, SourceState>();
   readonly #tables = new Map<string, { sourceKey: string; state: AliasTableState }>();
-  readonly #told = new Set<string>();
+  readonly #notices: OnceNotices;
   #running: Promise<void> | undefined;
 
   constructor(o: AliasIndexOptions) {
     this.#o = o;
+    this.#notices = o.notices ?? memoryNotices();
   }
 
   /** The table of an argument, or why its aliases can't be used now. */
@@ -93,11 +99,11 @@ export class AliasIndex implements ArgAliases {
           uses.filter((u) => aliasSource(u.arg.aliases) === src).map((u) => `${u.tool}'s \`${u.name}\``),
         ),
       ];
-      if (state.ok) this.#untell(`source:${src}`);
+      if (state.ok) this.#notices.clear(`alias-source:${src}`);
       else
         this.#tell(
-          `source:${src}`,
-          state.why,
+          `alias-source:${src}`,
+          withoutCommit(state.why, state.commit),
           `Aliases from ${src} are unavailable (${state.why}): ${users.join(", ")} ${users.length > 1 ? "take only their" : "takes only its"} values until the file reads again.`,
         );
     }
@@ -118,8 +124,8 @@ export class AliasIndex implements ArgAliases {
       if (c.warnings.length > 0) {
         const line = `${u.tool}'s \`${u.name}\` aliases from ${src} (at ${short(s.commit)}): ${c.warnings.join("; ")}.`;
         this.#o.log?.(`aliases: ${line}`);
-        this.#tell(`warn:${key}`, c.warnings.join("\n"), line);
-      } else this.#untell(`warn:${key}`);
+        this.#tell(`alias-warning:${key}`, c.warnings.join("\n"), line);
+      } else this.#notices.clear(`alias-warning:${key}`);
     }
     for (const k of [...this.#tables.keys()]) if (!keys.has(k)) this.#tables.delete(k);
     for (const k of [...this.#sources.keys()]) if (!sources.has(k)) this.#sources.delete(k);
@@ -142,7 +148,7 @@ export class AliasIndex implements ArgAliases {
     const key = `${commit}|${repo.gitDir}`;
     const had = this.#sources.get(`${from.repo}:${from.path}`);
     if (had?.key === key) return had;
-    const fail = (why: string): SourceState => ({ key, ok: false, why });
+    const fail = (why: string): SourceState => ({ key, ok: false, why, commit });
     let r: Awaited<ReturnType<typeof readTracked>>;
     try {
       r = await readTracked(this.#o.git, repo.gitDir, commit, [from.path]);
@@ -173,19 +179,13 @@ export class AliasIndex implements ArgAliases {
     return commit;
   }
 
-  #tell(key: string, value: string, line: string): void {
-    const k = `${key}\0${value}`;
-    if (this.#told.has(k)) return;
-    this.#untell(key);
-    this.#told.add(k);
+  /** Tells `line` when the slot's content (`value`, without the commit) differs from what it told last. */
+  #tell(slot: string, value: string, line: string): void {
+    if (!this.#notices.claim(slot, value)) return;
     try {
       this.#o.notify?.(line);
     } catch (err) {
       this.#o.log?.(`aliases: notice not sent: ${(err as Error).message}`);
     }
-  }
-
-  #untell(key: string): void {
-    for (const t of [...this.#told]) if (t.startsWith(`${key}\0`)) this.#told.delete(t);
   }
 }

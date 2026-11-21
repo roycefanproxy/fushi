@@ -39,6 +39,7 @@ import { OwnerDm } from "../core/adapter/owner.ts";
 import { RegistryAdapterStore } from "../core/adapter/store.ts";
 import { ApprovalDesk, Approvals, OsNotifier, redactor } from "../core/approvals/index.ts";
 import { AuditLog } from "../core/audit/index.ts";
+import { auditNotices, type OnceNotices } from "../core/audit/once.ts";
 import { OwnerCommandHandler, type VoiceSettings } from "../core/commands/index.ts";
 import { type LoadedConfig, type Paths, PersonaConfigSource } from "../core/config/load.ts";
 import { type Acl, internalHostsKey, type ResolvedRepo, renamedConfigKeys } from "../core/config/schema.ts";
@@ -261,6 +262,11 @@ interface Base extends ComposeOptions {
   neverPassed: readonly RegExp[];
   lifecycle: LifecycleState;
   audit: AuditLog;
+  /**
+   * The owner's notices about standing problems (a mapping's warnings, a doc unavailable, the taint config,
+   * the network floor), told once per distinct content across restarts (src/core/audit/once.ts).
+   */
+  onceNotices: OnceNotices;
   live: LiveAdapter;
   acl: () => Acl;
   /** `/fushi voice` and `/fushi stickers` (config.yaml's `voice`), kept in memory. */
@@ -312,6 +318,7 @@ export function compose(o: ComposeOptions): Fushid {
     neverPassed: neverPassedOf(o.modules),
     lifecycle,
     audit: audit0,
+    onceNotices: auditNotices(o.db, audit0),
     upgradeLate: {},
     live: new LiveAdapter(),
     acl: () => o.config.aclSource.current(),
@@ -1221,6 +1228,7 @@ function sessionsAndRouting(
       audit.write({ actor: "fushid", kind: "tool.aliases", decision: "notice", reason: text.slice(0, 300) });
       void ownerDm.send({ form: "text", text }).catch(() => undefined);
     },
+    notices: b.onceNotices,
     log,
   });
   // Skills and packs: the sources' mirrors and pinned snapshots, the daily check and its DM cards, pins.
@@ -1444,8 +1452,9 @@ function sessionsAndRouting(
       `config: ${r.old} is the old name of ${r.now}, read as it: rename it once you won't go back to a release older than this one (an older one refuses the new name)`,
     );
   // The network floor (safeguards §3): a host no kind covers counts as multi-tenant and leaves every
-  // sandbox; the owner is told which, once per start, to classify them in config.yaml (a host under
-  // `company.domains` gets its own line, and an internal host outside them is named: a possible typo).
+  // sandbox; the owner is told which, to classify them in config.yaml (a host under `company.domains` gets
+  // its own line, and an internal host outside them is named: a possible typo). Logged at every start, told
+  // once per distinct note across restarts; a start with nothing to say clears it, so a return is told.
   {
     const kinds = config.persona.sessions.hostKinds;
     const listed = [
@@ -1460,8 +1469,8 @@ function sessionsAndRouting(
     });
     if (text !== undefined) {
       log(`network floor: ${text}`);
-      notices.publish("owner.notice", { text });
-    }
+      if (b.onceNotices.claim("floor-note", text)) notices.publish("owner.notice", { text });
+    } else b.onceNotices.clear("floor-note");
   }
   // Write grants (owner sessions, 2026-11-18): the owner's tap on a grant card widens an owner session's
   // write scope; fushid records the grant, never a session.
@@ -2208,12 +2217,10 @@ function installedPacks(
       reloadSoon();
     },
   });
-  const state: { load: PackLoad; notice: string; stamp: string; taintSaid: Map<string, string> } = {
+  const state: { load: PackLoad; notice: string; stamp: string } = {
     load: undefined as unknown as PackLoad,
     notice: "",
     stamp: "",
-    // Each override problem the owner was told of, by key: `kind:hash:detail`.
-    taintSaid: new Map(),
   };
   // Safeguards §4: the owner's taint per pack tool (`sessions.taint`, read at start), matched by
   // `<pack>/<tool>` against each load.
@@ -2350,14 +2357,18 @@ function installedPacks(
       notify(first ? notice : `Packs reloaded.\n${notice}`);
     state.notice = notice;
     // An override whose pack or tool is gone, whose `clean` hash drifted, or that names a passthrough tool:
-    // the owner hears once per problem (each fails closed), at start and when a reload brings a new or changed
-    // one. One that resolves is forgotten, so it is told again if it comes back.
-    if (taintTools) {
-      const report = taintReport(taintTools, load);
-      const now = new Map(report.problems.map((p) => [p.key, `${p.kind}:${p.hash ?? ""}:${p.detail}`]));
-      const fresh = report.problems.filter((p) => state.taintSaid.get(p.key) !== now.get(p.key));
-      state.taintSaid = now;
-      if (fresh.length > 0) {
+    // the owner hears once per problem (each fails closed), when a start or a reload brings a new or changed
+    // one; the record (slot `taint:<key>`, `kind:hash:detail`) outlives a restart. One that resolves is
+    // forgotten, so it is told again if it comes back.
+    {
+      const report = taintTools ? taintReport(taintTools, load) : undefined;
+      const problems = report?.problems ?? [];
+      const fresh = problems.filter((p) =>
+        b.onceNotices.claim(`taint:${p.key}`, `${p.kind}:${p.hash ?? ""}:${p.detail}`),
+      );
+      const keys = new Set(problems.map((p) => `taint:${p.key}`));
+      for (const slot of b.onceNotices.told("taint:")) if (!keys.has(slot)) b.onceNotices.clear(slot);
+      if (report && fresh.length > 0) {
         audit.write({
           actor: "fushid",
           kind: "taint.config",
@@ -2417,6 +2428,7 @@ function installedPacks(
     out: fromRepos.out,
     ownerId: () => acl().owner.id,
     ...(b.now ? { now: b.now } : {}),
+    notices: b.onceNotices,
     log,
   });
   const access = new KnowledgeAccess({
