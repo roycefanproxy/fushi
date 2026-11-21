@@ -892,7 +892,7 @@ describe("G6: builtinTools, and the Recording runtime's fail-closed beforeTool",
         throw new Error("no spawn");
       }) as never,
       abortController: new AbortController(),
-      companyHosts: [],
+      internalHosts: [],
     };
     assert.ok((sessionOptions(input, home).tools as string[]).includes("Bash"));
     assert.deepEqual(sessionOptions({ ...input, builtinTools: ["Read", "Skill"] }, home).tools, [
@@ -952,7 +952,7 @@ describe("G6: builtinTools, and the Recording runtime's fail-closed beforeTool",
       "TodoWrite",
       "ToolSearch",
     ]);
-    assert.deepEqual(captured.companyHosts, []);
+    assert.deepEqual(captured.internalHosts, []);
     const call = (name: string, input: unknown) =>
       captured?.hooks.beforeTool({ id: name, name, input, signal: new AbortController().signal });
     assert.equal((await call("Bash", { command: "ls" }))?.decision, "deny");

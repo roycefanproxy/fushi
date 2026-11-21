@@ -226,7 +226,7 @@ describe("company.domains is the researcher's company block list (safeguards §5
     const c = PersonaConfig.parse(yaml);
     return {
       companyDomains: c.company.domains,
-      companyHosts: c.sessions.companyHosts,
+      internalHosts: c.sessions.internalHosts,
       privateHosts: c.sessions.hostKinds.private,
       credentialedHosts: c.sessions.hostKinds.credentialed,
     };

@@ -1,8 +1,8 @@
 // A pack's policy (T14, walkthrough knowledge.md §2.7): `policy.yaml` declares how to read the cards its
 // company's alert sources post (keys from the title, labelled fields, tags and link parameters; which keys
-// make one incident; which fields are people), war-room groups an alert source shares, exact-ID patterns
-// for routing, and extra person-identifying patterns for the reply checks. Data, checked at load: a bad
-// policy refuses its pack. The core's card reader turns a card into text first (title on the first line,
+// make one incident; which fields are people), incident-room groups an alert source shares, exact-ID
+// patterns for routing, and extra person-identifying patterns for the reply checks. Data, checked at load:
+// a bad policy refuses its pack. The core's card reader turns a card into text first (title on the first line,
 // then `Label: value` rows, links with whole URLs); the policy reads only that text, and only from
 // allowlisted alert sources. Pure.
 import { z } from "zod";
@@ -94,12 +94,15 @@ const AlertSource = z
         });
   });
 
-const WarRoom = z
+const IncidentRoom = z
   .object({
     shared_by: z.enum(["alert_source", "anyone"]).default("alert_source"),
     name: Regex,
   })
   .strict();
+
+/** The most incident-room patterns a policy declares, its old key's entries included. */
+const INCIDENT_ROOMS_MAX = 20;
 
 export const PolicyFile = z
   .object({
@@ -120,10 +123,34 @@ export const PolicyFile = z
       .max(50)
       .refine((a) => new Set(a.map((x) => x.name)).size === a.length, "alert source names must be unique")
       .default([]),
-    war_rooms: z.array(WarRoom).max(20).default([]),
+    /** Groups an alert source shares for one incident: each a name pattern whose named groups are keys. */
+    incident_rooms: z.array(IncidentRoom).max(INCIDENT_ROOMS_MAX).default([]),
+    /**
+     * Deprecated (the old name of `incident_rooms`): still accepted, so a pack written for it loads (and a
+     * rollback to a release that knew only this name still loads a pack that keeps it), and merged after
+     * `incident_rooms` at load, at most INCIDENT_ROOMS_MAX together; the pack loader logs it once. Read
+     * `incident_rooms`, never this.
+     */
+    war_rooms: z.array(IncidentRoom).max(INCIDENT_ROOMS_MAX).optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((p, ctx) => {
+    if (p.incident_rooms.length + (p.war_rooms?.length ?? 0) > INCIDENT_ROOMS_MAX)
+      ctx.addIssue({
+        code: "custom",
+        path: ["incident_rooms"],
+        message: `at most ${INCIDENT_ROOMS_MAX} incident rooms in incident_rooms and its old name, war_rooms, together`,
+      });
+  })
+  .transform(({ war_rooms, ...p }) =>
+    war_rooms === undefined ? p : { ...p, incident_rooms: [...p.incident_rooms, ...war_rooms] },
+  );
 export type PolicyFile = z.infer<typeof PolicyFile>;
+
+/** Whether a raw policy.yaml uses the old key `war_rooms` (read as `incident_rooms`). */
+export function usesOldRoomsKey(raw: unknown): boolean {
+  return typeof raw === "object" && raw !== null && Object.hasOwn(raw, "war_rooms");
+}
 
 /** A message as the policy reads it. */
 export interface PolicyEvent {
@@ -151,7 +178,7 @@ export interface AlertKeys {
   persons: string[];
 }
 
-export interface WarRoom {
+export interface IncidentRoom {
   chatId: string;
   name: string;
   keys: Record<string, string>;
@@ -195,7 +222,7 @@ interface CompiledSource {
 /** The loaded packs' policies, merged in load order. */
 export class Policy {
   readonly #sources: CompiledSource[] = [];
-  readonly #warRooms: Array<{ pack: string; sharedBy: "alert_source" | "anyone"; name: RegExp }> = [];
+  readonly #incidentRooms: Array<{ pack: string; sharedBy: "alert_source" | "anyone"; name: RegExp }> = [];
   readonly #ids: AnchorPatternSpec[] = [];
   readonly #persons: Array<{ name: string; regex: RegExp }> = [];
 
@@ -215,8 +242,8 @@ export class Policy {
           ...(windowMs !== undefined ? { windowMs } : {}),
         });
       }
-      for (const w of policy.war_rooms)
-        this.#warRooms.push({ pack, sharedBy: w.shared_by, name: new RegExp(w.name, "u") });
+      for (const w of policy.incident_rooms)
+        this.#incidentRooms.push({ pack, sharedBy: w.shared_by, name: new RegExp(w.name, "u") });
       for (const p of policy.id_patterns) this.#ids.push({ kind: p.name, pattern: p.regex });
       for (const p of policy.person_patterns)
         this.#persons.push({ name: p.name, regex: new RegExp(p.regex, "u") });
@@ -227,8 +254,8 @@ export class Policy {
     return this.#sources.length;
   }
 
-  get warRoomCount(): number {
-    return this.#warRooms.length;
+  get incidentRoomCount(): number {
+    return this.#incidentRooms.length;
   }
 
   /** The keys of an alert source's card, or undefined when it isn't one or no `alert_sources` entry matches. */
@@ -295,12 +322,12 @@ export class Policy {
     return undefined;
   }
 
-  /** A war-room group shared into a chat, or undefined. */
-  warRoom(e: PolicyEvent): WarRoom | undefined {
+  /** An incident-room group shared into a chat, or undefined. */
+  incidentRoom(e: PolicyEvent): IncidentRoom | undefined {
     if (e.contentType !== "shared_chat" || !e.sharedChat) return undefined;
     const name = e.sharedChat.name?.trim() ?? "";
     if (name === "") return undefined;
-    for (const w of this.#warRooms) {
+    for (const w of this.#incidentRooms) {
       if (w.sharedBy === "alert_source" && !e.fromAlertSource) continue;
       const m = w.name.exec(name);
       if (!m) continue;

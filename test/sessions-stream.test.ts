@@ -782,7 +782,7 @@ describe("sessions: blocked hosts (T7 host access)", () => {
     const extra = new Map<string, string[]>();
     const kinds = { private: ["corp.example", "*.dev.example"], multiTenant: [] };
     const h = harness({
-      persona: { sessions: { companyHosts: ["corp.example", "*.dev.example"], hostKinds: kinds } },
+      persona: { sessions: { internalHosts: ["corp.example", "*.dev.example"], hostKinds: kinds } },
       networkHosts: (sid) => ["corp.example", "*.dev.example", ...(extra.get(sid) ?? [])],
       // As HostAccess does it: a host the owner allowed for this session is private by that tap.
       extra: { networkFloor: (sid, hosts) => hostFloor(hosts, kinds, extra.get(sid) ?? []) },

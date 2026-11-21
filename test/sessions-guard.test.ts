@@ -35,7 +35,7 @@ describe("sessions: profiles", () => {
     const h = harness({
       persona: {
         sessions: {
-          companyHosts: ["corp.example", "npm.corp.example", "wiki.other.example"],
+          internalHosts: ["corp.example", "npm.corp.example", "wiki.other.example"],
           // The network floor (safeguards §3): only private hosts reach the sandbox; a multi-tenant one is
           // denied even under a private pattern; an unclassified one is left out.
           hostKinds: { private: ["corp.example"], multiTenant: ["npm.corp.example"] },

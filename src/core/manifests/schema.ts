@@ -16,23 +16,36 @@ export const DATA_CLASSES = ["aggregate", "user-level", "code", "docs"] as const
 export type DataClass = (typeof DATA_CLASSES)[number];
 
 /**
- * Code-host roles (T12, walkthrough coding.md §2.4): a pack's tool that opens a draft MR or reads an MR's
- * state. Core knows only these shapes; the pack supplies the command. fushid runs a role tool itself (no
- * session is offered one) and reads one JSON object from its output.
+ * Code-host roles (T12, walkthrough coding.md §2.4): a pack's tool that opens a draft change (an MR or a
+ * pull request) or reads a change's state. Core knows only these shapes; the pack supplies the command.
+ * fushid runs a role tool itself (no session is offered one) and reads one JSON object from its output.
  */
-export const TOOL_ROLES = ["mr_open_draft", "mr_status"] as const;
+export const TOOL_ROLES = ["change_open_draft", "change_status"] as const;
 export type ToolRole = (typeof TOOL_ROLES)[number];
+
+/**
+ * The roles' old names, still accepted in a manifest and read as the new ones when it is parsed, before
+ * any check: the role's arguments, one tool per role across the packs and fushid's own lookups see only the
+ * new names. The pack loader logs each use.
+ */
+export const OLD_TOOL_ROLES = {
+  mr_open_draft: "change_open_draft",
+  mr_status: "change_status",
+} as const satisfies Record<string, ToolRole>;
+type OldToolRole = keyof typeof OLD_TOOL_ROLES;
+const isOldToolRole = (r: unknown): r is OldToolRole =>
+  typeof r === "string" && Object.hasOwn(OLD_TOOL_ROLES, r);
 
 /** Each role's arguments: name, type, and the most a string may hold. */
 export const ROLE_ARGS: Record<ToolRole, Record<string, { types: readonly string[]; maxLen?: number }>> = {
-  mr_open_draft: {
+  change_open_draft: {
     repo: { types: ["repo"] },
     branch: { types: ["pattern"], maxLen: 200 },
     target: { types: ["pattern", "string"], maxLen: 200 },
     title: { types: ["string"], maxLen: 120 },
     description: { types: ["string"], maxLen: 8000 },
   },
-  mr_status: {
+  change_status: {
     repo: { types: ["repo"] },
     url: { types: ["pattern"], maxLen: 500 },
   },
@@ -324,8 +337,14 @@ export const ToolSpec = z
       .default([0]),
     /** Return only these lines of output (1-based, inclusive), named by int arguments. Applied before the cap. */
     selectLines: z.object({ from: z.string(), to: z.string().optional() }).strict().optional(),
-    /** A code-host role (T12): fushid runs this tool itself, never a session; fixed args, a JSON answer. */
-    role: z.enum(TOOL_ROLES).optional(),
+    /**
+     * A code-host role (T12): fushid runs this tool itself, never a session; fixed args, a JSON answer. An
+     * old name (OLD_TOOL_ROLES) is read as its new one here.
+     */
+    role: z
+      .enum([...TOOL_ROLES, ...(Object.keys(OLD_TOOL_ROLES) as OldToolRole[])])
+      .transform((r): ToolRole => (isOldToolRole(r) ? OLD_TOOL_ROLES[r] : r))
+      .optional(),
     /** Output shaping: a reducer and field projection, applied by fushid before the session sees it. */
     output: OutputSpec.optional(),
     /**
@@ -603,17 +622,40 @@ export class ManifestError extends Error {
   override name = "ManifestError";
 }
 
-function parseYaml<T>(text: string, schema: z.ZodType<T>, what: string): T {
-  let raw: unknown;
+function readYaml(text: string, what: string): unknown {
   try {
-    raw = parse(text);
+    return parse(text);
   } catch (err) {
     throw new ManifestError(`cannot parse ${what}: ${(err as Error).message}`);
   }
+}
+
+function checked<T>(raw: unknown, schema: z.ZodType<T>, what: string): T {
   const result = schema.safeParse(raw);
   if (!result.success) throw new ManifestError(`invalid ${what}: ${z.prettifyError(result.error)}`);
   return result.data;
 }
 
-export const parseToolsYaml = (text: string): ToolsFile => parseYaml(text, ToolsFile, "tools.yaml");
+function parseYaml<T>(text: string, schema: z.ZodType<T>, what: string): T {
+  return checked(readYaml(text, what), schema, what);
+}
+
+/** A tool that names its role by an old name (OLD_TOOL_ROLES), read as the new one. */
+export interface OldRoleUse {
+  tool: string;
+  old: string;
+  now: ToolRole;
+}
+
+/** tools.yaml, checked; `oldRoles` (when given) gets each tool that names its role by an old name. */
+export function parseToolsYaml(text: string, oldRoles?: OldRoleUse[]): ToolsFile {
+  const raw = readYaml(text, "tools.yaml");
+  const file = checked(raw, ToolsFile, "tools.yaml");
+  if (oldRoles) {
+    const rawTools = (raw as { tools: Array<{ name: string; role?: unknown }> }).tools;
+    for (const t of rawTools)
+      if (isOldToolRole(t.role)) oldRoles.push({ tool: t.name, old: t.role, now: OLD_TOOL_ROLES[t.role] });
+  }
+  return file;
+}
 export const parsePackYaml = (text: string): PackFile => parseYaml(text, PackFile, "pack.yaml");

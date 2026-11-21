@@ -6,8 +6,9 @@
 //
 // at most one per host per hour (HOST_CARD_INTERVAL_MS). The buttons carry a `host` card token (owner-only
 // click, single use, checked against the registry by the intake). Their effects:
-//   allow_all      fushid adds the host to `sessions.companyHosts` in the persona's config.yaml (an atomic
-//                  write that keeps the file's comments, checked against the schema first, audited); every
+//   allow_all      fushid adds the host to `sessions.internalHosts` in the persona's config.yaml (to its old
+//                  name, `sessions.companyHosts`, while the file has that key; never both), an atomic
+//                  write that keeps the file's comments, checked against the schema first, audited; every
 //                  session started after it gets the host, the requesting session from its next turn;
 //   allow_session  the requesting session alone gets the host, from its next turn until it ends ("allow
 //                  once" as the owner asked for it is not offered: the SDK sandbox's allowlist is fixed when
@@ -27,8 +28,8 @@ import type { ApprovalOutcome, CardButton, OutboundMessage } from "../adapter/co
 import type { ChatOut } from "../adapter/membership.ts";
 import type { OwnerDm } from "../adapter/owner.ts";
 import type { AuditLog } from "../audit/index.ts";
-import { PersonaConfig } from "../config/schema.ts";
-import { addPersonaConfigItem } from "../config/write.ts";
+import { internalHostsKey, PersonaConfig } from "../config/schema.ts";
+import { addInternalHostItem, addPersonaConfigItem } from "../config/write.ts";
 import {
   type Db,
   decideHostRequest,
@@ -78,10 +79,10 @@ export interface HostBlocked {
 export interface HostAccessOptions {
   db: Db;
   audit: Pick<AuditLog, "write">;
-  /** The persona's config.yaml (`sessions.companyHosts`). */
+  /** The persona's config.yaml (`sessions.internalHosts`). */
   configFile: string;
-  /** `sessions.companyHosts` as loaded at start. */
-  companyHosts: readonly string[];
+  /** `sessions.internalHosts` as loaded at start. */
+  internalHosts: readonly string[];
   /** `sessions.hostKinds` as loaded at start (the network floor, safeguards §3). */
   hostKinds?: HostKinds;
   owner: Pick<OwnerDm, "sendCard">;
@@ -104,7 +105,7 @@ export interface HostAccessOptions {
 export class HostAccess {
   readonly #o: HostAccessOptions;
   readonly #now: () => Date;
-  #company: string[];
+  #internal: string[];
   #private: string[];
   readonly #multiTenant: readonly string[];
   readonly #credentialed: readonly string[];
@@ -113,7 +114,7 @@ export class HostAccess {
   constructor(options: HostAccessOptions) {
     this.#o = options;
     this.#now = options.now ?? (() => new Date());
-    this.#company = [...options.companyHosts];
+    this.#internal = [...options.internalHosts];
     this.#private = [...(options.hostKinds?.private ?? [])];
     this.#multiTenant = [...(options.hostKinds?.multiTenant ?? [])];
     this.#credentialed = [...(options.hostKinds?.credentialed ?? [])];
@@ -138,8 +139,8 @@ export class HostAccess {
   }
 
   /** The company hosts now (with any the owner added from a card). */
-  companyHosts(): readonly string[] {
-    return this.#company;
+  internalHosts(): readonly string[] {
+    return this.#internal;
   }
 
   /**
@@ -147,8 +148,8 @@ export class HostAccess {
    * session's never include its own (safeguards §3): what the owner allowed it before the mark stays off.
    */
   sessionHosts(sessionId: string): string[] {
-    if (this.#tainted(sessionId)) return [...this.#company];
-    return [...new Set([...this.#company, ...sessionAllowedHosts(this.#o.db, sessionId)])];
+    if (this.#tainted(sessionId)) return [...this.#internal];
+    return [...new Set([...this.#internal, ...sessionAllowedHosts(this.#o.db, sessionId)])];
   }
 
   /** The session read outside content (its outside-content mark now). */
@@ -226,7 +227,7 @@ export class HostAccess {
           choices: limit ? TAINTED_CHOICES : HOST_CHOICES,
           now,
         });
-        return card(host, b.source, last_.token, limit);
+        return card(host, b.source, last_.token, limit, hostsKeyOf(this.#o.configFile));
       });
       if (!r.ok || !last_.token) {
         this.#audit(
@@ -301,14 +302,14 @@ export class HostAccess {
     let outcome: ApprovalOutcome = "approved";
     if (choice === "allow_all") {
       try {
-        const { added } = addCompanyHost(this.#o.configFile, req.host);
-        if (!this.#company.includes(req.host)) this.#company.push(req.host);
+        const { added, key } = addInternalHost(this.#o.configFile, req.host);
+        if (!this.#internal.includes(req.host)) this.#internal.push(req.host);
         if (!this.#private.includes(req.host)) this.#private.push(req.host);
         decideHostRequest(this.#o.db, req.requestId, "allowed_all", i.by, at);
         this.#audit(
           "network.host_allowed",
           "allowed_all",
-          { ...r, file: this.#o.configFile, added },
+          { ...r, file: this.#o.configFile, added, key: `sessions.${key}` },
           undefined,
           i.by,
         );
@@ -371,7 +372,7 @@ export class HostAccess {
         req.chatId,
         req.messageId,
         {
-          ...card(req.host, req.source, token, this.#limit(req)),
+          ...card(req.host, req.source, token, this.#limit(req), hostsKeyOf(this.#o.configFile)),
           buttons: [],
           resolved,
           outcome,
@@ -404,11 +405,13 @@ export class HostAccess {
   }
 }
 
+/** A blocked-host card; `hostsKey` is the internal hosts' key as config.yaml has it (`sessions.…`). */
 function card(
   host: string,
   source: string,
   token: ReturnType<typeof issueCardToken>,
   limit: CardLimit,
+  hostsKey: string,
 ): OutboundMessage & {
   form: "approval";
 } {
@@ -433,7 +436,7 @@ function card(
       action: host,
       reasons: [
         "This session read outside content, so no allow is offered: its sandbox can't be widened for one call, and a lasting allow could carry what it read out.",
-        "If this host is needed, add it to sessions.companyHosts at the terminal, or ask in a fresh session.",
+        `If this host is needed, add it to ${hostsKey} at the terminal, or ask in a fresh session.`,
       ],
       token,
       buttons: TAINTED_BUTTONS,
@@ -444,7 +447,7 @@ function card(
     summary: `A session tried to reach \`${host}\` (from \`${source}\`), which isn't in the company hosts.`,
     action: host,
     reasons: [
-      "Allow for sessions: added to sessions.companyHosts in config.yaml as a private host (sessions.hostKinds.private), for every session from now on.",
+      `Allow for sessions: added to ${hostsKey} in config.yaml as a private host (sessions.hostKinds.private), for every session from now on.`,
       "Allow for this session: this session only, until it ends.",
       "Allow only a host outsiders can't read: a package registry, code host or SaaS API where others can receive data belongs in sessions.hostKinds.multiTenant, reached through pack tools.",
     ],
@@ -454,12 +457,17 @@ function card(
 }
 
 /**
- * Adds `host` to `sessions.companyHosts` in the persona's config.yaml: the YAML document is edited in place
- * (comments kept), the result must pass the PersonaConfig schema, and it replaces the file atomically (a
- * temp file in the same folder, fsynced, renamed over it, the file's mode kept). `added` is false when the
- * host was listed already.
+ * Adds `host` to the internal hosts in the persona's config.yaml, under the key the file has
+ * (`sessions.internalHosts`, or its old name `sessions.companyHosts` while the file still uses that: never
+ * both), and to `sessions.hostKinds.private`: the YAML document is edited in place (comments kept), the
+ * result must pass the PersonaConfig schema, and it replaces the file atomically (a temp file in the same
+ * folder, fsynced, renamed over it, the file's mode kept). `added` is false when either key listed the host
+ * already; `hosts` is both keys' entries, merged.
  */
-export function addCompanyHost(file: string, host: string): { added: boolean; hosts: string[] } {
+export function addInternalHost(
+  file: string,
+  host: string,
+): { added: boolean; key: "internalHosts" | "companyHosts"; hosts: string[] } {
   const c = checkHostPattern(host);
   if (!c.ok) throw new Error(`not a host pattern: ${c.reason}`);
   const kinds = readHostKinds(file);
@@ -470,17 +478,27 @@ export function addCompanyHost(file: string, host: string): { added: boolean; ho
     throw new Error(
       `${host} is listed as credentialed in sessions.hostKinds: it is reached only through pack tools`,
     );
-  const r = addPersonaConfigItem(file, ["sessions", "companyHosts"], host);
+  const r = addInternalHostItem(file, host);
   // The owner's tap says outsiders can't read it (safeguards §3): the sandbox may reach it.
   addPersonaConfigItem(file, ["sessions", "hostKinds", "private"], host);
-  return { added: r.added, hosts: [...r.after.sessions.companyHosts] };
+  return { added: r.added, key: r.key, hosts: [...r.after.sessions.internalHosts] };
+}
+
+/** `sessions` as config.yaml holds it now (undefined when the file is missing or invalid). */
+function readSessions(file: string): PersonaConfig["sessions"] | undefined {
+  try {
+    return PersonaConfig.parse(parseYaml(readFileSync(file, "utf8")) ?? {}).sessions;
+  } catch {
+    return undefined;
+  }
 }
 
 /** `sessions.hostKinds` as config.yaml holds it now (empty when the file is missing). */
 function readHostKinds(file: string): HostKinds {
-  try {
-    return PersonaConfig.parse(parseYaml(readFileSync(file, "utf8")) ?? {}).sessions.hostKinds;
-  } catch {
-    return { private: [], multiTenant: [], credentialed: [] };
-  }
+  return readSessions(file)?.hostKinds ?? { private: [], multiTenant: [], credentialed: [] };
+}
+
+/** The internal hosts' key as config.yaml has it now, `sessions.` included, for the card's words. */
+function hostsKeyOf(file: string): string {
+  return `sessions.${internalHostsKey(readSessions(file) ?? {})}`;
 }

@@ -21,13 +21,13 @@ export {
   type AlertKeys,
   type AlertSourceSpec,
   declaredTopicPolicy,
+  type IncidentRoomKeys,
+  type IncidentRoomShare,
+  incidentRoomKeys,
   NEVER_KEY_FIELDS,
   ruleAnchor,
   type TopicPolicy,
   TopicPolicyError,
   type TopicPolicySpec,
-  type WarRoomKeys,
-  type WarRoomShare,
-  warRoomKeys,
 } from "./policy.ts";
 export * as topicStore from "./store.ts";

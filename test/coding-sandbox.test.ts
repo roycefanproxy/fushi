@@ -60,7 +60,7 @@ describe("coding (d): the coding profile's sandbox, web, push rules and repo mem
       persona: {
         sessions: {
           docHosts: ["pkg.go.example", "docs.unclassified.example"],
-          companyHosts: ["corp.example", "code.corp.example"],
+          internalHosts: ["corp.example", "code.corp.example"],
           // The network floor (safeguards §3): the sandbox reaches private hosts only.
           hostKinds: {
             private: ["corp.example", "pkg.go.example", "proxy.golang.example"],
@@ -299,7 +299,7 @@ describe("coding (d): the coding profile's sandbox, web, push rules and repo mem
       scratch: "/s",
       fushiHome: "/Users/o/fushi",
       branchPrefix: "fushi/",
-      companyHosts: ["code.corp.example"],
+      internalHosts: ["code.corp.example"],
     };
     const bash = (command: string) => classify({ tool: "Bash", input: { command } }, ctx);
     const gitReasons = (command: string) => bash(command).reasons.filter((r) => r.startsWith("git:"));
@@ -413,11 +413,11 @@ describe("coding (e, f): closed MRs, dirty worktrees, abandon, idle, stop, kill,
     await approve(w);
     const { row, q, sid } = await session(w);
     const tip = await commitAndPush(row.path, row.branch);
-    w.answers.mr_open_draft = () =>
+    w.answers.change_open_draft = () =>
       JSON.stringify({ url: "https://code.example/mr/1", id: "1", draft: true, sha: tip });
     await q.tool("draft_mr", { title: "fix", description: "d" });
     writeFileSync(join(row.path, "scratch.txt"), "uncommitted\n");
-    w.answers.mr_status = () => JSON.stringify({ state: "closed", sha: tip });
+    w.answers.change_status = () => JSON.stringify({ state: "closed", sha: tip });
     await w.coding.tick();
     await until(() => worktreesIn(w.db, ["kept"]).length === 1);
     assert.equal(closeReasonOf(w.db, sid), "closed");

@@ -13,7 +13,7 @@ const networkOf = (q: FakeQuery) => (q.options.sandbox as { network: Network }).
 
 const CRED = "api.corp.example";
 const sessions = {
-  companyHosts: ["corp.example", CRED],
+  internalHosts: ["corp.example", CRED],
   docHosts: ["docs.corp.example"],
   // Listed private too, and under the wider private `corp.example`: credentialed wins.
   hostKinds: { private: ["corp.example", CRED], credentialed: [CRED] },

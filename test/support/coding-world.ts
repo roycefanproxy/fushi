@@ -98,7 +98,7 @@ export async function git(args: string[], cwd?: string): Promise<string> {
 export const CODEHOST_TOOLS = `tools:
   - name: mr_open
     description: Open a draft merge request.
-    role: mr_open_draft
+    role: change_open_draft
     args:
       repo: { type: repo }
       branch: { type: pattern, regex: '[a-z0-9._/-]+', maxLen: 200 }
@@ -112,7 +112,7 @@ export const CODEHOST_TOOLS = `tools:
     profiles: [owner]
   - name: mr_state
     description: An MR's state.
-    role: mr_status
+    role: change_status
     args:
       repo: { type: repo }
       url: { type: pattern, regex: 'https://[a-z0-9./_-]+', maxLen: 500 }
@@ -536,7 +536,7 @@ export async function world(o: WorldOptions = {}) {
     reposFile: paths.reposFile,
     fushiHome: paths.home,
     home,
-    companyHosts: () => persona.sessions.companyHosts,
+    internalHosts: () => persona.sessions.internalHosts,
     sessionWritable: () => [paths.sessionsDir, paths.shellTmpDir, paths.worktreesDir],
     now,
   });

@@ -578,7 +578,7 @@ export class TopicLinker {
 
   /** The rule a shared room's name carries, by the policy's war-room patterns (a cut name's `...` dropped). */
   #roomRule(room: string, name: string): string | undefined {
-    const rule = this.#o.policy.warRoom?.({ chatId: room, name })?.rule?.replace(/\s*(?:\.{3}|…)$/u, "");
+    const rule = this.#o.policy.incidentRoom?.({ chatId: room, name })?.rule?.replace(/\s*(?:\.{3}|…)$/u, "");
     return rule !== undefined && rule.trim() !== "" ? rule : undefined;
   }
 

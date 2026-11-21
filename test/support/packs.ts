@@ -62,7 +62,7 @@ export function acmeFiles(): Record<string, string> {
       "    ids: { errorId: { param: error_id } }",
       "    incident: { same: [service, errorId] }",
       "    person_fields: [Assignee]",
-      "war_rooms:",
+      "incident_rooms:",
       "  - shared_by: alert_source",
       "    name: '^(?<rule>.+)$'",
       "",

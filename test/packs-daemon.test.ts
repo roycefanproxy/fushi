@@ -20,12 +20,16 @@ const ACL = [
   "  - { id: 'lark:oc_sec', kind: oncall, answer: everyone, mode: active, handle: sec-gateway-incident }",
 ].join("\n");
 
-function build(packs: string, edit: (f: Record<string, string>) => void = () => {}) {
+function build(
+  packs: string,
+  edit: (f: Record<string, string>) => void = () => {},
+  o: { config?: string; log?: (line: string) => void } = {},
+) {
   const root = mkdtempSync(join(tmpdir(), "fushi-pd-"));
   const paths = resolvePaths(root, "fushi");
   mkdirSync(paths.personaDir, { recursive: true });
   writeFileSync(paths.aclFile, ACL);
-  writeFileSync(paths.personaConfigFile, `packs: ${packs}\n`);
+  writeFileSync(paths.personaConfigFile, `packs: ${packs}\n${o.config ?? ""}`);
   const files = acmeFiles();
   edit(files);
   writePack(join(root, "packs"), "acme", files);
@@ -37,7 +41,7 @@ function build(packs: string, edit: (f: Record<string, string>) => void = () => 
     db,
     notices: daemonNotices(),
     startedAt: new Date(),
-    log: () => {},
+    log: o.log ?? (() => {}),
   });
   const notices = () =>
     (
@@ -138,6 +142,55 @@ describe("fushid loads its packs at start", () => {
     assert.ok(
       !lstatOrUndefined(join(b.paths.personaClaudeDir, "skills", "metrics")),
       "its skill link is gone",
+    );
+    await b.fushid.shutdown();
+  });
+});
+
+describe("old names load as the new ones, said once", () => {
+  it("config.yaml's sessions.companyHosts and a pack's war_rooms: one log line each, again none after a reload", async () => {
+    const lines: string[] = [];
+    const b = build(
+      "[git, knowledge, acme]",
+      (f) => {
+        f["policy.yaml"] = (f["policy.yaml"] ?? "").replace("incident_rooms:", "war_rooms:");
+      },
+      { config: "sessions:\n  companyHosts: [corp.example]\n", log: (l) => lines.push(l) },
+    );
+    await new Promise((r) => setTimeout(r, 50));
+    const st = b.fushid.console.status();
+    assert.deepEqual(st.packsRefused, []);
+    assert.deepEqual(st.configRenamed, [{ old: "sessions.companyHosts", now: "sessions.internalHosts" }]);
+    const said = () => ({
+      config: lines.filter((l) =>
+        l.includes("sessions.companyHosts is the old name of sessions.internalHosts"),
+      ),
+      pack: lines.filter((l) => l.includes("pack acme: policy.yaml uses `war_rooms`")),
+    });
+    assert.equal(said().config.length, 1);
+    assert.equal(said().pack.length, 1);
+    assert.match(said().pack[0] ?? "", /the old name of `incident_rooms`, read as it: rename it/);
+    // A reload (the pack changed, still on the old key) says nothing new.
+    const dir = join(b.paths.home, "packs", "acme");
+    const meta = readFileSync(join(dir, "pack.yaml"), "utf8");
+    writeFileSync(join(dir, "pack.yaml"), meta.replace("version: 2.3.0", "version: 2.3.1"));
+    b.fushid.watchPacks();
+    assert.equal(b.fushid.console.status().packs?.find((p) => p.name === "acme")?.version, "2.3.1");
+    assert.equal(said().pack.length, 1);
+    await b.fushid.shutdown();
+  });
+
+  it("the new names: no line, no configRenamed", async () => {
+    const lines: string[] = [];
+    const b = build("[git, knowledge, acme]", () => {}, {
+      config: "sessions:\n  internalHosts: [corp.example]\n",
+      log: (l) => lines.push(l),
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(b.fushid.console.status().configRenamed, undefined);
+    assert.deepEqual(
+      lines.filter((l) => /old name/.test(l)),
+      [],
     );
     await b.fushid.shutdown();
   });

@@ -32,7 +32,7 @@ export function sessionHosts(
   lives: ReadonlyMap<string, Live>,
   sessionId: string,
 ): readonly string[] {
-  const base = o.networkHosts?.(sessionId) ?? o.persona.sessions.companyHosts;
+  const base = o.networkHosts?.(sessionId) ?? o.persona.sessions.internalHosts;
   const live = lives.get(sessionId);
   const coding = live?.coding ?? (live ? undefined : codingOf(o, home, sessionId));
   if (!coding) return base;

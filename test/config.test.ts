@@ -6,6 +6,7 @@ import { describe, it } from "node:test";
 import fc from "fast-check";
 import { checkInternalId } from "../src/core/config/ids.ts";
 import { AclSource, ConfigError, loadConfig, resolvePaths } from "../src/core/config/load.ts";
+import { UPSTREAM } from "../src/core/upgrade/upstream.ts";
 import { LARK_ADAPTERS } from "./support/modules.ts";
 
 const GOOD_ACL = [
@@ -46,7 +47,7 @@ describe("loadConfig", () => {
       loadConfig(withAcl(GOOD_ACL, { "personas/fushi/config.yaml": yaml }), { adapters: LARK_ADAPTERS })
         .persona.upgrade;
     assert.deepEqual(load("upgrade:\n  github: someone/fork\n"), { github: "someone/fork" });
-    assert.deepEqual(load("upgrade:\n  repo: fushi\n"), { github: "roycefanproxy/fushi", repo: "fushi" });
+    assert.deepEqual(load("upgrade:\n  repo: fushi\n"), { github: UPSTREAM, repo: "fushi" });
     assert.throws(() => load("upgrade:\n  github: not a repo\n"), /a GitHub repo, owner\/name/);
   });
 
@@ -59,13 +60,13 @@ describe("loadConfig", () => {
       research: { enabled: false },
       company: { domains: [] },
       evals: { record: true },
-      upgrade: { github: "roycefanproxy/fushi" },
+      upgrade: { github: UPSTREAM },
       backfill: { lookBackHours: 24, maxMessagesPerChat: 200 },
       alerts: { pollSeconds: 60 },
       packs: ["git", "knowledge"],
       skills: { sources: {}, checkEveryHours: 24 },
       sessions: {
-        companyHosts: [],
+        internalHosts: [],
         publicDocHosts: [],
         docHosts: [],
         hostKinds: { private: [], multiTenant: [], credentialed: [] },

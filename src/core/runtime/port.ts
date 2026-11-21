@@ -219,7 +219,7 @@ export interface RuntimeSessionSpec {
     tmpdir?: string;
   };
   /** The hosts the session's sandbox may reach: the network floor's private ones (safeguards §3). */
-  companyHosts: readonly string[];
+  internalHosts: readonly string[];
   /** The multi-tenant hosts its sandbox denies outright. */
   deniedHosts?: readonly string[];
   /** The session's `$TMPDIR` for its sandbox lists. */

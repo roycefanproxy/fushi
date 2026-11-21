@@ -14,12 +14,13 @@ import { type Doc, parseDoc, REPO_DOCS_PACK } from "../knowledge/doc.ts";
 import { Library, type PackIndex } from "../knowledge/library.ts";
 import {
   ManifestError,
+  type OldRoleUse,
   type PackFile,
   parsePackYaml,
   parseToolsYaml,
   type ToolSpec,
 } from "../manifests/schema.ts";
-import { Policy, PolicyFile } from "./policy.ts";
+import { Policy, PolicyFile, usesOldRoomsKey } from "./policy.ts";
 import { type SnapshotInfo, snapshotFile } from "./sources.ts";
 
 export const BUNDLED_PACKS: ReadonlySet<string> = new Set(["git", "knowledge"]);
@@ -116,6 +117,17 @@ export interface PackLoad {
   indexNotes: string[];
   /** Every loaded pack's `knowledge/` folder: denied to every session (Q6). */
   knowledgeDirs: string[];
+  /** Old names a loaded pack's files still use, each read as its new one (fushid logs each once). */
+  renamed: RenamedName[];
+}
+
+/** A pack file's old name for a key or role, read as the new one. */
+export interface RenamedName {
+  pack: string;
+  /** The file, relative to the pack (`policy.yaml`, `skills/x/tools.yaml`), and the tool for a role. */
+  where: string;
+  old: string;
+  now: string;
 }
 
 class PackRefused extends Error {
@@ -133,6 +145,7 @@ class PackRefused extends Error {
 interface Staged {
   pack: LoadedPack;
   policy?: PolicyFile;
+  renamed: RenamedName[];
   docFiles: Array<{ path: string; text: string }>;
   index?: { lines: string[] };
 }
@@ -245,6 +258,7 @@ export function loadPacks(o: LoadPacksOptions): PackLoad {
     knowledgeDirs: staged
       .filter((s) => s.docFiles.length > 0 || s.index)
       .map((s) => join(s.pack.dir, "knowledge")),
+    renamed: staged.flatMap((s) => s.renamed),
   };
 }
 
@@ -271,14 +285,23 @@ function stagePack(name: string, o: LoadPacksOptions): Staged {
 
   const tools: ToolSpec[] = [];
   const scripts: ScriptRef[] = [];
+  const renamed: RenamedName[] = [];
   const noProgramIn = [dir, o.bundledDir, o.homeDir, ...(o.sources ? [o.sources.dir] : [])];
   const addTools = (path: string) => {
     let parsed: ToolSpec[];
+    const oldRoles: OldRoleUse[] = [];
     try {
-      parsed = parseToolsYaml(read(path).toString("utf8")).tools;
+      parsed = parseToolsYaml(read(path).toString("utf8"), oldRoles).tools;
     } catch (err) {
       throw new PackRefused(`${path}: ${err instanceof ManifestError ? err.message : String(err)}`);
     }
+    for (const r of oldRoles)
+      renamed.push({
+        pack: name,
+        where: `${path} (tool ${r.tool})`,
+        old: `role: ${r.old}`,
+        now: `role: ${r.now}`,
+      });
     for (const t of parsed) {
       const program = t.command[0] ?? "";
       if (program.includes("/") && (!isAbsolute(program) || inside(resolve(program), noProgramIn)))
@@ -320,6 +343,8 @@ function stagePack(name: string, o: LoadPacksOptions): Staged {
     if (!r.success)
       throw new PackRefused(`policy.yaml: ${z.prettifyError(r.error).split("\n").slice(0, 3).join(" ")}`);
     policy = r.data;
+    if (usesOldRoomsKey(raw))
+      renamed.push({ pack: name, where: "policy.yaml", old: "war_rooms", now: "incident_rooms" });
   }
 
   const docFiles: Staged["docFiles"] = [];
@@ -356,6 +381,7 @@ function stagePack(name: string, o: LoadPacksOptions): Staged {
       scripts,
     },
     ...(policy ? { policy } : {}),
+    renamed,
     docFiles,
     ...(index ? { index } : {}),
   };

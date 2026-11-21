@@ -161,7 +161,7 @@ describe("tap budget (safeguards §6): everyday work costs no card", () => {
       assert.equal(pushed.isError, false, pushed.text);
     }
     assert.equal(await git(["--git-dir", w.origin, "rev-parse", `refs/heads/${row.branch}`]), tip);
-    w.answers.mr_open_draft = () =>
+    w.answers.change_open_draft = () =>
       JSON.stringify({
         url: "https://code.example/pay/checkout/-/merge_requests/7",
         id: 7,

@@ -130,7 +130,7 @@ export function claudeRuntime(o: { sdk?: ClaudeSdk } = {}): ClaudeRuntime {
         spawn: claudeCodeSpawner({ ...env, onSpawn: spec.onSpawn }),
         abortController: new AbortController(),
         ...(spec.resume ? { resume: spec.resume } : {}),
-        companyHosts: spec.companyHosts,
+        internalHosts: spec.internalHosts,
         ...(spec.deniedHosts ? { deniedHosts: spec.deniedHosts } : {}),
         ...(spec.tmpdir !== undefined ? { tmpdir: spec.tmpdir } : {}),
         ...(spec.stderr ? { stderr: spec.stderr } : {}),

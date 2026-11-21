@@ -23,15 +23,23 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { parse as parseYaml } from "yaml";
+import type { DaemonStatus } from "../protocol/v1.ts";
 import { FakeAdapter, fakeId as f } from "../src/adapters/fake/index.ts";
 import { parseCardValue } from "../src/adapters/lark/normalise.ts";
+import { stateCheck } from "../src/cli/doctor.ts";
 import type { CardActionEvent, OutboundMessage } from "../src/core/adapter/contract.ts";
 import { Intake } from "../src/core/adapter/intake.ts";
 import { ChatOut } from "../src/core/adapter/membership.ts";
 import { OwnerDm } from "../src/core/adapter/owner.ts";
 import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
-import { aclSchema, PersonaConfig, RepoRegistry } from "../src/core/config/schema.ts";
+import {
+  aclSchema,
+  internalHostsKey,
+  PersonaConfig,
+  RepoRegistry,
+  renamedConfigKeys,
+} from "../src/core/config/schema.ts";
 import {
   linuxSandbox,
   macSandbox,
@@ -43,7 +51,7 @@ import {
   ToolSpec,
 } from "../src/core/manifests/index.ts";
 import {
-  addCompanyHost,
+  addInternalHost,
   blockedHosts,
   checkHostPattern,
   floorNote,
@@ -162,14 +170,14 @@ describe("host patterns", () => {
     ]);
   });
 
-  it("the persona config takes them in companyHosts and publicDocHosts (default empty) and refuses bad ones", () => {
+  it("the persona config takes them in internalHosts and publicDocHosts (default empty) and refuses bad ones", () => {
     const ok = PersonaConfig.parse({
-      sessions: { companyHosts: ["corp.example", "*.svc.example"], publicDocHosts: ["docs.example.org"] },
+      sessions: { internalHosts: ["corp.example", "*.svc.example"], publicDocHosts: ["docs.example.org"] },
     });
-    assert.deepEqual(ok.sessions.companyHosts, ["corp.example", "*.svc.example"]);
+    assert.deepEqual(ok.sessions.internalHosts, ["corp.example", "*.svc.example"]);
     assert.deepEqual(PersonaConfig.parse({}).sessions.publicDocHosts, []);
     for (const bad of [["*"], ["*.com"], ["a.*.example"], ["x.example", "x.example"], ["10.0.0.0/8"]])
-      assert.equal(PersonaConfig.safeParse({ sessions: { companyHosts: bad } }).success, false, String(bad));
+      assert.equal(PersonaConfig.safeParse({ sessions: { internalHosts: bad } }).success, false, String(bad));
     assert.equal(PersonaConfig.safeParse({ sessions: { publicDocHosts: ["*"] } }).success, false);
   });
 });
@@ -216,7 +224,7 @@ const acl = aclSchema(["fake"]).parse({ owner: { id: OWNER, tenantId: f(HOME) },
 function cardSetup(
   configText?: string,
   marked: Set<string> = new Set(),
-  net: { companyHosts?: string[]; hostKinds?: HostKinds } = {},
+  net: { internalHosts?: string[]; hostKinds?: HostKinds } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), "fushi-hosts-"));
   const db: Db = openRegistry(join(dir, "registry", "fushi.sqlite"));
@@ -239,7 +247,7 @@ function cardSetup(
     db,
     audit,
     configFile,
-    companyHosts: net.companyHosts ?? PersonaConfig.parse({}).sessions.companyHosts,
+    internalHosts: net.internalHosts ?? PersonaConfig.parse({}).sessions.internalHosts,
     ...(net.hostKinds ? { hostKinds: net.hostKinds } : {}),
     owner,
     out,
@@ -316,6 +324,139 @@ function cardSetup(
   return { dir, db, configFile, hosts, clock, notes, widened, cards, sentCards, live, click, audits, marked };
 }
 
+// ---- the old key, sessions.companyHosts ----
+
+describe("sessions.companyHosts, the old name of sessions.internalHosts", () => {
+  const HOSTS = ["corp.example", "*.svc.example", "10.1.2.3"];
+
+  it("loads and behaves as the new key: the same hosts, the same everything else", () => {
+    const old = PersonaConfig.parse({ sessions: { companyHosts: HOSTS } });
+    const now = PersonaConfig.parse({ sessions: { internalHosts: HOSTS } });
+    const { companyHosts, ...rest } = old.sessions;
+    assert.deepEqual(companyHosts, HOSTS, "kept only to know which key the file has");
+    assert.deepEqual({ ...old, sessions: rest }, now);
+    assert.equal(internalHostsKey(old.sessions), "companyHosts");
+    assert.equal(internalHostsKey(now.sessions), "internalHosts");
+    for (const bad of [["*"], ["x.example", "x.example"]])
+      assert.equal(PersonaConfig.safeParse({ sessions: { companyHosts: bad } }).success, false, String(bad));
+  });
+
+  it("both keys: merged, the new key's hosts first, each host once, at most 200 together", () => {
+    const both = PersonaConfig.parse({
+      sessions: { internalHosts: ["a.example", "b.example"], companyHosts: ["b.example", "c.example"] },
+    });
+    assert.deepEqual(both.sessions.internalHosts, ["a.example", "b.example", "c.example"]);
+    const many = (p: string, n: number) => Array.from({ length: n }, (_, i) => `h${i}.${p}.example`);
+    assert.ok(
+      PersonaConfig.safeParse({ sessions: { internalHosts: many("a", 100), companyHosts: many("a", 150) } })
+        .success,
+      "200 hosts once duplicates are dropped",
+    );
+    const over = PersonaConfig.safeParse({
+      sessions: { internalHosts: many("a", 100), companyHosts: many("b", 101) },
+    });
+    assert.ok(!over.success);
+    assert.match(over.error.message, /at most 200 hosts in sessions\.internalHosts and its old name/);
+  });
+
+  it("is named once for the start log and once by fushi doctor", () => {
+    const old = PersonaConfig.parse({ sessions: { companyHosts: HOSTS, internalHosts: ["d.example"] } });
+    const renamed = renamedConfigKeys(old);
+    assert.deepEqual(renamed, [{ old: "sessions.companyHosts", now: "sessions.internalHosts" }]);
+    assert.deepEqual(renamedConfigKeys(PersonaConfig.parse({ sessions: { internalHosts: HOSTS } })), []);
+    const status = {
+      state: "running",
+      stopped: false,
+      limited: false,
+      adapters: [],
+      approvalsPending: 0,
+      configRenamed: renamed,
+    } as unknown as DaemonStatus;
+    const lines = stateCheck(status, new Date()).filter((c) => /companyHosts/.test(c.detail));
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0]?.level, "warn");
+    assert.match(
+      lines[0]?.detail ?? "",
+      /^config\.yaml uses `sessions\.companyHosts`, the old name of `sessions\.internalHosts` \(read as it\): rename it once/,
+    );
+    assert.deepEqual(
+      stateCheck({ ...status, configRenamed: undefined } as unknown as DaemonStatus, new Date()).map(
+        (c) => c.level,
+      ),
+      ["ok"],
+    );
+  });
+
+  it("Allow for sessions adds to the old key while the file has it, never the new one beside it", async () => {
+    const original = "sessions:\n  # ours\n  companyHosts:\n    - corp.example\n";
+    const t = cardSetup(original, new Set(), { internalHosts: ["corp.example"] });
+    await t.hosts.blocked({ sessionId: "s1", hosts: ["api.vendor.example"], source: "Bash: curl" });
+    // The card names the key the file has.
+    assert.match(
+      t.live()?.message.reasons.join("\n") ?? "",
+      /added to sessions\.companyHosts in config\.yaml/,
+    );
+    assert.equal(await t.click("allow_all"), "accepted");
+    const raw = parseYaml(readFileSync(t.configFile, "utf8")) as { sessions: Record<string, unknown> };
+    assert.deepEqual(raw.sessions.companyHosts, ["corp.example", "api.vendor.example"]);
+    assert.ok(!("internalHosts" in raw.sessions), "no second key");
+    assert.deepEqual(raw.sessions.hostKinds, { private: ["api.vendor.example"] });
+    assert.match(readFileSync(t.configFile, "utf8"), /# ours/);
+    assert.equal(t.audits("network.host_allowed")[0]?.refs.key, "sessions.companyHosts");
+    assert.ok(t.hosts.internalHosts().includes("api.vendor.example"));
+    // A tainted session's card names it too.
+    const m = cardSetup(original, new Set(["s1"]));
+    await m.hosts.blocked({ sessionId: "s1", hosts: ["api.vendor.example"], source: "Bash: curl" });
+    assert.match(
+      m.live()?.message.reasons.join("\n") ?? "",
+      /add it to sessions\.companyHosts at the terminal/,
+    );
+    // A file with the new key (or neither) gets the new key.
+    const n = cardSetup("sessions:\n  internalHosts: [corp.example]\n");
+    await n.hosts.blocked({ sessionId: "s1", hosts: ["api.vendor.example"], source: "Bash: curl" });
+    assert.match(
+      n.live()?.message.reasons.join("\n") ?? "",
+      /added to sessions\.internalHosts in config\.yaml/,
+    );
+    await n.click("allow_all");
+    assert.equal(n.audits("network.host_allowed")[0]?.refs.key, "sessions.internalHosts");
+  });
+
+  it("both keys in the file: a host either lists isn't added again; a new one goes to the old key", () => {
+    const t = cardSetup("sessions:\n  internalHosts: [a.example]\n  companyHosts: [b.example]\n");
+    const lists = () => {
+      const raw = parseYaml(readFileSync(t.configFile, "utf8")) as { sessions: Record<string, unknown> };
+      return [raw.sessions.internalHosts, raw.sessions.companyHosts];
+    };
+    for (const h of ["a.example", "b.example"]) {
+      const r = addInternalHost(t.configFile, h);
+      assert.equal(r.added, false, h);
+      assert.deepEqual(r.hosts, ["a.example", "b.example"]);
+    }
+    assert.deepEqual(lists(), [["a.example"], ["b.example"]]);
+    const r = addInternalHost(t.configFile, "c.example");
+    assert.deepEqual(
+      [r.added, r.key, r.hosts],
+      [true, "companyHosts", ["a.example", "b.example", "c.example"]],
+    );
+    assert.deepEqual(lists(), [["a.example"], ["b.example", "c.example"]]);
+    assert.equal(addInternalHost(t.configFile, "c.example").added, false);
+  });
+
+  it("the start note names the key the file has", () => {
+    const company = { domains: ["example-corp.test"], internalHosts: ["corp.example"] };
+    const kinds = { private: ["corp.example"], multiTenant: [] };
+    assert.match(
+      floorNote(["corp.example"], kinds, { ...company, internalHostsKey: "sessions.companyHosts" }) ?? "",
+      /^Not under company\.domains \(a typo\?\), in sessions\.companyHosts: corp\.example\./,
+    );
+    assert.match(
+      floorNote(["corp.example"], kinds, company) ?? "",
+      /, in sessions\.internalHosts: corp\.example\./,
+    );
+  });
+});
+
 describe("the blocked-host card", () => {
   it("goes to the owner's DM once, naming the host and the sanitised tool, with three buttons", async () => {
     const t = cardSetup();
@@ -354,7 +495,7 @@ describe("the blocked-host card", () => {
 
   it("Allow for sessions: fushid adds the host to config.yaml atomically (comments kept), audited, note, restart", async () => {
     const original =
-      "# FUSHI persona config\nsessions:\n  # the company\n  companyHosts:\n    - corp.example\n  warmMinutes: 20\n";
+      "# FUSHI persona config\nsessions:\n  # the company\n  internalHosts:\n    - corp.example\n  warmMinutes: 20\n";
     const t = cardSetup(original);
     await t.hosts.blocked({ sessionId: "s1", hosts: ["api.vendor.example"], source: "Bash: curl" });
     assert.equal(await t.click("allow_all"), "accepted");
@@ -362,7 +503,7 @@ describe("the blocked-host card", () => {
     assert.match(text, /# FUSHI persona config/);
     assert.match(text, /# the company/);
     const parsed = PersonaConfig.parse((await import("yaml")).parse(text));
-    assert.deepEqual(parsed.sessions.companyHosts, ["corp.example", "api.vendor.example"]);
+    assert.deepEqual(parsed.sessions.internalHosts, ["corp.example", "api.vendor.example"]);
     assert.equal(parsed.sessions.warmMinutes, 20);
     assert.equal(statSync(t.configFile).mode & 0o777, 0o640);
     assert.deepEqual(
@@ -370,7 +511,7 @@ describe("the blocked-host card", () => {
       [],
       "no temp file left",
     );
-    assert.ok(t.hosts.companyHosts().includes("api.vendor.example"));
+    assert.ok(t.hosts.internalHosts().includes("api.vendor.example"));
     // Every session's list has it now, not only the one that asked.
     assert.ok(t.hosts.sessionHosts("s2").includes("api.vendor.example"));
     const [a] = t.audits("network.host_allowed");
@@ -402,11 +543,11 @@ describe("the blocked-host card", () => {
     assert.ok(existsSync(t.configFile));
     assert.equal(statSync(t.configFile).mode & 0o777, 0o600);
     const parsed = PersonaConfig.parse((await import("yaml")).parse(readFileSync(t.configFile, "utf8")));
-    assert.deepEqual(parsed.sessions.companyHosts, ["api.vendor.example"]);
+    assert.deepEqual(parsed.sessions.internalHosts, ["api.vendor.example"]);
   });
 
   it("a config.yaml the result would make invalid is left untouched, the failure audited and shown", async () => {
-    const original = "sessions:\n  companyHosts: corp.example\n";
+    const original = "sessions:\n  internalHosts: corp.example\n";
     const t = cardSetup(original);
     await t.hosts.blocked({ sessionId: "s1", hosts: ["api.vendor.example"], source: "Bash: curl" });
     await t.click("allow_all");
@@ -417,18 +558,18 @@ describe("the blocked-host card", () => {
     );
     assert.deepEqual(t.widened, []);
     assert.match(t.cards().at(-1)?.message.resolved ?? "", /Not changed/);
-    assert.throws(() => addCompanyHost(t.configFile, "*"), /not a host pattern/);
+    assert.throws(() => addInternalHost(t.configFile, "*"), /not a host pattern/);
   });
 
   it("Allow for this session: only that session gets the host; config.yaml untouched", async () => {
-    const t = cardSetup("sessions:\n  companyHosts: [corp.example]\n");
+    const t = cardSetup("sessions:\n  internalHosts: [corp.example]\n");
     const before = readFileSync(t.configFile, "utf8");
     await t.hosts.blocked({ sessionId: "s1", hosts: ["api.vendor.example"], source: "Bash: curl" });
     await t.click("allow_session");
     assert.equal(readFileSync(t.configFile, "utf8"), before);
     assert.ok(t.hosts.sessionHosts("s1").includes("api.vendor.example"));
     assert.ok(!t.hosts.sessionHosts("s2").includes("api.vendor.example"));
-    assert.ok(!t.hosts.companyHosts().includes("api.vendor.example"));
+    assert.ok(!t.hosts.internalHosts().includes("api.vendor.example"));
     assert.deepEqual(t.widened, ["s1"]);
     assert.match(t.notes[0]?.[1] ?? "", /this session only/);
     assert.deepEqual(
@@ -438,7 +579,7 @@ describe("the blocked-host card", () => {
   });
 
   it("safeguards §3: a marked session's card offers no allow; a forged allow click is refused", async () => {
-    const t = cardSetup("sessions:\n  companyHosts: [corp.example]\n", new Set(["s1"]));
+    const t = cardSetup("sessions:\n  internalHosts: [corp.example]\n", new Set(["s1"]));
     const before = readFileSync(t.configFile, "utf8");
     await t.hosts.blocked({ sessionId: "s1", hosts: ["api.vendor.example"], source: "Bash: curl" });
     const c = t.live();
@@ -456,13 +597,13 @@ describe("the blocked-host card", () => {
 
   it("safeguards §3: an allow tapped after the session was marked allows nothing (decided again)", async () => {
     const marked = new Set<string>();
-    const t = cardSetup("sessions:\n  companyHosts: [corp.example]\n", marked);
+    const t = cardSetup("sessions:\n  internalHosts: [corp.example]\n", marked);
     const before = readFileSync(t.configFile, "utf8");
     await t.hosts.blocked({ sessionId: "s1", hosts: ["api.vendor.example"], source: "Bash: curl" });
     marked.add("s1");
     await t.click("allow_all");
     assert.equal(readFileSync(t.configFile, "utf8"), before);
-    assert.ok(!t.hosts.companyHosts().includes("api.vendor.example"));
+    assert.ok(!t.hosts.internalHosts().includes("api.vendor.example"));
     assert.deepEqual(t.widened, []);
     assert.equal(getHostRequest(t.db, "host_1")?.status, "denied");
     assert.match(t.notes[0]?.[1] ?? "", /stays blocked: this session has read outside content/);
@@ -474,7 +615,7 @@ describe("the blocked-host card", () => {
 
   it("safeguards §3: a marked session's hosts never include what was allowed for it alone", async () => {
     const marked = new Set<string>();
-    const t = cardSetup("sessions:\n  companyHosts: [corp.example]\n", marked);
+    const t = cardSetup("sessions:\n  internalHosts: [corp.example]\n", marked);
     await t.hosts.blocked({ sessionId: "s1", hosts: ["api.vendor.example"], source: "Bash: curl" });
     await t.click("allow_session");
     assert.ok(t.hosts.sessionHosts("s1").includes("api.vendor.example"));
@@ -583,10 +724,10 @@ describe("the network floor (safeguards §3)", () => {
   });
 
   it("the old config shape loads, and every host it lists is unclassified (fail closed), named in the start note", () => {
-    const old = PersonaConfig.parse({ sessions: { companyHosts: ["corp.example", "code.corp.example"] } });
+    const old = PersonaConfig.parse({ sessions: { internalHosts: ["corp.example", "code.corp.example"] } });
     assert.deepEqual(old.sessions.hostKinds, { private: [], multiTenant: [], credentialed: [] });
-    assert.deepEqual(hostFloor(old.sessions.companyHosts, old.sessions.hostKinds).allowed, []);
-    const note = floorNote(old.sessions.companyHosts, old.sessions.hostKinds);
+    assert.deepEqual(hostFloor(old.sessions.internalHosts, old.sessions.hostKinds).allowed, []);
+    const note = floorNote(old.sessions.internalHosts, old.sessions.hostKinds);
     assert.match(note ?? "", /These hosts aren't classified, so no session's sandbox reaches them/);
     assert.match(note ?? "", /corp\.example, code\.corp\.example/);
     assert.match(
@@ -604,7 +745,7 @@ describe("the network floor (safeguards §3)", () => {
     const c = PersonaConfig.parse({
       company: { domains: ["example-corp.test"] },
       sessions: {
-        companyHosts: [
+        internalHosts: [
           "wiki.example-corp.test",
           "*.svc.example-corp.test",
           "example-corp.test",
@@ -619,7 +760,7 @@ describe("the network floor (safeguards §3)", () => {
       },
     });
     const listed = [
-      ...c.sessions.companyHosts,
+      ...c.sessions.internalHosts,
       ...c.sessions.docHosts,
       "pkg.example-corp.test",
       "api.example-corp.test",
@@ -638,7 +779,7 @@ describe("the network floor (safeguards §3)", () => {
     assert.deepEqual(hostFloor(listed, kinds), hostFloor(listed, kinds, []));
     const note = floorNote(listed, kinds, {
       domains: c.company.domains,
-      companyHosts: c.sessions.companyHosts,
+      internalHosts: c.sessions.internalHosts,
     });
     const [ours, others, typo] = (note ?? "").split("\n\n");
     assert.equal(
@@ -652,7 +793,7 @@ describe("the network floor (safeguards §3)", () => {
     // A company host outside every company domain is named, informational only.
     assert.equal(
       typo,
-      "Not under company.domains (a typo?), in sessions.companyHosts: corp.example. Nothing changes: just a check.",
+      "Not under company.domains (a typo?), in sessions.internalHosts: corp.example. Nothing changes: just a check.",
     );
     // One host: the singular line, word for word.
     assert.equal(
@@ -675,7 +816,7 @@ describe("the network floor (safeguards §3)", () => {
       floorNote(
         ["wiki.example-corp.test"],
         { private: [], multiTenant: [] },
-        { domains: [], companyHosts: ["x.example"] },
+        { domains: [], internalHosts: ["x.example"] },
       ),
       floorNote(["wiki.example-corp.test"], { private: [], multiTenant: [] }),
     );
@@ -686,7 +827,7 @@ describe("the network floor (safeguards §3)", () => {
         { private: ["example-corp.test", "10.1.2.3"], multiTenant: [] },
         {
           domains: ["example-corp.test"],
-          companyHosts: ["wiki.example-corp.test", "10.1.2.3"],
+          internalHosts: ["wiki.example-corp.test", "10.1.2.3"],
         },
       ),
       undefined,
@@ -694,8 +835,8 @@ describe("the network floor (safeguards §3)", () => {
   });
 
   it("a multi-tenant host gets no card; a company host outside the floor gets a note, not a card", async () => {
-    const t = cardSetup("sessions:\n  companyHosts: [corp.example, wiki.other.example]\n", new Set(), {
-      companyHosts: ["corp.example", "wiki.other.example"],
+    const t = cardSetup("sessions:\n  internalHosts: [corp.example, wiki.other.example]\n", new Set(), {
+      internalHosts: ["corp.example", "wiki.other.example"],
       hostKinds: kinds,
     });
     await t.hosts.blocked({ sessionId: "s1", hosts: ["npm.corp.example"], source: "Bash: npm" });
@@ -710,8 +851,8 @@ describe("the network floor (safeguards §3)", () => {
   });
 
   it("Allow for sessions classifies the host private (its tap says so); a session's own hosts are private for it", async () => {
-    const t = cardSetup("sessions:\n  companyHosts: [corp.example]\n", new Set(), {
-      companyHosts: ["corp.example"],
+    const t = cardSetup("sessions:\n  internalHosts: [corp.example]\n", new Set(), {
+      internalHosts: ["corp.example"],
       hostKinds: { private: ["corp.example"], multiTenant: [] },
     });
     await t.hosts.blocked({ sessionId: "s1", hosts: ["api.vendor.example"], source: "Bash: curl" });
@@ -721,7 +862,7 @@ describe("the network floor (safeguards §3)", () => {
     );
     await t.click("allow_all");
     const cfg = PersonaConfig.parse(parseYaml(readFileSync(t.configFile, "utf8")));
-    assert.ok(cfg.sessions.companyHosts.includes("api.vendor.example"));
+    assert.ok(cfg.sessions.internalHosts.includes("api.vendor.example"));
     assert.ok(cfg.sessions.hostKinds.private.includes("api.vendor.example"));
     assert.ok(t.hosts.floor("s1", ["api.vendor.example"]).allowed.includes("api.vendor.example"));
     await t.hosts.blocked({ sessionId: "s2", hosts: ["one.vendor.example"], source: "Bash: curl" });
@@ -741,14 +882,14 @@ describe("credentialed hosts (safeguards §3): an API that takes the owner's log
   // `api.corp.example` accepts the owner's login token; `*.tok.example` every subdomain of tok.example.
   const yaml = [
     "sessions:",
-    "  companyHosts: [corp.example, api.corp.example]",
+    "  internalHosts: [corp.example, api.corp.example]",
     "  hostKinds:",
     "    private: [corp.example]",
     "    credentialed: [api.corp.example, '*.tok.example']",
     "",
   ].join("\n");
   const kinds = PersonaConfig.parse(parseYaml(yaml)).sessions.hostKinds;
-  const net = { companyHosts: ["corp.example", "api.corp.example"], hostKinds: kinds };
+  const net = { internalHosts: ["corp.example", "api.corp.example"], hostKinds: kinds };
 
   it("the key loads (empty by default); a host listed private and credentialed counts as credentialed", () => {
     assert.deepEqual(PersonaConfig.parse({}).sessions.hostKinds.credentialed, []);
@@ -803,8 +944,8 @@ describe("credentialed hosts (safeguards §3): an API that takes the owner's log
 
   it("an allow can't add it: Allow for sessions refuses a host a credentialed pattern covers, wildcards included", async () => {
     // The card went out before the host was classified credentialed; the tap comes after.
-    const t = cardSetup("sessions:\n  companyHosts: [corp.example]\n", new Set(), {
-      companyHosts: ["corp.example"],
+    const t = cardSetup("sessions:\n  internalHosts: [corp.example]\n", new Set(), {
+      internalHosts: ["corp.example"],
       hostKinds: { private: ["corp.example"], multiTenant: [] },
     });
     await t.hosts.blocked({ sessionId: "s1", hosts: ["a.tok.example"], source: "Bash: curl" });
@@ -812,8 +953,8 @@ describe("credentialed hosts (safeguards §3): an API that takes the owner's log
     assert.equal(t.sentCards().length, 2);
     writeFileSync(t.configFile, yaml);
     const before = readFileSync(t.configFile, "utf8");
-    assert.throws(() => addCompanyHost(t.configFile, "a.tok.example"), /listed as credentialed/);
-    assert.throws(() => addCompanyHost(t.configFile, "api.corp.example"), /listed as credentialed/);
+    assert.throws(() => addInternalHost(t.configFile, "a.tok.example"), /listed as credentialed/);
+    assert.throws(() => addInternalHost(t.configFile, "api.corp.example"), /listed as credentialed/);
     const latest = (id: string | undefined) =>
       t
         .cards()
@@ -851,7 +992,7 @@ describe("credentialed hosts (safeguards §3): an API that takes the owner's log
 });
 
 describe("manifest hosts", () => {
-  it("default none; host patterns validated like companyHosts; the git pack declares none", () => {
+  it("default none; host patterns validated like internalHosts; the git pack declares none", () => {
     assert.deepEqual(ToolSpec.parse({ name: "fetch", ...baseTool }).hosts, []);
     assert.deepEqual(
       ToolSpec.parse({ name: "fetch", ...baseTool, hosts: ["api.vendor.example", "*.cdn.example"] }).hosts,

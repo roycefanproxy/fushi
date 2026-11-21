@@ -298,7 +298,7 @@ const RISK: RiskContext = {
   scratch: "/Users/owner/fushi/personas/fushi/sessions/s1/tmp",
   fushiHome: "/Users/owner/fushi",
   branchPrefix: "fushi/",
-  companyHosts: ["corp.example"],
+  internalHosts: ["corp.example"],
 };
 
 function guardFor(

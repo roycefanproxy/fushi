@@ -119,7 +119,7 @@ export interface FushiToolsOptions {
   brief?(args: unknown): AskResult;
   /**
    * `draft_mr` (coding sessions, T12): fushid fills the repo, the session's own branch and the target, runs
-   * the code-host pack's `mr_open_draft` tool, and records the MR only when its answer says draft.
+   * the code-host pack's `change_open_draft` tool, and records the MR only when its answer says draft.
    */
   draftMr?(args: { title: string; description: string }): Promise<{ ok: boolean; text: string }>;
   /**

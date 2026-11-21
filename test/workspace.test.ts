@@ -189,7 +189,7 @@ describe("workspace_request import: the checks", () => {
       reposFile: paths.reposFile,
       fushiHome: paths.home,
       home,
-      companyHosts: () => [],
+      internalHosts: () => [],
       sessionWritable: () => writable,
       newId: () => "r-7f3a",
     });
@@ -523,7 +523,7 @@ describe("workspace_request: each action's card and result", () => {
       reposFile: w.paths.reposFile,
       fushiHome: w.paths.home,
       home: w.home,
-      companyHosts: () => ["code.corp.example"],
+      internalHosts: () => ["code.corp.example"],
       sessionWritable: () => [dir],
       newId: () => "r-7f3a",
     });

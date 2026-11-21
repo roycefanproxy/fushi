@@ -4548,6 +4548,24 @@
             }
           },
           "required": ["offered"]
+        },
+        "configRenamed": {
+          "description": "config.yaml keys still under an old name, each read as its new one (`fushi doctor` says to rename them); absent when there are none.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "old": {
+                "type": "string",
+                "description": "The key's old name, as config.yaml has it, e.g. `sessions.companyHosts`."
+              },
+              "now": {
+                "type": "string",
+                "description": "Its new name, e.g. `sessions.internalHosts`."
+              }
+            },
+            "required": ["old", "now"]
+          }
         }
       },
       "required": ["serverVersion", "pid", "supervisor", "persona", "startedAt", "state", "stopped", "limited", "adapters", "sessions", "approvalsPending", "arrivedWhileStopped", "headSeq"],

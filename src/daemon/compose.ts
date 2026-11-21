@@ -41,7 +41,7 @@ import { ApprovalDesk, Approvals, OsNotifier, redactor } from "../core/approvals
 import { AuditLog } from "../core/audit/index.ts";
 import { OwnerCommandHandler, type VoiceSettings } from "../core/commands/index.ts";
 import { type LoadedConfig, type Paths, PersonaConfigSource } from "../core/config/load.ts";
-import type { Acl, ResolvedRepo } from "../core/config/schema.ts";
+import { type Acl, internalHostsKey, type ResolvedRepo, renamedConfigKeys } from "../core/config/schema.ts";
 import { setPersonaConfig } from "../core/config/write.ts";
 import { EvalCards, EvalStore, evalControl, Recorder } from "../core/evals/index.ts";
 import { WriteGrants } from "../core/grants/index.ts";
@@ -428,6 +428,8 @@ export function compose(o: ComposeOptions): Fushid {
     paths: o.paths,
     db,
     serverVersion: pkg.version,
+    // Old config.yaml key names, still read (`fushi doctor` says to rename them).
+    configRenamed: () => renamedConfigKeys(o.config.persona),
     ...(o.commit ? { commit: o.commit } : {}),
     ...(o.version ? { version: o.version } : {}),
     ...(trial ? { trial: () => trial.active() } : {}),
@@ -1416,7 +1418,7 @@ function sessionsAndRouting(
     db,
     audit,
     configFile: paths.personaConfigFile,
-    companyHosts: config.persona.sessions.companyHosts,
+    internalHosts: config.persona.sessions.internalHosts,
     hostKinds: config.persona.sessions.hostKinds,
     owner: ownerDm,
     out: ownerNotices,
@@ -1430,19 +1432,25 @@ function sessionsAndRouting(
     outside: (sessionId) => getSession(db, sessionId)?.outsideContent ?? true,
     log,
   });
+  // An old config.yaml key name is read as its new one: one line at start (and `fushi doctor` says it).
+  for (const r of renamedConfigKeys(config.persona))
+    log(
+      `config: ${r.old} is the old name of ${r.now}, read as it: rename it once you won't go back to a release older than this one (an older one refuses the new name)`,
+    );
   // The network floor (safeguards §3): a host no kind covers counts as multi-tenant and leaves every
   // sandbox; the owner is told which, once per start, to classify them in config.yaml (a host under
   // `company.domains` gets its own line, and a company host outside them is named: a possible typo).
   {
     const kinds = config.persona.sessions.hostKinds;
     const listed = [
-      ...config.persona.sessions.companyHosts,
+      ...config.persona.sessions.internalHosts,
       ...config.persona.sessions.docHosts,
       ...repos.current().flatMap((r) => r.hosts),
     ];
     const text = floorNote(listed, kinds, {
       domains: config.persona.company.domains,
-      companyHosts: config.persona.sessions.companyHosts,
+      internalHosts: config.persona.sessions.internalHosts,
+      internalHostsKey: `sessions.${internalHostsKey(config.persona.sessions)}`,
     });
     if (text !== undefined) {
       log(`network floor: ${text}`);
@@ -1478,7 +1486,7 @@ function sessionsAndRouting(
     },
     reposFile: paths.reposFile,
     fushiHome: paths.home,
-    companyHosts: () => hosts.companyHosts(),
+    internalHosts: () => hosts.internalHosts(),
     sessionWritable: () => [
       "/tmp",
       tmpdir(),
@@ -1717,7 +1725,7 @@ function sessionsAndRouting(
           model: researchModel,
           web: () => ({
             companyDomains: config.persona.company.domains,
-            companyHosts: config.persona.sessions.companyHosts,
+            internalHosts: config.persona.sessions.internalHosts,
             privateHosts: config.persona.sessions.hostKinds.private,
             credentialedHosts: config.persona.sessions.hostKinds.credentialed,
           }),
@@ -2240,9 +2248,18 @@ function installedPacks(
     acl().alertSources.some((a) => a.id === sender && (a.chats === "all" || a.chats.includes(chatId)));
   const fingerprints = new ToolFingerprints({ db, audit, notify });
   let topicPolicy = packTopicPolicy(new Policy([]), { persons });
+  // A pack file's old name for a key or role is read as the new one: one log line each per fushid process,
+  // however often the packs reload.
+  const renamedLogged = new Set<string>();
   const apply = (load: PackLoad, first: boolean) => {
     const before = first ? undefined : state.load;
     state.load = load;
+    for (const r of load.renamed) {
+      const line = `pack ${r.pack}: ${r.where} uses \`${r.old}\`, the old name of \`${r.now}\`, read as it: rename it once you won't go back to a release older than this one (an older one refuses the new name)`;
+      if (renamedLogged.has(line)) continue;
+      renamedLogged.add(line);
+      log(line);
+    }
     for (const p of load.packs) {
       const was = before?.packs.find((x) => x.name === p.name);
       if (was?.hash === p.hash) continue;
@@ -2395,7 +2412,8 @@ function installedPacks(
     topicPolicy: {
       idAnchors: (text: string) => topicPolicy.idAnchors(text),
       alertKeys: (a: Parameters<TopicPolicy["alertKeys"]>[0]) => topicPolicy.alertKeys(a),
-      warRoom: (s: Parameters<NonNullable<TopicPolicy["warRoom"]>>[0]) => topicPolicy.warRoom?.(s),
+      incidentRoom: (s: Parameters<NonNullable<TopicPolicy["incidentRoom"]>>[0]) =>
+        topicPolicy.incidentRoom?.(s),
     } satisfies TopicPolicy,
   };
 }

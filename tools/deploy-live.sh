@@ -1,8 +1,8 @@
 #!/bin/bash
 # Installs a FUSHI release: an annotated tag vX.Y.Z on main of FUSHI's GitHub repo (config.yaml's
-# upgrade.github, default roycefanproxy/fushi), downloaded from GitHub, never a bare commit and
-# never a dev checkout. See docs/m0/walkthroughs/upgrade.md §2.7 (prepare, the slot, the switch, the
-# launcher), §2.10 (going back, the restore) and §1 journeys e, h, j, l. The GitHub side (the scan, the
+# upgrade.github, default the upstream in src/core/upgrade/upstream.ts), downloaded from GitHub, never a
+# bare commit and never a dev checkout. See docs/m0/walkthroughs/upgrade.md §2.7 (prepare, the slot, the
+# switch, the launcher), §2.10 (going back, the restore) and §1 journeys e, h, j, l. The GitHub side (the scan, the
 # tag's checks, the download) is tools/github-release.ts, for chat and terminal alike. No git runs here:
 # what is trusted is GitHub's API and download host over TLS.
 #

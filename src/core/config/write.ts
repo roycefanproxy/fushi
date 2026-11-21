@@ -1,5 +1,5 @@
 // fushid's own writes to the persona's YAML files (T7, T18): the ACL (`/fushi allow`, `mode`, `kind`,
-// `ignore`, `alert-source`, the setup card) and config.yaml (`sessions.companyHosts` from a host card,
+// `ignore`, `alert-source`, the setup card) and config.yaml (`sessions.internalHosts` from a host card,
 // `voice.on` and `voice.stickers` from `/fushi voice` and `/fushi stickers`). Each write re-reads the file,
 // edits the YAML document in place (comments and order kept), checks the result against the file's schema
 // and replaces the file atomically (a temp file in the same folder, fsynced, renamed over it, the file's
@@ -271,22 +271,54 @@ export function setPersonaConfig(
   });
 }
 
-/** Adds one entry to a list in config.yaml (`sessions.companyHosts`); false when already listed. */
+/** Adds one entry to a list in config.yaml (`sessions.hostKinds.private`); false when already listed. */
 export function addPersonaConfigItem(
   file: string,
   path: readonly string[],
   item: string,
 ): { added: boolean; after: PersonaConfig } {
   const r = editYamlFile(file, PersonaConfig, (doc) => {
-    const seq = doc.getIn(path, true);
-    const current = isSeq(seq) ? (seq.toJSON() as unknown[]) : [];
-    if (current.includes(item)) return false;
-    if (isSeq(seq)) seq.add(doc.createNode(item));
-    else if (seq === undefined) doc.setIn(path, doc.createNode([item]));
-    else throw new ConfigWriteRefused(`${path.join(".")} is not a list`);
+    if (listItems(doc, path).includes(item)) return false;
+    appendItem(doc, path, item);
     return true;
   });
   return { added: r.changed, after: r.after };
+}
+
+/**
+ * Adds a host to the internal hosts in config.yaml, under the key the file already has: the old
+ * `sessions.companyHosts` while the file has it (never `sessions.internalHosts` beside it, which a rollback
+ * to a release that knows only the old name would refuse), else `sessions.internalHosts`. False when either
+ * key lists it already, so it is never listed twice.
+ */
+export function addInternalHostItem(
+  file: string,
+  host: string,
+): { added: boolean; key: "internalHosts" | "companyHosts"; after: PersonaConfig } {
+  let key: "internalHosts" | "companyHosts" = "internalHosts";
+  const r = editYamlFile(file, PersonaConfig, (doc) => {
+    key = doc.hasIn(["sessions", "companyHosts"]) ? "companyHosts" : "internalHosts";
+    const listed = [
+      ...listItems(doc, ["sessions", "internalHosts"]),
+      ...listItems(doc, ["sessions", "companyHosts"]),
+    ];
+    if (listed.includes(host)) return false;
+    appendItem(doc, ["sessions", key], host);
+    return true;
+  });
+  return { added: r.changed, key, after: r.after };
+}
+
+function listItems(doc: Document, path: readonly string[]): unknown[] {
+  const seq = doc.getIn(path, true);
+  return isSeq(seq) ? (seq.toJSON() as unknown[]) : [];
+}
+
+function appendItem(doc: Document, path: readonly string[], item: string): void {
+  const seq = doc.getIn(path, true);
+  if (isSeq(seq)) seq.add(doc.createNode(item));
+  else if (seq === undefined) doc.setIn(path, doc.createNode([item]));
+  else throw new ConfigWriteRefused(`${path.join(".")} is not a list`);
 }
 
 /**

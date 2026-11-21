@@ -67,7 +67,7 @@ export interface WorkspaceOptions {
   /** FUSHI's runtime home (`~/.fushi`). */
   fushiHome: string;
   home?: string;
-  companyHosts: () => readonly string[];
+  internalHosts: () => readonly string[];
   /** Every folder a session may write now (temp folders, granted folders): an import may not sit in one. */
   sessionWritable: () => readonly string[];
   now?: () => Date;
@@ -376,7 +376,7 @@ export class Workspace {
     const host = remoteHost(remote);
     if (host === undefined)
       return { ok: false, reason: "a clone is from a code host; a folder on this Mac is an `import`" };
-    const hosts = [...this.#o.companyHosts(), ...KNOWN_CODE_HOSTS];
+    const hosts = [...this.#o.internalHosts(), ...KNOWN_CODE_HOSTS];
     if (!matchesAny(host, hosts))
       return { ok: false, reason: `${host} is neither a company host nor a known code host` };
     const existing = this.#o.repos.current().find((r) => r.remote === remote);
@@ -428,7 +428,7 @@ export class Workspace {
     const bad = remoteProblem(origin);
     if (bad) return { ok: false, reason: `its origin ${origin}: ${bad}` };
     const host = remoteHost(origin);
-    if (host !== undefined && !matchesAny(host, [...this.#o.companyHosts(), ...KNOWN_CODE_HOSTS]))
+    if (host !== undefined && !matchesAny(host, [...this.#o.internalHosts(), ...KNOWN_CODE_HOSTS]))
       return {
         ok: false,
         reason: `its origin's host ${host} is neither a company host nor a known code host`,

@@ -21,15 +21,16 @@
 //       --allow-prerelease lets its Release be marked pre-release (the one exception, before the check
 //       publishes it; no Release, or a draft, still refuses).
 //
-// The repo: FUSHI_GITHUB_REPO, else config.yaml's upgrade.github, else roycefanproxy/fushi. An optional token:
-// FUSHI_GITHUB_TOKEN. Tests only: FUSHI_GITHUB_API and FUSHI_GITHUB_CODELOAD (a fake GitHub), FUSHI_DEPLOY_BRANCH.
+// The repo: FUSHI_GITHUB_REPO, else config.yaml's upgrade.github, else the upstream
+// (src/core/upgrade/upstream.ts). A token: FUSHI_GITHUB_TOKEN (read-only; a private repo needs it). Tests
+// only: FUSHI_GITHUB_API and FUSHI_GITHUB_CODELOAD (a fake GitHub), FUSHI_DEPLOY_BRANCH.
 import { existsSync, readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parse } from "yaml";
 import { readScan, type ScanTag } from "../src/core/upgrade/cache.ts";
 import { DownloadError, getRelease } from "../src/core/upgrade/download.ts";
-import { DEFAULT_GITHUB_REPO, GITHUB_REPO, GitHub } from "../src/core/upgrade/github.ts";
+import { GITHUB_REPO, GitHub } from "../src/core/upgrade/github.ts";
 import {
   hasLedger,
   ledgerRow,
@@ -39,6 +40,7 @@ import {
   releaseRefusal,
   sightTag,
 } from "../src/core/upgrade/releases.ts";
+import { UPSTREAM } from "../src/core/upgrade/upstream.ts";
 
 const home = process.env.FUSHI_HOME || join(process.env.HOME ?? "", ".fushi");
 const persona = process.env.FUSHI_PERSONA || "fushi";
@@ -72,8 +74,7 @@ function github(note: boolean): GitHub {
   const cfg = upgradeConfig();
   if (note && cfg.repo !== undefined)
     say(`note: upgrade.repo in config.yaml isn't used any more: releases come from GitHub (upgrade.github)`);
-  const repo =
-    process.env.FUSHI_GITHUB_REPO || (typeof cfg.github === "string" ? cfg.github : DEFAULT_GITHUB_REPO);
+  const repo = process.env.FUSHI_GITHUB_REPO || (typeof cfg.github === "string" ? cfg.github : UPSTREAM);
   if (!GITHUB_REPO.test(repo))
     throw new Refusal("setup", `upgrade.github in config.yaml isn't a GitHub repo (owner/name): ${repo}`);
   return new GitHub({

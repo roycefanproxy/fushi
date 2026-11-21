@@ -64,7 +64,7 @@ export interface RiskContext {
   /** The persona's branch prefix, e.g. "fushi/". */
   branchPrefix: string;
   /** Company hosts (src/core/network/hosts.ts patterns), with any the owner allowed for this session. */
-  companyHosts: readonly string[];
+  internalHosts: readonly string[];
   /** Public documentation hosts a `WebFetch` may read without a tap (`sessions.publicDocHosts`). */
   publicDocHosts?: readonly string[];
   /**
@@ -192,7 +192,7 @@ export function classify(call: ProposedCall, ctx: RiskContext): RiskVerdict {
       // Local for Bash (the sandbox closes localhost ports), but not for WebFetch: the guard denies it.
       else if (isLoopbackHost(host)) v.risky(`network: WebFetch of ${host}, this machine`);
       else if (
-        !hostAllowed(host, ctx.companyHosts) &&
+        !hostAllowed(host, ctx.internalHosts) &&
         !matchesAny(host, ctx.publicDocHosts ?? []) &&
         !typedUrl(str("url"), ctx.typedUrls)
       )
@@ -1142,15 +1142,15 @@ class BashClassifier {
   }
 
   #allowed(host: string): boolean {
-    return hostAllowed(host, this.#ctx.companyHosts);
+    return hostAllowed(host, this.#ctx.internalHosts);
   }
 }
 
 /** Local, or matched by a company host pattern. */
-export function hostAllowed(host: string, companyHosts: readonly string[]): boolean {
+export function hostAllowed(host: string, internalHosts: readonly string[]): boolean {
   const h = host.toLowerCase().replace(/^\[|\]$/g, "");
   if (h === "" || h === "localhost" || h === "127.0.0.1" || h === "::1") return true;
-  return matchesAny(h, companyHosts);
+  return matchesAny(h, internalHosts);
 }
 
 /** The host a `WebFetch` URL names; undefined when it isn't an http(s) URL. */

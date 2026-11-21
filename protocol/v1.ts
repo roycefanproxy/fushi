@@ -717,6 +717,19 @@ export const DaemonStatus = z
       .describe(
         "The quarantined researcher (safeguards §5); absent from a daemon whose runtime has no research model.",
       ),
+    configRenamed: z
+      .array(
+        z.object({
+          old: z
+            .string()
+            .describe("The key's old name, as config.yaml has it, e.g. `sessions.companyHosts`."),
+          now: z.string().describe("Its new name, e.g. `sessions.internalHosts`."),
+        }),
+      )
+      .optional()
+      .describe(
+        "config.yaml keys still under an old name, each read as its new one (`fushi doctor` says to rename them); absent when there are none.",
+      ),
   })
   .meta({ id: "DaemonStatus", description: "The daemon's state." });
 export type DaemonStatus = z.infer<typeof DaemonStatus>;

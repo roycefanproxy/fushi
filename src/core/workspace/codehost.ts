@@ -1,8 +1,8 @@
 // The code-host port (T12, walkthrough coding.md §2.4, D6): core knows two roles and their shapes, a pack
-// supplies the commands. `mr_open_draft` opens a draft MR for a coding session's own branch; `mr_status`
-// reads an MR's state. fushid runs them itself through the manifest runner (no session is offered a role
-// tool) and reads one JSON object from the output: for an MR's state only `state`, `draft` and `sha`, so
-// review comments and pipeline logs never reach a session (G5). No code host is named here.
+// supplies the commands. `change_open_draft` opens a draft MR for a coding session's own branch;
+// `change_status` reads an MR's state. fushid runs them itself through the manifest runner (no session is
+// offered a role tool) and reads one JSON object from the output: for an MR's state only `state`, `draft`
+// and `sha`, so review comments and pipeline logs never reach a session (G5). No code host is named here.
 import type { ToolResult } from "../manifests/run.ts";
 import type { ToolRole, ToolSpec } from "../manifests/schema.ts";
 
@@ -51,7 +51,7 @@ export class CodeHost {
     a: { repo: string; branch: string; target: string; title: string; description: string },
     ctx: { sessionId: string; signal: AbortSignal },
   ): Promise<HostAnswer<DraftMr>> {
-    const spec = this.tool("mr_open_draft");
+    const spec = this.tool("change_open_draft");
     if (!spec) return { ok: false, kind: "no_tool", reason: "no MR tool is installed" };
     const out = await this.#run(spec, a, ctx);
     if (!out.ok) return out;
@@ -86,7 +86,7 @@ export class CodeHost {
     a: { repo: string; url: string },
     ctx: { sessionId: string; signal: AbortSignal },
   ): Promise<HostAnswer<MrStatus>> {
-    const spec = this.tool("mr_status");
+    const spec = this.tool("change_status");
     if (!spec) return { ok: false, kind: "no_tool", reason: "no MR status tool is installed" };
     const out = await this.#run(spec, a, ctx);
     if (!out.ok) return out;

@@ -1,8 +1,9 @@
 // Config file schemas (T3): the persona's ACL, the persona config and the repo registry. Unknown fields
 // are refused.
 import { z } from "zod";
-import { checkHostPattern, coveredBy, hostPatternList } from "../network/hosts.ts";
-import { DEFAULT_GITHUB_REPO, GITHUB_REPO } from "../upgrade/github.ts";
+import { checkHostPattern, coveredBy, hostPatternArray, hostPatternList } from "../network/hosts.ts";
+import { GITHUB_REPO } from "../upgrade/github.ts";
+import { UPSTREAM } from "../upgrade/upstream.ts";
 import { FIELD_PATH } from "./fieldpath.ts";
 import { internalId } from "./ids.ts";
 
@@ -171,6 +172,9 @@ const registrableDomain = z
     return c.ok && c.kind === "name" && d.split(".").length >= 2;
   }, "a registrable domain, like example-corp.test: lower case, no wildcard, no IP");
 
+/** The most `sessions.internalHosts` holds, its old name's entries merged in. */
+const INTERNAL_HOSTS_MAX = 200;
+
 export const PersonaConfig = z
   .object({
     /**
@@ -276,12 +280,21 @@ export const PersonaConfig = z
     sessions: z
       .object({
         /**
-         * Company hosts: the sandbox's network allowlist for owner and coding sessions and the risk
-         * classifier's "inside the company" test (src/core/network/hosts.ts): `example.com` matches itself
-         * and its subdomains, `*.example.com` its subdomains only, an IPv4 address only itself. fushid
-         * adds to it when the owner taps "Allow for sessions" on a blocked-host card (never the model).
+         * Internal hosts, the organisation's own: the sandbox's network allowlist for owner and coding
+         * sessions and the risk classifier's "inside the company" test (src/core/network/hosts.ts):
+         * `example.com` matches itself and its subdomains, `*.example.com` its subdomains only, an IPv4
+         * address only itself. fushid adds to it when the owner taps "Allow for sessions" on a blocked-host
+         * card (never the model). The deprecated `companyHosts` below is merged in at load.
          */
-        companyHosts: hostPatternList(200),
+        internalHosts: hostPatternList(INTERNAL_HOSTS_MAX),
+        /**
+         * Deprecated (the old name of `internalHosts`): still accepted, so a config written for it loads (and
+         * a rollback to a release that knew only this name still loads a file that keeps it), and merged into
+         * `internalHosts` at load; fushid's start log and `fushi doctor` say to rename it. The blocked-host
+         * card's "Allow for sessions" adds to this key while the file has it, never a second key beside it.
+         * Read `internalHosts`, never this.
+         */
+        companyHosts: hostPatternArray(INTERNAL_HOSTS_MAX).optional(),
         /**
          * Public documentation hosts a session's `WebFetch` may read without the owner's tap, besides the
          * company hosts. Same patterns; empty by default.
@@ -295,7 +308,7 @@ export const PersonaConfig = z
         docHosts: hostPatternList(100),
         /**
          * The network floor (safeguards §3): which hosts outsiders can't read. A session's sandbox reaches
-         * only `companyHosts`, `docHosts` and repo `hosts` entries a `private` pattern covers (the same
+         * only `internalHosts`, `docHosts` and repo `hosts` entries a `private` pattern covers (the same
          * pattern, or a wider one). `multiTenant` hosts (package registries, code hosts, SaaS APIs where any
          * tenant can receive data) are denied in every sandbox, and reached only through pack tools and
          * fushid's own tools. `credentialed` hosts (a company API that accepts the owner's own login token,
@@ -561,13 +574,14 @@ export const PersonaConfig = z
       .strict()
       .prefault({}),
     /**
-     * Upgrades (upgrade walkthrough §3 default 9): FUSHI's GitHub repo, `owner/name`, whose release tags
-     * `/fushi upgrade` installs, read through GitHub's REST API without a token. Read live. `repo` (the old
-     * clone-based source) is still accepted but unused: `/fushi upgrade` says so in one line.
+     * Upgrades (upgrade walkthrough §3 default 9): FUSHI's GitHub repo, `owner/name` (default: the
+     * upstream, src/core/upgrade/upstream.ts), whose release tags `/fushi upgrade` installs, read through
+     * GitHub's REST API (a private repo needs the read-only `FUSHI_GITHUB_TOKEN` secret). Read live. `repo`
+     * (the old clone-based source) is still accepted but unused: `/fushi upgrade` says so in one line.
      */
     upgrade: z
       .object({
-        github: z.string().regex(GITHUB_REPO, "a GitHub repo, owner/name").default(DEFAULT_GITHUB_REPO),
+        github: z.string().regex(GITHUB_REPO, "a GitHub repo, owner/name").default(UPSTREAM),
         /** Unused since releases come from GitHub; kept so an older config still loads. */
         repo: z.string().max(200).optional(),
       })
@@ -578,7 +592,7 @@ export const PersonaConfig = z
      * covers the domain, its apex and every subdomain. The researcher never fetches them (safeguards §5, and
      * it isn't offered while the list is empty); the network floor's start note names a listed host under
      * them that no `sessions.hostKinds` entry classifies (§3: it still counts as multi-tenant). What a
-     * session's sandbox reaches stays `sessions.companyHosts`, `docHosts` and the floor. Empty by default.
+     * session's sandbox reaches stays `sessions.internalHosts`, `docHosts` and the floor. Empty by default.
      * Read at start.
      */
     company: z
@@ -591,7 +605,7 @@ export const PersonaConfig = z
      * The quarantined researcher (safeguards §5): web research for group sessions and owner sessions,
      * from people's own words. Its `WebFetch` runs on this machine, inside the company network, so it is
      * offered only once `enabled` is true and `company.domains` names the company's own domains (refused,
-     * besides `sessions.companyHosts` and the floor's private and credentialed hosts). Off by default. Read
+     * besides `sessions.internalHosts` and the floor's private and credentialed hosts). Off by default. Read
      * at start.
      */
     research: z
@@ -617,12 +631,52 @@ export const PersonaConfig = z
       .prefault({}),
   })
   .strict()
-  // The deprecated `research.companyDomains` joins `company.domains` (its entries after the new list's).
-  .transform((c) => {
-    const old = c.research.companyDomains;
-    if (old === undefined) return c;
-    return { ...c, company: { ...c.company, domains: [...new Set([...c.company.domains, ...old])] } };
+  // Old names join the new ones, each list's entries after the new list's, every entry once: the deprecated
+  // `research.companyDomains` joins `company.domains`, and `sessions.companyHosts` joins
+  // `sessions.internalHosts` (at most INTERNAL_HOSTS_MAX together).
+  .transform((c, ctx) => {
+    const domains = c.research.companyDomains;
+    const hosts = c.sessions.companyHosts;
+    const internalHosts =
+      hosts === undefined ? c.sessions.internalHosts : [...new Set([...c.sessions.internalHosts, ...hosts])];
+    if (internalHosts.length > INTERNAL_HOSTS_MAX) {
+      ctx.issues.push({
+        code: "custom",
+        input: c.sessions,
+        path: ["sessions", "internalHosts"],
+        message: `at most ${INTERNAL_HOSTS_MAX} hosts in sessions.internalHosts and its old name, sessions.companyHosts, together`,
+      });
+      return z.NEVER;
+    }
+    return {
+      ...c,
+      ...(domains !== undefined
+        ? { company: { ...c.company, domains: [...new Set([...c.company.domains, ...domains])] } }
+        : {}),
+      sessions: { ...c.sessions, internalHosts },
+    };
   });
+
+/**
+ * The key config.yaml keeps its internal hosts under, as fushid names it to the owner and the blocked-host
+ * card writes it: the old `sessions.companyHosts` while the file still has that key, else
+ * `sessions.internalHosts`.
+ */
+export function internalHostsKey(sessions: { companyHosts?: unknown }): "internalHosts" | "companyHosts" {
+  return sessions.companyHosts === undefined ? "internalHosts" : "companyHosts";
+}
+
+/**
+ * The config.yaml keys still under an old name, each read as its new one: fushid's start log and
+ * `fushi doctor` say to rename them. (`research.companyDomains` has its own one-time DM.)
+ */
+export function renamedConfigKeys(c: {
+  sessions: { companyHosts?: unknown };
+}): Array<{ old: string; now: string }> {
+  return internalHostsKey(c.sessions) === "companyHosts"
+    ? [{ old: "sessions.companyHosts", now: "sessions.internalHosts" }]
+    : [];
+}
 
 function envNameList() {
   return z
@@ -657,7 +711,7 @@ export const SetupStep = z
     command: z.array(z.string().min(1).max(500)).min(1).max(50),
     kind: z.enum(["install", "build"]),
     /**
-     * Hosts an `install` step may reach (`companyHosts` patterns), through the host proxy only, whatever
+     * Hosts an `install` step may reach (`internalHosts` patterns), through the host proxy only, whatever
      * their kind: a package registry is multi-tenant, out of every session's sandbox (safeguards §3), so
      * setup steps are how coding sessions get dependencies.
      */
@@ -815,7 +869,7 @@ export const RepoEntry = z
      */
     readable: z.array(z.string().min(1).max(500)).max(10).optional(),
     /**
-     * Extra hosts this repo's coding sessions may reach, `companyHosts` patterns: their sandbox takes only
+     * Extra hosts this repo's coding sessions may reach, `internalHosts` patterns: their sandbox takes only
      * those `sessions.hostKinds.private` covers (safeguards §3); a package mirror others can publish to is
      * multi-tenant, for the setup steps' `hosts` instead.
      */

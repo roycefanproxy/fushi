@@ -1,6 +1,7 @@
 // T14: loading packs at start (walkthrough knowledge.md journey a, §2.1–2.2, §2.7): the bundled packs,
 // an in-house-style pack, refusals as a whole, doc-level refusals and notes, audiences, the index check,
-// skill links, the start notice, and the pack policy's alert keys, war rooms and ID patterns.
+// skill links, the start notice, and the pack policy's alert keys, incident rooms (and their old key) and ID
+// patterns.
 import assert from "node:assert/strict";
 import {
   chmodSync,
@@ -426,7 +427,7 @@ describe("pack policy: alert keys, war rooms, ID patterns (journey i)", () => {
     const p = acmePolicy();
     const shared = { chatId: "lark:oc_war", name: "Downstream ledger-db High Error Rate" };
     assert.deepEqual(
-      p.warRoom({ text: "", contentType: "shared_chat", fromAlertSource: true, sharedChat: shared }),
+      p.incidentRoom({ text: "", contentType: "shared_chat", fromAlertSource: true, sharedChat: shared }),
       {
         chatId: "lark:oc_war",
         name: "Downstream ledger-db High Error Rate",
@@ -434,7 +435,7 @@ describe("pack policy: alert keys, war rooms, ID patterns (journey i)", () => {
       },
     );
     assert.equal(
-      p.warRoom({ text: "", contentType: "shared_chat", fromAlertSource: false, sharedChat: shared }),
+      p.incidentRoom({ text: "", contentType: "shared_chat", fromAlertSource: false, sharedChat: shared }),
       undefined,
     );
   });
@@ -476,29 +477,75 @@ describe("pack policy: alert keys, war rooms, ID patterns (journey i)", () => {
     });
   });
 
-  it("behind T11's TopicPolicy: a shared room's keys by the war_rooms pattern (a cut name's rule kept)", () => {
-    const policy = new Policy([
-      {
-        pack: "acme",
-        policy: PolicyFile.parse({
-          war_rooms: [
-            {
-              name: "^\\[(?<regionShort>[A-Z]{2})\\]\\[(?<date>[0-9]{2}-[0-9]{2})\\]-\\[(?<priority>P[0-9])\\] (?<rule>.+?)(?:\\.\\.\\.)?$",
-            },
-          ],
-        }),
-      },
-    ]);
-    const tp = packTopicPolicy(policy);
+  for (const key of ["incident_rooms", "war_rooms"])
+    it(`behind T11's TopicPolicy: a shared room's keys by the ${key} pattern (a cut name's rule kept)`, () => {
+      const policy = new Policy([
+        {
+          pack: "acme",
+          policy: PolicyFile.parse({
+            [key]: [
+              {
+                name: "^\\[(?<regionShort>[A-Z]{2})\\]\\[(?<date>[0-9]{2}-[0-9]{2})\\]-\\[(?<priority>P[0-9])\\] (?<rule>.+?)(?:\\.\\.\\.)?$",
+              },
+            ],
+          }),
+        },
+      ]);
+      const tp = packTopicPolicy(policy);
+      assert.deepEqual(
+        tp.incidentRoom?.({ chatId: "lark:oc_war", name: "[RA][11-14]-[P1] Downstream ledger-db Hi..." }),
+        {
+          rule: "Downstream ledger-db Hi",
+          keys: { regionShort: "RA", date: "11-14", priority: "P1", rule: "Downstream ledger-db Hi" },
+        },
+      );
+      assert.equal(tp.incidentRoom?.({ chatId: "lark:oc_war", name: "Release planning" }), undefined);
+      assert.equal(packTopicPolicy(new Policy([])).incidentRoom?.({ chatId: "c", name: "x" }), undefined);
+    });
+
+  it("the old key war_rooms reads as incident_rooms: merged after it, at most 20 together, logged once", () => {
+    const room = (name: string, shared_by?: string) => ({ name, ...(shared_by ? { shared_by } : {}) });
+    const rooms = [room("^INC-(?<id>[0-9]+) (?<rule>.+)$"), room("^(?<rule>.+)$", "anyone")];
     assert.deepEqual(
-      tp.warRoom?.({ chatId: "lark:oc_war", name: "[RA][11-14]-[P1] Downstream ledger-db Hi..." }),
-      {
-        rule: "Downstream ledger-db Hi",
-        keys: { regionShort: "RA", date: "11-14", priority: "P1", rule: "Downstream ledger-db Hi" },
-      },
+      PolicyFile.parse({ war_rooms: rooms }),
+      PolicyFile.parse({ incident_rooms: rooms }),
+      "the old key alone parses exactly as the new one",
     );
-    assert.equal(tp.warRoom?.({ chatId: "lark:oc_war", name: "Release planning" }), undefined);
-    assert.equal(packTopicPolicy(new Policy([])).warRoom?.({ chatId: "c", name: "x" }), undefined);
+    const both = PolicyFile.parse({ incident_rooms: [rooms[0]], war_rooms: [rooms[1]] });
+    assert.deepEqual(
+      both.incident_rooms.map((r) => [r.name, r.shared_by]),
+      [
+        ["^INC-(?<id>[0-9]+) (?<rule>.+)$", "alert_source"],
+        ["^(?<rule>.+)$", "anyone"],
+      ],
+    );
+    assert.ok(!("war_rooms" in both), "only the new key is read");
+    const many = (n: number) => Array.from({ length: n }, (_, i) => room(`^r${i} (?<rule>.+)$`));
+    assert.ok(PolicyFile.safeParse({ incident_rooms: many(10), war_rooms: many(10) }).success);
+    const over = PolicyFile.safeParse({ incident_rooms: many(10), war_rooms: many(11) });
+    assert.ok(!over.success);
+    assert.match(
+      over.error.message,
+      /at most 20 incident rooms in incident_rooms and its old name, war_rooms/,
+    );
+
+    const newKey = loadPacks(opts(acmeHome()));
+    const oldKey = loadPacks(
+      opts(
+        acmeHome((f) => {
+          f["policy.yaml"] = (f["policy.yaml"] ?? "").replace("incident_rooms:", "war_rooms:");
+        }),
+      ),
+    );
+    assert.deepEqual(oldKey.refused, []);
+    assert.equal(oldKey.policy.incidentRoomCount, newKey.policy.incidentRoomCount);
+    const shared = { chatId: "lark:oc_war", name: "Downstream ledger-db High Error Rate" };
+    const share = { text: "", contentType: "shared_chat", fromAlertSource: true, sharedChat: shared };
+    assert.deepEqual(oldKey.policy.incidentRoom(share), newKey.policy.incidentRoom(share));
+    assert.deepEqual(newKey.renamed, []);
+    assert.deepEqual(oldKey.renamed, [
+      { pack: "acme", where: "policy.yaml", old: "war_rooms", now: "incident_rooms" },
+    ]);
   });
 
   it("a card read by the core's card reader: run-on fields give their values; a long card keeps its link ID", () => {

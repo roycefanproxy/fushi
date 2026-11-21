@@ -65,7 +65,7 @@ function grantedWorld(extra: Partial<SessionManagerOptions> = {}) {
   const ref: { notes?: string } = {};
   const h = harness({
     persona: {
-      sessions: { companyHosts: ["example.internal"], hostKinds: { private: ["example.internal"] } },
+      sessions: { internalHosts: ["example.internal"], hostKinds: { private: ["example.internal"] } },
     },
     extra: {
       writeGrants: {

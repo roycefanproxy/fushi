@@ -62,6 +62,8 @@ export interface ConsoleOptions {
   releases?: ConsoleServices["releases"];
   /** Safeguards §5: `daemon.status`'s `research`. */
   research?: () => DaemonStatus["research"];
+  /** config.yaml keys still under an old name, for `daemon.status`. */
+  configRenamed?: () => DaemonStatus["configRenamed"];
   /** T16, for tests: `daemon.status`'s `supervisor` (fushid reads `XPC_SERVICE_NAME`) and `pid`. */
   supervisor?: "launchd" | "manual";
   pid?: number;
@@ -106,6 +108,7 @@ export function wireConsole(w: ConsoleWiring): Console {
       snapshot: lifecycle.snapshot,
       ...(w.packs ? { packs: w.packs } : {}),
       ...(w.research ? { research: w.research } : {}),
+      ...(w.configRenamed ? { configRenamed: w.configRenamed } : {}),
       ...(w.commit ? { commit: w.commit } : {}),
       ...(w.version ? { version: w.version } : {}),
       ...(w.trial ? { trial: w.trial } : {}),

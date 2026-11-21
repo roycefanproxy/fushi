@@ -1,14 +1,14 @@
 // FUSHI's releases on GitHub (upgrade walkthrough §2.1–§2.3, §2.7): the REST API of the repo named by
-// `upgrade.github`, read without a token (the repo is public; an optional token only raises the rate limit,
-// 60 requests an hour without one). Only https://api.github.com and https://codeload.github.com are ever
-// contacted: a redirect anywhere else is refused, and the token goes to the API only. Every request has a
+// `upgrade.github` (default: the upstream, ./upstream.ts). A public repo reads without a token (60 requests
+// an hour; a token raises that); a private one, such as the upstream, needs a read-only token. Only
+// https://api.github.com and https://codeload.github.com are ever contacted: a redirect anywhere else is
+// refused, and the token goes to the API only. Every request has a
 // timeout and every body a size cap. Shared by fushid (the scan) and tools/github-release.ts (the download).
 import { createWriteStream } from "node:fs";
 import { rm } from "node:fs/promises";
 
 export const GITHUB_API = "https://api.github.com";
 export const GITHUB_CODELOAD = "https://codeload.github.com";
-export const DEFAULT_GITHUB_REPO = "roycefanproxy/fushi";
 /** A release tarball is about 2 MB; anything past this is refused while it downloads. */
 export const TARBALL_MAX_BYTES = 50 * 1024 * 1024;
 const JSON_MAX_BYTES = 8 * 1024 * 1024;

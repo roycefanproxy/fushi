@@ -10,7 +10,7 @@
 //   - the company's own domains (`company.domains`): each registrable domain, its apex and every
 //     subdomain. `WebFetch` runs on this machine, inside the company network, so this list is the boundary
 //     for intranet names; the researcher isn't offered at all while it is empty (./config.ts);
-//   - the company hosts (`sessions.companyHosts`), and the floor's private and credentialed hosts
+//   - the company hosts (`sessions.internalHosts`), and the floor's private and credentialed hosts
 //     (`sessions.hostKinds`), a `*.x` pattern covering `x` too;
 //   - each of those with the host as written, without a leading `www.` and with one: the CLI follows a
 //     redirect that only adds or drops `www.`;
@@ -26,8 +26,8 @@ export interface PublicWebRules {
    * its apex and every subdomain.
    */
   companyDomains: readonly string[];
-  /** `sessions.companyHosts`. */
-  companyHosts: readonly string[];
+  /** `sessions.internalHosts`. */
+  internalHosts: readonly string[];
   /** `sessions.hostKinds.private`. */
   privateHosts: readonly string[];
   /** `sessions.hostKinds.credentialed`. */
@@ -82,7 +82,7 @@ export function publicWebRefusal(url: unknown, rules: PublicWebRules): string | 
   const forms = [...new Set([host, bare, `www.${bare}`])];
   const listed = (patterns: readonly string[]) => forms.some((h) => patterns.some((p) => covers(p, h)));
   if (listed(rules.companyDomains)) return `${host}: a company domain`;
-  if (listed(rules.companyHosts)) return `${host}: a company host`;
+  if (listed(rules.internalHosts)) return `${host}: a company host`;
   if (listed(rules.privateHosts)) return `${host}: a private host`;
   if (listed(rules.credentialedHosts)) return `${host}: a company API host`;
   if (NOT_PUBLIC.has(labels.at(-1) ?? "")) return `${host}: not a public name`;

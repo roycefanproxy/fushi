@@ -629,7 +629,7 @@ export function guardFor(
         tmpdir,
         fushiHome: o.paths.home,
         branchPrefix: `${o.paths.persona}/`,
-        companyHosts: sessionHosts(o, build.home, build.lives, row.sessionId),
+        internalHosts: sessionHosts(o, build.home, build.lives, row.sessionId),
         publicDocHosts: o.persona.sessions.publicDocHosts,
         // Safeguards §2.4: a clean owner session fetches a URL the owner typed with no card.
         ...(cleanFetchesTyped(def) && !live().integrity.outside && live().ownerUrls

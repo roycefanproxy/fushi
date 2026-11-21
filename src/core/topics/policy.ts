@@ -31,16 +31,19 @@ export interface AlertKeys {
   resolved: boolean;
 }
 
-/** A group an alert source shared, read by the policy's war-room name patterns. */
-export interface WarRoomShare {
+/** A group an alert source shared, read by the policy's incident-room name patterns. */
+export interface IncidentRoomShare {
   /** The shared group's internal ID. */
   chatId: string;
   /** Its name. */
   name: string;
 }
 
-/** What a war room's name says: its named groups, the rule among them (often cut short, then a prefix). */
-export interface WarRoomKeys {
+/**
+ * What an incident room's name says: its named groups, the rule among them (often cut short, then a
+ * prefix).
+ */
+export interface IncidentRoomKeys {
   rule?: string;
   keys: Record<string, string>;
 }
@@ -51,10 +54,11 @@ export interface TopicPolicy {
   /** An alert source's message: its keys and IDs. Only called for allowlisted alert sources' messages. */
   alertKeys(alert: AlertInput): AlertKeys;
   /**
-   * A group an alert source shared: the keys its name carries, by the policy's war-room patterns; undefined
-   * when no pattern matches (or the policy declares none), and the Linker then matches the whole name.
+   * A group an alert source shared: the keys its name carries, by the policy's incident-room patterns;
+   * undefined when no pattern matches (or the policy declares none), and the Linker then matches the whole
+   * name.
    */
-  warRoom?(share: WarRoomShare): WarRoomKeys | undefined;
+  incidentRoom?(share: IncidentRoomShare): IncidentRoomKeys | undefined;
 }
 
 /** One alert source's extraction, as a pack declares it (T14's `policy.yaml` carries the same). */
@@ -75,8 +79,8 @@ export interface TopicPolicySpec {
   /** Declared ID patterns (alert, incident, ticket, trace …) for every message. */
   patterns?: readonly { kind: string; pattern: string; ignoreCase?: boolean }[];
   alertSources?: readonly AlertSourceSpec[];
-  /** War-room name patterns: regexes whose named groups (`rule`, `region` …) are the room's keys. */
-  warRooms?: readonly string[];
+  /** Incident-room name patterns: regexes whose named groups (`rule`, `region` …) are the room's keys. */
+  incidentRooms?: readonly string[];
 }
 
 export class TopicPolicyError extends Error {}
@@ -147,20 +151,20 @@ const clean = (v: string) => v.replace(/\s+/g, " ").trim();
 export function declaredTopicPolicy(spec: TopicPolicySpec = {}): TopicPolicy {
   const patterns: AnchorPattern[] = compileAnchorPatterns(spec.patterns ?? []);
   const sources = (spec.alertSources ?? []).map(compile);
-  const rooms = (spec.warRooms ?? []).map((src, i) => {
+  const rooms = (spec.incidentRooms ?? []).map((src, i) => {
     try {
       return new RegExp(src, "u");
     } catch (err) {
-      throw new TopicPolicyError(`war room ${i}: ${(err as Error).message}`);
+      throw new TopicPolicyError(`incident room ${i}: ${(err as Error).message}`);
     }
   });
   const idAnchors = (text: string) => extractAnchors(text, patterns);
   return {
     idAnchors,
-    warRoom(share: WarRoomShare): WarRoomKeys | undefined {
+    incidentRoom(share: IncidentRoomShare): IncidentRoomKeys | undefined {
       for (const re of rooms) {
         const m = re.exec(share.name.trim());
-        if (m) return warRoomKeys(m.groups ?? {});
+        if (m) return incidentRoomKeys(m.groups ?? {});
       }
       return undefined;
     },
@@ -203,8 +207,8 @@ export function declaredTopicPolicy(spec: TopicPolicySpec = {}): TopicPolicy {
   };
 }
 
-/** A war room's keys from its name pattern's named groups (blank ones left out). */
-export function warRoomKeys(groups: Readonly<Record<string, string | undefined>>): WarRoomKeys {
+/** An incident room's keys from its name pattern's named groups (blank ones left out). */
+export function incidentRoomKeys(groups: Readonly<Record<string, string | undefined>>): IncidentRoomKeys {
   const keys: Record<string, string> = {};
   for (const [k, v] of Object.entries(groups)) if (v !== undefined && clean(v) !== "") keys[k] = clean(v);
   return { ...(keys.rule !== undefined ? { rule: keys.rule } : {}), keys };

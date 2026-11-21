@@ -49,7 +49,7 @@ const LOCAL_URLS = [
 
 describe("WebFetch never reaches this machine, in any profile (safeguards §3)", () => {
   it("owner: localhost, 127.0.0.0/8, 0.0.0.0 and ::1, however spelled, are denied with no tap, even listed as company hosts; a company host still runs", async () => {
-    const h = harness({ persona: { sessions: { companyHosts: ["corp.example", "127.0.0.1"] } } });
+    const h = harness({ persona: { sessions: { internalHosts: ["corp.example", "127.0.0.1"] } } });
     const { q } = await started(h, "e1", dm("hi"));
     let n = 0;
     for (const url of LOCAL_URLS) {
@@ -287,7 +287,7 @@ describe("[mac] egress probes: names outside the allowlist, through every resolv
   it("[mac] owner: getaddrinfo, dscacheutil, dig, nslookup, Node's resolvers and curl resolve nothing; the proxy refuses a disallowed name unresolved", async () => {
     // Private (safeguards §3 network floor): the sandbox reaches it.
     const h = harness({
-      persona: { sessions: { companyHosts: ["corp.test"], hostKinds: { private: ["corp.test"] } } },
+      persona: { sessions: { internalHosts: ["corp.test"], hostKinds: { private: ["corp.test"] } } },
     });
     const { q } = await started(h, "e1", dm("hi"));
     // The owner session's sandbox and environment exactly as fushid passed them to the SDK.
@@ -426,7 +426,7 @@ describe("[mac] WebFetch through the real CLI", { skip: NO_REAL_SANDBOX || NO_LO
     const port = await listen(local, "::");
     // Private (safeguards §3 network floor): the sandbox reaches it.
     const h = harness({
-      persona: { sessions: { companyHosts: ["corp.test"], hostKinds: { private: ["corp.test"] } } },
+      persona: { sessions: { internalHosts: ["corp.test"], hostKinds: { private: ["corp.test"] } } },
     });
     const { q } = await started(h, "e1", dm("hi"));
     try {

@@ -1271,7 +1271,7 @@ export class SessionManager implements SessionsForRouter {
       },
       ...(resume ? { resume } : {}),
       // The network floor (safeguards §3): the sandbox reaches the session's private hosts only.
-      companyHosts: net.allowed,
+      internalHosts: net.allowed,
       ...(net.denied.length > 0 ? { deniedHosts: net.denied } : {}),
       ...(def.sandbox.tmpdir === "scratch" ? { tmpdir: dirs.scratch } : sessionTmpdir(this.#o)),
       ...(live.job

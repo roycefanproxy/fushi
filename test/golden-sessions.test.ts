@@ -1,7 +1,7 @@
 // Goldens of the Claude runtime's session options (test/support/golden.ts): what a session's `query()` is
 // given (src/runtimes/claude/options.ts over the profile builders in src/core/sessions/profiles.ts), taken
 // end to end from the session manager with the fake Agent SDK, over a fixed matrix: each profile bare and
-// with the network floor (`companyHosts`, `docHosts` and every `hostKinds` kind) and a pack manifest tool;
+// with the network floor (`internalHosts`, `docHosts` and every `hostKinds` kind) and a pack manifest tool;
 // an owner session clean and tainted (after the owner allowed it a host on a card: its process now the
 // tainted owner, safeguards §4 step 4), with folder grants;
 // coding sessions restricted (with repo hosts, `writable` and `readable`), `readsHome`, and with a short
@@ -34,7 +34,7 @@ tempUnderTmp();
 
 /** The network floor's inputs: one host of every kind, an unclassified one, and a doc host. */
 const SESSIONS = {
-  companyHosts: [
+  internalHosts: [
     "example.internal",
     "registry.example.internal",
     "auth.example.internal",
@@ -223,7 +223,7 @@ function sessionsWorld(o: { full: boolean; grants?: boolean }) {
     db: h.db,
     audit: h.audit,
     configFile: h.paths.personaConfigFile,
-    companyHosts: SESSIONS.companyHosts,
+    internalHosts: SESSIONS.internalHosts,
     hostKinds: SESSIONS.hostKinds,
     owner: {} as never,
     out: {} as never,

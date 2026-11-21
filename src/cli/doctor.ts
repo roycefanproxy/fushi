@@ -102,6 +102,10 @@ export function stateCheck(st: DaemonStatus, now: Date): CheckResult[] {
     warns.push(
       `web research not offered: ${st.research.missing ?? "a setting is missing"} (config.yaml \`research.enabled\`, \`company.domains\`)`,
     );
+  for (const r of st.configRenamed ?? [])
+    warns.push(
+      `config.yaml uses \`${r.old}\`, the old name of \`${r.now}\` (read as it): rename it once you won't go back to a release older than this one (an older one refuses the new name)`,
+    );
   if (warns.length === 0) return [{ name, level: "ok", detail: st.state }];
   return warns.map((detail) => ({ name, level: "warn" as const, detail }));
 }

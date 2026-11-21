@@ -14,7 +14,10 @@ import type { PrepareResult } from "../core/upgrade/upgrades.ts";
 /** Prepare can take a while: a download, an install (one online try), the check. */
 const PREPARE_TIMEOUT_MS = 15 * 60_000;
 
-/** The optional secret that raises GitHub's rate limit (`fushi secret set FUSHI_GITHUB_TOKEN`); never needed. */
+/**
+ * The GitHub token secret (`fushi secret set FUSHI_GITHUB_TOKEN`, read-only): a private repo, such as the
+ * upstream, needs it; on a public one it only raises the rate limit.
+ */
 export const GITHUB_TOKEN_SECRET = "FUSHI_GITHUB_TOKEN";
 
 /** Where GitHub is: the real one, or (tests) a fake one's origins. */

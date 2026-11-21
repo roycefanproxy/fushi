@@ -377,7 +377,7 @@ function ownerRisk(home: string): RiskContext {
     scratch: `${home}/.fushi/personas/fushi/sessions/s1/tmp`,
     fushiHome: `${home}/.fushi`,
     branchPrefix: "fushi/",
-    companyHosts: [],
+    internalHosts: [],
   };
 }
 
@@ -561,7 +561,7 @@ describe("write grants: creating a file counts as overwriting one", () => {
     scratch: `${HOME}/.fushi/personas/fushi/sessions/s1/tmp`,
     fushiHome: `${HOME}/.fushi`,
     branchPrefix: "fushi/",
-    companyHosts: [],
+    internalHosts: [],
   };
   const bash = (command: string, c = ctx) => classify({ tool: "Bash", input: { command } }, c);
 
@@ -695,7 +695,7 @@ describe("workspace_request install: an allowlisted brew command, outside the sa
         scratch: "/Users/o/.fushi/x",
         fushiHome: "/Users/o/.fushi",
         branchPrefix: "fushi/",
-        companyHosts: [],
+        internalHosts: [],
       },
     );
     assert.match(v.reasons.join(" "), /system: brew install changes installed software/);
@@ -984,7 +984,7 @@ describe("write grants: the real sandbox [mac]", () => {
             throw new Error("not used");
           },
           abortController: new AbortController(),
-          companyHosts: [],
+          internalHosts: [],
         },
         home,
       ).sandbox;
@@ -1036,7 +1036,7 @@ describe("write grants: the real sandbox [mac]", () => {
         throw new Error("not used");
       },
       abortController: new AbortController(),
-      companyHosts: [],
+      internalHosts: [],
       tmpdir: tmpdir(),
     };
     const root = cliTmpRootOf(input, home);
@@ -1082,7 +1082,7 @@ describe("write grants: the real sandbox [mac]", () => {
           throw new Error("not used");
         },
         abortController: new AbortController(),
-        companyHosts: [],
+        internalHosts: [],
         tmpdir: tmpdir(),
       },
       home,

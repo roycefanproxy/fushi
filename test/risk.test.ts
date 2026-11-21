@@ -15,7 +15,7 @@ const coding: RiskContext = {
   scratch: SCRATCH,
   fushiHome: `${HOME}/.fushi`,
   branchPrefix: "fushi/",
-  companyHosts: ["corp.example", "code.corp.example"],
+  internalHosts: ["corp.example", "code.corp.example"],
   riskyTools: new Set(["mcp__fushi__restart_service"]),
 };
 /** An owner DM session: no worktree; cwd is the persona folder. */
@@ -103,12 +103,12 @@ describe("file tools", () => {
       { ...coding, publicDocHosts: ["*.example.org"] },
     ],
     ["WebFetch", { url: "https://example.org/" }, "risky", { ...coding, publicDocHosts: ["*.example.org"] }],
-    ["WebFetch", { url: "http://10.0.0.5/x" }, "risky", { ...coding, companyHosts: ["*.corp.example"] }],
-    ["WebFetch", { url: "http://10.0.0.5/x" }, "safe", { ...coding, companyHosts: ["10.0.0.5"] }],
+    ["WebFetch", { url: "http://10.0.0.5/x" }, "risky", { ...coding, internalHosts: ["*.corp.example"] }],
+    ["WebFetch", { url: "http://10.0.0.5/x" }, "safe", { ...coding, internalHosts: ["10.0.0.5"] }],
     // This machine is never a WebFetch host (the guard denies it outright), even listed as a company host.
     ["WebFetch", { url: "http://localhost:8080/" }, "risky"],
     ["WebFetch", { url: "https://[::1]/" }, "risky"],
-    ["WebFetch", { url: "http://127.1/" }, "risky", { ...coding, companyHosts: ["127.0.0.1"] }],
+    ["WebFetch", { url: "http://127.1/" }, "risky", { ...coding, internalHosts: ["127.0.0.1"] }],
     ["WebFetch", { url: "http://0.0.0.0:3000/" }, "risky"],
     ["WebSearch", { query: "node 26 release notes" }, "safe"],
   ];

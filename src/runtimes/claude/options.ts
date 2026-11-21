@@ -47,7 +47,7 @@ export interface ClaudeProfileInput extends ProfileInput {
   abortController: AbortController;
   resume?: string;
   /** The hosts the session's sandbox may reach: its private ones only (the network floor, safeguards §3). */
-  companyHosts: readonly string[];
+  internalHosts: readonly string[];
   /** Hosts its sandbox denies even where an allowed pattern covers them: the multi-tenant ones. */
   deniedHosts?: readonly string[];
   stderr?: (data: string) => void;
@@ -205,7 +205,7 @@ function sandboxNetwork(i: ClaudeProfileInput, sb: ProfileDef["sandbox"]) {
       return none;
     case "floor":
       return {
-        allowedDomains: networkDomains(i.companyHosts),
+        allowedDomains: networkDomains(i.internalHosts),
         ...(i.deniedHosts?.length ? { deniedDomains: networkDomains(i.deniedHosts) } : {}),
         strictAllowlist: true,
         // Unix sockets only in the session's own $TMPDIR: its tests' local servers, never another program's

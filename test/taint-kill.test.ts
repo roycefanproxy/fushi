@@ -71,7 +71,7 @@ describe("what taint changes: the kill [mac]", () => {
           throw new Error("not used");
         },
         abortController: new AbortController(),
-        companyHosts: [],
+        internalHosts: [],
       },
       home,
     ).sandbox;

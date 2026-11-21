@@ -212,7 +212,7 @@ function tempDb(): Db {
 
 let n = 0;
 
-function harness(persona: Record<string, unknown> = {}, o: { warRooms?: string[] } = {}) {
+function harness(persona: Record<string, unknown> = {}, o: { incidentRooms?: string[] } = {}) {
   const db = tempDb();
   const clock = {
     now: T0,
@@ -226,7 +226,10 @@ function harness(persona: Record<string, unknown> = {}, o: { warRooms?: string[]
   const groupSent: Array<{ chatId: string; message: OutboundMessage }> = [];
   const cfg = PersonaConfig.parse(persona);
   const audit = new AuditLog(db, { now: () => clock.now });
-  const policy = declaredTopicPolicy({ ...policySpec, ...(o.warRooms ? { warRooms: o.warRooms } : {}) });
+  const policy = declaredTopicPolicy({
+    ...policySpec,
+    ...(o.incidentRooms ? { incidentRooms: o.incidentRooms } : {}),
+  });
   let cards = 0;
   const linker = new TopicLinker({
     db,
@@ -651,7 +654,7 @@ describe("topics (c): a war room named by the pack's pattern, its rule cut short
     `[RA][11-13]-[P1] ${rule.length > cut ? `${rule.slice(0, cut)}...` : rule}`;
 
   it("links the share to the alert whose rule the room's cut rule begins, not to the chat's latest alert", async () => {
-    const h = harness({}, { warRooms: ROOMS });
+    const h = harness({}, { incidentRooms: ROOMS });
     const e30 = episode(await h.send(A, errorCard(), { from: BOT }));
     h.clock.advance(2);
     const e40 = episode(await h.send(A, otherCard(), { from: BOT }));
@@ -680,7 +683,7 @@ describe("topics (c): a war room named by the pack's pattern, its rule cut short
   });
 
   it("a room whose rule isn't cut matches it exactly; a name the pattern doesn't read falls back to the whole name", async () => {
-    const h = harness({}, { warRooms: ROOMS });
+    const h = harness({}, { incidentRooms: ROOMS });
     const e30 = episode(await h.send(A, errorCard(), { from: BOT }));
     await h.send(A, "", {
       from: BOT,
@@ -688,14 +691,14 @@ describe("topics (c): a war room named by the pack's pattern, its rule cut short
       sharedChat: { chatId: X, name: room(RULE, 200) },
     });
     assert.equal(getEpisode(h.db, e30)?.topicId, "T1");
-    const h2 = harness({}, { warRooms: ROOMS });
+    const h2 = harness({}, { incidentRooms: ROOMS });
     const e31 = episode(await h2.send(A, errorCard(), { from: BOT }));
     await h2.send(A, "", { from: BOT, contentType: "shared_chat", sharedChat: { chatId: X, name: RULE } });
     assert.equal(getEpisode(h2.db, e31)?.topicId, "T1");
   });
 
   it("a rule cut to a few characters, or one no open alert has, links the chats but no alert (Q8)", async () => {
-    const h = harness({}, { warRooms: ROOMS });
+    const h = harness({}, { incidentRooms: ROOMS });
     const e30 = episode(await h.send(A, errorCard(), { from: BOT }));
     await h.send(A, "", {
       from: BOT,
@@ -704,7 +707,7 @@ describe("topics (c): a war room named by the pack's pattern, its rule cut short
     });
     assert.deepEqual(h.chatsOf("T1"), [A, X].sort());
     assert.equal(getEpisode(h.db, e30)?.topicId, undefined);
-    const h2 = harness({}, { warRooms: ROOMS });
+    const h2 = harness({}, { incidentRooms: ROOMS });
     const e31 = episode(await h2.send(A, errorCard(), { from: BOT }));
     await h2.send(A, "", {
       from: BOT,

@@ -50,6 +50,8 @@ export interface StatusSource {
   packs?: () => PackReport;
   /** Safeguards §5: whether `research` is offered, and what's missing when it isn't. */
   research?: () => DaemonStatus["research"];
+  /** config.yaml keys still under an old name (read at start). */
+  configRenamed?: () => DaemonStatus["configRenamed"];
   /** T16: the checkout's commit, read once at start. */
   commit?: string;
   /** The release (`v0.3.0`) or `dev <commit>`, read once at start. */
@@ -127,6 +129,8 @@ export function daemonStatus(src: StatusSource): DaemonStatus {
   }
   const research = src.research?.();
   if (research) status.research = { ...research };
+  const renamed = src.configRenamed?.() ?? [];
+  if (renamed.length > 0) status.configRenamed = renamed.map((r) => ({ ...r }));
   const packs = src.packs?.();
   if (packs) {
     status.packs = packs.loaded.map((p) => ({ ...p }));

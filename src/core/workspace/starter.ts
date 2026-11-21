@@ -7,9 +7,9 @@
 //     per-session clone borrowing from FUSHI's clone (Trees, Q1); posts the header in the owner's DM, opens episode `origin: coding`
 //     rooted at it (linked to the brief's topic when it names one) and starts the session with exactly
 //     the rendered brief as its first turn;
-//   - runs `draft_mr` through the code-host pack's `mr_open_draft` tool and watches the MR with `mr_status`
-//     (Q10); a merged or closed MR writes the topic's group-safe note, closes the session and removes the
-//     worktree when it is clean and pushed (else a card);
+//   - runs `draft_mr` through the code-host pack's `change_open_draft` tool and watches the MR with
+//     `change_status` (Q10); a merged or closed MR writes the topic's group-safe note, closes the session
+//     and removes the worktree when it is clean and pushed (else a card);
 //   - pauses coding work below the disk floor and resumes it above the resume mark (Q3);
 //   - closes quiet sessions after a card (Q2), and sessions whose worktree folder is gone;
 //   - reconciles its rows at start: only recorded rows are ever touched.
@@ -1004,7 +1004,7 @@ export class CodingDesk implements CodingStarter {
 
   // ---- The session's tools and hooks ----
 
-  /** `draft_mr` of a coding session: the pack's `mr_open_draft`, recorded only when it says draft. */
+  /** `draft_mr` of a coding session: the pack's `change_open_draft`, recorded only when it says draft. */
   draftMr(sessionId: string, a: { title: string; description: string }, signal: AbortSignal) {
     return this.#serial(() => this.#draftMr(sessionId, a, signal));
   }
@@ -1019,7 +1019,7 @@ export class CodingDesk implements CodingStarter {
       const row = worktreeOfSession(this.#o.db, sessionId);
       if (!row || !this.#o.repos.get(row.repoId)) return "this session has no recorded worktree";
       if (row.mrState === "opened" && row.mrUrl) return `The draft MR is already open: ${row.mrUrl}`;
-      if (this.#brief(row.briefId)?.goal === "reproduce" || !this.#o.host.tool("mr_open_draft"))
+      if (this.#brief(row.briefId)?.goal === "reproduce" || !this.#o.host.tool("change_open_draft"))
         return (await this.#draftMr(sessionId, { title: "", description: "" }, new AbortController().signal))
           .text;
       return undefined;
@@ -1046,7 +1046,7 @@ export class CodingDesk implements CodingStarter {
       };
     }
     const root = this.#root(sessionId);
-    if (!this.#o.host.tool("mr_open_draft")) {
+    if (!this.#o.host.tool("change_open_draft")) {
       this.#audit("mr.no_tool", "none", refs);
       const n = this.#number(row.worktreeId);
       await this.#o.dmLine(
@@ -1742,9 +1742,9 @@ export class CodingDesk implements CodingStarter {
     return `Closed "${this.#label(r)}".${r.mrState === "opened" && r.mrUrl ? ` Its draft MR ${r.mrUrl} is still open: close it on the code host if you don't need it.` : ""}`;
   }
 
-  /** `/fushi coding mr <n> <url>`: only when no `mr_open_draft` tool is installed. */
+  /** `/fushi coding mr <n> <url>`: only when no `change_open_draft` tool is installed. */
   async #recordMr(r: WorktreeRow, url: string | undefined): Promise<string> {
-    if (this.#o.host.tool("mr_open_draft"))
+    if (this.#o.host.tool("change_open_draft"))
       return "The MR tool is installed: the session opens its MR with draft_mr.";
     if (!url || !URL_RE.test(url)) return "mr: give the MR's link, e.g. `/fushi coding mr 1 https://…`.";
     if (!(r.state === "active" || r.state === "paused") || !r.sessionId)

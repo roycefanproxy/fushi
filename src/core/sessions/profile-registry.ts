@@ -441,7 +441,7 @@ const CODING: ProfileDef = {
     builtin: OWNER_BUILTINS.filter((t) => t !== "WebSearch"),
     // Coding sessions (T12) write progress to their topic (they never read it), push their branch with
     // `push_branch` (fushid pushes from the tree: the sandbox can't reach the code host) and open their
-    // draft MR with `draft_mr` (fushid runs the code-host pack's `mr_open_draft` tool, D6);
+    // draft MR with `draft_mr` (fushid runs the code-host pack's `change_open_draft` tool, D6);
     // `request_setup` asks the owner to run the repo's setup again (a card bound to the dependency files
     // the session changed).
     fushi: [

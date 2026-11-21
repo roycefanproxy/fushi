@@ -72,7 +72,7 @@ export function conformanceSpec(hooks: RuntimeHooks): RuntimeSessionSpec {
     tools: { defs: [], names: [], codeTools: [] },
     systemPrompt: systemPrompt("owner", { voiceSeed: "", styleEntries: [] }),
     env: { secrets: new Map(), never: LARK_NEVER, baseEnv: { PATH: "/usr/bin:/bin" } },
-    companyHosts: [],
+    internalHosts: [],
     input: new InputQueue<TurnInput>(),
     hooks,
     onSpawn: () => {},

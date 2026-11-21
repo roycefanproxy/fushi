@@ -323,7 +323,7 @@ describe("taint (safeguards §4): timing, fail closed", () => {
         scratch: "/h/s",
         fushiHome: "/h/.fushi",
         branchPrefix: "fushi/",
-        companyHosts: [],
+        internalHosts: [],
       }),
       approvals: {} as never,
       audit: { write: () => 0 },

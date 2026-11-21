@@ -30,7 +30,7 @@ const clone: RiskContext = {
   tmpdir: TMP,
   fushiHome: FUSHI,
   branchPrefix: "fushi/",
-  companyHosts: ["corp.example", "code.example.com"],
+  internalHosts: ["corp.example", "code.example.com"],
   riskyTools: new Set(["mcp__fushi__restart_service"]),
   platform: "darwin",
   sandboxFiles: true,

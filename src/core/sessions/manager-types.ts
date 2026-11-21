@@ -252,7 +252,7 @@ export interface SessionManagerOptions {
   chatInfo?: (chatId: string) => { name?: string; members?: number };
   /**
    * The hosts a session's sandbox and risk checks allow (the company hosts, plus any the owner allowed for
-   * it from a blocked-host card); defaults to persona `sessions.companyHosts`. Read at each process start.
+   * it from a blocked-host card); defaults to persona `sessions.internalHosts`. Read at each process start.
    */
   networkHosts?: (sessionId: string) => readonly string[];
   /**
@@ -697,7 +697,7 @@ export interface Live {
 
 /** What the session manager asks of the coding side (T12, src/core/workspace/starter.ts). */
 export interface CodingHooks {
-  /** `draft_mr`: the code-host pack's `mr_open_draft` for this session's own branch. */
+  /** `draft_mr`: the code-host pack's `change_open_draft` for this session's own branch. */
   draftMr(
     sessionId: string,
     a: { title: string; description: string },

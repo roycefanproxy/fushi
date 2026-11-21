@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import fc from "fast-check";
 import { actionHash } from "../src/core/approvals/hash.ts";
-import { parseToolsYaml } from "../src/core/manifests/schema.ts";
+import { type OldRoleUse, parseToolsYaml } from "../src/core/manifests/schema.ts";
 import { loadPacks } from "../src/core/packs/index.ts";
 import {
   type Db,
@@ -48,9 +48,9 @@ describe("coding (h): the kill switch, restarts and the wake", () => {
     await approve(w);
     const { row, q } = await session(w);
     const tip = await commitAndPush(row.path, row.branch);
-    w.answers.mr_open_draft = () =>
+    w.answers.change_open_draft = () =>
       JSON.stringify({ url: "https://code.example/mr/2", draft: true, sha: tip });
-    w.answers.mr_status = () => JSON.stringify({ state: "opened", sha: tip });
+    w.answers.change_status = () => JSON.stringify({ state: "opened", sha: tip });
     await q.tool("draft_mr", { title: "t", description: "d" });
     await w.coding.tick();
     const checks = () => w.hostRuns.filter((r) => r.tool === "mr_state").length;
@@ -203,7 +203,7 @@ describe("coding: code-host roles in manifests (D6)", () => {
             "--url={link}",
           ),
         ),
-      /role mr_status takes exactly the arguments repo, url/,
+      /role change_status takes exactly the arguments repo, url/,
     );
     const root = mkdtempSync(join(tmpdir(), "fushi-roles-"));
     for (const name of ["hosta", "hostb"])
@@ -227,7 +227,105 @@ describe("coding: code-host roles in manifests (D6)", () => {
       load.refused.map((r) => r.name),
       ["hostb"],
     );
-    assert.match(load.refused[0]?.reason ?? "", /role `mr_open_draft` is already served \(pack hosta\)/);
+    assert.match(load.refused[0]?.reason ?? "", /role `change_open_draft` is already served \(pack hosta\)/);
+  });
+
+  // The roles' old names (a pack written for them still loads): read as the new ones when the manifest is
+  // parsed, so every check and lookup sees only the new names.
+  const OLD_NAMES = CODEHOST_TOOLS.replace("role: change_open_draft", "role: mr_open_draft").replace(
+    "role: change_status",
+    "role: mr_status",
+  );
+
+  it("an old role name parses exactly as the new one, and its use is reported", () => {
+    assert.notEqual(OLD_NAMES, CODEHOST_TOOLS);
+    const uses: OldRoleUse[] = [];
+    assert.deepEqual(parseToolsYaml(OLD_NAMES, uses), parseToolsYaml(CODEHOST_TOOLS));
+    assert.deepEqual(uses, [
+      { tool: "mr_open", old: "mr_open_draft", now: "change_open_draft" },
+      { tool: "mr_state", old: "mr_status", now: "change_status" },
+    ]);
+    const none: OldRoleUse[] = [];
+    parseToolsYaml(CODEHOST_TOOLS, none);
+    assert.deepEqual(none, []);
+    // The role's argument check runs on the new name.
+    assert.throws(
+      () => parseToolsYaml(OLD_NAMES.replace("      url: { type: pattern", "      link: { type: pattern")),
+      /role change_status takes exactly the arguments repo, url/,
+    );
+    assert.throws(() => parseToolsYaml(CODEHOST_TOOLS.replace("role: change_status", "role: mr_state")));
+  });
+
+  it("an old and a new name for the same role are one role: a second pack serving it is refused", () => {
+    const root = mkdtempSync(join(tmpdir(), "fushi-roles-old-"));
+    const pack = (name: string, tools: string) =>
+      writePack(root, name, {
+        "pack.yaml": `name: ${name}\nversion: 1.0.0\ndescription: A code host.\n`,
+        "tools.yaml": tools
+          .replaceAll("name: mr_", `name: ${name}_mr_`)
+          .replace("name: build_status", `name: ${name}_build`),
+      });
+    pack("oldhost", OLD_NAMES);
+    pack("newhost", CODEHOST_TOOLS);
+    const load = (names: string[]) =>
+      loadPacks({
+        names,
+        bundledDir: BUNDLED,
+        homeDir: root,
+        reservedTools: new Set(),
+        handles: new Set(),
+        secrets: [],
+        identifiers: IDENTIFIERS,
+      });
+    const oldFirst = load(["oldhost", "newhost"]);
+    assert.deepEqual(
+      oldFirst.refused.map((r) => r.name),
+      ["newhost"],
+    );
+    assert.match(
+      oldFirst.refused[0]?.reason ?? "",
+      /role `change_open_draft` is already served \(pack oldhost\)/,
+    );
+    assert.deepEqual(
+      oldFirst.tools.filter((t) => t.role).map((t) => [t.name, t.role]),
+      [
+        ["oldhost_mr_open", "change_open_draft"],
+        ["oldhost_mr_state", "change_status"],
+      ],
+    );
+    assert.deepEqual(oldFirst.renamed, [
+      {
+        pack: "oldhost",
+        where: "tools.yaml (tool oldhost_mr_open)",
+        old: "role: mr_open_draft",
+        now: "role: change_open_draft",
+      },
+      {
+        pack: "oldhost",
+        where: "tools.yaml (tool oldhost_mr_state)",
+        old: "role: mr_status",
+        now: "role: change_status",
+      },
+    ]);
+    const newFirst = load(["newhost", "oldhost"]);
+    assert.match(
+      newFirst.refused[0]?.reason ?? "",
+      /role `change_open_draft` is already served \(pack newhost\)/,
+    );
+    assert.deepEqual(newFirst.renamed, [], "a refused pack's old names aren't reported");
+    // In one manifest: the old and the new name of one role.
+    const open = CODEHOST_TOOLS.slice(
+      CODEHOST_TOOLS.indexOf("  - name: mr_open\n"),
+      CODEHOST_TOOLS.indexOf("  - name: mr_state\n"),
+    );
+    pack(
+      "mixed",
+      `${CODEHOST_TOOLS}${open.replace("name: mr_open", "name: mr_open_again").replace("role: change_open_draft", "role: mr_open_draft")}`,
+    );
+    assert.match(
+      load(["mixed"]).refused[0]?.reason ?? "",
+      /role `change_open_draft` is already served \(pack mixed\)/,
+    );
   });
 });
 

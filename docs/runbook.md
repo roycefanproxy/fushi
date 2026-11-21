@@ -128,7 +128,7 @@ To offer it again, clear the flag: `gh release edit v0.3.0 --prerelease=false` (
 ## Upgrade (from the DM)
 
 - `/fushi upgrade` installs the newest release above live; `/fushi upgrade v0.2.0` installs that one (older goes back); `/fushi upgrade cancel` stops an upgrade still waiting. Only release tags: never a commit or a branch.
-- FUSHI asks GitHub for its latest Release first (`upgrade.github` in `config.yaml`, default `roycefanproxy/fushi`; GitHub's REST API, no token needed) and checks only that tag: about four requests, then the download and the card's changes. When that doesn't give an installable release above live (none newer, no Release, a refusal), and for `/fushi upgrade vX`, it scans every tag: two requests when nothing is new (the tag and release lists), more for new tags. Either way it checks the tag (annotated, on `main`, not moved since first seen, a published GitHub Release not marked pre-release, the schema floor both ways), then prepares a slot: `tools/deploy-live.sh prepare` downloads GitHub's tarball of the release, extracts it (no path may escape the slot), installs deps and runs `fushid --check --json`. Nothing stops meanwhile.
+- FUSHI asks GitHub for its latest Release first (`upgrade.github` in `config.yaml`, default the upstream in `src/core/upgrade/upstream.ts`; GitHub's REST API, with the read-only `FUSHI_GITHUB_TOKEN` a private repo needs) and checks only that tag: about four requests, then the download and the card's changes. When that doesn't give an installable release above live (none newer, no Release, a refusal), and for `/fushi upgrade vX`, it scans every tag: two requests when nothing is new (the tag and release lists), more for new tags. Either way it checks the tag (annotated, on `main`, not moved since first seen, a published GitHub Release not marked pre-release, the schema floor both ways), then prepares a slot: `tools/deploy-live.sh prepare` downloads GitHub's tarball of the release, extracts it (no path may escape the slot), installs deps and runs `fushid --check --json`. Nothing stops meanwhile.
 - What is trusted is GitHub's API and download host over TLS: only `api.github.com` and `codeload.github.com` are contacted (a redirect elsewhere is refused), with timeouts and a 50 MB cap. The upgrade path runs no git; releases are still cut from a git checkout by `tools/release.sh`. An optional `fushi secret set FUSHI_GITHUB_TOKEN` raises GitHub's rate limit (60 requests an hour without one); it is never needed.
 - When GitHub can't be reached, a release already downloaded here (kept in `~/.fushi/releases/` with its sha256) is offered on its own card, [Install vX anyway] [Cancel]; with none kept, FUSHI says GitHub is unreachable and nothing changes.
 - A `config.yaml` that still sets `upgrade.repo` (the old clone source) keeps working; `/fushi upgrade` says in one line that it is unused. Remove it.
@@ -241,7 +241,7 @@ sessions:
 
 Everything in a trusted folder reads as your own words, so only list folders that only you write. No session writes there (its sandbox denies it, and FUSHI offers no write grant in one). FUSHI refuses the home folder itself, `~/Downloads`, `~/Desktop`, `~/Library`, `~/.ssh`, `~/.claude`, the temp folders and FUSHI's own folder. Restart FUSHI after changing it.
 
-A session that read outside content gets a host card with only **Deny**, never an allow. If you need that host, add it to `sessions.companyHosts` at the terminal. Hosts you allowed for one session stop applying once that session reads outside content.
+A session that read outside content gets a host card with only **Deny**, never an allow. If you need that host, add it to `sessions.internalHosts` at the terminal (or `sessions.companyHosts`, its old name, while your file still uses that). Hosts you allowed for one session stop applying once that session reads outside content.
 
 **A coding toolchain installed in your home** (`~/.nvm`, `~/go/pkg/mod`): list its folder under the repo's `readable:` in `repos.yaml`. If a toolchain can't work that way at all, set `readsHome: true` on the repo: its coding sessions then read your home as before, and every push and MR of theirs asks first. `readOwnerMemory` is retired: coding sessions no longer read your own Claude Code memory, and the start log says so if it is still set.
 
@@ -273,7 +273,7 @@ research:
   - Read each question before you tap: the card is what keeps a steered conversation from putting your private details in a web query.
   - **`/fushi research` still works:** quote-reply one of the conversation's own replies with it to send that reply as the question. The whole reply goes, a card's collapsed sections included, so read all of it first.
 - **What comes back** is a short summary in the researcher's own words (text copied from a page is cut, a speed bump rather than a guarantee) and the pages it fetched as sources, shown as scheme, host and path. It counts as outside content: a clean DM conversation that researches is then marked (the restart above).
-- **Its web is public only:** no company domains or hosts (`company.domains`, `sessions.companyHosts`), private or credentialed hosts (`sessions.hostKinds`), IP addresses, ports, `.internal`-style names or this machine.
+- **Its web is public only:** no company domains or hosts (`company.domains`, `sessions.internalHosts`), private or credentialed hosts (`sessions.hostKinds`), IP addresses, ports, `.internal`-style names or this machine.
 - **Limits:** 6 pages, 4 searches, 150 seconds and $0.50 a question; 10 questions a conversation, one at a time; 10 a chat in any 24 hours; 40 across FUSHI in any 24 hours, 10 of them kept for your DM. Each question is a `session.research` audit row (message IDs, length, a hash, the URLs fetched, never the text), and the session card shows how many a conversation used. A research card's life is in `research.card` rows (requested, sent, failed, approved, denied, edited, reissued, expired, superseded, refused with why, delivered), with lengths and hashes, never the questions.
 
 ## Host kinds (the network floor)
@@ -282,20 +282,21 @@ A session's sandbox reaches only hosts that outsiders can't read ([safeguards](m
 
 ```yaml
 sessions:
-  companyHosts: [corp.example, wiki.corp.example, npm.corp.example]
+  internalHosts: [corp.example, wiki.corp.example, npm.corp.example]
   hostKinds:
     private: [wiki.corp.example]        # internal services only your company reads
     multiTenant: [npm.corp.example]     # registries, code hosts, SaaS APIs where others can receive data
     credentialed: [api.corp.example]    # APIs that accept your own login token (a company CLI's)
 ```
 
-- A `companyHosts`, `docHosts` or repo `hosts` entry is in the sandbox only if a `private` pattern covers it, either the same pattern or a wider one (`corp.example` covers `wiki.corp.example`).
+- An `internalHosts`, `docHosts` or repo `hosts` entry is in the sandbox only if a `private` pattern covers it, either the same pattern or a wider one (`corp.example` covers `wiki.corp.example`).
 - `multiTenant` hosts are denied in every sandbox, even under a wider private pattern. They stay reachable through pack tools and fushid's own tools: `push_branch`, `draft_mr`, setup steps' `hosts`, installs.
 - `credentialed` hosts accept your own login, which a company CLI keeps in your home. Owner sessions can read the home, so no session's sandbox reaches these hosts: they are denied in every sandbox, like multi-tenant ones, and reached only through pack tools. Their host cards offer only Deny, and no tap adds one to `private`. A host listed both as `private` and `credentialed` counts as credentialed.
-- A host no list covers counts as multi-tenant. At each start FUSHI sends you a DM listing those hosts. One under `company.domains` gets its own line ("company host … isn't classified yet"): it still counts as multi-tenant until you list it, since a company name alone doesn't say whether outsiders can read what it receives. The same DM names a `companyHosts` entry outside every `company.domains` entry, a possible typo; it changes nothing.
+- A host no list covers counts as multi-tenant. At each start FUSHI sends you a DM listing those hosts. One under `company.domains` gets its own line ("company host … isn't classified yet"): it still counts as multi-tenant until you list it, since a company name alone doesn't say whether outsiders can read what it receives. The same DM names an `internalHosts` entry outside every `company.domains` entry, a possible typo; it changes nothing.
 - `docHosts` still work for a coding session's `WebFetch` whatever their kind.
+- `internalHosts` was called `companyHosts`. FUSHI still reads the old name (both keys together, each host once), and its start log and `fushi doctor` say to rename it. Rename it only once the release that reads `internalHosts` is promoted and you won't go back to an older one: an older release refuses a config with the new name.
 - Package installs in an owner session go through the install card: `brew`, `pnpm add -g` / `npm install -g` (the card says the packages' install scripts run), and a granted project folder's `pnpm install --frozen-lockfile` / `npm ci`, run with install scripts off. Coding sessions get dependencies from their repo's setup steps (`request_setup`), whose `hosts` reach registries through the setup proxy.
-- **Allow for sessions** on a host card adds the host to `companyHosts` and to `hostKinds.private`. Tap it only for a host outsiders can't read. It refuses a host a `credentialed` pattern covers.
+- **Allow for sessions** on a host card adds the host to `internalHosts` (to `companyHosts` while your file still has that key) and to `hostKinds.private`. Tap it only for a host outsiders can't read. It refuses a host a `credentialed` pattern covers.
 
 ## Workspace changes from the DM
 

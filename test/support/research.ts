@@ -5,7 +5,7 @@ import type { PublicWebRules } from "../../src/core/research/web.ts";
 
 export const RULES: PublicWebRules = {
   companyDomains: ["example-corp.test"],
-  companyHosts: ["corp.example.net", "*.intra.example.org"],
+  internalHosts: ["corp.example.net", "*.intra.example.org"],
   privateHosts: ["docs-private.example.com"],
   credentialedHosts: ["api.example.biz"],
 };

@@ -1,5 +1,5 @@
 // Host patterns (T7 sessions, T8 manifests): one syntax and one matching rule for the persona's
-// `sessions.companyHosts` and `sessions.publicDocHosts`, a tool manifest's `hosts`, the risk classifier and
+// `sessions.internalHosts` and `sessions.publicDocHosts`, a tool manifest's `hosts`, the risk classifier and
 // the manifest runner's proxy. Pure: imports zod only, so the config and manifest schemas can use it.
 //
 //   example.com     the host and its subdomains (passed to the sandbox as `example.com` and `*.example.com`)
@@ -51,13 +51,15 @@ export const HostPattern = z
     if (!c.ok) ctx.addIssue({ code: "custom", message: `host pattern "${value}": ${c.reason}` });
   });
 
-/** A list of host patterns, each at most once. */
-export const hostPatternList = (max: number) =>
+/** A list of host patterns, each at most once; absent stays absent. */
+export const hostPatternArray = (max: number) =>
   z
     .array(HostPattern)
     .max(max)
-    .refine((l) => new Set(l).size === l.length, "host patterns must be unique")
-    .default([]);
+    .refine((l) => new Set(l).size === l.length, "host patterns must be unique");
+
+/** A list of host patterns, each at most once; empty when absent. */
+export const hostPatternList = (max: number) => hostPatternArray(max).default([]);
 
 /** A host as a connection names it: lower case, without brackets or a trailing dot. */
 export function normaliseHost(host: string): string {
@@ -202,10 +204,12 @@ export function hostFloor(
   return { allowed, denied: [...new Set([...kinds.multiTenant, ...credentialed])], unclassified };
 }
 
-/** The company's own domains (`company.domains`) and its hosts (`sessions.companyHosts`), for the note. */
+/** The company's own domains (`company.domains`) and its hosts (`sessions.internalHosts`), for the note. */
 export interface CompanyNames {
   domains: readonly string[];
-  companyHosts?: readonly string[];
+  internalHosts?: readonly string[];
+  /** The internal hosts' key as config.yaml has it, for the words; default `sessions.internalHosts`. */
+  internalHostsKey?: string;
 }
 
 /** Whether an entry (a host or `*.` pattern) is under one of the company's domains (apex included). */
@@ -219,7 +223,7 @@ export function underCompanyDomain(entry: string, domains: readonly string[]): b
  * The owner's note at start (safeguards §3): the listed hosts (company, doc and repo hosts) no kind covers,
  * which every sandbox leaves out as multi-tenant until the owner classifies them; undefined when there is
  * nothing to say. A host under `company.domains` gets its own line (it is still multi-tenant until it is
- * classified: nothing is private by its name), and a `sessions.companyHosts` name outside every company
+ * classified: nothing is private by its name), and a `sessions.internalHosts` name outside every company
  * domain is named, a possible typo (informational: nothing changes).
  */
 export function floorNote(
@@ -245,12 +249,12 @@ export function floorNote(
     );
   }
   if (company.domains.length > 0) {
-    const outside = (company.companyHosts ?? []).filter(
+    const outside = (company.internalHosts ?? []).filter(
       (h) => !isIpv4(h) && !underCompanyDomain(h, company.domains),
     );
     if (outside.length > 0)
       lines.push(
-        `Not under company.domains (a typo?), in sessions.companyHosts: ${outside.join(", ")}. Nothing changes: just a check.`,
+        `Not under company.domains (a typo?), in ${company.internalHostsKey ?? "sessions.internalHosts"}: ${outside.join(", ")}. Nothing changes: just a check.`,
       );
   }
   return lines.length > 0 ? lines.join("\n\n") : undefined;

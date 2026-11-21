@@ -148,7 +148,7 @@ export class RecordingRuntime implements AgentRuntime {
     return this.#o.inner.start({
       ...spec,
       builtinTools: builtins,
-      companyHosts: [],
+      internalHosts: [],
       hooks,
       input: tapInput(spec.input, (i) => ctx.inputs.push(i.content)),
     });
