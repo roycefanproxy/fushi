@@ -565,6 +565,80 @@ describe("standing problems are told once per content, across restarts", () => {
     assert.equal(warnings.length, 3, "resolved, then back: told again");
   });
 
+  it("an alias mapping's skip: a skipped value says nothing, a stale skip is only logged, a skipped value refuses the pack", async () => {
+    const repo = await TempRepo.create("fushi-pd-alias-skip-");
+    const mapping = [
+      "areas:",
+      "  - id: region-a",
+      "    zones: [zone-a1]",
+      "  - id: staging",
+      "    zones: [zone-s1]",
+      "",
+    ];
+    await git(
+      [
+        "update-ref",
+        "refs/remotes/origin/main",
+        await repo.commit({ "mapping/zones.yaml": mapping.join("\n") }),
+      ],
+      repo.dir,
+    );
+    const repos = [
+      "repos:",
+      `  - { id: acme_app, gitDir: '${repo.gitDir}', defaultBranch: main, worktreeDir: '${join(repo.dir, ".wt")}', allow: read }`,
+      "",
+    ].join("\n");
+    const aliased = (skip: string) => (f: Record<string, string>) => {
+      f["skills/metrics/tools.yaml"] = [
+        (f["skills/metrics/tools.yaml"] ?? "").trimEnd(),
+        "  - name: acme_region",
+        "    description: A region's status.",
+        "    args:",
+        "      region:",
+        "        type: enum",
+        "        values: [region-a, region-b]",
+        "        aliases:",
+        "          from: { repo: acme_app, path: mapping/zones.yaml }",
+        "          each: 'areas[]'",
+        "          value: id",
+        "          names: ['zones[]']",
+        `          skip: ${skip}`,
+        "    command: [/bin/echo, '{region}']",
+        "    timeoutMs: 5000",
+        "    cap: { bytes: 4096, lines: 50 }",
+        "    dataClass: aggregate",
+        "    profiles: [owner]",
+        "",
+      ].join("\n");
+    };
+    const lines: string[] = [];
+    const b = build("[git, knowledge, acme]", aliased("[staging, qa]"), { repos, log: (l) => lines.push(l) });
+    await until(() => lines.some((l) => l.startsWith("aliases: acme_region's")));
+    await tick();
+    assert.deepEqual(
+      lines.filter((l) => l.startsWith("aliases: ")),
+      [
+        `aliases: acme_region's \`region\` aliases from acme_app:mapping/zones.yaml (at ${(await git(["rev-parse", "HEAD"], repo.dir)).trim().slice(0, 12)}), a note: skip lists qa, which the file doesn't have.`,
+      ],
+    );
+    assert.deepEqual(
+      b.notices().filter((t) => t.includes("aliases")),
+      [],
+      "a skipped value and a stale skip: no DM",
+    );
+    await b.fushid.shutdown();
+    // A skip entry that is one of the values: the pack is refused.
+    const bad = build("[git, knowledge, acme]", aliased("[region-b]"), { repos });
+    await tick();
+    assert.equal(bad.fushid.console.status().packsRefused?.[0]?.name, "acme");
+    assert.ok(
+      bad
+        .notices()
+        .some((t) => /^Pack acme not loaded: .*aliases\.skip: region-b is a value of the argument/m.test(t)),
+    );
+    await bad.fushid.shutdown();
+  });
+
   it("the taint config's problems: one DM over two starts; resolved, then back, told again", async () => {
     const config = (lines: string[]) =>
       ["sessions:", "  taint:", "    tools:", ...lines.map((l) => `      ${l}`)].join("\n");

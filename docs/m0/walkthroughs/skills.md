@@ -142,6 +142,7 @@ args:
       each: "areas[].regions[]"    # where the entries are
       value: "id"                  # in an entry: its canonical value, one of `values`
       names: ["zones[]"]           # in an entry: its alias names (a string or a list of strings at each path)
+      skip: [staging]              # optional: values the file has that this tool deliberately doesn't take
 ```
 
 ```yaml
@@ -150,6 +151,7 @@ areas:
   - regions:
       - { id: region-a, zones: [zone-a1, zone-a2] }
       - { id: region-b, zones: [zone-b1] }
+      - { id: staging, zones: [zone-s1] }   # skipped: left out without a warning
 ```
 
 Field paths are the service index's (knowledge.md §2.8): `.`-separated keys, `[]` after a key for every item of that list, and a path may open with `[]` alone when the file itself is a list (`each: "[]"`). `value` and `names` are read inside each entry; `names` takes up to 8 paths (`["zones[]", "retired.zone"]`).
@@ -161,6 +163,7 @@ Field paths are the service index's (knowledge.md §2.8): `.`-separated keys, `[
 | Unknown | refused as before, listing the values and saying aliases are taken: `must be one of: region-a, region-b, region-c, or a known alias of one from acme_app:mapping/acme_zones.yaml; "zone-zz" is neither` |
 | Ambiguous | an alias that names two values (an alias that is spelled like another value counts) is a warning when the mapping is read, the owner told once per distinct set of warnings (across restarts, and whatever the commit: the record is `src/core/audit/once.ts`; a clean read clears it, so a return is told again), and a call that gives it is refused, naming both values |
 | Never outside `values` | only entries whose canonical value is one of `values` count (the others are left out, with a warning), and the resolved value is checked against `values` again before anything runs. A default must be a value, not an alias |
+| Skipped values | `skip` (optional, up to 50 unique entries of 1 to 200 characters, none of them one of `values`: the manifest is refused otherwise) lists values the file has that the tool deliberately doesn't take. Their entries are left out without a warning, and their names alias nothing (`zone-s1` is refused like any unknown); other outside values still warn. A `skip` entry no entry of the file has is only logged (`skip lists qa, which the file doesn't have`), never told to the owner. `skip` is part of the manifest, so its hash (recordings, `sessions.taint` pins) covers it |
 | Read from | the tracked file at the repo's read commit (`refs/remotes/origin/<defaultBranch>` as last fetched, `src/core/knowledge/reporead.ts`), from git objects only: never the working tree, a local commit or uncommitted work; a link is followed once, inside the repo; at most 512 KiB |
 | Freshness | the repo's read commit is looked up at most every 5 s, before an aliased tool's call, and on the daemon's knowledge tick (each minute and at start); when it moved, the file is read again and the tables rebuilt |
 | Unavailable | a repo that isn't registered or not fetched yet, a file that isn't there at the commit, or one that doesn't parse: that argument's aliases are unavailable (its refusal says why), the owner hears once per reason until it reads again (kept across restarts, the commit left out of the reason's record), and the enum still takes its values |

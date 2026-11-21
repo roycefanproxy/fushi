@@ -18,7 +18,9 @@ const FieldPath = z.string().min(1).max(200).regex(FIELD_PATH, "a field path lik
  * Where an enum argument's aliases are (skills walkthrough §4c): a tracked YAML or JSON file of a
  * registered repo, read at the repo's read commit. `each` finds the entries; in each entry, `value` is the
  * one canonical value (one of the enum's `values`) and every `names` path holds alias names (a string or a
- * list of strings). A call that gives an alias runs with its canonical value.
+ * list of strings). A call that gives an alias runs with its canonical value. `skip` lists values the file
+ * has that the argument deliberately doesn't take: their entries are left out without a warning (never one
+ * of `values`; checked with the enum in ./schema.ts).
  */
 export const EnumAliases = z
   .object({
@@ -35,6 +37,11 @@ export const EnumAliases = z
       .min(1)
       .max(8)
       .refine((n) => new Set(n).size === n.length, "names paths must be unique"),
+    skip: z
+      .array(z.string().min(1).max(200))
+      .max(50)
+      .refine((s) => new Set(s).size === s.length, "skip entries must be unique")
+      .optional(),
   })
   .strict();
 export type EnumAliases = z.infer<typeof EnumAliases>;

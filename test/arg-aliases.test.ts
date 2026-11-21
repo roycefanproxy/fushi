@@ -14,6 +14,7 @@ import { valuesAt } from "../src/core/config/fieldpath.ts";
 import { resolveRepo } from "../src/core/config/load.ts";
 import { RepoEntry, type ResolvedRepo } from "../src/core/config/schema.ts";
 import { AliasIndex } from "../src/core/knowledge/aliases.ts";
+import { manifestHash } from "../src/core/manifests/hash.ts";
 import {
   type AliasLookup,
   type ArgAliases,
@@ -125,6 +126,51 @@ describe("the aliases schema", () => {
   });
 });
 
+describe("the aliases schema's skip", () => {
+  it("takes up to 50 unique entries of 1 to 200 characters, none of them a value", () => {
+    const t = toolOf({ aliases: aliasesOf({ skip: ["staging", "region-old"] }) });
+    const a = t.args.region;
+    assert.deepEqual(a?.type === "enum" ? a.aliases?.skip : undefined, ["staging", "region-old"]);
+    assert.doesNotThrow(() =>
+      toolOf({ aliases: aliasesOf({ skip: Array.from({ length: 50 }, (_, i) => `s${i}`) }) }),
+    );
+    assert.doesNotThrow(() => toolOf({ aliases: aliasesOf({ skip: ["x".repeat(200)] }) }));
+    const a2 = toolOf().args.region;
+    assert.equal(a2?.type === "enum" ? a2.aliases?.skip : "", undefined, "absent unless declared");
+  });
+
+  it("refuses an entry that is one of the values, duplicates, too many, empty or too long ones", () => {
+    const issues = (skip: unknown) => {
+      const r = ToolSpec.safeParse({
+        ...toolOf(),
+        args: { region: { type: "enum", values: VALUES, aliases: aliasesOf({ skip }) } },
+      });
+      return r.success ? [] : r.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`);
+    };
+    assert.deepEqual(issues(["staging", "region-b"]), [
+      "args.region.aliases.skip: aliases.skip: region-b is a value of the argument",
+    ]);
+    assert.match(issues(["region-a", "region-c"]).join("\n"), /region-a, region-c are values/);
+    assert.match(issues(["staging", "staging"]).join("\n"), /skip entries must be unique/);
+    assert.notDeepEqual(issues(Array.from({ length: 51 }, (_, i) => `s${i}`)), []);
+    assert.notDeepEqual(issues([""]), []);
+    assert.notDeepEqual(issues(["x".repeat(201)]), []);
+    assert.notDeepEqual(issues("staging"), [], "a list");
+  });
+
+  it("is part of the manifest's hash; an argument without it hashes as before", () => {
+    const plain = toolOf();
+    const same = toolOf({ aliases: aliasesOf() });
+    const skipped = toolOf({ aliases: aliasesOf({ skip: ["staging"] }) });
+    assert.equal(manifestHash(plain), manifestHash(same));
+    assert.notEqual(manifestHash(plain), manifestHash(skipped));
+    assert.notEqual(
+      manifestHash(skipped),
+      manifestHash(toolOf({ aliases: aliasesOf({ skip: ["staging", "qa"] }) })),
+    );
+  });
+});
+
 describe("the alias table", () => {
   it("maps each alias to its canonical value, ignoring case, and the values to themselves", () => {
     const { table, warnings, names } = compileAliases(parsedMapping(), argOf(), "c".repeat(40));
@@ -202,6 +248,59 @@ describe("the alias table", () => {
     assert.equal(warnings.length, 2);
     assert.match(warnings[0] as string, /region-z/);
     assert.match(warnings[1] as string, /2 entries have no single text value at `id`/);
+  });
+});
+
+describe("the alias table's skip", () => {
+  const data = {
+    areas: [
+      {
+        regions: [
+          { id: "region-a", zones: ["zone-a1"] },
+          { id: "staging", zones: ["zone-s1", "region-b"] },
+          { id: "region-z", zones: ["zone-z1"] },
+        ],
+      },
+    ],
+  };
+
+  it("leaves out a skipped value's entries without a warning; its names alias nothing", () => {
+    const { table, warnings, notes, names } = compileAliases(
+      data,
+      argOf({ skip: ["staging"] }),
+      "c".repeat(40),
+    );
+    assert.equal(table.get("zone-s1"), undefined);
+    assert.deepEqual(
+      table.get("region-b"),
+      { value: "region-b" },
+      "a skipped entry's name doesn't make a value ambiguous",
+    );
+    assert.deepEqual(table.get("zone-a1"), { value: "region-a" });
+    assert.equal(names, 1);
+    assert.deepEqual(notes, []);
+    assert.equal(warnings.length, 1, "region-z is neither a value nor skipped");
+    assert.match(warnings[0] as string, /left out: region-z$/);
+    assert.doesNotMatch(warnings[0] as string, /staging/);
+  });
+
+  it("says nothing when every outside value is skipped", () => {
+    const r = compileAliases(data, argOf({ skip: ["region-z", "staging"] }), "c".repeat(40));
+    assert.deepEqual(r.warnings, []);
+    assert.deepEqual(r.notes, []);
+    assert.equal(r.table.get("zone-z1"), undefined);
+  });
+
+  it("notes a skip entry the file doesn't have, without a warning", () => {
+    const r = compileAliases(data, argOf({ skip: ["staging", "region-z", "qa", "dev"] }), "c".repeat(40));
+    assert.deepEqual(r.warnings, []);
+    assert.deepEqual(r.notes, ["skip lists dev, qa, which the file doesn't have"]);
+  });
+
+  it("refuses a skipped value's name at call time like any unknown", () => {
+    const tool = toolOf({ aliases: aliasesOf({ skip: ["staging"] }) });
+    const b = buildCall(tool, { region: "zone-s1" }, { repos: REPOS, now: NOW, aliases: lookupOf(data) });
+    assert.ok(!b.ok && /"zone-s1" is neither/.test(b.reason));
   });
 });
 
@@ -472,6 +571,37 @@ describe("the alias index (§4c)", () => {
     await commit(outside("region-x"));
     await restart();
     assert.equal(w.told.length, 3, "resolved, then back: told again");
+  });
+
+  it("logs a stale skip entry, tells the owner nothing, and keys a skip's table apart", async () => {
+    const withStaging = MAPPING_YAML.replace("id: region-c", "id: staging");
+    const skipping = (skip: string[]) => toolOf({ aliases: aliasesOf({ skip }) });
+    const w = await world({ files: { [MAPPING]: withStaging } });
+    const logs: string[] = [];
+    const tools = [skipping(["staging", "qa"])];
+    const index = new AliasIndex({
+      git: gitPort,
+      repos: () => w.repos,
+      tools: () => tools,
+      notify: (l) => w.told.push(l),
+      log: (l) => logs.push(l),
+      commitTtlMs: 0,
+    });
+    await index.refresh(true);
+    assert.deepEqual(w.told, []);
+    assert.equal(logs.length, 1);
+    assert.match(
+      logs[0] as string,
+      /^aliases: acme_status's `region` aliases from acme_app:mapping\/acme_zones\.yaml \(at [0-9a-f]{12}\), a note: skip lists qa, which the file doesn't have\.$/,
+    );
+    const arg = tools[0]?.args.region as AliasedArg;
+    const t = index.table(arg);
+    assert.ok(!("unavailable" in t) && t.get("zone-c1") === undefined);
+    // The same mapping without the skip is another table, and warns.
+    tools.push({ ...toolOf(), name: "acme_other" });
+    await index.refresh(true);
+    assert.equal(w.told.length, 1);
+    assert.match(String(w.told[0]), /acme_other's `region` aliases .*left out: staging\.$/);
   });
 
   it("an unavailable mapping is told once across restarts, its reason's commit left out", async () => {

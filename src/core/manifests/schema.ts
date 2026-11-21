@@ -549,6 +549,14 @@ export const ToolSpec = z
           issue("regex does not compile", ["args", name, "regex"]);
         }
       }
+      if (spec.type === "enum" && spec.aliases?.skip) {
+        const taken = spec.aliases.skip.filter((v) => spec.values.includes(v));
+        if (taken.length > 0)
+          issue(
+            `aliases.skip: ${taken.join(", ")} ${taken.length > 1 ? "are values" : "is a value"} of the argument`,
+            ["args", name, "aliases", "skip"],
+          );
+      }
       if ("default" in spec && spec.default !== undefined) {
         if (!spec.optional) issue("only optional arguments take a default", ["args", name, "default"]);
         const checked = checkValue(spec, spec.default);

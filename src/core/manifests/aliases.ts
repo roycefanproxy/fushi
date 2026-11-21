@@ -39,7 +39,10 @@ export const aliasSource = (a: EnumAliases): string => `${a.from.repo}:${a.from.
 /** What makes two arguments share a table: the same mapping, read the same way, for the same values. */
 export function aliasKey(arg: EnumArgSpec & { aliases: EnumAliases }): string {
   const a = arg.aliases;
-  return JSON.stringify([a.from.repo, a.from.path, a.each, a.value, a.names, arg.values]);
+  // `skip` only when declared, so the key (and the owner's notice slot) of an argument without one is unchanged.
+  const key: unknown[] = [a.from.repo, a.from.path, a.each, a.value, a.names, arg.values];
+  if (a.skip !== undefined) key.push(a.skip);
+  return JSON.stringify(key);
 }
 
 /** Whether a tool has an enum argument that takes aliases. */
@@ -51,16 +54,20 @@ const isName = (s: string) => s !== "" && s.length <= NAME_MAX && !/[\p{Cc}\p{Cf
 
 /**
  * Compiles the table of one enum argument from its mapping file's content. Only entries whose canonical
- * value is one of `values` count; an alias naming two values (ignoring case, the enum's own values
- * included) is kept as ambiguous, so a call that gives it is refused. Each problem is one warning line.
+ * value is one of `values` count; one whose value is in `skip` is left out silently, any other outside
+ * value with a warning. An alias naming two values (ignoring case, the enum's own values included) is kept
+ * as ambiguous, so a call that gives it is refused. Each problem is one warning line; `notes` are lesser
+ * remarks (a `skip` entry the file doesn't have), logged but not told to the owner.
  */
 export function compileAliases(
   data: unknown,
   arg: EnumArgSpec & { aliases: EnumAliases },
   commit: string,
-): { table: AliasTable; warnings: string[]; names: number } {
+): { table: AliasTable; warnings: string[]; notes: string[]; names: number } {
   const a = arg.aliases;
   const values = new Set(arg.values);
+  const skip = new Set(a.skip ?? []);
+  const skipped = new Set<string>();
   const byName = new Map<string, { shown: string; values: Set<string> }>();
   const outside = new Set<string>();
   let malformed = 0;
@@ -73,7 +80,8 @@ export function compileAliases(
     }
     const value = (canon[0] as string).trim();
     if (!values.has(value)) {
-      outside.add(value.slice(0, 60));
+      if (skip.has(value)) skipped.add(value);
+      else outside.add(value.slice(0, 60));
       continue;
     }
     for (const p of a.names)
@@ -114,6 +122,11 @@ export function compileAliases(
       `${malformed} entr${malformed > 1 ? "ies have" : "y has"} no single text value at \`${a.value}\` and ${malformed > 1 ? "are" : "is"} left out`,
     );
   if (dropped > 0) warnings.push(`past ${MAX_ALIAS_NAMES} names, ${dropped} more are left out`);
+  const stale = [...skip].filter((v) => !skipped.has(v)).sort();
+  const notes =
+    stale.length > 0
+      ? [`skip lists ${list(stale.map((v) => v.slice(0, 60)))}, which the file doesn't have`]
+      : [];
 
   return {
     table: {
@@ -127,6 +140,7 @@ export function compileAliases(
       },
     },
     warnings,
+    notes,
     names,
   };
 }

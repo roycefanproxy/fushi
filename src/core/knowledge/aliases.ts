@@ -6,7 +6,8 @@
 // file, or one that doesn't parse, makes that argument's aliases unavailable (the enum still takes its
 // values) and the owner hears once; so do the mapping's problems, an alias naming two values among them.
 // Once per distinct content, across restarts (../audit/once.ts): the read commit moving with the same
-// problems says nothing again; a file that reads clean clears it, so its return is told again.
+// problems says nothing again; a file that reads clean clears it, so its return is told again. A `skip`
+// entry the file doesn't have is only logged: a stale skip is harmless.
 import { parse } from "yaml";
 import { memoryNotices, type OnceNotices, withoutCommit } from "../audit/once.ts";
 import type { ResolvedRepo } from "../config/schema.ts";
@@ -126,6 +127,10 @@ export class AliasIndex implements ArgAliases {
         this.#o.log?.(`aliases: ${line}`);
         this.#tell(`alias-warning:${key}`, c.warnings.join("\n"), line);
       } else this.#notices.clear(`alias-warning:${key}`);
+      if (c.notes.length > 0)
+        this.#o.log?.(
+          `aliases: ${u.tool}'s \`${u.name}\` aliases from ${src} (at ${short(s.commit)}), a note: ${c.notes.join("; ")}.`,
+        );
     }
     for (const k of [...this.#tables.keys()]) if (!keys.has(k)) this.#tables.delete(k);
     for (const k of [...this.#sources.keys()]) if (!sources.has(k)) this.#sources.delete(k);
