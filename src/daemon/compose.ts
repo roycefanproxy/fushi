@@ -264,7 +264,8 @@ interface Base extends ComposeOptions {
   audit: AuditLog;
   /**
    * The owner's notices about standing problems (a mapping's warnings, a doc unavailable, the taint config,
-   * the network floor), told once per distinct content across restarts (src/core/audit/once.ts).
+   * the network floor) and the packs' start report, told once per distinct content across restarts
+   * (src/core/audit/once.ts).
    */
   onceNotices: OnceNotices;
   live: LiveAdapter;
@@ -2181,7 +2182,8 @@ async function skillsCommand(s: Wired, args: readonly string[], by: string): Pro
  * policy's anchors and person fields. Skills and packs: loaded again whenever a pack, the lock or the
  * persona config's list changes (live, never a restart); manifests resolve `{source:<id>}` to the lock's
  * pinned snapshots; each session's explicit skill set comes from the lock; the programs tools run are
- * fingerprinted. The owner is told what loaded when an in-house pack is configured or anything was left out.
+ * fingerprinted. The owner is told what loaded when an in-house pack is configured or anything was left out,
+ * once per distinct content across restarts.
  */
 function installedPacks(
   b: Base,
@@ -2353,8 +2355,15 @@ function installedPacks(
     const problems =
       load.refused.length + load.refusedDocs.length + load.docNotes.length + load.unmatchedAudience.length;
     const notice = packNotice(load);
-    if (notice !== "" && notice !== state.notice && (inHouse || problems > 0))
-      notify(first ? notice : `Packs reloaded.\n${notice}`);
+    // Logged at every start (and at a reload that changes it); DMed once per distinct content, across
+    // restarts (slot `packs-loaded`). The notice is its own signature: the packs with their versions, the
+    // counts, each refused pack with its reason, and the docs' problems, so a change in any of them, a newly
+    // refused pack first, is told again. One not told (nothing wrong, no in-house pack) is forgotten.
+    if (notice !== "" && (first || notice !== state.notice))
+      for (const line of notice.split("\n")) log(`packs: ${line}`);
+    if (notice !== "" && (inHouse || problems > 0)) {
+      if (b.onceNotices.claim("packs-loaded", notice)) notify(first ? notice : `Packs reloaded.\n${notice}`);
+    } else b.onceNotices.clear("packs-loaded");
     state.notice = notice;
     // An override whose pack or tool is gone, whose `clean` hash drifted, or that names a passthrough tool:
     // the owner hears once per problem (each fails closed), when a start or a reload brings a new or changed

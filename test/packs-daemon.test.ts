@@ -333,6 +333,139 @@ function lstatOrUndefined(p: string) {
   }
 }
 
+describe("the packs' start report is told once per distinct content, across restarts", () => {
+  const tick = () => new Promise((r) => setTimeout(r, 50));
+  const reports = (b: ReturnType<typeof build>) => b.notices().filter((t) => /^Packs (re)?loaded/.test(t));
+  // One fushid start on `root` (a fresh one without it): the report DMs it sent and the lines it logged.
+  const start = async (
+    root: string | undefined,
+    o: {
+      packs?: string;
+      edit?: (f: Record<string, string>) => void;
+      during?: (b: ReturnType<typeof build>) => void;
+    } = {},
+  ) => {
+    const lines: string[] = [];
+    const b = build(o.packs ?? "[git, knowledge, acme]", o.edit, {
+      log: (l) => lines.push(l),
+      ...(root ? { root } : {}),
+    });
+    await tick();
+    o.during?.(b);
+    await tick();
+    const dms = reports(b);
+    await b.fushid.shutdown();
+    return { root: b.root, dms, logged: lines.filter((l) => l.startsWith("packs: Packs loaded:")).length };
+  };
+
+  it("the same packs over two starts: one DM, logged at each; a version, a count or an added pack: one more each", async () => {
+    const first = await start(undefined);
+    assert.equal(first.dms.length, 1);
+    assert.match(first.dms[0] ?? "", /^Packs loaded: git 0\.1\.1, knowledge 0\.1\.0, acme 2\.3\.0 \(5 tools/);
+    assert.equal(first.logged, 1);
+    const root = first.root;
+    const again = await start(root);
+    assert.equal(again.dms.length, 1, "the same content: no second DM");
+    assert.equal(again.logged, 1, "still logged at the second start");
+    const version = (f: Record<string, string>) => {
+      f["pack.yaml"] = "name: acme\nversion: 2.4.0\ndescription: An in-house pack (test fixture).\n";
+    };
+    const bumped = await start(root, { edit: version });
+    assert.equal(bumped.dms.length, 2, "a new version: told");
+    assert.match(bumped.dms[1] ?? "", /acme 2\.4\.0 \(5 tools, 2 skills,/);
+    assert.equal((await start(root, { edit: version })).dms.length, 2, "and then quiet");
+    const skill = (f: Record<string, string>) => {
+      version(f);
+      f["skills/triage/SKILL.md"] =
+        "---\nname: triage\ndescription: Sort incoming alerts.\n---\nRead the alert.\n";
+    };
+    const counted = await start(root, { edit: skill });
+    assert.equal(counted.dms.length, 3, "a count changed: told");
+    assert.match(counted.dms[2] ?? "", /\(5 tools, 3 skills,/);
+    writePack(join(root, "packs"), "beta", {
+      "pack.yaml": "name: beta\nversion: 1.0.0\ndescription: Another pack (test fixture).\n",
+    });
+    const added = await start(root, { packs: "[git, knowledge, acme, beta]", edit: skill });
+    assert.equal(added.dms.length, 4, "a pack added: told");
+    assert.match(added.dms[3] ?? "", /acme 2\.4\.0, beta 1\.0\.0 \(/);
+    assert.equal((await start(root, { packs: "[git, knowledge, acme, beta]", edit: skill })).dms.length, 4);
+  });
+
+  it("a refused pack is told when it is new: at a start, with another reason, and back after it loaded", async () => {
+    const broken = (name: string, version: string) => (f: Record<string, string>) => {
+      f["pack.yaml"] = `name: ${name}\nversion: ${version}\ndescription: x\n`;
+    };
+    const badVersion = broken("acme", "nope");
+    const misnamed = broken("acme2", "2.3.0");
+    const refusals = (r: { dms: string[] }) => r.dms.filter((t) => /^Pack acme not loaded: /m.test(t));
+    const first = await start(undefined);
+    const root = first.root;
+    const refused = await start(root, { edit: badVersion });
+    assert.equal(refused.dms.length, 2, "newly refused: told, though git and knowledge are as before");
+    assert.match(refused.dms[1] ?? "", /^Pack acme not loaded: pack\.yaml: .*FUSHI runs without it/m);
+    assert.equal(refusals(await start(root, { edit: badVersion })).length, 1, "the same refusal: told once");
+    const other = refusals(await start(root, { edit: misnamed }));
+    assert.equal(other.length, 2, "another reason: told");
+    assert.match(other[1] ?? "", /^Pack acme not loaded: pack\.yaml names it "acme2", not "acme"\./m);
+    assert.equal((await start(root)).dms.length, 4, "loaded again: told");
+    assert.equal(
+      refusals(await start(root, { edit: misnamed })).length,
+      3,
+      "refused again after it loaded: told",
+    );
+    const missing = await start(root, { packs: "[git, knowledge, acme, gone]" });
+    assert.equal(missing.dms.length, 6);
+    assert.match(
+      missing.dms[5] ?? "",
+      /^Pack gone not loaded: .*doesn't exist\./m,
+      "a pack that isn't there: told",
+    );
+  });
+
+  it("a reload with identical content says nothing, after a restart too; a changed one says it once", async () => {
+    const touch = (b: ReturnType<typeof build>, body: string) => {
+      writeFileSync(
+        join(b.paths.home, "packs", "acme", "skills", "metrics", "SKILL.md"),
+        `---\nname: metrics\ndescription: Query service metrics.\n---\n${body}\n`,
+      );
+      b.fushid.watchPacks();
+    };
+    const live = (b: ReturnType<typeof build>) =>
+      b.db
+        .prepare(
+          "SELECT count(*) AS n FROM audit WHERE kind = 'packs.loaded' AND refs LIKE '%\"live\":true%'",
+        )
+        .get()?.n;
+    let reloads = 0;
+    const first = await start(undefined, {
+      during: (b) => {
+        touch(b, "Use metrics-cli, the newer flags.");
+        reloads = Number(live(b));
+      },
+    });
+    assert.equal(reloads, 1, "the pack did reload");
+    assert.equal(first.dms.length, 1, "the same report: no `Packs reloaded.`");
+    const second = await start(first.root, {
+      during: (b) => {
+        touch(b, "Use metrics-cli.");
+        touch(b, "Use metrics-cli, once more.");
+      },
+    });
+    assert.equal(second.dms.length, 1, "a restart and two reloads, all the same: one DM in all");
+    const changed = await start(first.root, {
+      during: (b) => {
+        writePack(join(b.paths.home, "packs"), "acme", {
+          "skills/triage/SKILL.md": "---\nname: triage\ndescription: Sort incoming alerts.\n---\nRead it.\n",
+        });
+        b.fushid.watchPacks();
+        touch(b, "Use metrics-cli, and again.");
+      },
+    });
+    assert.equal(changed.dms.length, 2, "a reload that changes the counts: told once");
+    assert.match(changed.dms[1] ?? "", /^Packs reloaded\.\nPacks loaded: .*\(5 tools, 3 skills,/);
+  });
+});
+
 describe("standing problems are told once per content, across restarts", () => {
   const tick = () => new Promise((r) => setTimeout(r, 50));
   const until = async (ok: () => boolean) => {
