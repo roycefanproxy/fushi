@@ -4,6 +4,7 @@
 // and abbreviation cases), the write scope (its Seatbelt rules, the `writable` refusals, and a `[mac]` run of
 // a tiny fake CLI under the real profile: a write outside its folders is refused), and the session mark.
 // Also `writable` on typed tools: the same validation and the same write scope; without it, the default.
+// Every call, scoped or not, writes nothing in FUSHI's runtime home but its own temp folder there.
 import assert from "node:assert/strict";
 import {
   chmodSync,
@@ -16,7 +17,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { AuditLog } from "../src/core/audit/index.ts";
 import {
@@ -31,6 +32,7 @@ import {
   runTool,
   seatbeltProfile,
   ToolSpec,
+  writeDenyRules,
   writeScopeRules,
 } from "../src/core/manifests/index.ts";
 import { getSession, openRegistry } from "../src/core/registry/index.ts";
@@ -633,6 +635,72 @@ describe("the passthrough write scope", () => {
   });
 });
 
+describe("FUSHI's runtime home: no manifest call writes there", () => {
+  it("its Seatbelt rule comes last, after every allow, and keeps only the folders it names", () => {
+    const p = seatbeltProfile(4321, ["/h/.fushi/run/tmp/p/fushi-call-x", "/h/.cache/acme"], [], {
+      dirs: ["/h/.fushi"],
+      keep: ["/h/.fushi/run/tmp/p/fushi-call-x"],
+    });
+    assert.equal(
+      p.split("\n").at(-1),
+      '(deny file-write* (require-all (subpath "/h/.fushi") (require-not (subpath "/h/.fushi/run/tmp/p/fushi-call-x"))))',
+    );
+    assert.deepEqual(writeDenyRules(["/a", "/b", "/a"], ["/elsewhere/t"]), [
+      '(deny file-write* (subpath "/a") (subpath "/b"))',
+    ]);
+    for (const bad of ["relative", "/", '/a"b', "/a/../b"])
+      assert.throws(() => writeDenyRules([bad]), /not a folder a write scope can name/, bad);
+  });
+
+  it("the runner names it for every call (by its real path and its link), and keeps the call's temp folder only when it lies inside", async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "fushi-pt-home-")));
+    const home = join(dir, "home");
+    mkdirSync(join(dir, "real-fushi", "run", "tmp", "p"), { recursive: true });
+    mkdirSync(join(home, ".cache", "acme"), { recursive: true });
+    symlinkSync(join(dir, "real-fushi"), join(home, ".fushi"));
+    const db = openRegistry(join(dir, "r.sqlite"));
+    const asked: Array<{
+      writes?: readonly string[];
+      deny?: { dirs: readonly string[]; keep?: readonly string[] };
+    }> = [];
+    const recording: RunnerSandbox = {
+      kind: "test",
+      writeScopes: true,
+      prepare: async (argv, _hosts, o) => {
+        asked.push({
+          ...(o?.writes ? { writes: o.writes } : {}),
+          ...(o?.denyWrites ? { deny: o.denyWrites } : {}),
+        });
+        return { argv: [...argv], env: {}, finish: async () => ({ denied: [] }) };
+      },
+    };
+    const homeDirs = [join(dir, "real-fushi"), join(home, ".fushi")];
+    const typed = ToolSpec.parse({
+      name: "plain",
+      description: "No write scope.",
+      command: ["true"],
+      timeoutMs: 10_000,
+      cap: { bytes: 4096, lines: 50 },
+      dataClass: "aggregate",
+      profiles: ["owner"],
+    });
+    await runTool(typed, {}, runOptions(db, dir, { sandbox: recording }));
+    assert.deepEqual(asked.at(-1), { deny: { dirs: homeDirs, keep: [] } });
+    // A passthrough tool with `writable`, its temp folder outside the home and then inside it.
+    const scoped = ToolSpec.parse(tool({ writable: ["~/.cache/acme"] }));
+    await runTool(scoped, { argv: ["logs", "search"] }, runOptions(db, dir, { sandbox: recording }));
+    const outside = asked.at(-1);
+    assert.equal(outside?.writes?.[1], join(home, ".cache", "acme"));
+    assert.deepEqual(outside?.deny?.dirs, homeDirs);
+    assert.deepEqual(outside?.deny?.keep, [outside?.writes?.[0]]);
+    const tmpRoot = join(home, ".fushi", "run", "tmp", "p");
+    await runTool(scoped, { argv: ["logs", "search"] }, runOptions(db, dir, { sandbox: recording, tmpRoot }));
+    const inside = asked.at(-1);
+    assert.match(inside?.writes?.[0] ?? "", /\/real-fushi\/run\/tmp\/p\/fushi-call-/);
+    assert.deepEqual(inside?.deny, { dirs: homeDirs, keep: [inside?.writes?.[0]] });
+  });
+});
+
 describe("[mac] a passthrough command under the real Seatbelt profile (a tiny fake CLI)", {
   skip: NO_REAL_SANDBOX,
 }, () => {
@@ -784,6 +852,68 @@ describe("[mac] a passthrough command under the real Seatbelt profile (a tiny fa
     const target = join(dir, "outside");
     const r = await runTool(plain, { target }, opts);
     assert.equal(r.text, `wrote ${target}\n`);
+  });
+
+  it("writes nothing in FUSHI's runtime home, typed or passthrough, scoped or not: only its own temp folder there", async () => {
+    const { dir, home, cli, opts, spec } = setup();
+    // FUSHI's home for this test (`homes.fushiHome`): the files it reads live, and its temp root for calls.
+    const fushi = join(home, ".fushi");
+    const config = join(fushi, "personas", "fushi", "config.yaml");
+    const lock = join(fushi, "personas", "fushi", "lock.yaml");
+    const pack = join(fushi, "packs", "acme", "tools.yaml");
+    for (const f of [config, lock, pack]) {
+      mkdirSync(dirname(f), { recursive: true });
+      writeFileSync(f, "kept: true\n");
+    }
+    const tmpRoot = join(fushi, "run", "tmp", "fushi");
+    mkdirSync(tmpRoot, { recursive: true });
+    const inHome = [
+      config,
+      lock,
+      pack,
+      join(fushi, "packs", "acme", "new.yaml"),
+      join(fushi, "registry.sqlite"),
+    ];
+    const unchanged = () => {
+      for (const f of [config, lock, pack]) assert.equal(readFileSync(f, "utf8"), "kept: true\n", f);
+      for (const f of inHome.slice(3)) assert.equal(existsSync(f), false, f);
+    };
+    const typed = (over: Record<string, unknown> = {}) =>
+      ToolSpec.parse({
+        name: "typed",
+        description: "A typed tool.",
+        args: { target: { type: "string", maxLen: 500 } },
+        command: [cli, "get", "{target}"],
+        timeoutMs: 10_000,
+        cap: { bytes: 4096, lines: 50 },
+        dataClass: "aggregate",
+        profiles: ["owner"],
+        ...over,
+      });
+    // A typed tool with no `writable`: still unrestricted elsewhere, never in FUSHI's home.
+    const plain = typed();
+    for (const t of inHome)
+      assert.equal((await runTool(plain, { target: t }, opts)).text, `refused ${t}\n`, t);
+    assert.equal(
+      (await runTool(plain, { target: join(dir, "outside") }, opts)).text,
+      `wrote ${join(dir, "outside")}\n`,
+    );
+    unchanged();
+    // A typed tool and a passthrough tool declaring `writable`, their temp folder under FUSHI's home.
+    const inside = { ...opts, tmpRoot };
+    const scopedTyped = typed({ writable: ["~/.cache/fakecli"] });
+    const runs: Array<[string, (t: string) => Promise<string>]> = [
+      ["typed", async (t) => (await runTool(scopedTyped, { target: t }, inside)).text],
+      ["passthrough", async (t) => (await runTool(spec, { argv: ["get", t] }, inside)).text],
+    ];
+    for (const [kind, run] of runs) {
+      for (const t of ["tmp", "cwd", join(home, ".cache", "fakecli", kind)])
+        assert.equal(await run(t), `wrote ${t}\n`, `${kind} ${t}`);
+      for (const t of [...inHome, join(tmpRoot, "beside-the-call")])
+        assert.equal(await run(t), `refused ${t}\n`, `${kind} ${t}`);
+    }
+    unchanged();
+    assert.equal(existsSync(join(tmpRoot, "beside-the-call")), false);
   });
 });
 

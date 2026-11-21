@@ -2,3 +2,4 @@
 (version 1)
 (allow default)
 (deny network*)
+(deny file-write* (subpath "<home>/.fushi"))

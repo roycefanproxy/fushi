@@ -24,3 +24,4 @@
 (deny file-write*
   (regex #"^<call-tmp>/fushi-call-<random>/(.*/)?[^/]*\.git(/|$)")
   (regex #"^<home>/\.cache/acme/(.*/)?[^/]*\.git(/|$)"))
+(deny file-write* (subpath "<home>/.fushi"))

@@ -11,18 +11,25 @@
 // connection fails with "Operation not permitted" and the runner can't name its host; the proxy doesn't
 // check what a declared name resolves to.
 //
-// Writes: by default the filesystem is not restricted here (argv-only commands, allowlisted environment). A
-// call with a write scope (`PrepareOptions.writes`: passthrough tools, safeguards §3) gets `(deny
+// Writes: by default the filesystem is restricted here only in FUSHI's runtime home (below; argv-only
+// commands, allowlisted environment). A call with a write scope (`PrepareOptions.writes`: passthrough tools
+// and typed tools that declare `writable`, safeguards §3) gets `(deny
 // file-write*)` and writes only inside the scope's folders and to /dev's null, zero, tty and fd nodes
 // (`writeScopeRules`), never in a `.git` or a bare `<name>.git` inside them (src/core/process/git-denies.ts
 // `gitFoldersUnder`).
-// Any tool can opt in by passing a scope; the runner passes one only for passthrough tools today, so every
-// other tool's profile is unchanged.
+// Any tool can opt in by passing a scope; the runner passes one only for those tools, so every other tool's
+// profile has no scope.
+//
+// FUSHI's runtime home: the runner passes it as `PrepareOptions.denyWrites` for every manifest call, so no
+// command writes there, scoped or not (its persona config, packs, lock file, registry, secrets): denied last,
+// after every allow, so a scope folder can't allow it again. The call's own temp folder stays writable when
+// it lies inside (`keep`).
 //
 // Linux (documented fallback, not exercised on this machine): a tool with no hosts runs under
 // `unshare --user --map-root-user --net` (an empty network namespace); a tool that declares hosts is
 // refused, since the proxy bridge into a namespace isn't built in M0; so is a call with a write scope (the
-// namespace doesn't restrict writes). Any other platform: refused.
+// namespace doesn't restrict writes, so `denyWrites` isn't enforced there either). Any other platform:
+// refused.
 import { type Connector, HostProxy } from "../network/proxy.ts";
 import { gitFoldersUnder } from "../process/git-denies.ts";
 import { hasControlChar } from "./passthrough.ts";
@@ -50,6 +57,12 @@ export interface PrepareOptions {
    * runner refuses a call with any.
    */
   rules?: readonly string[];
+  /**
+   * Folders no write reaches, whatever `writes` or `rules` allow (FUSHI's runtime home, for every manifest
+   * call): denied last. `keep`: folders inside them that stay writable (the call's own temp folder). Real,
+   * absolute paths. macOS only: the Linux runner doesn't restrict writes (see the header).
+   */
+  denyWrites?: { dirs: readonly string[]; keep?: readonly string[] };
 }
 
 export interface RunnerSandbox {
@@ -63,12 +76,14 @@ export const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 
 /**
  * The Seatbelt profile: everything but networking allowed; networking only to the proxy's port. With `writes`,
- * writing only in those folders (`writeScopeRules`).
+ * writing only in those folders (`writeScopeRules`); with `denyWrites`, never in those (`writeDenyRules`),
+ * last of all.
  */
 export function seatbeltProfile(
   proxyPort?: number,
   writes?: readonly string[],
   rules: readonly string[] = [],
+  denyWrites?: PrepareOptions["denyWrites"],
 ): string {
   const lines = ["(version 1)", "(allow default)", "(deny network*)"];
   if (proxyPort !== undefined) {
@@ -77,6 +92,7 @@ export function seatbeltProfile(
   }
   if (writes !== undefined) lines.push(...writeScopeRules(writes));
   lines.push(...rules);
+  if (denyWrites !== undefined) lines.push(...writeDenyRules(denyWrites.dirs, denyWrites.keep));
   return lines.join("\n");
 }
 
@@ -93,15 +109,7 @@ const DEVICE_WRITES = ["/dev/null", "/dev/zero", "/dev/tty", "/dev/dtracehelper"
  * need escaped.
  */
 export function writeScopeRules(dirs: readonly string[]): string[] {
-  for (const d of dirs)
-    if (
-      !d.startsWith("/") ||
-      d === "/" ||
-      /["\\]/.test(d) ||
-      hasControlChar(d) ||
-      d.split("/").includes("..")
-    )
-      throw new Error(`not a folder a write scope can name: ${JSON.stringify(d)}`);
+  checkFolders(dirs);
   const allow = [
     ...dirs.map((d) => `(subpath "${d}")`),
     ...DEVICE_WRITES.map((d) => `(literal "${d}")`),
@@ -113,6 +121,41 @@ export function writeScopeRules(dirs: readonly string[]): string[] {
     `(allow file-write* ${allow.join(" ")})`,
     ...(git.length > 0 ? [`(deny file-write* ${git.join(" ")})`] : []),
   ];
+}
+
+/**
+ * The Seatbelt rule that no write reaches `dirs` (each folder and everything under it), but in the `keep`
+ * folders inside one. It goes last: the later rule wins in Seatbelt, so no allow before it (a write scope,
+ * a caller's rules) reaches those folders, and a kept folder's own denies (its `.git`s) stay. Seatbelt judges
+ * the real path, so the caller passes real paths (and a symlinked folder's link as well). Same folder rules
+ * as `writeScopeRules`.
+ */
+export function writeDenyRules(dirs: readonly string[], keep: readonly string[] = []): string[] {
+  checkFolders([...dirs, ...keep]);
+  const plain: string[] = [];
+  const rules: string[] = [];
+  for (const d of [...new Set(dirs)]) {
+    const inside = keep.filter((k) => k.startsWith(`${d}/`));
+    if (inside.length === 0) plain.push(`(subpath "${d}")`);
+    else
+      rules.push(
+        `(deny file-write* (require-all (subpath "${d}") ${inside.map((k) => `(require-not (subpath "${k}"))`).join(" ")}))`,
+      );
+  }
+  return [...(plain.length > 0 ? [`(deny file-write* ${plain.join(" ")})`] : []), ...rules];
+}
+
+/** Folders a profile string can name: absolute, not `/`, no `..`, nothing a profile string would need escaped. */
+function checkFolders(dirs: readonly string[]): void {
+  for (const d of dirs)
+    if (
+      !d.startsWith("/") ||
+      d === "/" ||
+      /["\\]/.test(d) ||
+      hasControlChar(d) ||
+      d.split("/").includes("..")
+    )
+      throw new Error(`not a folder a write scope can name: ${JSON.stringify(d)}`);
 }
 
 export function proxyEnv(port: number): Record<string, string> {
@@ -139,7 +182,7 @@ export function macSandbox(o: { sandboxExec?: string; connect?: Connector } = {}
       const writes = options.writes;
       if (hosts.length === 0) {
         return {
-          argv: [exe, "-p", seatbeltProfile(undefined, writes, options.rules), ...argv],
+          argv: [exe, "-p", seatbeltProfile(undefined, writes, options.rules, options.denyWrites), ...argv],
           env: {},
           finish: async () => ({ denied: [] }),
         };
@@ -147,7 +190,7 @@ export function macSandbox(o: { sandboxExec?: string; connect?: Connector } = {}
       const proxy = new HostProxy({ allowed: hosts, ...(o.connect ? { connect: o.connect } : {}) });
       const port = await proxy.start();
       return {
-        argv: [exe, "-p", seatbeltProfile(port, writes, options.rules), ...argv],
+        argv: [exe, "-p", seatbeltProfile(port, writes, options.rules, options.denyWrites), ...argv],
         env: proxyEnv(port),
         finish: async () => {
           await proxy.close();

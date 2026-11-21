@@ -88,7 +88,7 @@ import {
   takeApproved,
 } from "./publish.ts";
 import { grantsPaused, outflowRefusal, restartRefusal, taintedRefusal, typedUrls } from "./ruleoftwo.ts";
-import { markCarried, ownTranscriptDir, toolMark } from "./taint.ts";
+import { markCarried, markRead, ownTranscriptDir, toolMark } from "./taint.ts";
 import type { FushiServer, FushiToolsOptions } from "./tools.ts";
 
 /** The session's mark now, as the definition lookup takes it. */
@@ -426,7 +426,17 @@ export function fushiToolsFor(
                   },
                 }
               : {}),
-            followUp: (a: unknown) => sched.followUp(calls.scheduleCtx(live(), row), a),
+            followUp: async (a: unknown) => {
+              const r = await sched.followUp(calls.scheduleCtx(live(), row), a);
+              // Safeguards §4, §5: its check ran the manifest tool now, and the answer carries what it read:
+              // marked by that tool's spec, as calling it would, before the model reads it.
+              if (r.read) {
+                const { tool, ...spec } = r.read;
+                const name = mcpName(tool);
+                markRead(o, live(), { kind: "tool", tool: name }, { manifestTools: new Map([[name, spec]]) });
+              }
+              return r;
+            },
             followUpCancel: (a: { id: string }) => sched.followUpCancel(calls.scheduleCtx(live(), row), a),
           }
       : {}),

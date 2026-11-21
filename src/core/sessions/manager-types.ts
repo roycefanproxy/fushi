@@ -127,7 +127,14 @@ export interface ScheduleContext {
   job?: JobRunSpec;
 }
 
-export type ScheduleToolResult = { ok: true; text: string } | { ok: false; reason: string };
+/**
+ * A scheduler tool's answer. `read`: it carries a manifest tool's output (`follow_up`'s check, run now: its
+ * output, or its failure's start of stderr), by that tool's spec; the session is marked for it as for calling
+ * that tool itself (safeguards §4, §5), before the model reads the answer.
+ */
+export type ScheduleToolResult = ({ ok: true; text: string } | { ok: false; reason: string }) & {
+  read?: { tool: string; dataClass: ToolSpec["dataClass"]; passthrough?: true };
+};
 
 /** The scheduler's session tools (T13): `job_draft`, `follow_up`, `follow_up_cancel`, `job_result`. */
 export interface SchedulingTools {

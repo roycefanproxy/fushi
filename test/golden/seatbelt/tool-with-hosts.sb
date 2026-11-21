@@ -12,3 +12,4 @@
 (allow default)
 (deny network*)
 (allow network-outbound (remote ip "localhost:<port>"))
+(deny file-write* (subpath "<home>/.fushi"))

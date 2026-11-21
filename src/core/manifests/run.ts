@@ -6,7 +6,8 @@
 // caller's `record` hook gets each run call's input and its raw output before shaping, except for a tool
 // that shapes its output or is user-level: then only what the session was served (the eval Recorder).
 // A passthrough tool (./passthrough.ts), and a typed tool that declares `writable`, runs with a write scope:
-// its per-call temp folder (also its cwd and TMPDIR) and its declared `writable` folders, nothing else.
+// its per-call temp folder (also its cwd and TMPDIR) and its declared `writable` folders, nothing else. No
+// call writes in FUSHI's runtime home (`homeWriteDeny`), scoped or not, but in its own temp folder.
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -176,9 +177,12 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
         };
       } else {
         scope = s;
-        prepared = await sandbox.prepare(spawned.argv, call.hosts, { writes: [s.tmp, ...s.dirs] });
+        prepared = await sandbox.prepare(spawned.argv, call.hosts, {
+          writes: [s.tmp, ...s.dirs],
+          denyWrites: homeWriteDeny(options, s.tmp),
+        });
       }
-    } else prepared = await sandbox.prepare(spawned.argv, call.hosts);
+    } else prepared = await sandbox.prepare(spawned.argv, call.hosts, { denyWrites: homeWriteDeny(options) });
   } catch (err) {
     prepared = { refused: `the runner's sandbox could not start: ${(err as Error).message}` };
   }
@@ -406,10 +410,7 @@ function writeScope(
   declaredDirs: readonly string[],
   options: RunOptions,
 ): { tmp: string; dirs: string[] } | { refused: string } {
-  const homes = options.homes ?? {
-    home: homedir(),
-    fushiHome: process.env.FUSHI_HOME ?? join(homedir(), ".fushi"),
-  };
+  const homes = homesOf(options);
   const home = realish(homes.home);
   const fushiHome = realish(homes.fushiHome);
   const dirs: string[] = [];
@@ -422,6 +423,23 @@ function writeScope(
   }
   const tmp = realpathSync(mkdtempSync(join(options.tmpRoot ?? tmpdir(), "fushi-call-")));
   return { tmp, dirs };
+}
+
+/** The owner's home and FUSHI's runtime home (`RunOptions.homes`, or this user's and `FUSHI_HOME`'s). */
+function homesOf(options: RunOptions): { home: string; fushiHome: string } {
+  return options.homes ?? { home: homedir(), fushiHome: process.env.FUSHI_HOME ?? join(homedir(), ".fushi") };
+}
+
+/**
+ * Every call's write deny (./sandbox.ts `writeDenyRules`): FUSHI's runtime home, by its real path (and, when
+ * it is a symlink, the link itself, so it can't be swapped), but the call's own temp folder `tmp` when that
+ * lies inside. Its persona config, packs and lock file are read live, so a command that wrote them would
+ * change what FUSHI trusts; its registry and secrets are FUSHI's own.
+ */
+function homeWriteDeny(options: RunOptions, tmp?: string): { dirs: string[]; keep: string[] } {
+  const fushiHome = homesOf(options).fushiHome;
+  const link = join(realish(dirname(fushiHome)), basename(fushiHome));
+  return { dirs: [...new Set([realish(fushiHome), link])], keep: tmp === undefined ? [] : [tmp] };
 }
 
 /** The real path of `p`, or of its nearest existing parent with the rest appended (a folder not made yet). */

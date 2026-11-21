@@ -26,6 +26,7 @@ import {
   getRun,
   getSession,
   idleEpisodes,
+  insertJob,
   MIGRATIONS,
   runsOf,
   schemaVersion,
@@ -1020,6 +1021,147 @@ describe("scheduler: d. a condition follow-up in a group", () => {
       condition: { tool: "restart_pod", input: { pod: "a" }, check: { op: "exists" } },
     });
     assert.match(bad.text, /risky/);
+  });
+});
+
+/** Three read tools, one per data class that a condition's output can carry. */
+const CLASSED_TOOLS = `tools:
+${[
+  ["user_records", "user-level"],
+  ["wiki_page", "docs"],
+  ["ci_status", "aggregate"],
+]
+  .map(
+    ([name, cls]) => `  - name: ${name}
+    description: A ${cls} read.
+    args:
+      id: { type: string, maxLen: 20 }
+    command: [echo, "{id}"]
+    timeoutMs: 1000
+    cap: { bytes: 1000, lines: 10 }
+    dataClass: ${cls}
+    profiles: [owner]
+`,
+  )
+  .join("")}`;
+
+describe("scheduler: a condition's output marks the session like its tool's own result (safeguards §4, §5)", () => {
+  const watch = (q: FakeQuery, tool: string, value = "passed") =>
+    q.tool("follow_up", {
+      note: "tell me",
+      condition: { tool, input: { id: "1" }, check: { path: "status", op: "equals", value } },
+    });
+  const marks = (w: World, sid: string) => {
+    const s = getSession(w.db, sid);
+    return { outside: s?.outsideContent, sources: s?.outsideSources, privateRead: s?.privateRead };
+  };
+
+  it("the check run now: a user-level tool's output marks a clean owner session, a docs one is a private read, an aggregate one stays clean", async () => {
+    const w = world({ manifest: CLASSED_TOOLS });
+    w.toolOutput.next = () => ok('{"status":"passed"}');
+    const seen: Record<string, ReturnType<typeof marks>> = {};
+    for (const tool of ["user_records", "wiki_page", "ci_status"]) {
+      const { q, sid } = await talk(w, `E-${tool}`, dmMsg(`tell me when ${tool} 1 passes`));
+      assert.deepEqual(marks(w, sid), { outside: false, sources: [], privateRead: undefined }, tool);
+      const r = await watch(q, tool);
+      assert.match(r.text, /It already holds/, tool);
+      assert.match(r.text, /<<<data: \w+ output/, tool);
+      seen[tool] = marks(w, sid);
+    }
+    assert.deepEqual(seen.user_records, {
+      outside: true,
+      sources: ["user-level data from mcp__fushi__user_records"],
+      privateRead: undefined,
+    });
+    assert.deepEqual(seen.wiki_page, {
+      outside: false,
+      sources: [],
+      privateRead: "internal docs (wiki_page)",
+    });
+    assert.deepEqual(seen.ci_status, { outside: false, sources: [], privateRead: undefined });
+  });
+
+  it("so does a check that doesn't hold yet (it answers from the output) or fails (its stderr)", async () => {
+    const w = world({ manifest: CLASSED_TOOLS });
+    w.toolOutput.next = () => ok('{"status":"running"}');
+    const a = await talk(w, "E-held", dmMsg("tell me when user_records 1 passes"));
+    assert.match((await watch(a.q, "user_records")).text, /^Watching: user_records/);
+    assert.equal(marks(w, a.sid).outside, true);
+    w.toolOutput.next = () => ({
+      ...ok(""),
+      outcome: "failed",
+      reason: "exited with code 1: the page's first lines",
+    });
+    const b = await talk(w, "E-fail", dmMsg("tell me when wiki_page 1 passes"));
+    const r = await watch(b.q, "wiki_page");
+    assert.match(r.text, /the check failed just now: exited with code 1: the page's first lines/);
+    assert.deepEqual(marks(w, b.sid), {
+      outside: false,
+      sources: [],
+      privateRead: "internal docs (wiki_page)",
+    });
+  });
+
+  it("a check that holds later: a docs tool's output is a private read, a user-level one marks; three failures mark too", async () => {
+    const w = world({ manifest: CLASSED_TOOLS });
+    // A follow-up of a clean owner session, set up without its check run now (that one marks: above).
+    const watching = async (episode: string, tool: string) => {
+      const { q, sid } = await talk(w, episode, dmMsg(`tell me when ${tool} 1 passes`));
+      await endTurn(w, q, sid);
+      insertJob(w.db, {
+        jobId: `f-${tool}`,
+        kind: "followup",
+        label: "tell me",
+        schedule: new Date(T0 + DAY).toISOString(),
+        timezone: TZ,
+        task: "tell me",
+        destinationChatId: DM,
+        sessionId: sid,
+        condition: {
+          tool,
+          input: { id: "1" },
+          check: { path: "status", op: "equals", value: "passed" },
+          everyMinutes: 5,
+        },
+        ownerSetUp: true,
+        createdBy: OWNER,
+        nextRunAt: new Date(T0 + 5 * MIN).toISOString(),
+        at: w.now(),
+      });
+      assert.deepEqual(marks(w, sid), { outside: false, sources: [], privateRead: undefined });
+      return { q, sid, prompts: q.prompts.length };
+    };
+    const docs = await watching("E-docs", "wiki_page");
+    w.toolOutput.next = () => ok('{"status":"passed"}');
+    w.clock.now = 5 * MIN;
+    await w.sched.tick();
+    await until(() => docs.q.prompts.length > docs.prompts);
+    assert.match(promptOf(docs.q, docs.prompts), /<<<data: wiki_page output/);
+    assert.deepEqual(marks(w, docs.sid), {
+      outside: false,
+      sources: [],
+      privateRead: "internal docs (wiki_page)",
+    });
+    await endTurn(w, docs.q, docs.sid);
+    // Three failed checks of a user-level tool: the reason that reaches the session holds its stderr.
+    const ul = await watching("E-ul", "user_records");
+    w.toolOutput.next = () => ({ ...ok(""), outcome: "failed", reason: "exited with code 2: a record" });
+    const queries = w.sdk.queries.length;
+    for (let i = 1; i <= 3; i++) {
+      w.clock.now = i * 5 * MIN;
+      await w.sched.tick();
+    }
+    // Marked as it takes the turn: the owner session restarts as its tainted variant, which reads it.
+    await until(() => w.sdk.queries.length > queries && w.sdk.last.prompts.length > 0);
+    assert.match(
+      promptOf(w.sdk.last),
+      /The check failed 3 times in a row, so it stopped: exited with code 2: a record/,
+    );
+    assert.equal(ul.q.prompts.length, ul.prompts, "the clean variant never read it");
+    await until(() => getSession(w.db, ul.sid)?.outsideContent === true);
+    assert.deepEqual(getSession(w.db, ul.sid)?.outsideSources, [
+      "user-level data from mcp__fushi__user_records",
+    ]);
   });
 });
 

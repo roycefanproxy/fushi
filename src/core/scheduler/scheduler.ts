@@ -935,18 +935,27 @@ export class Scheduler {
       check: check.check,
       everyMinutes: every,
     };
-    // One check now: a condition that already holds needs no follow-up.
+    // One check now: a condition that already holds needs no follow-up. Whatever it answers (the output, its
+    // failure's stderr, or only whether it held) comes from the tool: the session is marked as for calling
+    // it (safeguards §4, §5; `read`), never through `follow_up`'s own result.
     const first = await this.#check(spec, condition, ctx.sessionId, new AbortController().signal);
-    if (!first.ok) return { ok: false, reason: `the check failed just now: ${first.reason}` };
+    const read = {
+      tool: spec.name,
+      dataClass: spec.dataClass,
+      ...(spec.passthrough ? { passthrough: true as const } : {}),
+    };
+    if (!first.ok) return { ok: false, reason: `the check failed just now: ${first.reason}`, read };
     if (first.matched)
       return {
         ok: true,
         text: `It already holds (${describeCheck(check.check)}): no follow-up was set. Output (data):\n${dataBlock(`${spec.name} output`, first.text.slice(0, CHECK_OUTPUT_CHARS), false)}`,
+        read,
       };
     const id = this.#create(ctx, { note, at: until, tz, now, condition, first: first.text });
     return {
       ok: true,
       text: `Watching: ${spec.name} ${describeCheck(check.check)}, every ${every} min until ${slotLabel(until, tz, now)} (${id}). Tell them you'll post here when it holds.`,
+      read,
     };
   }
 
@@ -1141,6 +1150,8 @@ export class Scheduler {
           ].join("\n"),
           "failed",
           at,
+          // The reason holds the start of the tool's stderr: marked like its output.
+          spec ? c.tool : undefined,
         );
         return;
       }

@@ -125,7 +125,7 @@ A typed tool (named `args`, no `passthrough`) may declare `writable` too, and **
 |---|---|
 | Validation | the same as a passthrough tool's: 1 to 8 unique folders, each absolute or `~/`, no quotes, backslashes, control characters or `.`/`..` segments, never `~/` or `/`. At call time a folder is refused when it is the home, FUSHI's home, outside the home, or holds or sits in a never-writable place (`~/.ssh`, all of `~/Library`, …), as written or through a link |
 | What runs | the runner's write scope, exactly as for a passthrough tool (`BuiltCall.writes`): the command writes only in a per-call temp folder (its cwd and `TMPDIR`, removed after the call) and the declared folders, never a `.git` or a bare `<name>.git` in them. Linux can't enforce this, so the call is refused there |
-| Without it | the tool keeps the runner's default profile, as before (writes not restricted), so existing packs load and run unchanged. Before declaring it, check that the command still works without writing its usual caches elsewhere |
+| Without it | the tool keeps the runner's default profile, as before (writes not restricted, but in FUSHI's runtime home, which no manifest call writes), so existing packs load and run unchanged. Before declaring it, check that the command still works without writing its usual caches elsewhere |
 
 ## 4c. Enum arguments that take aliases
 

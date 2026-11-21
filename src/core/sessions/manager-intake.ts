@@ -15,7 +15,7 @@ import {
   sessionSendsSince,
   takeInbound,
 } from "../registry/index.ts";
-import { type ContentSource, markOutside } from "../risk/outside.ts";
+import { type ContentSource, markOutside, privateSource } from "../risk/outside.ts";
 import { isBookkeeping } from "./activity.ts";
 import { see } from "./manager-chat.ts";
 import type { Clock } from "./manager-stream.ts";
@@ -23,6 +23,7 @@ import type { Live, SessionManagerOptions } from "./manager-types.ts";
 import { mcpName } from "./profiles.ts";
 import { type ComposedTurn, type QuoteEntry, shortTime, type TurnImage } from "./prompt.ts";
 import { typedUrls } from "./ruleoftwo.ts";
+import { markPrivate } from "./taint.ts";
 
 /** What the intake functions read of the manager's options. */
 export type IntakeOptions = Pick<SessionManagerOptions, "db" | "images" | "shutdownWhy">;
@@ -57,7 +58,7 @@ export function queuedRow(
  */
 export function takeIn(o: Pick<IntakeOptions, "db">, live: Live, m: ComposedTurn): void {
   // A scheduled turn (T13) is fushid's own text from the owner-approved job or the follow-up's note;
-  // a condition follow-up's tool output is marked like the tool's own result.
+  // a condition follow-up's tool output (or its failure's stderr) is marked like the tool's own result.
   const source: ContentSource = m.scheduled
     ? m.scheduled.output
       ? { kind: "tool", tool: mcpName(m.scheduled.output.tool) }
@@ -65,7 +66,11 @@ export function takeIn(o: Pick<IntakeOptions, "db">, live: Live, m: ComposedTurn
     : m.alert
       ? { kind: "alert" }
       : { kind: "message", senderIsOwner: m.senderIsOwner };
-  live.integrity = markOutside(live.integrity, source, { manifestTools: live.server.manifestTools });
+  const rules = { manifestTools: live.server.manifestTools };
+  live.integrity = markOutside(live.integrity, source, rules);
+  // Safeguards §5: and a private read (a `docs` tool's output), as the guard records the tool's own call.
+  const priv = privateSource(source, rules);
+  if (priv !== undefined) markPrivate(o, live, priv);
   if (m.scheduled?.outside !== undefined)
     live.integrity = markOutside(live.integrity, { kind: "carried", source: m.scheduled.outside });
   // What the owner sent but didn't type: a forward, an image or a file, a card, a sticker.

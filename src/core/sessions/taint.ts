@@ -135,12 +135,21 @@ export async function toolMark(
   places: () => TrustedPlaces,
 ): Promise<void> {
   const source = await toolSourceOf(call.tool, call.input, places);
-  markLive(o, live, source, rules);
   // Safeguards §5: before it runs too, so a question written while it does is carded (fail closed).
-  const priv = privateSource(source, rules);
-  if (priv !== undefined) markPrivate(o, live, priv);
+  markRead(o, live, source, rules);
   if (call.phase === "after" && !call.failed && !live.integrity.outside)
     rememberWrite(live, call.tool, call.input, places);
+}
+
+/**
+ * Marks the session for reading `source` (safeguards §4, `markLive`) and records it as the session's first
+ * private read when it is one (§5, `privateSource`): what a tool call's own result does (`toolMark`), and
+ * what a manifest tool's output that reaches the session through another tool does (`follow_up`'s check).
+ */
+export function markRead(o: MarkOptions, live: Live, source: ContentSource, rules: OutsideRules): void {
+  markLive(o, live, source, rules);
+  const priv = privateSource(source, rules);
+  if (priv !== undefined) markPrivate(o, live, priv);
 }
 
 /** A clean session's Write or Edit: its file, as it is now, is one the session's later reads trust. */
