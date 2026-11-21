@@ -89,7 +89,7 @@ export interface StickerLibraryOptions {
   chatName?: (chatId: string) => Promise<string | undefined>;
   /**
    * The groups the owner's card offers for "Also OK to send in": groups FUSHI is in, by name (none with
-   * people from outside the company). Typed names are looked up in these groups' member lists.
+   * people from outside your organisation). Typed names are looked up in these groups' member lists.
    */
   groups?: () => Promise<Array<{ chatId: string; name: string }>>;
   now?: () => Date;

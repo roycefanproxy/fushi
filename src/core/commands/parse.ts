@@ -251,7 +251,7 @@ export const COMMANDS: readonly CommandHelp[] = [
     group: "Groups",
     usage: "/fushi userlevel <chat> on|off",
     detail:
-      "Lets replies in a group carry user-level identifiers (user, conversation, device and message IDs, raw log lines) and gives its sessions the packs' user-level tools; phone numbers, emails and secrets are still blocked, and each such reply is audited. Never while the group has members from outside the company. A war room the alarm bot shared gets it by itself while its incident is open.",
+      "Lets replies in a group carry user-level identifiers (IDs such as user, account and record IDs, raw log lines) and gives its sessions the packs' user-level tools; phone numbers, emails and secrets are still blocked, and each such reply is audited. Never while the group has members from outside your organisation. An incident room the alert source shared gets it by itself while its incident is open.",
     example: "/fushi userlevel 2 on",
     where: "dm",
   },

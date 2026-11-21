@@ -11,8 +11,8 @@ tools:
   - name: code_search
     description: >-
       Search a registered repo's files at one commit (git grep, extended regex, line numbers).
-      Use the commit from the deployed-version lookup, not master. Narrow with a path glob such as
-      "services/payments/*" when you can. Returns "commit:path:line:text" lines.
+      Use a deployed commit if a pack provides one, else the tip of the repo's default branch (code_head).
+      Narrow with a path glob such as "services/payments/*" when you can. Returns "commit:path:line:text" lines.
     args:
       repo:
         type: repo
@@ -154,8 +154,8 @@ tools:
   - name: code_head
     description: >-
       The tip of a branch of a registered repo as last fetched by FUSHI (its remote's branch, never
-      anyone's local work), with the commit date. Use it to turn "master" into a commit for the other
-      code tools. A branch glob such as "release/*" lists each match. The note says how fresh it is.
+      anyone's local work), with the commit date. Use it to turn the repo's default branch into a commit for
+      the other code tools. A branch glob such as "release/*" lists each match. The note says how fresh it is.
     args:
       repo:
         type: repo
@@ -164,7 +164,7 @@ tools:
         type: pattern
         regex: '(?!/)(?!-)(?!.*(?:^|/)\.\.(?:/|$))[A-Za-z0-9._/*-]+'
         maxLen: 200
-        description: Branch name or glob, e.g. master or release/*.
+        description: Branch name or glob, e.g. main or release/*.
     command:
       - git
       - "--git-dir={repo}"

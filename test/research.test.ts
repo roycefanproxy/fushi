@@ -26,6 +26,7 @@ import {
 } from "../src/core/registry/index.ts";
 import {
   COMPANY_DOMAINS_ALIAS_LINE,
+  NO_INTERNAL_NETWORK_NOTE,
   researchOffLine,
   researchReadiness,
   tellCompanyDomainsAliasOnce,
@@ -112,10 +113,10 @@ const ask = (
   ownerChat: o.ownerChat ?? false,
 });
 
-describe("the researcher is offered only once turned on with the company's domains (safeguards §5)", () => {
+describe("the researcher is offered only once turned on with your organisation's domains (safeguards §5)", () => {
   it("off by default; on needs research.enabled and a non-empty company.domains; the schema takes registrable domains only", () => {
     const parsed = PersonaConfig.parse({});
-    assert.deepEqual(parsed.research, { enabled: false });
+    assert.deepEqual(parsed.research, { enabled: false, internalNetwork: true });
     assert.deepEqual(parsed.company, { domains: [] });
     assert.deepEqual(researchReadiness(parsed), { offered: false, missing: "research.enabled is false" });
     // Enabled with no domains: not offered, and the line names company.domains.
@@ -167,10 +168,69 @@ describe("the researcher is offered only once turned on with the company's domai
       ),
     );
   });
+
+  it("research.internalNetwork: false offers research with no company.domains, and fushi doctor says so; the default stays closed", () => {
+    // Absent, or true: domains are still required (fail closed).
+    for (const research of [{ enabled: true }, { enabled: true, internalNetwork: true }]) {
+      const c = PersonaConfig.parse({ research });
+      assert.equal(c.research.internalNetwork, true);
+      const off = researchReadiness(c) as { offered: false; missing: string };
+      assert.equal(off.offered, false);
+      assert.match(off.missing, /company\.domains is empty/);
+      assert.match(researchOffLine(off.missing), /`research\.internalNetwork: false`/);
+    }
+    // A caller that predates the key (no internalNetwork at all) is closed too.
+    assert.equal(researchReadiness({ research: { enabled: true }, company: { domains: [] } }).offered, false);
+    // No internal network: offered with no domains, with the note.
+    const none = PersonaConfig.parse({ research: { enabled: true, internalNetwork: false } });
+    assert.deepEqual(researchReadiness(none), { offered: true, note: NO_INTERNAL_NETWORK_NOTE });
+    // It never turns research on by itself.
+    assert.deepEqual(researchReadiness(PersonaConfig.parse({ research: { internalNetwork: false } })), {
+      offered: false,
+      missing: "research.enabled is false",
+    });
+    // Domains listed as well: offered as before, no note; the domains are still refused.
+    const both = PersonaConfig.parse({
+      research: { enabled: true, internalNetwork: false },
+      company: { domains: ["example-corp.test"] },
+    });
+    assert.deepEqual(researchReadiness(both), { offered: true });
+    const rules = {
+      companyDomains: both.company.domains,
+      internalHosts: [],
+      privateHosts: [],
+      credentialedHosts: [],
+    };
+    assert.match(
+      publicWebRefusal("https://wiki.example-corp.test/", rules) ?? "",
+      /one of your organisation's domains/,
+    );
+    assert.throws(() => PersonaConfig.parse({ research: { internalNetwork: "no" } }), /internalNetwork/);
+    // `fushi doctor`: an ok line naming the choice, no warning.
+    const checks = stateCheck(
+      {
+        ...baseStatus,
+        research: { offered: true, note: NO_INTERNAL_NETWORK_NOTE },
+      } as unknown as DaemonStatus,
+      new Date(AT),
+    );
+    assert.ok(checks.every((c) => c.level === "ok"));
+    assert.ok(
+      checks.some((c) =>
+        /web research offered with no company\.domains: research\.internalNetwork is false/.test(c.detail),
+      ),
+    );
+    // Offered with domains: no such line.
+    const plain = stateCheck(
+      { ...baseStatus, research: { offered: true } } as unknown as DaemonStatus,
+      new Date(AT),
+    );
+    assert.ok(!plain.some((c) => /internalNetwork/.test(c.detail)));
+  });
 });
 
 describe("the researcher's web: public pages only (safeguards §5)", () => {
-  it("lets a public page through, and refuses this machine, IPs, ports, users, local names and company hosts", () => {
+  it("lets a public page through, and refuses this machine, IPs, ports, users, local names and internal hosts", () => {
     for (const ok of [
       "https://widget.example.com/docs",
       "http://news.example.org/a?b=1",
@@ -196,21 +256,21 @@ describe("the researcher's web: public pages only (safeguards §5)", () => {
       ["https://printer.local/", /not a public name/],
       ["https://nas.home.arpa/", /not a public name/],
       ["https://attacker.example/?d=1", /not a public name/],
-      ["https://corp.example.net/x", /company host/],
-      ["https://git.corp.example.net/x", /company host/],
-      ["https://a.intra.example.org/x", /company host/],
+      ["https://corp.example.net/x", /internal host/],
+      ["https://git.corp.example.net/x", /internal host/],
+      ["https://a.intra.example.org/x", /internal host/],
       ["https://docs-private.example.com/x", /private host/],
-      ["https://api.example.biz/v1", /company API/],
+      ["https://api.example.biz/v1", /internal API/],
       ["not a url", /FUSHI can read/],
       // company.domains: the domain, its apex and every subdomain.
-      ["https://example-corp.test/", /company domain/],
-      ["https://wiki.example-corp.test/page", /company domain/],
-      ["https://a.b.example-corp.test/", /company domain/],
+      ["https://example-corp.test/", /organisation's domains/],
+      ["https://wiki.example-corp.test/page", /organisation's domains/],
+      ["https://a.b.example-corp.test/", /organisation's domains/],
       // A `*.x` pattern covers `x` too, and a `www.` redirect is judged before it happens.
-      ["https://intra.example.org/", /company host/],
-      ["https://www.corp.example.net/", /company host/],
+      ["https://intra.example.org/", /internal host/],
+      ["https://www.corp.example.net/", /internal host/],
       ["https://www.docs-private.example.com/", /private host/],
-      ["https://www.api.example.biz/", /company API/],
+      ["https://www.api.example.biz/", /internal API/],
       // Empty labels.
       ["https://a..widget.example.com/", /empty label/],
       ["https://widget.example.com.../", /empty label/],
@@ -242,9 +302,12 @@ describe("company.domains is the researcher's company block list (safeguards §5
       "https://a.b.example-corp.test/",
       "https://EXAMPLE-CORP.test./x",
     ])
-      assert.match(publicWebRefusal(url, rules) ?? "", /a company domain/, url);
+      assert.match(publicWebRefusal(url, rules) ?? "", /one of your organisation's domains/, url);
     // A name that only ends with the same letters isn't under it.
-    assert.doesNotMatch(publicWebRefusal("https://notexample-corp.test/", rules) ?? "", /company domain/);
+    assert.doesNotMatch(
+      publicWebRefusal("https://notexample-corp.test/", rules) ?? "",
+      /organisation's domains/,
+    );
   });
 
   it("the deprecated research.companyDomains merges into company.domains, and the owner hears once to move it", () => {
@@ -263,7 +326,7 @@ describe("company.domains is the researcher's company block list (safeguards §5
         "https://www.wiki.example-corp.test/",
         rulesOf({ research: { companyDomains: ["example-corp.test"] } }),
       ) ?? "",
-      /a company domain/,
+      /one of your organisation's domains/,
     );
     // Once per registry, whatever the restarts; nothing said for a config without the alias.
     const db = migratedRegistry(join(mkdtempSync(join(tmpdir(), "fushi-alias-")), "r.sqlite"));
@@ -394,7 +457,7 @@ describe("the researcher: budgets, caps and the audit row", () => {
       ["WebSearch", "WebFetch", "WebFetch", "Bash", "mcp__fushi__post_to_group", "WebFetch"],
     );
     assert.match(refused[0]?.refused ?? "", /search budget \(4\)/);
-    assert.match(refused[1]?.refused ?? "", /company host/);
+    assert.match(refused[1]?.refused ?? "", /internal host/);
     assert.match(refused[3]?.refused ?? "", /isn't one of your tools/);
     assert.match(refused[5]?.refused ?? "", /page budget \(6\)/);
     assert.deepEqual(r.sources, ["https://widget.example.com/p0"]);

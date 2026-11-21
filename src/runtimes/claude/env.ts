@@ -33,8 +33,8 @@ const SDK_OWN = /^(?:CLAUDE_CODE_[A-Z0-9_]+|CLAUDE_AGENT_SDK[A-Z0-9_]*)$/;
 
 /**
  * What a coding session gets beyond the basics (T12 Q6, a stripped environment): the SSH agent for `git
- * push`, and toolchain variables. No credentialed CLI's token variables, so raw company CLIs don't work
- * there (company data comes only through the packs' typed tools).
+ * push`, and toolchain variables. No credentialed CLI's token variables, so raw credentialed CLIs don't work
+ * there (internal data comes only through the packs' typed tools).
  */
 export const CODING_ENV: readonly string[] = [
   "SSH_AUTH_SOCK",

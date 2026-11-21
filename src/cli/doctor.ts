@@ -76,6 +76,8 @@ export function socketCheck(paths: Pick<CliPaths, "runDir" | "socketFile">): Che
 export function stateCheck(st: DaemonStatus, now: Date): CheckResult[] {
   const name = "daemon state";
   const warns: string[] = [];
+  /** Lines that need no action but say a choice the config made. */
+  const infos: string[] = [];
   if (st.limited) {
     const missing = st.adapters.flatMap((a) => a.missingSecrets);
     warns.push(
@@ -100,14 +102,16 @@ export function stateCheck(st: DaemonStatus, now: Date): CheckResult[] {
   // Safeguards §5: groups and marked conversations have no web while the researcher isn't offered.
   if (st.research && !st.research.offered)
     warns.push(
-      `web research not offered: ${st.research.missing ?? "a setting is missing"} (config.yaml \`research.enabled\`, \`company.domains\`)`,
+      `web research not offered: ${st.research.missing ?? "a setting is missing"} (config.yaml \`research.enabled\`, \`company.domains\`, or \`research.internalNetwork: false\` with no internal network)`,
     );
+  if (st.research?.offered && st.research.note) infos.push(`web research ${st.research.note}`);
   for (const r of st.configRenamed ?? [])
     warns.push(
       `config.yaml uses \`${r.old}\`, the old name of \`${r.now}\` (read as it): rename it once you won't go back to a release older than this one (an older one refuses the new name)`,
     );
-  if (warns.length === 0) return [{ name, level: "ok", detail: st.state }];
-  return warns.map((detail) => ({ name, level: "warn" as const, detail }));
+  const info = infos.map((detail) => ({ name, level: "ok" as const, detail }));
+  if (warns.length === 0) return [{ name, level: "ok", detail: st.state }, ...info];
+  return [...warns.map((detail) => ({ name, level: "warn" as const, detail })), ...info];
 }
 
 /** Repo clones (repo-clones.md §2.8): each clone's state and age; a `code` entry left `read`, and why. */

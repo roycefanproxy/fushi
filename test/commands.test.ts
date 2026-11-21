@@ -1132,7 +1132,7 @@ describe("owner commands: e. FUSHI added to a group", () => {
     assert.equal(((reissued as Sent).message as { buttons: unknown[] }).buttons.length, 4);
   });
 
-  it("4: members from outside the company: a warning, and Allow leaves the group unserved", async () => {
+  it("4: members from outside your organisation: a warning, and Allow leaves the group unserved", async () => {
     const s = setup();
     s.adapter.addGroup("ext", {
       name: "Shared room",
@@ -1140,7 +1140,10 @@ describe("owner commands: e. FUSHI added to a group", () => {
     });
     await added(s, "ext");
     const m = s.lastCard("setup").message as Extract<OutboundMessage, { form: "setup" }>;
-    assert.match(m.warning ?? "", /^3 members are from outside the company\. FUSHI won't serve this group/);
+    assert.match(
+      m.warning ?? "",
+      /^3 members are from outside your organisation\. FUSHI won't serve this group/,
+    );
     await s.click(s.lastCard("setup"), "allow_team");
     const resolved = s
       .sent()
@@ -1148,7 +1151,7 @@ describe("owner commands: e. FUSHI added to a group", () => {
       .at(-1);
     assert.equal(
       ((resolved as Sent).message as { resolved: string }).resolved,
-      "✓ Allowed as team, but not served while 3 members are from outside the company.",
+      "✓ Allowed as team, but not served while 3 members are from outside your organisation.",
     );
     await s.msg({ chat: "ext", sender: "owner", text: "@FUSHI hi", mentionsBot: true });
     assert.equal(s.audits("acl.decision").at(-1)?.reason, "external-members");
@@ -1192,7 +1195,7 @@ describe("owner commands: e. FUSHI added to a group", () => {
     });
     await s.run();
     assert.deepEqual(s.said(), [
-      "1 person from outside the company joined \"Payments oncall\". FUSHI won't post there while they're a member.",
+      "1 person from outside your organisation joined \"Payments oncall\". FUSHI won't post there while they're a member.",
     ]);
   });
 
@@ -1378,7 +1381,7 @@ describe("owner commands: f. groups and the ACL from the DM", () => {
       '1. "Checkout team" · team · mention · everyone',
       '2. "Payments oncall" · oncall · active · everyone',
       `3. "Random 2" · undecided since 11-12, added by Bob Li`,
-      '4. "Vendor sync" · ignored · ⚠ 1 from outside the company',
+      '4. "Vendor sync" · ignored · ⚠ 1 from outside your organisation',
       "`/fushi groups <n>` sends a group's card again.",
     ]);
     const before = s.sent().filter((x) => x.message.form === "setup").length;

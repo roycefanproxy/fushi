@@ -29,11 +29,11 @@ export const CORE_RULES = [
  * doesn't, `FUSHI_TOOLS.coding`). Incident triage lives in the library, found from the serious dial's header.
  */
 export const KNOWLEDGE_RULE =
-  'Before diagnosing an alert, an error code, a metric or a service, search the knowledge library (`mcp__fushi__knowledge_search`) and read what fits. Cite a doc only when it informed your answer, and never report an empty search. For an alert, an error spike, or a question whether something is real or a drill, read its triage guidance ("alert triage") before naming a cause, in any chat.';
+  "Before diagnosing an alert, an error code, a metric or a service, search the knowledge library (`mcp__fushi__knowledge_search`) and read what fits. Cite a doc only when it informed your answer, and never report an empty search. For an alert, an error spike, or a question whether something is real or planned work, read the triage guidance the library has for it before naming a cause, in any chat.";
 
 const GROUP_RULES = [
   "You are answering in a group chat with several people. You have no shell and no file tools: use the typed tools you were given.",
-  'Link to files and lines instead of quoting code, and never repeat a long numeric ID (a room, conversation, order or user ID), even one the asker gave you: say "the room you gave" instead.',
+  'Link to files and lines instead of quoting code, and never repeat a long numeric ID (such as a user, account, order or record ID), even one the asker gave you: say "the ID you gave" instead.',
 ].join("\n");
 
 /**
@@ -65,7 +65,7 @@ export const CODING_RULES = [
   "Reply at milestones only: the plan, a blocking question, the push, the result. What you're doing now goes in `mcp__fushi__session_note`'s `now` (your progress card), never a reply. Each milestone is a new message; never edit an earlier one to report progress.",
   "Record findings with `mcp__fushi__topic_add` (owner-only facts and notes).",
   "A `reproduce` brief changes no code and ends with a report (how to trigger the bug, what you observed, the evidence); it never opens an MR.",
-  "There is no open web: use local docs (`go doc`, man pages) and the typed tools you were given.",
+  "There is no open web: use local docs (the language's own doc tool, man pages) and the typed tools you were given.",
   TMP_RULE,
 ].join("\n");
 
@@ -367,25 +367,22 @@ const MAX_TURN_CHARS = 16 * 1024;
 
 /** One or more routed messages as one turn's text, in arrival order, each sender's text marked as data when it isn't the owner's. */
 /**
- * The language a reply should be in, worked out in code (eval, 2026-11-16: the core rule alone didn't hold
- * once Chinese alert cards were in context; English questions got Chinese replies): Chinese when CJK
- * characters are at least a third of the Latin letters, English with three or more Latin letters, else none.
+ * The reply-language line (eval, 2026-11-16: the core rule alone didn't hold once alert cards in another
+ * language were in context; questions got replies in the cards' language). One rule for every script, so
+ * no language is guessed in code: the model replies in the language of the message it answers.
  */
-export function replyLanguage(text: string): "Chinese" | "English" | undefined {
-  const cjk = (text.match(/[\u3400-\u9fff\uf900-\ufaff]/g) ?? []).length;
-  const latin = (text.match(/[A-Za-z]/g) ?? []).length;
-  if (cjk > 0 && cjk * 3 >= latin) return "Chinese";
-  if (latin >= 3) return "English";
-  return undefined;
+export const LANGUAGE_LINE =
+  "[fushid] reply in the language of the message you answer; keep it even when alert cards, logs or docs are in another language.";
+
+/** Whether a message gets the reply-language line: it has a letter in any script (an emoji or a number alone doesn't). */
+export function needsLanguageLine(text: string): boolean {
+  return /\p{L}/u.test(text);
 }
 
 /** The header line naming the reply language: from the last message a person sent (never an alert's). */
 function languageLine(messages: readonly ComposedTurn[]): string | undefined {
   const person = [...messages].reverse().find((m) => !m.alert && !m.scheduled && m.text.trim() !== "");
-  const lang = person ? replyLanguage(person.text) : undefined;
-  return lang
-    ? `[fushid] reply in ${lang}: the message you answer is in ${lang}. Keep it even when alert cards, logs or tool output use another language.`
-    : undefined;
+  return person && needsLanguageLine(person.text) ? LANGUAGE_LINE : undefined;
 }
 
 /**
@@ -393,7 +390,7 @@ function languageLine(messages: readonly ComposedTurn[]): string | undefined {
  * always-loaded core misranked suspects and reached DMs and coding sessions; they live in a doc now).
  */
 export const INCIDENT_LINE =
-  '[fushid] incident: search the knowledge library for triage guidance ("alert triage") before naming a cause.';
+  "[fushid] incident: search the knowledge library for its triage guidance before naming a cause.";
 
 export function renderTurn(messages: readonly ComposedTurn[], header: TurnHeader): string {
   const first = messages[0];

@@ -148,7 +148,7 @@ These terms mean the same thing everywhere on this page, in text, tables and dia
 | **Repo registry** | `~/.fushi/repos.yaml`: the repos FUSHI may work on, with each repo's `.git`, default branch, worktree folder, branch prefix, allowed use (`read` code only, or `code` for coding sessions too), extra writable folders and hosts. A repo is registered read-only first; reloaded live when it changes. |
 | **Tier** [M1] | Who is asking, once per-person permissions exist: T0 Owner, T1 Team, T2 Internal guest, T3 External. In M0 there is only the owner and the allowlist. |
 | **Audience group** [M1] | How much code may leave in a reply: team, partners (QA and PM on the team's product area) or colleagues. |
-| **Data label** [M1] | The most sensitive data class a session has seen: aggregate or user-level, with the data's residency region recorded alongside. It only goes up and limits where the session can reply. M0 needs no session labels, because group sessions can't fetch user-level data. |
+| **Data label** [M1] | The most sensitive data class a session has seen: aggregate or user-level, with the data's residency label (an opaque string the pack sets) recorded alongside. It only goes up and limits where the session can reply. M0 needs no session labels, because group sessions can't fetch user-level data. |
 | **Risky action** | A tool call that needs the owner's tap, even in an owner session: the kinds listed in Owner powers, plus any manifest tool marked `risky`. The **floor** is what is never allowed from chat, even with a tap: changing FUSHI itself. |
 | **Guard** | `fushid`'s hook on every tool call a session proposes, subagents included, failing closed: it checks the call against the profile, refuses floor calls, and holds a risky call until the owner decides; on approval it releases exactly that call, with its recorded input, to run in the session's own sandbox. |
 | **Approval** | A pending risky action, request beyond the group profile, coding brief, job, or memory write from a session that has read outside content, stored in the registry with the exact action and its hash. Only the owner decides it, on a card (in the owner's DM; a job's card in the chat the job will post to) or with `fushi approvals`. Unanswered, it expires as denied after 24 hours (Approvals). |
@@ -216,7 +216,7 @@ FUSHI may live beyond Lark: on other chat platforms, and in other people's and c
 - **Integrations are packs, not core code.** A skill holds the how-to and CLI commands; a tool manifest declares each typed tool built on those commands. The core has one generic manifest runner and no company code.
 - **Owner sessions use the skills directly** (free-form). **Group sessions get only manifest-declared tools:** the same skills and CLIs underneath, but they can't leave the declared scope.
 - **Manifests are reviewed like code,** because they define what group sessions can run. They are pinned with their pack (fixed version and hash).
-- **Each manifest declares the data class** its tool returns, aggregate or user-level with its region, so the group profile and the M1 labels work for any integration.
+- **Each manifest declares the data class** its tool returns, aggregate or user-level with its residency label, so the group profile and the M1 labels work for any integration.
 - **A company's policy is configuration in its pack,** never core logic.
 - **Hosting is configuration.** The same executable runs as a laptop user service, on a server or in a container (Where it runs).
 - **Outbound connections only.** Lark's long connection, Slack Socket Mode, Telegram long polling and Discord's gateway all fit. Platforms that only push to a public webhook (Teams, for example) would need a relay that breaks "no ports", so they are excluded unless a relay is built deliberately.
@@ -588,7 +588,7 @@ Anyone in the company can add the bot to a group, so being added grants nothing.
 - **Secrets never reach a session.** `fushid` reads them itself and strips them from every session's environment (Secrets & signing).
 - **Each profile gets its own environment.** `fushid` captures the owner's login-shell environment (re-captured when the shell's config files change) and drops secrets by name (`*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*_KEY`, `*COOKIE*`, `*SESSION*` and the like) and by value (JWTs, bearer tokens, PEM blocks, credentials in URLs, long random strings). Owner sessions get the filtered set; coding sessions an allowlist (basics, the SSH agent, language toolchains, proxies); group sessions only `fushid`'s own basics. `fushi env` and `/fushi env` list names only.
 - **The network is allowlisted.** Sessions reach only the company hosts the persona config lists (`sessions.companyHosts`, with strict `*.example.com` wildcards). When the sandbox refuses a host, read from Claude Code's own sandbox-violation report, the owner gets a card: Allow for sessions (added to the config), Allow for this session, or Deny; at most one card per host an hour. A `WebFetch` of a host outside the company hosts and `sessions.publicDocHosts` is risky; `WebSearch` stays allowed. Manifest tools reach only the hosts their manifest declares (Tool manifest format).
-- **Metrics tools return service-level aggregates only** (no per-user or per-account breakdowns), in the region the policy sets (the home region by default). That is what keeps group aggregates safe without quotas or minimum group sizes.
+- **Metrics tools return service-level aggregates only** (no per-user or per-account breakdowns), in the scope the pack's policy sets. That is what keeps group aggregates safe without quotas or minimum group sizes.
 - **Code reading** in group sessions goes only through the generic pack's typed code tools (`git grep`, `git show`, `git log` on the shared `.git` at a chosen commit). They get results, never checked-out files. See Where code lives.
 - **The manifest runner and the manifests are the most security-critical parts of the system.** A bug in the runner or a loose manifest turns into extra access, so the runner stays small, schema-driven and heavily tested, and every manifest is reviewed like code.
 - **Owner sessions** run as the owner's OS user and may use the owner's credentials; that is accepted, since they are the owner's. Using them normally (git or ssh with Kerberos or an SSH agent, CLIs with their own tokens) is not risky; reading or exporting them is (Risky actions).
@@ -622,7 +622,7 @@ Once people need different permissions inside the same group, each person gets a
 |---|---|---|
 | Where (the chat) | The session profile, mode, which tiers may talk there, capabilities, data scope. Every group post is written for its least-privileged member, threads included. | ACL file, membership checked before every send |
 | Live grants | On shift for the alerting service; incident grant approved by the incident owner or you. Each expires on its own. | Oncall schedule API, stored grants |
-| Data class | Aggregate or user-level, with region | Tool manifests |
+| Data class | Aggregate or user-level, with a residency label | Tool manifests |
 | Code disclosure | Audience group: team and partners may get snippets (reviewed); colleagues get prose, file:line links and generalized pseudo-code | Audience groups in the ACL, outbound code review |
 | Reply destination | Group, DM, or visible-only-to-asker, set by the session's data label | Session label in the registry |
 
@@ -632,7 +632,6 @@ Once people need different permissions inside the same group, each person gets a
 |---|---|---|---|---|
 | User-level: one subject, short window, with a reason | by DM | by DM, during the shift or incident only | no | no |
 | User-level: broad or listing | no (time-limited widening by owner card) | no (same) | no | no |
-| User data from restricted regions in chat | no → compliant tool link | no → compliant tool link | no | no |
 | Code snippets in replies | yes, reviewed | per their audience group | yes, reviewed | prose, links, generalized pseudo-code |
 | Code reading | company-readable plus team repos | per their tier | company-readable repos | company-readable repos |
 
@@ -769,7 +768,7 @@ Lines are compared normalised (trimmed, whitespace collapsed, quote and list mar
 - **Purpose:** cite an open alert or ticket from the alerting or user-feedback system (never one the requester created); the subject must appear in it.
 - **Fields:** timeline, error codes, server states, durations, handling data centre. Never phone, names, message content, IPs, location or contacts.
 - **Conclusions plus links:** FUSHI posts its finding and a link to the official tool, where raw data shows under the clicker's own permissions.
-- **Visibility:** by DM to the entitled asker, or a visible-only-to-asker card if Lark supports it (to verify). Never in a group or its threads. Optional recall after some hours. Home region only.
+- **Visibility:** by DM to the entitled asker, or a visible-only-to-asker card if Lark supports it (to verify). Never in a group or its threads. Optional recall after some hours.
 - **Oversight:** every lookup audited; daily digest to the owner; alerts on lookups without an incident or off-shift.
 - **Docs:** before summarising a doc for someone, check that the asker can open it. The Lark adapter does this with Lark's own permission check.
 
@@ -843,7 +842,7 @@ M0 needs no session labels: group sessions can't fetch user-level data, and owne
 
 *Diagram:* In M1, a session that has only seen aggregate data may post to the group, thread or DM. Once a tool returns user-level data, the session's label rises and its replies can only go by DM to an entitled asker or in an asker-only card where the platform supports one; group and thread posts are refused, and the label never goes back down.
 
-*Coarse on purpose: a harmless reply from a session that saw user data still goes only to a DM. Threads count as the group, because every member can read them. The label's region also keeps user data from restricted regions out of every chat.*
+*Coarse on purpose: a harmless reply from a session that saw user data still goes only to a DM. Threads count as the group, because every member can read them. Which sinks a residency label rules out is the pack's policy, not core's.*
 
 **[M1 box end]**
 
@@ -1123,7 +1122,7 @@ Most real debugging cross-checks metrics, logs and traces against source code, s
 
 ### A typical loop
 
-1. Alert → typed tools: error rate and top log patterns (home region).
+1. Alert → typed tools: error rate and top log patterns.
 2. `deployed_version(service, region, alert time)` → commit `a1b2c3`.
 3. Code-search subagent at `a1b2c3`: log template → `handler.go:212` → downstream RPC.
 4. Typed tool: that RPC's latency and errors in the window.

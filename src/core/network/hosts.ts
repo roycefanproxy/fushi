@@ -155,7 +155,7 @@ export function isLoopbackHost(host: string): boolean {
  * The persona's host kinds (`sessions.hostKinds`, safeguards §3 network floor): which host patterns
  * outsiders can't read (`private`: a session's sandbox may reach them), which are multi-tenant (package
  * registries, code hosts, SaaS APIs where any tenant can receive data), and which take the owner's own login
- * (`credentialed`: a company API that accepts a token a CLI keeps in the home, which any process in an owner
+ * (`credentialed`: an internal API that accepts a token a CLI keeps in the home, which any process in an owner
  * session could read). Multi-tenant and credentialed hosts are reached only through pack tools and fushid's
  * own tools, each behind its own per-call proxy; never from a session's sandbox.
  */
@@ -212,7 +212,7 @@ export interface CompanyNames {
   internalHostsKey?: string;
 }
 
-/** Whether an entry (a host or `*.` pattern) is under one of the company's domains (apex included). */
+/** Whether an entry (a host or `*.` pattern) is under one of your organisation's domains (apex included). */
 export function underCompanyDomain(entry: string, domains: readonly string[]): boolean {
   const base = entry.startsWith("*.") ? entry.slice(2) : entry;
   if (isIpv4(base)) return false;
@@ -220,11 +220,11 @@ export function underCompanyDomain(entry: string, domains: readonly string[]): b
 }
 
 /**
- * The owner's note at start (safeguards §3): the listed hosts (company, doc and repo hosts) no kind covers,
+ * The owner's note at start (safeguards §3): the listed hosts (internal, doc and repo hosts) no kind covers,
  * which every sandbox leaves out as multi-tenant until the owner classifies them; undefined when there is
  * nothing to say. A host under `company.domains` gets its own line (it is still multi-tenant until it is
- * classified: nothing is private by its name), and a `sessions.internalHosts` name outside every company
- * domain is named, a possible typo (informational: nothing changes).
+ * classified: nothing is private by its name), and a `sessions.internalHosts` name outside every
+ * `company.domains` entry is named, a possible typo (informational: nothing changes).
  */
 export function floorNote(
   listed: readonly string[],
@@ -239,7 +239,7 @@ export function floorNote(
     const one = ours.length === 1;
     const names = ours.map((h) => `\`${h}\``).join(", ");
     lines.push(
-      `${one ? `Company host ${names} isn't` : `Company hosts ${names} aren't`} classified yet: list ${one ? "it" : "each"} under sessions.hostKinds.private if outsiders can't read what ${one ? "it receives" : "they receive"}, or sessions.hostKinds.credentialed if ${one ? "it takes" : "they take"} your login, then restart FUSHI. Until then no session's sandbox reaches ${one ? "it" : "them"} (counted as multi-tenant).`,
+      `${one ? `Internal host ${names} isn't` : `Internal hosts ${names} aren't`} classified yet: list ${one ? "it" : "each"} under sessions.hostKinds.private if outsiders can't read what ${one ? "it receives" : "they receive"}, or sessions.hostKinds.credentialed if ${one ? "it takes" : "they take"} your login, then restart FUSHI. Until then no session's sandbox reaches ${one ? "it" : "them"} (counted as multi-tenant).`,
     );
   }
   if (others.length > 0) {

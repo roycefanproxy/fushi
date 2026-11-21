@@ -60,7 +60,7 @@ const network = (q: FakeQuery) => (q.options.sandbox as { network: Record<string
 const allowWrite = (q: FakeQuery) =>
   (q.options.sandbox as { filesystem: { allowWrite: string[] } }).filesystem.allowWrite;
 
-/** An owner world whose sessions were granted `~/notes`, with the network floor's company hosts. */
+/** An owner world whose sessions were granted `~/notes`, with the network floor's internal hosts. */
 function grantedWorld(extra: Partial<SessionManagerOptions> = {}) {
   const ref: { notes?: string } = {};
   const h = harness({

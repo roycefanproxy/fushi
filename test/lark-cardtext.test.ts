@@ -5,7 +5,7 @@ import { CARD_LINKS_MAX, CARD_TEXT_MAX, cardText } from "../src/adapters/lark/ca
 
 /** The simplified shape the message APIs give back for a card (verified live). */
 const ALERT = {
-  title: " [Firing][warning][Region-1][P1] Downstream ledger-api High Error Rate - checkout-svc",
+  title: " [FIRING:1] LedgerErrorRate (checkout-svc region-a P1 warning)",
   elements: [
     [
       { tag: "text", text: "Service:" },
@@ -36,7 +36,7 @@ describe("Lark card text: the simplified shape (message list / get)", () => {
     assert.equal(
       r.text,
       [
-        "[Firing][warning][Region-1][P1] Downstream ledger-api High Error Rate - checkout-svc",
+        "[FIRING:1] LedgerErrorRate (checkout-svc region-a P1 warning)",
         "Service: checkout-svc",
         "Error rate: 12.5%",
         "---",
@@ -51,7 +51,7 @@ describe("Lark card text: the simplified shape (message list / get)", () => {
 
   it("a row of labelled fields as runs (label, value, label, value…) gets a line per field", () => {
     const card = {
-      title: "[firing][warning][region-a][P1] Queue backlog growing - billing-worker",
+      title: "[FIRING:1] QueueBacklogGrowing (billing-worker region-a P1 warning)",
       elements: [
         [
           { tag: "text", text: "Service:" },
@@ -59,20 +59,20 @@ describe("Lark card text: the simplified shape (message list / get)", () => {
           { tag: "text", text: "Cluster:" },
           { tag: "text", text: " region-a" },
           { tag: "text", text: "Rule:" },
-          { tag: "text", text: " [P1] Queue backlog growing - billing-worker" },
+          { tag: "text", text: " QueueBacklogGrowing" },
           { tag: "text", text: "Fired at:" },
           { tag: "text", text: " 2026-11-13 09:58:00 UTC (for 3 min)" },
           { tag: "text", text: "值班人：" },
           { tag: "text", text: " Erin Park" },
-          { tag: "text", text: "Notify by: " },
-          { tag: "text", text: "Chat + Phone" },
+          { tag: "text", text: "Team: " },
+          { tag: "text", text: "billing" },
         ],
         [
           { tag: "text", text: "Tags: " },
           { tag: "text", text: "queue: " },
           { tag: "text", text: "billing-jobs" },
-          { tag: "text", text: "dc: " },
-          { tag: "text", text: "dc-1" },
+          { tag: "text", text: "zone: " },
+          { tag: "text", text: "zone-1" },
         ],
         [
           { tag: "text", text: "Seen " },
@@ -84,16 +84,16 @@ describe("Lark card text: the simplified shape (message list / get)", () => {
     assert.equal(
       cardText(card).text,
       [
-        "[firing][warning][region-a][P1] Queue backlog growing - billing-worker",
+        "[FIRING:1] QueueBacklogGrowing (billing-worker region-a P1 warning)",
         "Service: billing-worker",
         "Cluster: region-a",
-        "Rule: [P1] Queue backlog growing - billing-worker",
+        "Rule: QueueBacklogGrowing",
         "Fired at: 2026-11-13 09:58:00 UTC (for 3 min)",
         "值班人： Erin Park",
-        "Notify by: Chat + Phone",
+        "Team: billing",
         "Tags:",
         "queue: billing-jobs",
-        "dc: dc-1",
+        "zone: zone-1",
         "Seen at 10:42: twice",
       ].join("\n"),
     );
@@ -337,17 +337,17 @@ describe("Lark card text: the cap", () => {
   });
 
   it("the links in the cut part follow in their own budget; a URL too long keeps its short parameters", () => {
-    const history = (id: string) =>
-      `https://alerts.example.test/history?groupID=${id}&linkType=history&backupURL=${"%2F".repeat(200)}`;
+    const incident = (id: string) =>
+      `https://alerts.example.test/incidents/view?incident=${id}&tab=timeline&return=${"%2F".repeat(200)}`;
     const card = {
-      title: "[firing][P1] Queue backlog growing - billing-worker",
+      title: "[FIRING:1] QueueBacklogGrowing (billing-worker)",
       elements: [
         ...Array.from({ length: 120 }, (_, i) => [{ tag: "text", text: `detail ${i} ${"y".repeat(40)}` }]),
         [
           { tag: "text", text: "Diagnostic: " },
           { tag: "a", href: "https://alerts.example.test/rule/4242?view=1", text: "Rule" },
           { tag: "text", text: " " },
-          { tag: "a", href: history("0a1b2c3d4e5f60718293a4b5"), text: "History" },
+          { tag: "a", href: incident("0a1b2c3d4e5f60718293a4b5"), text: "Incident" },
         ],
         [{ tag: "button", text: "Open", url: "https://alerts.example.test/rule/4242?view=1" }],
       ],
@@ -359,13 +359,13 @@ describe("Lark card text: the cap", () => {
     assert.ok(r.text.length <= CARD_TEXT_MAX + CARD_LINKS_MAX);
     assert.deepEqual(links.split("\n"), [
       "https://alerts.example.test/rule/4242?view=1",
-      history("0a1b2c3d4e5f60718293a4b5"),
+      incident("0a1b2c3d4e5f60718293a4b5"),
     ]);
     // Little room: the long parameter is left out, the ID kept; no room at all: the links counted.
     const tight = cardText(card, { linksMax: 200 }).text.split("\nLinks in the rest:\n")[1];
     assert.equal(
       tight,
-      "https://alerts.example.test/rule/4242?view=1\nhttps://alerts.example.test/history?groupID=0a1b2c3d4e5f60718293a4b5&linkType=history&backupURL=…",
+      "https://alerts.example.test/rule/4242?view=1\nhttps://alerts.example.test/incidents/view?incident=0a1b2c3d4e5f60718293a4b5&tab=timeline&return=…",
     );
     assert.match(
       cardText(card, { linksMax: 80 }).text,

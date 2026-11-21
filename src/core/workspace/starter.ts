@@ -1160,16 +1160,16 @@ export class CodingDesk implements CodingStarter {
         `${repo.id} has no remote of FUSHI's own (its tree is in the owner's checkout), so fushid doesn't push it: push with \`git push origin HEAD:refs/heads/${row.branch}\`.`,
       );
     if (isLocalRemote(repo.remote)) {
-      // A tree from before the registry kept such repos `read`: its origin is a folder on this Mac, and a
+      // A tree from before the registry kept such repos `read`: its origin is a folder on this machine, and a
       // push there runs that repo's receiving side outside the sandbox (pushTree refuses it too).
       if (audit)
         await this.#o.dmLine(
-          `I didn't push \`${row.branch}\` of ${repo.id}: its remote is a folder on this Mac, and I push only to a code host. Set \`remote:\` to its code host to code there.`,
+          `I didn't push \`${row.branch}\` of ${repo.id}: its remote is a folder on this machine, and I push only to a code host. Set \`remote:\` to its code host to code there.`,
           this.#root(sessionId),
         );
       return refuse(
         "local remote",
-        `${repo.id}'s remote is a folder on this Mac, so fushid doesn't push it; the owner was told.`,
+        `${repo.id}'s remote is a folder on this machine, so fushid doesn't push it; the owner was told.`,
       );
     }
     const prefix = this.#o.personaPrefix ?? repo.branchPrefix;
@@ -1400,7 +1400,7 @@ export class CodingDesk implements CodingStarter {
 
   async #tick(): Promise<void> {
     const now = this.#now().getTime();
-    // A wake (the Mac slept): one check of each MR at once.
+    // A wake (the machine slept): one check of each MR at once.
     if (this.#lastTick !== undefined && now - this.#lastTick > 3 * 60_000) this.#checkAll = true;
     this.#lastTick = now;
     const stopped = isStopped(this.#o.db);

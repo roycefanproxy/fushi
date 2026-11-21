@@ -173,7 +173,7 @@ describe("Lark: several groups' setup in one card", () => {
     },
     suggestedKind: (n === 1 ? "oncall" : "team") as "oncall" | "team",
     ...(n === 1 ? { suggestedWhy: 'the name says "oncall"' } : {}),
-    ...(n === 2 ? { warning: "3 members are from outside the company. Leave group suggested." } : {}),
+    ...(n === 2 ? { warning: "3 members are from outside your organisation. Leave group suggested." } : {}),
     token: {
       purpose: "setup" as const,
       refId: `lark:oc_${n}`,
@@ -214,7 +214,7 @@ describe("Lark: several groups' setup in one card", () => {
     );
     const text = JSON.stringify(c.body);
     assert.match(text, /41 members · suggested: oncall \(the name says \\"oncall\\"\) · added by Bob Li/);
-    assert.match(text, /⚠ 3 from outside the company/);
+    assert.match(text, /⚠ 3 from outside your organisation/);
     assert.match(text, /\*\*✓ Allowed as team\*\*/);
     const done = setupListCard({
       form: "setup_list",

@@ -945,7 +945,7 @@ describe("upgrades: the reports at start (§2.7)", () => {
     await w.up.connected();
     assert.match(
       w.texts()[0] ?? "",
-      /^The upgrade to v0\.3\.0 stopped before v0\.3\.0 started \(the Mac restarted\)\. Still on v0\.2\.0\./,
+      /^The upgrade to v0\.3\.0 stopped before v0\.3\.0 started \(the machine restarted\)\. Still on v0\.2\.0\./,
     );
   });
 

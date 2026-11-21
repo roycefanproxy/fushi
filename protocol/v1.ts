@@ -215,7 +215,7 @@ export const JobSummary = z
       .string()
       .min(1)
       .max(64)
-      .describe("IANA time zone the schedule is read in, e.g. `Asia/Singapore`."),
+      .describe("IANA time zone the schedule is read in, e.g. `Europe/Paris`."),
     endsAt: Timestamp.optional().describe("After this time the job runs no more."),
     destinationChatId: id.describe("The chat the job posts to (internal id)."),
     brief: z.string().describe("What each run does, in the owner's words (a follow-up: its note)."),
@@ -305,7 +305,7 @@ export const UsageReport = z
       .object({
         from: Timestamp.describe("The window's start (a Monday 00:00 in `timeZone`)."),
         to: Timestamp.describe("Its end, exclusive."),
-        timeZone: z.string().describe("The Mac's time zone the weeks are read in."),
+        timeZone: z.string().describe("This machine's time zone the weeks are read in."),
       })
       .describe("The window the numbers cover."),
     reliability: z
@@ -712,6 +712,12 @@ export const DaemonStatus = z
           .describe(
             "When it isn't: the config setting that's missing (`research.enabled`, `company.domains`).",
           ),
+        note: z
+          .string()
+          .optional()
+          .describe(
+            "When it is offered with no `company.domains`: why (`research.internalNetwork: false`, no internal network).",
+          ),
       })
       .optional()
       .describe(
@@ -908,7 +914,9 @@ export const events = {
         .int()
         .min(0)
         .optional()
-        .describe("A caught-up run: how long after its slot it started (the Mac slept, or fushid was down)."),
+        .describe(
+          "A caught-up run: how long after its slot it started (the machine slept, or fushid was down).",
+        ),
       manual: z.boolean().optional().describe("The owner started this run by hand (`jobs.run`)."),
     })
     .describe("A timed job or a follow-up finished or skipped a run."),
@@ -1212,7 +1220,7 @@ export const methods = {
   },
   "stats.report": {
     summary:
-      "T19's usage numbers for this week so far, or the last full week (Monday 00:00 to Monday 00:00 in the Mac's time zone): the weekly report's seven rows, computed from the audit log and the registry. Never message text or people's IDs.",
+      "T19's usage numbers for this week so far, or the last full week (Monday 00:00 to Monday 00:00 in this machine's time zone): the weekly report's seven rows, computed from the audit log and the registry. Never message text or people's IDs.",
     params: p({
       last: z.boolean().optional().describe("The last full week instead of this week so far."),
     }),
@@ -1303,7 +1311,7 @@ export const methods = {
         .string()
         .regex(/^\d{4}-\d{2}-\d{2}$/, "YYYY-MM-DD")
         .optional()
-        .describe("Only recordings from days before this one (the Mac's date)."),
+        .describe("Only recordings from days before this one (this machine's date)."),
     }),
     result: z.object({
       files: z.number().int().nonnegative().describe("Recordings deleted."),

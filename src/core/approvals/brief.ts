@@ -9,7 +9,7 @@ import type { ResolvedRepo } from "../config/schema.ts";
 export interface Brief {
   goal: "fix" | "reproduce";
   repoId: string;
-  /** The deployed commit, or the repo's default branch. */
+  /** A deployed commit, if a pack provides one, else the repo's default branch. */
   base: string;
   /** Links to findings in the topic log. */
   evidence: string[];
@@ -48,7 +48,9 @@ const oneLine = (max: number) =>
 export const BriefInput = z.object({
   goal: z.enum(["fix", "reproduce"]).describe("`fix` or `reproduce`."),
   repo: z.string().min(1).max(64).describe("A repo registry id that allows coding."),
-  base: oneLine(BRIEF_LIMITS.base).describe("The deployed commit hash, or the repo's default branch."),
+  base: oneLine(BRIEF_LIMITS.base).describe(
+    "A deployed commit hash, if a pack provides one, else the repo's default branch.",
+  ),
   evidence: z
     .array(oneLine(BRIEF_LIMITS.evidenceItem))
     .max(BRIEF_LIMITS.evidence)
@@ -93,7 +95,7 @@ export function parseBrief(
   if (!COMMIT.test(b.base) && b.base !== repo.defaultBranch)
     return {
       ok: false,
-      reason: `base: the deployed commit hash or the default branch (${repo.defaultBranch})`,
+      reason: `base: a full commit hash (a deployed one, if a pack provides it) or the repo's default branch (${repo.defaultBranch})`,
     };
   if (b.suspectedLocation !== undefined && !LOCATION.test(b.suspectedLocation))
     return { ok: false, reason: "suspectedLocation: file:line@commit" };

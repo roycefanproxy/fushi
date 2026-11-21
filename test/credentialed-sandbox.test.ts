@@ -1,5 +1,5 @@
 // Credentialed hosts (safeguards §3): an API that accepts the owner's own login token is never in any
-// session's sandbox network, whichever profile, however it is listed (as a company, doc or repo host, under
+// session's sandbox network, whichever profile, however it is listed (as an internal, doc or repo host, under
 // a wider private pattern, or private and credentialed both): the sandbox denies it. Manifest tools still
 // reach it through their own per-call proxy (test/hosts.test.ts, `[mac]`).
 import assert from "node:assert/strict";
@@ -40,7 +40,7 @@ describe("credentialed hosts in session sandboxes (safeguards §3)", () => {
     assertKeptOut(networkOf(group), "group");
   });
 
-  it("coding sessions: never allowed, as a company, doc or repo host", async () => {
+  it("coding sessions: never allowed, as an internal, doc or repo host", async () => {
     const w = await world({
       monoExtra: `    hosts: [${CRED}]\n`,
       persona: { sessions: { ...sessions, docHosts: [CRED] } },

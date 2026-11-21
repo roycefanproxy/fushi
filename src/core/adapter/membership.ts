@@ -1,5 +1,5 @@
 // The membership check before every send (T5; T9 puts the outbox and reply checks in front of it): the chat
-// is still allowlisted, the bot is still a member and no member from outside the company has joined. A DM
+// is still allowlisted, the bot is still a member and no member from outside your organisation has joined. A DM
 // goes only to the owner in M0. A `post_only` group takes a send or an edit only when it answers the
 // owner's explicit instruction (`ownerInstructed`: the owner session's `post_to_group`, or a reply in a turn
 // the owner's own message started); every automatic path (the router's lines, owner notices, progress
@@ -46,7 +46,7 @@ export interface SendOrigin {
 /** The audit reason of a send held for the chat connection (`SendOrigin.holdWhenDown`). */
 export const HELD_FOR_CONNECTION = "adapter-not-running: waits for the chat connection";
 
-/** Members from outside the owner's company; a group the platform marks external counts at least one. */
+/** Members from outside the owner's organisation; a group the platform marks external counts at least one. */
 export function outsideMembers(m: Extract<Membership, { kind: "group" }>, homeTenant: string): number {
   let n = 0;
   for (const [tenant, count] of Object.entries(m.memberTenants)) if (tenant !== homeTenant) n += count;

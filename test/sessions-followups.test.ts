@@ -440,7 +440,7 @@ describe("sessions: skills and packs", () => {
     assert.ok(!off.q.toolNames().includes("raw_lines"));
     await finish(h, off.q, off.sid);
     allowed = true;
-    const on = await started(h, "g2", grp("hi", { chatId: "lark:oc_war" }));
+    const on = await started(h, "g2", grp("hi", { chatId: "lark:oc_incident" }));
     assert.ok(on.q.toolNames().includes("raw_lines"));
     allowed = false;
     const r = await on.q.tool("raw_lines", {});
@@ -1165,7 +1165,7 @@ describe("sessions: follow-ups (docs/m0/walkthroughs/followups.md)", () => {
     assert.match(promptText(q, 4), /lol[\s\S]*and latency\?/);
   });
 
-  it("f: a war room's alert on the episode joins; under 1 minute of the 5 left, nothing more is taken", async () => {
+  it("f: an incident room's alert on the episode joins; under 1 minute of the 5 left, nothing more is taken", async () => {
     const h = harness();
     const { q } = await started(
       h,

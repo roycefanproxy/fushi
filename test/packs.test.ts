@@ -348,14 +348,13 @@ describe("pack skills linked into the persona (Q2)", () => {
 
 // ── the policy (§2.7, journey i) ──────────────────────────────────────────────────────────────────────
 
-const DOWNSTREAM = [
-  "[FIRING][warning][region-a][P1] Downstream ledger-db High Error Rate - checkout-api",
+const ERROR_RATE = [
+  "[FIRING:1] LedgerErrorRate (checkout-api region-a P1 warning)",
   "Service: checkout-api",
   "Cluster: prod-a",
-  "Rule: downstream_error_rate",
+  "Rule: ledger_error_rate",
   "Alert time: 2026-11-13 09:58",
   "Oncall: @Alice Wong",
-  "Notify via: phone",
   "Tags: svc=checkout-api, to_svc=ledger-db",
   "Value: 4.2%",
   "[button: Metrics (https://metrics.example/d/abc?panel=17&from=now-1h)]",
@@ -374,33 +373,33 @@ function acmePolicy(): Policy {
   return load.policy;
 }
 
-describe("pack policy: alert keys, war rooms, ID patterns (journey i)", () => {
-  it("1 a downstream-error card: title groups, fields, tags, a link ID, the incident key, the oncall", () => {
-    const k = acmePolicy().alertKeys({ text: DOWNSTREAM, contentType: "card", fromAlertSource: true });
+describe("pack policy: alert keys, incident rooms, ID patterns (journey i)", () => {
+  it("1 an error-rate card: title groups, fields, tags, a link ID, the incident key, the oncall", () => {
+    const k = acmePolicy().alertKeys({ text: ERROR_RATE, contentType: "card", fromAlertSource: true });
     assert.deepEqual(k, {
-      source: "downstream-error",
+      source: "error-rate",
       pack: "acme",
       keys: {
         status: "FIRING",
         severity: "warning",
         region: "region-a",
         priority: "P1",
-        rule: "Downstream ledger-db High Error Rate",
+        rule: "LedgerErrorRate",
         service: "checkout-api",
         cluster: "prod-a",
-        ruleName: "downstream_error_rate",
+        ruleName: "ledger_error_rate",
         svcTag: "checkout-api",
         toService: "ledger-db",
         panel: "17",
       },
-      incidentKey: "downstream-error/Downstream ledger-db High Error Rate/region-a",
+      incidentKey: "error-rate/LedgerErrorRate/region-a",
       windowMs: 6 * 3_600_000,
       resolved: false,
       ids: { panel: "17" },
       persons: ["Alice Wong"],
     });
     const resolved = acmePolicy().alertKeys({
-      text: DOWNSTREAM.replace("[FIRING]", "[RESOLVED]"),
+      text: ERROR_RATE.replace("[FIRING:1]", "[RESOLVED:1]"),
       fromAlertSource: true,
     });
     assert.equal(resolved?.resolved, true);
@@ -408,8 +407,8 @@ describe("pack policy: alert keys, war rooms, ID patterns (journey i)", () => {
   });
 
   it("2 routing anchors: the incident key and each ids value", () => {
-    assert.deepEqual(acmePolicy().alertAnchors({ text: DOWNSTREAM, fromAlertSource: true }), [
-      { anchor: "incident:downstream-error/Downstream ledger-db High Error Rate/region-a", kind: "incident" },
+    assert.deepEqual(acmePolicy().alertAnchors({ text: ERROR_RATE, fromAlertSource: true }), [
+      { anchor: "incident:error-rate/LedgerErrorRate/region-a", kind: "incident" },
       { anchor: "alert-id:panel=17", kind: "alert-id" },
     ]);
   });
@@ -423,15 +422,15 @@ describe("pack policy: alert keys, war rooms, ID patterns (journey i)", () => {
     assert.equal(k?.windowMs, undefined);
   });
 
-  it("4 a shared war room named after the rule, only from an alert source by default", () => {
+  it("4 a shared incident room named after the rule, only from an alert source by default", () => {
     const p = acmePolicy();
-    const shared = { chatId: "lark:oc_war", name: "Downstream ledger-db High Error Rate" };
+    const shared = { chatId: "lark:oc_incident", name: "LedgerErrorRate" };
     assert.deepEqual(
       p.incidentRoom({ text: "", contentType: "shared_chat", fromAlertSource: true, sharedChat: shared }),
       {
-        chatId: "lark:oc_war",
-        name: "Downstream ledger-db High Error Rate",
-        keys: { rule: "Downstream ledger-db High Error Rate" },
+        chatId: "lark:oc_incident",
+        name: "LedgerErrorRate",
+        keys: { rule: "LedgerErrorRate" },
       },
     );
     assert.equal(
@@ -442,7 +441,7 @@ describe("pack policy: alert keys, war rooms, ID patterns (journey i)", () => {
 
   it("7 nothing from people's messages or cards no shape matches", () => {
     const p = acmePolicy();
-    assert.equal(p.alertKeys({ text: DOWNSTREAM, fromAlertSource: false }), undefined);
+    assert.equal(p.alertKeys({ text: ERROR_RATE, fromAlertSource: false }), undefined);
     assert.equal(p.alertKeys({ text: "Disk almost full\nHost: db-7", fromAlertSource: true }), undefined);
     assert.deepEqual(p.alertAnchors({ text: "Disk almost full", fromAlertSource: true }), []);
   });
@@ -453,11 +452,11 @@ describe("pack policy: alert keys, war rooms, ID patterns (journey i)", () => {
     const k = tp.alertKeys({
       sourceId: "lark:bot",
       chatId: "lark:oc_alarm",
-      text: `${DOWNSTREAM}\nsee TCK-12345`,
+      text: `${ERROR_RATE}\nsee TCK-12345`,
     });
     assert.deepEqual(k.keys, [
       {
-        anchor: "incident:downstream-error/Downstream ledger-db High Error Rate/region-a",
+        anchor: "incident:error-rate/LedgerErrorRate/region-a",
         kind: "incident",
         windowMs: 6 * 3_600_000,
       },
@@ -466,7 +465,7 @@ describe("pack policy: alert keys, war rooms, ID patterns (journey i)", () => {
       k.ids.map((x) => x.anchor),
       ["ticket:TCK-12345", "panel:17"],
     );
-    assert.equal(k.rule, "Downstream ledger-db High Error Rate");
+    assert.equal(k.rule, "LedgerErrorRate");
     assert.equal(k.resolved, false);
     assert.deepEqual(persons.values(), ["Alice Wong"]);
     assert.deepEqual(tp.idAnchors("TCK-12345"), [{ anchor: "ticket:TCK-12345", kind: "ticket" }]);
@@ -485,21 +484,18 @@ describe("pack policy: alert keys, war rooms, ID patterns (journey i)", () => {
           policy: PolicyFile.parse({
             [key]: [
               {
-                name: "^\\[(?<regionShort>[A-Z]{2})\\]\\[(?<date>[0-9]{2}-[0-9]{2})\\]-\\[(?<priority>P[0-9])\\] (?<rule>.+?)(?:\\.\\.\\.)?$",
+                name: "^INC-(?<id>[0-9]+) (?<rule>.+?)(?:\\.\\.\\.)?$",
               },
             ],
           }),
         },
       ]);
       const tp = packTopicPolicy(policy);
-      assert.deepEqual(
-        tp.incidentRoom?.({ chatId: "lark:oc_war", name: "[RA][11-14]-[P1] Downstream ledger-db Hi..." }),
-        {
-          rule: "Downstream ledger-db Hi",
-          keys: { regionShort: "RA", date: "11-14", priority: "P1", rule: "Downstream ledger-db Hi" },
-        },
-      );
-      assert.equal(tp.incidentRoom?.({ chatId: "lark:oc_war", name: "Release planning" }), undefined);
+      assert.deepEqual(tp.incidentRoom?.({ chatId: "lark:oc_incident", name: "INC-4211 LedgerErrorRa..." }), {
+        rule: "LedgerErrorRa",
+        keys: { id: "4211", rule: "LedgerErrorRa" },
+      });
+      assert.equal(tp.incidentRoom?.({ chatId: "lark:oc_incident", name: "Release planning" }), undefined);
       assert.equal(packTopicPolicy(new Policy([])).incidentRoom?.({ chatId: "c", name: "x" }), undefined);
     });
 
@@ -539,7 +535,7 @@ describe("pack policy: alert keys, war rooms, ID patterns (journey i)", () => {
     );
     assert.deepEqual(oldKey.refused, []);
     assert.equal(oldKey.policy.incidentRoomCount, newKey.policy.incidentRoomCount);
-    const shared = { chatId: "lark:oc_war", name: "Downstream ledger-db High Error Rate" };
+    const shared = { chatId: "lark:oc_incident", name: "LedgerErrorRate" };
     const share = { text: "", contentType: "shared_chat", fromAlertSource: true, sharedChat: shared };
     assert.deepEqual(oldKey.policy.incidentRoom(share), newKey.policy.incidentRoom(share));
     assert.deepEqual(newKey.renamed, []);
@@ -555,12 +551,12 @@ describe("pack policy: alert keys, war rooms, ID patterns (journey i)", () => {
         policy: PolicyFile.parse({
           alert_sources: [
             {
-              name: "queue-alarm",
+              name: "queue-alerts",
               title:
-                "^\\[(?<state>[a-z]+)\\]\\[(?<region>[a-z0-9-]+)\\]\\[(?<priority>P[0-9])\\] (?<rule>.+) - (?<service>[a-z-]+)$",
+                "^\\[(?<state>[A-Z]+)(?::[0-9]+)?\\] (?<rule>[A-Za-z]+) \\((?<service>[a-z-]+) (?<region>[a-z0-9-]+) (?<priority>P[0-9])\\)$",
               fields: { Cluster: "cluster", 值班人: "oncall" },
               tags: { queue: "queue" },
-              ids: { alert_group: { param: "groupID" } },
+              ids: { alert_group: { param: "incident" } },
               incident: { same: ["rule", "region"] },
               person_fields: ["值班人"],
             },
@@ -569,7 +565,7 @@ describe("pack policy: alert keys, war rooms, ID patterns (journey i)", () => {
       },
     ]);
     const card = {
-      title: "[firing][region-a][P1] Queue backlog growing - billing-worker",
+      title: "[FIRING:1] QueueBacklogGrowing (billing-worker region-a P1)",
       elements: [
         [
           { tag: "text", text: "Service:" },
@@ -578,21 +574,21 @@ describe("pack policy: alert keys, war rooms, ID patterns (journey i)", () => {
           { tag: "text", text: " default" },
           { tag: "text", text: "值班人：" },
           { tag: "text", text: " Erin Park" },
-          { tag: "text", text: "Notify by:" },
-          { tag: "text", text: " Chat + Phone" },
+          { tag: "text", text: "Team:" },
+          { tag: "text", text: " billing" },
         ],
         [
           { tag: "text", text: "Tags: " },
           { tag: "text", text: "queue: " },
           { tag: "text", text: "billing-jobs" },
-          { tag: "text", text: "dc: " },
-          { tag: "text", text: "dc-1" },
+          { tag: "text", text: "zone: " },
+          { tag: "text", text: "zone-1" },
         ],
         ...Array.from({ length: 100 }, (_, i) => [{ tag: "text", text: `detail ${i} ${"y".repeat(40)}` }]),
         [
           {
             tag: "a",
-            href: `https://alerts.example.test/history?groupID=0a1b2c3d4e5f60718293a4b5&backupURL=${"%2F".repeat(300)}`,
+            href: `https://alerts.example.test/incidents/view?incident=0a1b2c3d4e5f60718293a4b5&return=${"%2F".repeat(300)}`,
             text: "History",
           },
         ],

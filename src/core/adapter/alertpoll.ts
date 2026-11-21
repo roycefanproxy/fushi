@@ -5,7 +5,7 @@
 // a post_only group) every `alerts.pollSeconds` (config.yaml, read live; 0 turns it off), from the group's
 // poll cursor (registry migration 11) up to now, oldest first, and hands each bot's message to the intake
 // (`polled`): the same dedup by message ID and audited ACL decision as a live one, marked `via: "poll"`.
-// An alert source's message goes on to the router (triage, topics, keys, war-room shares); any other
+// An alert source's message goes on to the router (triage, topics, keys, incident-room shares); any other
 // bot's is dropped with its reason. People's messages in the read are left alone: they arrive live.
 //
 // The cursor moves past every message read, after the bots' ones were handed over, and never moves back;

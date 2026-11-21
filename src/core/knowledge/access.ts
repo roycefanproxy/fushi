@@ -2,7 +2,7 @@
 // filtered by its profile and chat in fushid's code, audited as `tool.call` rows like the manifest runner's
 // (`dataClass: docs`), and the privileged-read marks they leave (./marks.ts). Owner sessions see every doc;
 // a group session sees group-safe docs and the restricted docs whose audience names its chat's handle,
-// never in a chat with outside-company members; coding sessions get no knowledge tools.
+// never in a chat with members from outside your organisation; coding sessions get no knowledge tools.
 import type { AuditLog } from "../audit/index.ts";
 import type { Acl } from "../config/schema.ts";
 import { TOOL_AUDIT_KIND } from "../manifests/run.ts";
@@ -16,7 +16,7 @@ export interface KnowledgeAccessOptions {
   marks: KnowledgeMarks;
   audit: Pick<AuditLog, "write">;
   acl: () => Acl;
-  /** Members from outside the company the membership check last saw in a group (the `groups` registry). */
+  /** Members from outside your organisation the membership check last saw in a group (the `groups` registry). */
   outsideMembers?: (chatId: string) => number;
   /**
    * §2.8, knowledge read from registered repos: the library sessions read (`from` docs read, repos' own

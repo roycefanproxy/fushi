@@ -148,7 +148,7 @@ describe("tools/deploy-live.sh: prepare", {
       "v9.1.0",
       "engines",
       new RegExp(
-        `^v9\\.1\\.0 needs Node >=99; this Mac has ${node}\\. Upgrade Node at the terminal first\\.$`,
+        `^v9\\.1\\.0 needs Node >=99; this machine has ${node}\\. Upgrade Node at the terminal first\\.$`,
       ),
     );
     await refused("v9.0.1", "disk", /^Not enough disk for a new slot \(\d+\.\d GiB free\)\.$/, {
@@ -157,7 +157,7 @@ describe("tools/deploy-live.sh: prepare", {
     await refused(
       "v9.0.1",
       "deps",
-      /^v9\.0\.1 needs packages this Mac doesn't have, and the package registry couldn't be reached\.$/,
+      /^v9\.0\.1 needs packages this machine doesn't have, and the package registry couldn't be reached\.$/,
       { FAKE_PNPM_OFFLINE_FAIL: "1", FAKE_PNPM_ONLINE_FAIL: "1" },
     );
     assert.deepEqual(w.log("pnpm.log"), [

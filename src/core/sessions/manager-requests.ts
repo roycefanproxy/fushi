@@ -84,9 +84,9 @@ export function workspaceHold(
   const p = installPlan(input, ctx);
   if (!p.ok) return undefined;
   return [
-    `system: runs \`${p.plan.shown}\` on the owner's Mac, outside the sandbox`,
+    `system: runs \`${p.plan.shown}\` on this machine, outside the sandbox`,
     ...(p.plan.scripts
-      ? ["The packages' own install scripts run too, on your Mac, outside the sandbox."]
+      ? ["The packages' own install scripts run too, on this machine, outside the sandbox."]
       : []),
     ...(p.plan.kind === "project"
       ? [`In ${p.plan.folder}, from its ${p.lockfile}, with install scripts off (\`--ignore-scripts\`).`]
@@ -131,7 +131,7 @@ export async function workspaceRequest(
       ok: false,
       reason:
         p.plan.tool === "brew"
-          ? "Homebrew isn't installed on this Mac"
+          ? "Homebrew isn't installed on this machine"
           : `${p.plan.tool} isn't on the owner's PATH`,
     };
   const refs = {

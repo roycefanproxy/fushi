@@ -65,7 +65,7 @@ describe("coding (h): the kill switch, restarts and the wake", () => {
     await w.coding.idle();
     assert.equal(checks(), before + 1, "one check at once");
     await until(() => worktreesIn(w.db, ["active"]).length === 2, 2000);
-    // A wake after the Mac slept 20 minutes: every MR once.
+    // A wake after the machine slept 20 minutes: every MR once.
     w.clock.now += 20 * MIN;
     await w.coding.tick();
     assert.equal(checks(), before + 2);

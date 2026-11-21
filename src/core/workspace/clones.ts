@@ -52,7 +52,7 @@ import { within } from "./repos.ts";
 import type { GitExec, GitResult } from "./worktrees.ts";
 
 /**
- * A fetch from a folder on this Mac (an imported repo's `remote`, the seed from the owner's checkout) starts
+ * A fetch from a folder on this machine (an imported repo's `remote`, the seed from the owner's checkout) starts
  * `git upload-pack` in that folder, as fushid and outside any sandbox, and it reads that repo's config. So
  * every such fetch names its own upload-pack (git-fetch(1) `--upload-pack`) with the settings that could run
  * a program or widen what is served turned off on its command line, which wins over the repo's config:
@@ -1646,7 +1646,7 @@ function everyText(minutes: number): string {
   return minutes === 60 ? "hour" : minutes % 60 === 0 ? `${minutes / 60} hours` : `${minutes} minutes`;
 }
 
-/** The Mac's local time: "09:12" today, "11-16 18:40" another day. */
+/** This machine's local time: "09:12" today, "11-16 18:40" another day. */
 export function clock(at: Date, now: Date): string {
   const pad = (n: number) => String(n).padStart(2, "0");
   const hm = `${pad(at.getHours())}:${pad(at.getMinutes())}`;

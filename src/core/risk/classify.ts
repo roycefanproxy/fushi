@@ -7,9 +7,9 @@
 //           the folders the owner granted it: a write grant counts as its workspace)
 //   secrets reading or exporting SSH private keys, Kerberos ticket caches and keytabs, Keychain items,
 //           FUSHI's secrets file, token files (using credentials normally is not risky)
-//   network sending data to any host but this machine, company hosts included (safeguards §3: uploads,
-//           POSTs, `git push`, `gh` writes, package and image publishing); a connection outside the company
-//           allowlist; a `WebFetch` of a host neither in the company allowlist nor in the public
+//   network sending data to any host but this machine, internal hosts included (safeguards §3: uploads,
+//           POSTs, `git push`, `gh` writes, package and image publishing); a connection outside the
+//           internal-host allowlist; a `WebFetch` of a host neither in the internal-host allowlist nor in the public
 //           documentation hosts (`WebSearch` is not)
 //   git     destructive operations on branches outside FUSHI's prefix (force-push, delete, history rewrite)
 //   system  installing software or changing system settings, shell profiles, ~/.ssh/config
@@ -63,7 +63,7 @@ export interface RiskContext {
   fushiHome: string;
   /** The persona's branch prefix, e.g. "fushi/". */
   branchPrefix: string;
-  /** Company hosts (src/core/network/hosts.ts patterns), with any the owner allowed for this session. */
+  /** Internal hosts (src/core/network/hosts.ts patterns), with any the owner allowed for this session. */
   internalHosts: readonly string[];
   /** Public documentation hosts a `WebFetch` may read without a tap (`sessions.publicDocHosts`). */
   publicDocHosts?: readonly string[];
@@ -196,7 +196,7 @@ export function classify(call: ProposedCall, ctx: RiskContext): RiskVerdict {
         !matchesAny(host, ctx.publicDocHosts ?? []) &&
         !typedUrl(str("url"), ctx.typedUrls)
       )
-        v.risky(`network: WebFetch of ${host}, outside the company allowlist and the public doc hosts`);
+        v.risky(`network: WebFetch of ${host}, outside the internal-host allowlist and the public doc hosts`);
       break;
     }
   }
@@ -694,17 +694,17 @@ class BashClassifier {
     else if (name === "ssh") {
       const host = operands(args, SSH_VALUE_OPTIONS)[0];
       if (host && !this.#allowed(hostOf(host.text)))
-        v.risky(`network: ssh to ${hostOf(host.text)}, outside the company allowlist`);
+        v.risky(`network: ssh to ${hostOf(host.text)}, outside the internal-host allowlist`);
     } else if (NETCAT.has(name)) {
       const host = operands(args, new Set(["-p", "-s", "-w", "-x", "-X", "-e", "-c"]))[0];
       if (!args.some((a) => a.text === "-U" || a.text === "-l") && host && !this.#allowed(host.text)) {
-        v.risky(`network: ${name} to ${host.text}, outside the company allowlist`);
+        v.risky(`network: ${name} to ${host.text}, outside the internal-host allowlist`);
       }
     } else if (name === "socat") {
       for (const a of ops) {
         const m = /^(?:TCP\d?|UDP\d?|OPENSSL|SSL)(?:-CONNECT)?:([^:,]+)/i.exec(a.text);
         if (m?.[1] && !this.#allowed(m[1]))
-          v.risky(`network: socat to ${m[1]}, outside the company allowlist`);
+          v.risky(`network: socat to ${m[1]}, outside the internal-host allowlist`);
       }
     } else if (name === "gh") this.#gh(args);
     else if (INTERPRETERS.has(name)) {
@@ -805,7 +805,7 @@ class BashClassifier {
           }
           if (dst === "HEAD" && (force || plus) && !inWorktree) v.risky(`git: force-push of HEAD${where}`);
         }
-        // Safeguards §3: every push sends data, to a company host too (after any `git` reason, which says
+        // Safeguards §3: every push sends data, to an internal host too (after any `git` reason, which says
         // more about what the push does).
         if (remote && /[:@]/.test(remote) && !/^[\w.-]+$/.test(remote))
           this.#sends("git push", hostOf(remote));
@@ -954,7 +954,7 @@ class BashClassifier {
 
   /**
    * Data sent to a host (safeguards §3: uploads whatever the host): risky to every host but this machine,
-   * company hosts included, since other people can read what lands there.
+   * internal hosts included, since other people can read what lands there.
    */
   #upload(prog: string, hosts: string[]) {
     for (const h of hosts) if (h !== "") this.#sends(prog, h);
@@ -964,7 +964,7 @@ class BashClassifier {
   #sends(what: string, host: string) {
     if (isLoopbackHost(host.toLowerCase().replace(/^\[|\]$/g, ""))) return;
     this.#v.risky(
-      `network: ${what} sends data to ${host}${this.#allowed(host) ? "" : ", outside the company allowlist"}`,
+      `network: ${what} sends data to ${host}${this.#allowed(host) ? "" : ", outside the internal-host allowlist"}`,
     );
   }
 
@@ -1146,7 +1146,7 @@ class BashClassifier {
   }
 }
 
-/** Local, or matched by a company host pattern. */
+/** Local, or matched by an internal host pattern. */
 export function hostAllowed(host: string, internalHosts: readonly string[]): boolean {
   const h = host.toLowerCase().replace(/^\[|\]$/g, "");
   if (h === "" || h === "localhost" || h === "127.0.0.1" || h === "::1") return true;

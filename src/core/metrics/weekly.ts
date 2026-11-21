@@ -24,7 +24,7 @@ import { describeSchedule } from "../scheduler/cron.ts";
 import { reportLines, reportMessage, SAVED_LABEL, windowLabel } from "./report.ts";
 import { type ChatKind, type UsageReport, usageReport, weekBefore, weekStart } from "./stats.ts";
 
-/** The report job: Mondays 09:00 in the Mac's time zone. */
+/** The report job: Mondays 09:00 in this machine's time zone. */
 export const REPORT_SCHEDULE = "0 9 * * 1";
 export const REPORT_LABEL = "Weekly usage report";
 export const REPORT_TASK = "Built in: last week's usage numbers (T19), computed by fushid; no model.";
@@ -52,7 +52,7 @@ export interface UsageReportsOptions {
   }) => string;
   /** Whether a usage-report job exists already (not deleted). */
   hasJob: () => boolean;
-  /** The Mac's time zone. */
+  /** This machine's time zone. */
   timeZone: () => string;
   now?: () => Date;
   newId?: () => string;

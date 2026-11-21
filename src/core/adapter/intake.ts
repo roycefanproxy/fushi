@@ -127,7 +127,7 @@ export interface OwnerCommands {
   }): void;
   /** FUSHI was added to a group: the setup card for the owner's DM, from metadata only. */
   groupAdded(input: { event: BotAddedEvent; metadata?: GroupMetadata; error?: string }): void;
-  /** Someone from outside the company joined an allowlisted group. */
+  /** Someone from outside your organisation joined an allowlisted group. */
   outsideMemberJoined(input: { chatId: string; count: number }): void;
   /** Messages landed on the away list (a history read, or redeliveries after it): the owner's DM notice, alerts first. */
   arrivedWhileAway(summary: AwaySummary): void;

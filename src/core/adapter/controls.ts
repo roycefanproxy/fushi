@@ -1,6 +1,6 @@
 // The controls card (T5; design §14 Stopping, §16 Owner commands): one card at the top of the owner's DM
 // with FUSHI's state (running · 1 working · 2 warm, stopped since HH:MM, limited, adapter disconnected,
-// down) and a Stop or Start button. It replaces the bot menu, whose items everyone in the company sees;
+// down) and a Stop or Start button. It replaces the bot menu, whose items everyone in your organisation sees;
 // nobody but the owner sees this card. Each fushid start posts a new card (owner feedback 2026-11-12): sent
 // to the owner by the ID in the ACL (./owner.ts: the chat it lands in becomes the owner's DM; an adapter
 // that can't send by ID waits for the owner's first DM) and placed as the chat's top notice where the

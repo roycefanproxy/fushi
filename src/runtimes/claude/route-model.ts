@@ -98,7 +98,7 @@ export interface SdkRouteModelOptions {
   /**
    * After a spare fails to start or dies young, wait this long before prewarming again (default a minute),
    * doubling with each failure in a row up to REWARM_MAX_BACKOFF_MS; a retry is scheduled, so a failed
-   * prewarm (a Mac asleep through its start timeout, the network down) never stays broken.
+   * prewarm (a machine asleep through its start timeout, the network down) never stays broken.
    */
   rewarmBackoffMs?: number;
   /**

@@ -13,11 +13,15 @@ import { guardHolds, type Part, parseElement, type ToolSpec } from "../manifests
 import { checkValue } from "../manifests/values.ts";
 import { instant, isoWithOffset, type ResolvedWindow, resolveWindow, windowArgNames } from "./window.ts";
 
-/** A recording captured more than this long after its window ended holds coarse data (Defaults 6). */
+/**
+ * A recording captured more than this long after its window ended may hold coarse data (Defaults 6): many
+ * metrics backends keep full resolution only for a while, then downsample. Which backend and when isn't known
+ * here, so the note names no resolution; a pack's tool can't change the threshold.
+ */
 export const COARSE_AFTER_MS = 60 * 24 * 3600_000;
 /** What a coarse recording's served result and the judge are told. */
 export const COARSE_NOTE =
-  "coarse data: recorded long after the window, as 30-minute averages; zeros between 30-minute points are not outages";
+  "coarse data: recorded long after the window, so the metrics backend may have downsampled it; gaps or zeros between its points are not evidence of an outage";
 
 const FILE = /^\d{2,}-[^/]{1,200}\.json$/;
 
@@ -379,7 +383,7 @@ function matchElement(
   const m = new RegExp(`${re}$`).exec(value);
   if (m) return new Map(names.map((n, i) => [n, m[i + 1] as string]));
   // A time flag: the manifest's prefix may carry a sign (`--start=-{window}`) where the capture wrote an
-  // absolute time (`--start=1759400000`, `--from=2026-10-02T17:00:00+08:00`).
+  // absolute time (`--start=1759400000`, `--from=2026-10-02T17:00:00Z`).
   const last = el.parts.at(-1);
   if (last?.kind !== "arg" || !windowArgs.has(last.name) || names.length !== 1) return undefined;
   const prefix = el.parts

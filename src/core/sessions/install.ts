@@ -322,7 +322,7 @@ export function projectRefusal(
   return { ok: true, lockfile };
 }
 
-/** Homebrew's absolute path on this Mac, or undefined. */
+/** Homebrew's absolute path on this machine, or undefined. */
 export function brewPath(exists: (p: string) => boolean = existsSync): string | undefined {
   return BREW_PATHS.find((p) => exists(p));
 }

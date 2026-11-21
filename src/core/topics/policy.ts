@@ -23,7 +23,7 @@ export interface AlertKeys {
   ids: Anchor[];
   /** Incident keys (`incident:<values>`), each with its window. */
   keys: Anchor[];
-  /** The alert's rule, where the policy extracts one: a shared war room is matched by it. */
+  /** The alert's rule, where the policy extracts one: a shared incident room is matched by it. */
   rule?: string;
   /** How long the rule (and this source's incident key) stays the same incident. */
   windowMs?: number;
@@ -214,7 +214,7 @@ export function incidentRoomKeys(groups: Readonly<Record<string, string | undefi
   return { ...(keys.rule !== undefined ? { rule: keys.rule } : {}), keys };
 }
 
-/** The anchor a rule is matched by inside its chat (a shared war room named after it; never across chats). */
+/** The anchor a rule is matched by inside its chat (a shared incident room named after it; never across chats). */
 export function ruleAnchor(rule: string, windowMs: number): Anchor {
   return { anchor: `rule:${clean(rule)}`.slice(0, 300), kind: "rule", windowMs };
 }

@@ -5,12 +5,19 @@
 // session gets fushid's basics only.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { larkModule } from "../src/adapters/lark/index.ts";
 import { PersonaConfig } from "../src/core/config/schema.ts";
-import { credentialName, stripCredentials } from "../src/core/process/envshape.ts";
+import { credentialName, neverPassedFor, stripCredentials } from "../src/core/process/envshape.ts";
 import { filterEnv } from "../src/core/process/shellenv.ts";
 import { buildEnv } from "../src/core/process/spawn.ts";
 import { sessionEnv } from "../src/runtimes/claude/env.ts";
-import { LARK_NEVER } from "./support/modules.ts";
+import { fakeAdapterModule } from "./support/fake-modules.ts";
+
+/** The built-in map's never-passed names and a second chat platform's bot names (`CHAT_APP_*`). */
+const NEVER: readonly RegExp[] = neverPassedFor([
+  larkModule,
+  fakeAdapterModule("chat", { secretEnvPatterns: [/^CHAT_APP_/i] }),
+]);
 
 /** Credential-shaped names, each stripped. */
 const STRIPPED = [
@@ -98,15 +105,15 @@ describe("credentials by the shape of their name", () => {
   it("a clean owner session's environment: shapes stripped, a passed name kept, FUSHI's and the bot's never", () => {
     const base = {
       ...Object.fromEntries([...STRIPPED, ...KEPT].map((n) => [n, "v"])),
-      FEISHU_APP_SECRET: "v",
+      CHAT_APP_SECRET: "v",
       LARK_APP_ID: "v",
       FUSHI_SECRET_X: "v",
     };
     const env = buildEnv(
       {
         kind: "ownerMinusSecrets",
-        pass: ["NPM_TOKEN", "FEISHU_APP_SECRET", "LARK_APP_ID"],
-        never: LARK_NEVER,
+        pass: ["NPM_TOKEN", "CHAT_APP_SECRET", "LARK_APP_ID"],
+        never: NEVER,
       },
       new Map(),
       base,
@@ -114,13 +121,13 @@ describe("credentials by the shape of their name", () => {
     for (const n of KEPT) assert.equal(env[n], "v", n);
     for (const n of STRIPPED.filter((x) => x !== "NPM_TOKEN")) assert.equal(env[n], undefined, n);
     assert.equal(env.NPM_TOKEN, "v", "passed on purpose");
-    for (const n of ["FEISHU_APP_SECRET", "LARK_APP_ID", "FUSHI_SECRET_X"])
+    for (const n of ["CHAT_APP_SECRET", "LARK_APP_ID", "FUSHI_SECRET_X"])
       assert.equal(env[n], undefined, `${n}: never passed, listed or not`);
-    assert.deepEqual(stripCredentials({ A_TOKEN: "x", B: undefined }, LARK_NEVER), {});
+    assert.deepEqual(stripCredentials({ A_TOKEN: "x", B: undefined }, NEVER), {});
   });
 
   it("values that look secret are stripped on the spawn path too: credentials in a URL, a JWT, a bearer token", () => {
-    const env = buildEnv({ kind: "ownerMinusSecrets", never: LARK_NEVER }, new Map(), {
+    const env = buildEnv({ kind: "ownerMinusSecrets", never: NEVER }, new Map(), {
       DATABASE_URL: "postgres://app:hunter2@db.example.internal/app",
       ORDERS_DSN: "mysql://u:p@db/orders",
       HTTPS_PROXY: "http://me:pw@proxy.example.internal:8080",
@@ -141,7 +148,7 @@ describe("credentials by the shape of their name", () => {
       DATABASE_URL: "postgres://app:hunter2@db/app",
     };
     const env = buildEnv(
-      { kind: "ownerMinusSecrets", include: ["BUILD_*", "GITHUB_TOKEN"], never: LARK_NEVER },
+      { kind: "ownerMinusSecrets", include: ["BUILD_*", "GITHUB_TOKEN"], never: NEVER },
       new Map(),
       base,
     );
@@ -152,7 +159,7 @@ describe("credentials by the shape of their name", () => {
       {
         kind: "allowlist",
         extra: ["BUILD_ID"],
-        credentials: { pass: [], include: ["BUILD_ID"], never: LARK_NEVER },
+        credentials: { pass: [], include: ["BUILD_ID"], never: NEVER },
       },
       new Map(),
       base,
@@ -164,21 +171,21 @@ describe("credentials by the shape of their name", () => {
     const raw = {
       GITHUB_TOKEN: "v",
       NPM_TOKEN: "v",
-      FEISHU_APP_SECRET: "v",
+      CHAT_APP_SECRET: "v",
       SSH_AUTH_SOCK: "/tmp/a",
       GOPROXY: "x",
     };
     const f = filterEnv({
       raw,
       secrets: new Map(),
-      never: LARK_NEVER,
-      rules: { include: [], exclude: [], pass: ["NPM_TOKEN", "FEISHU_APP_SECRET"] },
+      never: NEVER,
+      rules: { include: [], exclude: [], pass: ["NPM_TOKEN", "CHAT_APP_SECRET"] },
     });
     assert.deepEqual(Object.keys(f.passed).sort(), ["GOPROXY", "NPM_TOKEN", "SSH_AUTH_SOCK"]);
     assert.deepEqual(
       f.dropped.map((d) => [d.name, d.reason]),
       [
-        ["FEISHU_APP_SECRET", "bot or FUSHI credentials"],
+        ["CHAT_APP_SECRET", "bot or FUSHI credentials"],
         ["GITHUB_TOKEN", "secret-like name"],
       ],
     );
@@ -196,7 +203,7 @@ describe("credentials by the shape of their name", () => {
     const o = {
       profile: "owner" as const,
       secrets: new Map(),
-      never: LARK_NEVER,
+      never: NEVER,
       claudeConfigDir: "/c",
       baseEnv,
     };

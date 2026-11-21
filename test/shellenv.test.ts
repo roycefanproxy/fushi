@@ -6,7 +6,9 @@ import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { larkModule } from "../src/adapters/lark/index.ts";
 import { envReportLines } from "../src/core/process/envreport.ts";
+import { neverPassedFor } from "../src/core/process/envshape.ts";
 import {
   captureArgv,
   filterEnv,
@@ -20,7 +22,13 @@ import {
 } from "../src/core/process/shellenv.ts";
 import type { SpawnOptions, SpawnResult } from "../src/core/process/spawn.ts";
 import { sessionEnv } from "../src/runtimes/claude/env.ts";
-import { LARK_NEVER } from "./support/modules.ts";
+import { fakeAdapterModule } from "./support/fake-modules.ts";
+
+/** The built-in map's never-passed names and a second chat platform's bot names (`CHAT_APP_*`). */
+const NEVER: readonly RegExp[] = neverPassedFor([
+  larkModule,
+  fakeAdapterModule("chat", { secretEnvPatterns: [/^CHAT_APP_/i] }),
+]);
 
 /** A session that hasn't read outside content (its profile's clean definition). */
 const CLEAN = { outside: false };
@@ -39,8 +47,8 @@ const SHELL_VARS: Record<string, string> = {
   EDITOR: "vim",
   PNPM_HOME: "/Users/o/Library/pnpm",
   GITHUB_TOKEN: "ghp_notreallyatoken",
-  FEISHU_APP_SECRET: "bot-secret-value",
-  FEISHU_APP_ID: "cli_123",
+  CHAT_APP_SECRET: "bot-secret-value",
+  CHAT_APP_ID: "cli_123",
   MY_PASSWORD: "hunter2",
   AWS_REGION: "us-east-1",
   SIGNING_KEY: "abc",
@@ -88,7 +96,7 @@ describe("filtering", () => {
     const { passed, dropped } = filterEnv({
       raw: SHELL_VARS,
       secrets: SECRETS,
-      never: LARK_NEVER,
+      never: NEVER,
       rules: { include: [], exclude: [] },
     });
     const why = Object.fromEntries(dropped.map((d) => [d.name, d.reason]));
@@ -99,8 +107,8 @@ describe("filtering", () => {
       BLOB: "value looks like a random token",
       CERT: "value holds a PEM block",
       DB_URL: "value has credentials in a URL",
-      FEISHU_APP_ID: "bot or FUSHI credentials",
-      FEISHU_APP_SECRET: "bot or FUSHI credentials",
+      CHAT_APP_ID: "bot or FUSHI credentials",
+      CHAT_APP_SECRET: "bot or FUSHI credentials",
       GITHUB_TOKEN: "secret-like name",
       HAS_FUSHI: "holds a FUSHI secret",
       MY_PASSWORD: "secret-like name",
@@ -130,20 +138,20 @@ describe("filtering", () => {
     const { passed, dropped } = filterEnv({
       raw: SHELL_VARS,
       secrets: SECRETS,
-      never: LARK_NEVER,
-      rules: { include: ["GITHUB_TOKEN", "FEISHU_*", "HAS_FUSHI"], exclude: ["EDITOR", "GO*"] },
+      never: NEVER,
+      rules: { include: ["GITHUB_TOKEN", "CHAT_*", "HAS_FUSHI"], exclude: ["EDITOR", "GO*"] },
     });
     assert.equal(passed.GITHUB_TOKEN, undefined, "include doesn't override the shape");
     assert.equal(
       filterEnv({
         raw: SHELL_VARS,
         secrets: SECRETS,
-        never: LARK_NEVER,
+        never: NEVER,
         rules: { include: [], exclude: [], pass: ["GITHUB_TOKEN"] },
       }).passed.GITHUB_TOKEN,
       "ghp_notreallyatoken",
     );
-    for (const n of ["FEISHU_APP_SECRET", "FEISHU_APP_ID", "HAS_FUSHI", "EDITOR", "GOPATH", "GOPROXY"])
+    for (const n of ["CHAT_APP_SECRET", "CHAT_APP_ID", "HAS_FUSHI", "EDITOR", "GOPATH", "GOPROXY"])
       assert.equal(passed[n], undefined, n);
     assert.equal(dropped.find((d) => d.name === "EDITOR")?.reason, "excluded by process.env.exclude");
   });
@@ -180,7 +188,7 @@ function fixture(o: { config?: Partial<ProcessConfig> } = {}) {
   const notes: string[] = [];
   let next: () => SpawnResult = () => result(capture(SHELL_VARS));
   const env = new ShellEnv({
-    neverPassed: LARK_NEVER,
+    neverPassed: NEVER,
     config: () => config,
     secrets: () => SECRETS,
     baseEnv: {
@@ -211,7 +219,7 @@ describe("ShellEnv", () => {
     assert.equal(f.runs[0]?.options.timeoutMs, 15_000);
     const owner = f.env.forSession("owner", CLEAN)?.env ?? {};
     assert.equal(owner.EDITOR, "vim");
-    assert.equal(owner.FEISHU_APP_SECRET, undefined);
+    assert.equal(owner.CHAT_APP_SECRET, undefined);
     assert.equal(owner.GITHUB_TOKEN, undefined);
     const coding = f.env.forSession("coding", CLEAN);
     assert.deepEqual(coding?.names?.sort(), [
@@ -230,7 +238,7 @@ describe("ShellEnv", () => {
     assert.equal(f.env.forSession("group", CLEAN), undefined);
     // The session's environment as the Claude Code process gets it.
     const built = sessionEnv({
-      never: LARK_NEVER,
+      never: NEVER,
       profile: "coding",
       outside: false,
       secrets: SECRETS,
@@ -335,7 +343,7 @@ describe("ShellEnv", () => {
     const home = mkdtempSync(join(tmpdir(), "fenv-"));
     writeFileSync(join(home, ".profile"), 'echo "hello from .profile"\nexport FUSHI_TEST_VAR=from-profile\n');
     const env = new ShellEnv({
-      neverPassed: LARK_NEVER,
+      neverPassed: NEVER,
       config: () => ({ shell: "/bin/sh", env: { include: [], exclude: [] } }),
       secrets: () => new Map(),
       baseEnv: { PATH: "/usr/bin:/bin", HOME: home, SHELL: "/bin/sh" },

@@ -173,7 +173,7 @@ describe("the Rule of Two: a clean owner session's WebFetch (safeguards §2.4)",
     await until(() => h.approvals.pending().length === 1);
     const card = h.approvals.pending()[0];
     assert.ok(card);
-    assert.match(card.reason, /outside the company allowlist/);
+    assert.match(card.reason, /outside the internal-host allowlist/);
   });
 
   it("a URL in a forward isn't the owner's typed text: the forward marks the session, so no fetch", async () => {

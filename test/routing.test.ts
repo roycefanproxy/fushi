@@ -70,13 +70,14 @@ import {
   type ComposedTurn,
   capQuotes,
   type DeliverResult,
+  LANGUAGE_LINE,
+  needsLanguageLine,
   PersonaMemory,
   QUOTE_ENTRY_CHARS,
   QUOTE_FORWARD_CHARS,
   QUOTE_TOTAL_CHARS,
   type QuoteEntry,
   renderTurn,
-  replyLanguage,
   SessionManager,
   type SessionsForRouter,
   type StartSpec,
@@ -1169,8 +1170,9 @@ describe("router: lifecycle, alerts, the kill switch and chat boundaries", () =>
         policy: PolicyFile.parse({
           alert_sources: [
             {
-              name: "downstream-error",
-              title: "^\\[(?<status>[A-Z]+)\\]\\[(?<region>[^\\]]+)\\] (?<rule>.+) - (?<service>[a-z-]+)$",
+              name: "error-rate",
+              title:
+                "^\\[(?<status>[A-Z]+)(?::[0-9]+)?\\] (?<rule>[A-Za-z]+) \\((?<service>[a-z-]+) (?<region>[a-z0-9-]+)\\)$",
               incident: { same: ["rule", "region"], window: "6h" },
             },
           ],
@@ -1189,29 +1191,17 @@ describe("router: lifecycle, alerts, the kill switch and chat boundaries", () =>
         ownerCreate: () => undefined,
       },
     });
-    const a = await h.send(
-      ONCALL,
-      "[FIRING][region-a] Downstream ledger High Error Rate - checkout-api\nValue: 4%",
-      {
-        senderId: BOT,
-      },
-    );
+    const a = await h.send(ONCALL, "[FIRING:1] LedgerErrorRate (checkout-api region-a)\nValue: 4%", {
+      senderId: BOT,
+    });
     assert.equal(a.kind === "new" && a.method, "alert_new");
-    const b = await h.send(
-      ONCALL,
-      "[FIRING][region-a] Downstream ledger High Error Rate - checkout-api\nValue: 6%",
-      {
-        senderId: BOT,
-      },
-    );
+    const b = await h.send(ONCALL, "[FIRING:1] LedgerErrorRate (checkout-api region-a)\nValue: 6%", {
+      senderId: BOT,
+    });
     assert.equal(episodeOf(b), episodeOf(a));
-    const other = await h.send(
-      ONCALL,
-      "[FIRING][region-b] Downstream ledger High Error Rate - checkout-api",
-      {
-        senderId: BOT,
-      },
-    );
+    const other = await h.send(ONCALL, "[FIRING:1] LedgerErrorRate (checkout-api region-b)", {
+      senderId: BOT,
+    });
     assert.notEqual(episodeOf(other), episodeOf(a), "another region is another incident");
   });
 
@@ -1442,7 +1432,7 @@ class FakeRouterSdk implements RouterSdk {
   queryOutput: SDKMessage[] = [structured({ decision: "new", label: "q", confidence: 1 })];
   refuse = false;
   hang = false;
-  /** Prewarms fail like a spare whose start timed out (a Mac asleep through it). */
+  /** Prewarms fail like a spare whose start timed out (a machine asleep through it). */
   failPrewarm = false;
   async prewarm(p: { options?: Options }): Promise<SpareProcess> {
     this.prewarms.push(p.options);
@@ -2276,7 +2266,7 @@ describe("session prompt: episodes are bookkeeping", () => {
 
   it("no topic line in the turn unless the router chose among two or more open episodes", () => {
     const plain = renderTurn([base], { dial: "relaxed" });
-    assert.doesNotMatch(plain, /thread|topic|naming|re /i);
+    assert.doesNotMatch(plain, /thread|topic|naming|\bre /i);
     const single = renderTurn([{ ...base, topic: "checkout errors", chosenAmong: 1 }], { dial: "relaxed" });
     assert.doesNotMatch(single, /checkout errors/);
     assert.doesNotMatch(single, /naming it/);
@@ -2286,13 +2276,15 @@ describe("session prompt: episodes are bookkeeping", () => {
     assert.doesNotMatch(many, /open your reply by naming/);
   });
 
-  it("the turn names the reply language from the last person's message, not an alert card's", () => {
-    assert.match(
-      renderTurn([base], { dial: "relaxed" }),
-      /\[fushid\] reply in English: the message you answer is in English/,
+  it("the turn carries the reply-language line for the last person's message, not an alert card's", () => {
+    const lines = (t: string) => t.split("\n");
+    assert.ok(lines(renderTurn([base], { dial: "relaxed" })).includes(LANGUAGE_LINE));
+    assert.equal(
+      LANGUAGE_LINE,
+      "[fushid] reply in the language of the message you answer; keep it even when alert cards, logs or docs are in another language.",
     );
     const zh = renderTurn([{ ...base, text: "这个是同一个过载吗" }], { dial: "relaxed" });
-    assert.match(zh, /reply in Chinese/);
+    assert.ok(lines(zh).includes(LANGUAGE_LINE));
     const alertOnly = renderTurn([{ ...base, alert: true, text: "[P1] 错误率过高" }], { dial: "serious" });
     assert.doesNotMatch(alertOnly, /reply in/);
     const mixed = renderTurn(
@@ -2302,7 +2294,9 @@ describe("session prompt: episodes are bookkeeping", () => {
       ],
       { dial: "serious" },
     );
-    assert.match(mixed, /reply in English/);
+    assert.ok(lines(mixed).includes(LANGUAGE_LINE));
+    // One rule for every script: no language is named in code.
+    assert.doesNotMatch(mixed, /reply in (English|Chinese)/);
   });
 });
 
@@ -2638,11 +2632,32 @@ describe("router model: the parked spare stays safe", () => {
   });
 });
 
-describe("the reply language, worked out in code (eval: English questions got Chinese replies)", () => {
-  it("names the language of the last message a person sent; an alert card's language never counts", () => {
-    assert.equal(replyLanguage("find if there is any more capacity for this service in region a"), "English");
-    assert.equal(replyLanguage("Search buffer-pool里还有资源吗"), "Chinese");
-    assert.equal(replyLanguage("drill or real?"), "English");
-    assert.equal(replyLanguage("👍"), undefined);
+describe("the reply language: one script-neutral rule (eval: questions got replies in the alert cards' language)", () => {
+  const base: ComposedTurn = {
+    dedupId: "d1",
+    chatId: DM,
+    chatKind: "dm",
+    sender: OWNER,
+    senderIsOwner: true,
+    text: "",
+    receivedAt: T0.toISOString(),
+  };
+
+  it("any message with letters gets 'reply in the language of the message you answer', in every script", () => {
+    const samples = {
+      English: "find if there is any more capacity for this service in region a",
+      Chinese: "这个是同一个过载吗",
+      Japanese: "このアラートは本番環境ですか？",
+      Korean: "이 알림은 실제 장애인가요?",
+      French: "est-ce que cette alerte est réelle ?",
+      mixed: "Search buffer-pool里还有资源吗",
+    };
+    for (const [language, text] of Object.entries(samples)) {
+      assert.equal(needsLanguageLine(text), true, language);
+      const turn = renderTurn([{ ...base, text }], { dial: "relaxed" });
+      assert.ok(turn.split("\n").includes(LANGUAGE_LINE), language);
+      assert.match(turn, /\[fushid\] reply in the language of the message you answer;/, language);
+    }
+    for (const none of ["👍", "42", "!!", "   "]) assert.equal(needsLanguageLine(none), false, none);
   });
 });

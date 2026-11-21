@@ -293,6 +293,21 @@ Per the review (Appendix B), this plan makes only the **public renames** and wor
 
 A pack can only add checks. It never adds prompt text.
 
+**Status (2026-11-21).** PR 13 landed as two PRs. The tables below are the plan as written (line numbers from `85a0904`); where the owner decided otherwise, this list wins.
+- **PR A (#8), names with aliases.** `sessions.companyHosts` → `sessions.internalHosts`, not `privateHosts` (that name clashes with `sessions.hostKinds.private` and the researcher's own `privateHosts` list); the old key is still read and merged, and "Allow for sessions" writes to the key the file already has. Pack policy `war_rooms` → `incident_rooms`, both read. Code-host roles `mr_open_draft` / `mr_status` → `change_open_draft` / `change_status`, old names normalised when a manifest is parsed. One `UPSTREAM` constant (CS8). Kept by the owner: `company.domains`, the `draft_mr` tool, `/fushi coding mr` and the `mr_*` columns.
+- **PR B, wording, examples and fixtures.**
+  - Text: CS3-CS5 ("your organisation", "internal host", "people directory", "credentialed CLI"), CS17 ("incident room", "the alert source", every form), CS23 and the group rule's ID list ("IDs such as …", "the ID you gave"), "this machine" for the Mac, CS10 (the language's own doc tool), CS11 (`Z` or `-05:00` in examples; `Europe/Paris` as the example zone), CS18 (no doc title, no "real or a drill").
+  - The bundled git pack and the briefs no longer assume a deployed-version lookup or a `master` branch: "a deployed commit, if a pack provides one", else the repo's default branch.
+  - The eval coarse-data note names no backend's rollup (the threshold stays, so the same recordings are flagged).
+  - Fixtures: CS32 (the room-name regex, the alert-title shape, "Notify by"), the arg-aliases mapping layout and its walkthrough example, the eval incident-room IDs, the core env tests' bot names, the `items[].id` field-path example.
+  - **Reopened by the owner** (Appendix B said otherwise):
+    - CS22: the eval recorder no longer writes the top-level `region` (a copy of the argument `args` keeps; nothing read it). Old recordings still read.
+    - CS26: the reply-language line is one script-neutral rule for any message with letters ("reply in the language of the message you answer; keep it even when alert cards, logs or docs are in another language"); no language is guessed in code. The CJK intent words stay.
+    - One new config key, `research.internalNetwork` (default `true`): `false` says the machine has no internal network, so research may be offered with `company.domains` empty; `fushi doctor` says so. The default still fails closed.
+    - Region is not core: the region-as-compliance rows (home region, restricted regions) left `design.html`; a residency label the pack sets is M1 (G5).
+- **Known policy in core, unchanged: the incident-room user-level grant** (`src/core/acl/userlevel.ts`). While a chat is the room of an open or mitigated incident topic, user-level data is allowed there with no owner action. It fails safe: never while the group has members from outside your organisation (`allowExternalMembers`, or the membership last seen). The linker's note about it (`#userLevelNote`) is a DM to the owner, never a message in the room. Who may see user-level data during an incident is one organisation's data-access policy, so it moves to M1's entitlement sources (G13, the "incident grant"); no config key in between.
+- Not done: the help examples (CS9), "MR" in generic text (CS7), the hostname allowlist guard (the word guard already exists as `tools/vocab-scan.ts`).
+
 **Renamed in PR 13**
 
 | # | Where | Change |
@@ -1069,7 +1084,7 @@ Marks:
   - `rule-of-two.test.ts`, `sessions-guard.test.ts`, `taint.test.ts`, `userlevel.test.ts`, `runtime.test.ts`, `coding-sandbox.test.ts` (`[mac]`) unchanged;
   - new `test/profile-registry.test.ts`: a profile's tools never exceed its declaration.
 
-**PR 13: public names and wording.** **B**: renamed keys with aliases; copy.
+**PR 13: public names and wording.** **B**: renamed keys with aliases; copy. **Landed as PR A (#8) and PR B**; what each did, and the owner's changes to this plan, are in §3.5's status list.
 - `sessions.companyHosts` → `sessions.privateHosts` (old key read, rewritten by `fushi config migrate`; CS1, CS2).
 - `UPSTREAM` in `src/core/upgrade/upstream.ts`, used by `src/core/upgrade/github.ts`, `src/core/config/schema.ts`, `docs/runbook.md`, `docs/m0/walkthroughs/upgrade.md`, `test/config.test.ts`, `tools/deploy-live.sh` and `tools/github-release.ts` (CS8).
 - Wording: CS3-CS5, CS7, CS9-CS12, CS17, CS18, CS23, and "this machine".

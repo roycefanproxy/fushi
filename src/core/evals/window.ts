@@ -5,7 +5,7 @@ import type { ToolSpec } from "../manifests/schema.ts";
 import { durationSeconds } from "../manifests/values.ts";
 
 export interface ResolvedWindow {
-  /** ISO 8601 with an offset: the tool's declared zone, else the Mac's. */
+  /** ISO 8601 with an offset: the tool's declared zone, else this machine's. */
   start: string;
   end: string;
 }
@@ -27,7 +27,7 @@ function offsetMinutes(zone: string | undefined): number | undefined {
   return m[1] === "-" ? -v : v;
 }
 
-/** `d` as ISO 8601 at `offset` minutes east of UTC, with that offset: `2026-11-18T14:02:00+08:00`. */
+/** `d` as ISO 8601 at `offset` minutes east of UTC, with that offset: `2026-11-18T14:02:00-05:00`. */
 export function isoWithOffset(d: Date, offset: number): string {
   const shifted = new Date(d.getTime() + offset * 60_000).toISOString().replace(/\.\d{3}Z$/, "");
   if (offset === 0) return `${shifted}Z`;

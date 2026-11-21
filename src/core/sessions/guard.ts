@@ -467,7 +467,7 @@ export class Guard implements ToolHooks {
       if (host === undefined || !hostAllowed(host, this.#o.webHosts())) {
         this.#audit("guard.web", "deny", `no open web: ${host ?? "unreadable URL"}`, { tool, ...who });
         return deny(
-          `${host ?? "That URL"} isn't a company or doc host: coding sessions have no open web. Use local docs (\`go doc\`), the typed doc tools, or ask the owner to add the host to docHosts.`,
+          `${host ?? "That URL"} isn't an internal or doc host: coding sessions have no open web. Use local docs (the language's own doc tool, man pages), the typed doc tools, or ask the owner to add the host to docHosts.`,
         );
       }
     }

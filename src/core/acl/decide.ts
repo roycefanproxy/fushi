@@ -49,7 +49,7 @@ export type Decision =
   | {
       kind: "drop";
       reason: DropReason;
-      /** A same-company person may get a fixed reply from fushid, with no model involved. */
+      /** A person from your organisation may get a fixed reply from fushid, with no model involved. */
       cannedReply: boolean;
     }
   | {

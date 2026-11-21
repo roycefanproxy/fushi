@@ -129,7 +129,7 @@ A typed tool (named `args`, no `passthrough`) may declare `writable` too, and **
 
 ## 4c. Enum arguments that take aliases
 
-A pack's tool may take an enum (`region: [region-a, region-b, region-c]`) while people and alerts name something finer that maps to one value (a data-centre name such as `dc-a1`). When the mapping lives in a file of a registered repo, the argument can declare it, and the tool takes the alias directly:
+A pack's tool may take an enum (`region: [region-a, region-b, region-c]`) while people and alerts name something finer that maps to one value (a zone name such as `zone-a1`). When the mapping lives in a file of a registered repo, the argument can declare it, and the tool takes the alias directly:
 
 ```yaml
 args:
@@ -138,27 +138,27 @@ args:
     values: [region-a, region-b, region-c]
     description: The region to check.
     aliases:
-      from: { repo: acme_monorepo, path: mapping/acme_mapping.yaml }   # a tracked YAML or JSON file
-      each: "groups[].members[]"   # where the entries are
-      value: "name"                # in an entry: its canonical value, one of `values`
-      names: ["dcs[]"]             # in an entry: its alias names (a string or a list of strings at each path)
+      from: { repo: acme_app, path: mapping/acme_zones.yaml }   # a tracked YAML or JSON file
+      each: "areas[].regions[]"    # where the entries are
+      value: "id"                  # in an entry: its canonical value, one of `values`
+      names: ["zones[]"]           # in an entry: its alias names (a string or a list of strings at each path)
 ```
 
 ```yaml
-# mapping/acme_mapping.yaml in acme_monorepo
-groups:
-  - members:
-      - { name: region-a, dcs: [dc-a1, dc-a2] }
-      - { name: region-b, dcs: [dc-b1] }
+# mapping/acme_zones.yaml in acme_app
+areas:
+  - regions:
+      - { id: region-a, zones: [zone-a1, zone-a2] }
+      - { id: region-b, zones: [zone-b1] }
 ```
 
-Field paths are the service index's (knowledge.md §2.8): `.`-separated keys, `[]` after a key for every item of that list, and a path may open with `[]` alone when the file itself is a list (`each: "[]"`). `value` and `names` are read inside each entry; `names` takes up to 8 paths (`["dcs[]", "legacy.dc"]`).
+Field paths are the service index's (knowledge.md §2.8): `.`-separated keys, `[]` after a key for every item of that list, and a path may open with `[]` alone when the file itself is a list (`each: "[]"`). `value` and `names` are read inside each entry; `names` takes up to 8 paths (`["zones[]", "retired.zone"]`).
 
 | | |
 |---|---|
 | Resolution | at call time, a value that isn't one of `values` is looked up as an alias, without regard to case, and replaced by its canonical value before the tool runs: the argv, the `{if:}` guards, the audit row's `args` and a recording all see the canonical value. The values themselves also match in any case (`REGION-B` runs as `region-b`) |
-| What the session hears | the result's note names each alias: ``region: `dc-a1` → `region-b` ``; the audit row keeps the pair under `aliased` |
-| Unknown | refused as before, listing the values and saying aliases are taken: `must be one of: region-a, region-b, region-c, or a known alias of one from acme_monorepo:mapping/acme_mapping.yaml; "dc-zz" is neither` |
+| What the session hears | the result's note names each alias: ``region: `zone-b1` → `region-b` ``; the audit row keeps the pair under `aliased` |
+| Unknown | refused as before, listing the values and saying aliases are taken: `must be one of: region-a, region-b, region-c, or a known alias of one from acme_app:mapping/acme_zones.yaml; "zone-zz" is neither` |
 | Ambiguous | an alias that names two values (an alias that is spelled like another value counts) is a warning when the mapping is read, the owner told once per version of the file, and a call that gives it is refused, naming both values |
 | Never outside `values` | only entries whose canonical value is one of `values` count (the others are left out, with a warning), and the resolved value is checked against `values` again before anything runs. A default must be a value, not an alias |
 | Read from | the tracked file at the repo's read commit (`refs/remotes/origin/<defaultBranch>` as last fetched, `src/core/knowledge/reporead.ts`), from git objects only: never the working tree, a local commit or uncommitted work; a link is followed once, inside the repo; at most 512 KiB |

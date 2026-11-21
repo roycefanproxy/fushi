@@ -1,8 +1,8 @@
 // The Linker (T11, walkthrough docs/m0/walkthroughs/topics.md): the only code that creates a topic, links a
 // chat to one, merges or relates topics. No model decides any of it, and no session tool does it on its own:
-// a topic starts from a key two allowlisted groups share (never from the owner's DM alone), a war room an
-// alert source shares, the verified owner's words, or the owner's tap on a card a session suggested. Everything
-// in one chat stays chat, however long. Groups are never told about links, merges or relations; only the
+// a topic starts from a key two allowlisted groups share (never from the owner's DM alone), an incident room
+// an alert source shares, the verified owner's words, or the owner's tap on a card a session suggested.
+// Everything in one chat stays chat, however long. Groups are never told about links, merges or relations; only the
 // owner's DM is. Statuses never cascade, nothing is ever deleted automatically, and an owner's unlink sticks.
 //
 // The router calls `prepare` before it places a message (so the turn that causes a link already carries the
@@ -114,7 +114,7 @@ export const DELETE_TTL_MS = 10 * 60 * 1000;
 export const ENTRIES_PER_TURN = 10;
 /** At most this many link candidates on a card. */
 export const LINK_CANDIDATES = 3;
-/** A war room's cut rule matches an alert's rule it begins only when at least this long (its anchor). */
+/** An incident room's cut rule matches an alert's rule it begins only when at least this long (its anchor). */
 const MIN_RULE_PREFIX = "rule:".length + 8;
 
 /** One message as the Linker sees it. Internal IDs only. */
@@ -365,7 +365,7 @@ export class TopicLinker {
         break;
       }
     }
-    // A rule matches only inside a chat the topic is already linked to (the alarm group of a shared room),
+    // A rule matches only inside a chat the topic is already linked to (the alert group that shared the room),
     // and only for a topic with no incident key of its own (a share that matched no alert, Q8): otherwise
     // the incident key decides (the same rule in another region is another incident).
     if (!topic)
@@ -494,12 +494,12 @@ export class TopicLinker {
       if (t.status === "resolved" || t.status === "done") return;
       this.#status(t, "resolved", {
         author: m.sender,
-        text: "resolved (the alarm's resolved message)",
+        text: "resolved (the alert source's resolved message)",
         chatId: m.chatId,
         ...(m.messageId ? { messageId: m.messageId } : {}),
         via: "alert",
       });
-      this.#say(`${t.topicId} resolved (the alarm's resolved message).`);
+      this.#say(`${t.topicId} resolved (the alert source's resolved message).`);
       return;
     }
     if (t.kind === "incident" && t.status === "resolved" && prep.keys.length > 0) {
@@ -539,7 +539,7 @@ export class TopicLinker {
       this.#audit("topic.share_pending", "pending", { chatId: m.chatId, sharedChatId: shared.chatId });
       const hours = Math.max(1, Math.round(windowMs / HOUR_MS));
       this.#say(
-        `The alarm bot shared a war room${name ? `, "${name}",` : ""} into "${this.#name(m.chatId)}". I'm not allowed there, so nothing is linked. If you add FUSHI there and allow it within ${hours} h, I'll link it to this alert.`,
+        `The alert source shared an incident room${name ? `, "${name}",` : ""} into "${this.#name(m.chatId)}". I'm not allowed there, so nothing is linked. If you add FUSHI there and allow it within ${hours} h, I'll link it to this alert.`,
       );
       return;
     }
@@ -547,7 +547,7 @@ export class TopicLinker {
   }
 
   /**
-   * The open alert episode of `chatId` a shared room named `name` is about. With a war-room pattern in the
+   * The open alert episode of `chatId` a shared room named `name` is about. With an incident-room pattern in the
    * policy, by the rule it extracts, matched against the rules of the chat's recent alerts: the same rule,
    * else the one it begins (room names are cut short); the most recently active wins. Without one (or when
    * that finds none), by the whole name as the rule.
@@ -576,7 +576,7 @@ export class TopicLinker {
     )?.episodeId;
   }
 
-  /** The rule a shared room's name carries, by the policy's war-room patterns (a cut name's `...` dropped). */
+  /** The rule a shared room's name carries, by the policy's incident-room patterns (a cut name's `...` dropped). */
   #roomRule(room: string, name: string): string | undefined {
     const rule = this.#o.policy.incidentRoom?.({ chatId: room, name })?.rule?.replace(/\s*(?:\.{3}|…)$/u, "");
     return rule !== undefined && rule.trim() !== "" ? rule : undefined;
@@ -613,10 +613,10 @@ export class TopicLinker {
     let t = existing ? finalTopic(db, existing) : undefined;
     let created = false;
     if (!isLive(t)) {
-      t = this.#create({ kind: "incident", title: name || "a shared war room", via: "share", at: now });
+      t = this.#create({ kind: "incident", title: name || "a shared incident room", via: "share", at: now });
       created = true;
       // The rule it is matched by later: the alert's own (whole) rule when the room matched one, else the
-      // rule the room's name carries (the war-room pattern's, or the whole name).
+      // rule the room's name carries (the incident-room pattern's, or the whole name).
       const ruleKeys = episodeId
         ? (db
             .prepare("SELECT anchor, kind FROM episode_anchors WHERE episode_id = ? AND kind = 'rule'")
@@ -649,8 +649,8 @@ export class TopicLinker {
     const at = sharedAt ? ` at ${hhmm(new Date(sharedAt))}` : "";
     this.#say(
       created && !sharedAt
-        ? `New incident ${t.topicId} ${t.title}: the alarm bot shared its war room into "${this.#name(sourceChat)}". Reply "not related" to unlink.`
-        : `Linked "${name || this.#name(room)}" to ${t.topicId} (the war room the alarm bot shared${at}).`,
+        ? `New incident ${t.topicId} ${t.title}: the alert source shared its incident room into "${this.#name(sourceChat)}". Reply "not related" to unlink.`
+        : `Linked "${name || this.#name(room)}" to ${t.topicId} (the incident room the alert source shared${at}).`,
       { topicId: t.topicId, kind: "link", ref: room },
     );
     this.#userLevelNote(t, room, true);
@@ -771,7 +771,7 @@ export class TopicLinker {
       if (rows.length === 0)
         return archived
           ? "No archived topics."
-          : 'No topics. Topics start only from IDs two groups share, a war room the alarm bot shares, or your "track this as a topic".';
+          : 'No topics. Topics start only from IDs two groups share, an incident room the alert source shares, or your "track this as a topic".';
       const lines: string[] = [];
       rows.forEach((t, n) => {
         const chats = topicChats(db, t.topicId).map((c) => this.#where(c.chatId));
@@ -967,7 +967,7 @@ export class TopicLinker {
           if (!fromOwner && !resolvedAlert)
             return {
               ok: false,
-              reason: "only the owner or the alarm's resolved message resolves an incident",
+              reason: "only the owner or the alert source's resolved message resolves an incident",
             };
         }
         if ((want === "done" || want === "open") && !fromOwner)
@@ -1933,9 +1933,10 @@ export class TopicLinker {
 
   /** An owner notice (a DM line); with `notice`, recorded so a "not related" reply targets it. */
   /**
-   * Skills and packs: a war room gets user-level data while its incident is open (src/core/acl/userlevel.ts
-   * decides it on every use); the owner hears when that starts and ends. Not when the owner's own setting
-   * covers the room anyway, and never for a group with outside members.
+   * Skills and packs: an incident room gets user-level data while its incident is open
+   * (src/core/acl/userlevel.ts decides it on every use); the owner hears in a DM (never the room) when that
+   * starts and ends. Not when the owner's own setting covers the room anyway, and never for a group with
+   * outside members.
    */
   #userLevelNote(t: TopicRow, chatId: string, on: boolean): void {
     if (t.kind !== "incident") return;
@@ -1946,7 +1947,7 @@ export class TopicLinker {
     this.#audit("chat.user_level", on ? "on" : "off", { chatId, topicId: t.topicId, via: "incident" });
     this.#say(
       on
-        ? `User-level data is allowed in "${this.#name(chatId)}" while ${t.topicId} is open (its war room): replies there may carry IDs and raw log lines; phone numbers, emails and secrets stay blocked.`
+        ? `User-level data is allowed in "${this.#name(chatId)}" while ${t.topicId} is open (its incident room): replies there may carry IDs and raw log lines; phone numbers, emails and secrets stay blocked.`
         : `User-level data is off again in "${this.#name(chatId)}": ${t.topicId} is no longer open.`,
     );
   }

@@ -275,7 +275,7 @@ export interface WorldOptions {
   /** Extra YAML for the `mono` entry (after `allow`). */
   monoExtra?: string;
   allow?: "read" | "code";
-  /** Register mono by the bare repo's path (a folder on this Mac, so it loads `read`), not the code host. */
+  /** Register mono by the bare repo's path (a folder on this machine, so it loads `read`), not the code host. */
   localRemote?: boolean;
   ignore?: boolean;
   persona?: Record<string, unknown>;

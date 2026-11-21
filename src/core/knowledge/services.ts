@@ -1,6 +1,6 @@
 // The service index (walkthrough knowledge.md §2.8): from each registered repo that declares
 // `services: {files, name}`, the tracked metadata files matching `files` at the repo's read commit, and the
-// names each holds at the field path `name` (`resources[].name`): service name → `repo:folder`, the folder
+// names each holds at the field path `name` (`items[].id`): service name → `repo:folder`, the folder
 // holding the file. Rebuilt when a repo's read commit moves. Sessions use it two ways: a hint, once per
 // service per session, when the owner's message, a group message FUSHI answers or a tool call's arguments
 // name a known service exactly (word-boundary match); and `service_lookup`, exact and prefix lookups. Both

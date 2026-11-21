@@ -1,16 +1,16 @@
 // The quarantined researcher's web (safeguards §5): what its `WebFetch` may reach. `WebFetch` runs in the
 // CLI on this machine, outside any sandbox, so a URL it fetches is fetched from inside the owner's network.
-// The researcher holds no private data, but a company page would be private data: so it reaches only the
+// The researcher holds no private data, but an internal page would be private data: so it reaches only the
 // public web. Refused, before the call runs:
 //   - any scheme but http(s), a user or password in the URL, and a port other than the scheme's own;
 //   - every IP literal, IPv4 and IPv6 (§5 names private and link-local ones; this refuses all of them, the
 //     stricter reading: a public site is reached by its name);
 //   - this machine (`localhost` and its subdomains), a name with no dot (an intranet's short names), and the
 //     endings no public site has (`.local`, `.internal`, `.corp`, `.lan`, `.home.arpa`, …);
-//   - the company's own domains (`company.domains`): each registrable domain, its apex and every
-//     subdomain. `WebFetch` runs on this machine, inside the company network, so this list is the boundary
+//   - your organisation's own domains (`company.domains`): each registrable domain, its apex and every
+//     subdomain. `WebFetch` runs on this machine, inside your organisation's network, so this list is the boundary
 //     for intranet names; the researcher isn't offered at all while it is empty (./config.ts);
-//   - the company hosts (`sessions.internalHosts`), and the floor's private and credentialed hosts
+//   - the internal hosts (`sessions.internalHosts`), and the floor's private and credentialed hosts
 //     (`sessions.hostKinds`), a `*.x` pattern covering `x` too;
 //   - each of those with the host as written, without a leading `www.` and with one: the CLI follows a
 //     redirect that only adds or drops `www.`;
@@ -81,10 +81,10 @@ export function publicWebRefusal(url: unknown, rules: PublicWebRules): string | 
   const bare = host.startsWith("www.") ? host.slice(4) : host;
   const forms = [...new Set([host, bare, `www.${bare}`])];
   const listed = (patterns: readonly string[]) => forms.some((h) => patterns.some((p) => covers(p, h)));
-  if (listed(rules.companyDomains)) return `${host}: a company domain`;
-  if (listed(rules.internalHosts)) return `${host}: a company host`;
+  if (listed(rules.companyDomains)) return `${host}: one of your organisation's domains (company.domains)`;
+  if (listed(rules.internalHosts)) return `${host}: an internal host`;
   if (listed(rules.privateHosts)) return `${host}: a private host`;
-  if (listed(rules.credentialedHosts)) return `${host}: a company API host`;
+  if (listed(rules.credentialedHosts)) return `${host}: an internal API host`;
   if (NOT_PUBLIC.has(labels.at(-1) ?? "")) return `${host}: not a public name`;
   return undefined;
 }

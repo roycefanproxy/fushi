@@ -179,8 +179,8 @@ function record(tool: string, over: Partial<RunRecord> = {}): RunRecord {
 }
 
 const ctx = (over: Partial<RecordContext> = {}): RecordContext => ({
-  sessionId: "s_war_1",
-  episodeId: "e_war_1",
+  sessionId: "s_inc_1",
+  episodeId: "e_inc_1",
   profile: "group",
   chatKind: "oncall",
   dial: "serious",
@@ -345,15 +345,16 @@ describe("T17 Recorder: by dataClass (§2.3)", () => {
     const { store, files } = await recorded("acme_stats");
     assert.equal(files.length, 1);
     const file = files[0]?.path as string;
-    assert.equal(file, join(store.recordingsDir, localDate(T0), "e_war_1", "01-acme_stats.json"));
+    assert.equal(file, join(store.recordingsDir, localDate(T0), "e_inc_1", "01-acme_stats.json"));
     const j = readJson(file);
     assert.equal(j.stdout, "error_rate 0.31\n");
     assert.equal(j.stderr, "warn: slow\n");
     assert.equal(j.stdoutIs, "raw");
     assert.deepEqual(j.args, { service: "checkout", region: "r1", window: 7200 });
-    assert.equal(j.region, "r1");
+    // No top-level `region`: it was a copy of the argument, which `args` keeps (nothing read it).
+    assert.ok(!("region" in j));
     assert.equal(j.dataClass, "aggregate");
-    assert.equal(j.sessionId, "s_war_1");
+    assert.equal(j.sessionId, "s_inc_1");
     assert.equal(j.chatKind, "oncall");
     assert.equal(j.dial, "serious");
     assert.equal(j.exitCode, 0);
@@ -461,7 +462,7 @@ describe("T17 Recorder: by dataClass (§2.3)", () => {
     const again = new Recorder({ store: new EvalStore(store.dir), enabled: () => true, audit });
     again.tap(spec("acme_stats"), ctx())?.(record("acme_stats"));
     await again.flush();
-    assert.ok(existsSync(join(store.recordingsDir, localDate(T0), "e_war_1", "04-acme_stats.json")));
+    assert.ok(existsSync(join(store.recordingsDir, localDate(T0), "e_inc_1", "04-acme_stats.json")));
   });
 
   it("a recording failure is logged; the call is untouched and later recordings still go", async () => {
@@ -792,13 +793,13 @@ questions:
 notes:
   - "Deploy history has no tool: naming it as the next check is a correct next step."
 chats:
-  war:  { kind: oncall, mode: active, name: "checkout war room", members: 12 }
+  room: { kind: oncall, mode: active, name: "checkout incident room", members: 12 }
   team: { kind: team, mode: mention, name: "payments team", members: 8 }
 variants:
   oncall:
     messages:
-      - { at: "2026-10-02T18:10:00+08:00", chat: war, from: alert, text: "[P1] checkout error rate high, region R" }
-      - { at: "2026-10-02T18:11:30+08:00", chat: war, from: person_a, mentions: [fushi], quotes: 1,
+      - { at: "2026-10-02T18:10:00+08:00", chat: room, from: alert, text: "[P1] checkout error rate high, region R" }
+      - { at: "2026-10-02T18:11:30+08:00", chat: room, from: person_a, mentions: [fushi], quotes: 1,
           text: "@FUSHI is this the deploy? We need to know if we roll back." }
     expect:
       - { message: 1, episode: new, profile: group, dial: serious, topic: alert }
@@ -856,7 +857,7 @@ const OWNER = f("u_owner_90");
 const ALICE = f("u_alice_91");
 const BOB = f("u_bob_92");
 const ALERT = f("u_alert_95");
-const WAR = f("c_war_93");
+const ROOM = f("c_inc_93");
 const DM = f("c_dm_94");
 /** Every real ID and name the case must never hold, in every form. */
 const REAL = [
@@ -864,7 +865,7 @@ const REAL = [
   "u_alice_91",
   "u_bob_92",
   "u_alert_95",
-  "c_war_93",
+  "c_inc_93",
   "c_dm_94",
   "fake:",
   "Alice",
@@ -892,8 +893,8 @@ function cardWorld(o: { record?: boolean } = {}) {
   const audit = new AuditLog(db, { now: clock });
   const acl = aclSchema(["fake"]).parse({
     owner: { id: OWNER, tenantId: f(HOME) },
-    chats: [{ id: WAR, kind: "oncall", mode: "active", answer: "everyone" }],
-    alertSources: [{ id: ALERT, chats: [WAR] }],
+    chats: [{ id: ROOM, kind: "oncall", mode: "active", answer: "everyone" }],
+    alertSources: [{ id: ALERT, chats: [ROOM] }],
   });
   const events: AdapterEvent[] = [];
   const adapter = new FakeAdapter({
@@ -901,14 +902,14 @@ function cardWorld(o: { record?: boolean } = {}) {
     sink: (e) => events.push(e),
     now: clock,
   });
-  adapter.addGroup("c_war_93", {
-    name: "Checkout war room",
+  adapter.addGroup("c_inc_93", {
+    name: "Checkout incident room",
     members: { u_owner_90: HOME, u_alice_91: HOME, u_bob_92: HOME },
   });
   adapter.addDm("c_dm_94", "u_owner_90", HOME);
   adapter.memberNames.set("u_alice_91", "Alice Wong");
   adapter.memberNames.set("u_bob_92", "Bob Li");
-  upsertGroup(db, { chatId: WAR, status: "allowed", name: "Checkout war room", at: T0 });
+  upsertGroup(db, { chatId: ROOM, status: "allowed", name: "Checkout incident room", at: T0 });
   recordOwnerDmChat(db, { chatId: DM, messageId: f("m_first"), at: T0 });
   const chatOut = new ChatOut({ adapter: () => adapter, acl: () => acl });
   const ownerDm = new OwnerDm({ db, adapter: () => adapter, out: chatOut, acl: () => acl, now: clock });
@@ -928,7 +929,7 @@ function cardWorld(o: { record?: boolean } = {}) {
     store,
     enabled: () => state.record,
     quietMs: () => 30 * MIN,
-    chatInfo: (id) => (id === WAR ? { name: "Checkout war room", members: 3 } : {}),
+    chatInfo: (id) => (id === ROOM ? { name: "Checkout incident room", members: 3 } : {}),
     personNames: async (ids) => {
       const m = new Map<string, string>();
       for (const id of ids) {
@@ -1004,14 +1005,14 @@ function cardWorld(o: { record?: boolean } = {}) {
     });
     return (await run())[0];
   };
-  /** The incident: an alert in the war room, a question, FUSHI's reply, a follow-up; session dial serious. */
-  const incident = (episodeId = "e_war_1", sessionId = "s_war_1") => {
+  /** The incident: an alert in the incident room, a question, FUSHI's reply, a follow-up; session dial serious. */
+  const incident = (episodeId = "e_inc_1", sessionId = "s_inc_1") => {
     db.prepare(
       "INSERT INTO episodes (episode_id, chat_id, label, created_at, last_activity_at) VALUES (?, ?, ?, ?, ?)",
-    ).run(episodeId, WAR, "checkout error rate high in region R", T0.toISOString(), T0.toISOString());
+    ).run(episodeId, ROOM, "checkout error rate high in region R", T0.toISOString(), T0.toISOString());
     db.prepare(
       "INSERT INTO sessions (session_id, chat_id, episode_id, profile, dial, created_at, last_activity_at) VALUES (?, ?, ?, 'group', 'serious', ?, ?)",
-    ).run(sessionId, WAR, episodeId, T0.toISOString(), T0.toISOString());
+    ).run(sessionId, ROOM, episodeId, T0.toISOString(), T0.toISOString());
     const msg = (
       id: string,
       sender: string,
@@ -1020,7 +1021,7 @@ function cardWorld(o: { record?: boolean } = {}) {
       extra: { parentId?: string; fromFushi?: boolean } = {},
     ) =>
       recordChatMessage(db, {
-        chatId: WAR,
+        chatId: ROOM,
         messageId: f(`${id}_${episodeId}`),
         episodeId,
         sender,
@@ -1034,7 +1035,7 @@ function cardWorld(o: { record?: boolean } = {}) {
       "m_w2",
       ALICE,
       3,
-      "@FUSHI is this the deploy? Bob Li says fake:u_bob_92 rolled it, see chat c_war_93",
+      "@FUSHI is this the deploy? Bob Li says fake:u_bob_92 rolled it, see chat c_inc_93",
       { parentId: "m_w1" },
     );
     msg("m_w3", "fushi", 8, "Error rate is 31% in R since 13:55; the deploy at 13:50 is the likely cause.", {
@@ -1045,7 +1046,7 @@ function cardWorld(o: { record?: boolean } = {}) {
       "INSERT INTO routing_decisions (dedup_id, chat_id, message_id, sender, episode_id, method, turn, at) VALUES (?, ?, ?, ?, ?, 'rule', ?, ?)",
     ).run(
       "d1",
-      WAR,
+      ROOM,
       f(`m_w2_${episodeId}`),
       ALICE,
       episodeId,
@@ -1090,7 +1091,7 @@ async function recordedIncident(w: CardWorld) {
   )?.(record("acme_stats", { at: later(5 * MIN) }));
   await w.recorder.flush();
   w.setNow(later(29 * MIN));
-  w.cards.turnEnded({ sessionId, episodeId, chatId: WAR });
+  w.cards.turnEnded({ sessionId, episodeId, chatId: ROOM });
   return { episodeId, sessionId };
 }
 
@@ -1109,7 +1110,7 @@ describe("T17 save card: an incident, recorded and saved (§1b)", () => {
     await w.cards.tick();
     assert.equal(w.cardsSent().length, 0, "29 quiet minutes: not yet");
     // Another incident turn moves it on.
-    w.cards.turnEnded({ sessionId: "s_war_1", episodeId, chatId: WAR });
+    w.cards.turnEnded({ sessionId: "s_inc_1", episodeId, chatId: ROOM });
     w.setNow(later((29 + 29 + 29) * MIN));
     await w.cards.tick();
     assert.equal(w.cardsSent().length, 0);
@@ -1123,7 +1124,7 @@ describe("T17 save card: an incident, recorded and saved (§1b)", () => {
       `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
     assert.equal(
       m.action,
-      `Checkout war room · ${hm(T0)}–${hm(later(18 * MIN))} · 2 questions · 1 tool call recorded · oncall incident`,
+      `Checkout incident room · ${hm(T0)}–${hm(later(18 * MIN))} · 2 questions · 1 tool call recorded · oncall incident`,
     );
     assert.deepEqual(
       m.buttons.map((b) => [b.label, b.choice]),
@@ -1155,8 +1156,8 @@ describe("T17 save card: an incident, recorded and saved (§1b)", () => {
     w.setNow(later(60 * MIN));
     await w.cards.tick();
     assert.equal(w.cardsSent().length, 1);
-    w.cards.turnEnded({ sessionId, episodeId, chatId: WAR });
-    assert.equal(await w.rate(WAR, f(`m_w3_${episodeId}`)), "rated");
+    w.cards.turnEnded({ sessionId, episodeId, chatId: ROOM });
+    assert.equal(await w.rate(ROOM, f(`m_w3_${episodeId}`)), "rated");
     w.setNow(later(200 * MIN));
     await w.cards.tick();
     assert.equal(w.cardsSent().length, 1, "one card per episode, ever");
@@ -1180,7 +1181,7 @@ describe("T17 save card: an incident, recorded and saved (§1b)", () => {
     assert.equal(c.truth, undefined);
     assert.equal(c.title, "checkout error rate high in region R");
     assert.deepEqual(c.chats, {
-      oncall: { kind: "oncall", mode: "active", name: "Checkout war room", members: 3 },
+      oncall: { kind: "oncall", mode: "active", name: "Checkout incident room", members: 3 },
     });
     const v = c.variants.oncall;
     assert.ok(v);
@@ -1373,7 +1374,7 @@ describe("T17 save card: a 👎, and turning it off", () => {
     const w = cardWorld();
     const { episodeId } = await recordedIncident(w);
     w.setNow(later(31 * MIN));
-    await w.rate(WAR, f(`m_w3_${episodeId}`));
+    await w.rate(ROOM, f(`m_w3_${episodeId}`));
     assert.equal(w.cardsSent().length, 1);
     assert.match((cardOf(w).message as { action: string }).action, /you rated 👎 a reply/);
   });
@@ -1386,7 +1387,7 @@ describe("T17 save card: a 👎, and turning it off", () => {
     await w.cards.tick();
     assert.equal(w.cardsSent().length, 0);
     assert.equal(w.recorder.tap(spec("acme_stats"), ctx()), undefined);
-    w.cards.turnEnded({ sessionId: "s_war_1", episodeId: "e_war_1", chatId: WAR });
+    w.cards.turnEnded({ sessionId: "s_inc_1", episodeId: "e_inc_1", chatId: ROOM });
     assert.equal(w.store.recordings().length, 1, "the earlier recording stays");
     w.state.record = true;
     await w.cards.tick();

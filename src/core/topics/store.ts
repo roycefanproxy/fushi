@@ -358,7 +358,7 @@ export function chatTopics(db: Db, chatId: string): TopicRow[] {
   ).map(topicOf);
 }
 
-/** The live topic this chat is the room of (linked by a shared war room). */
+/** The live topic this chat is the room of (linked by a shared incident room). */
 export function roomTopic(db: Db, chatId: string): TopicRow | undefined {
   const r = db
     .prepare(

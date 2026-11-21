@@ -696,7 +696,7 @@ describe("scheduler: a. the owner sets up a daily oncall handover", () => {
       destination: "Payments oncall",
       brief: "b",
     });
-    assert.match(r.text, /member from outside the company/);
+    assert.match(r.text, /member from outside your organisation/);
   });
 });
 
@@ -872,7 +872,7 @@ describe("scheduler: b. a run, posted, silent or not at all", () => {
       ["destination", "destination", "destination"],
     );
     assert.equal(getJob(w.db, id)?.status, "paused");
-    assert.ok(w.ownerNotes.some((t) => /has a member from outside the company/.test(t)));
+    assert.ok(w.ownerNotes.some((t) => /has a member from outside your organisation/.test(t)));
     assert.ok(w.ownerNotes.some((t) => /3 times in a row, so I paused it/.test(t)));
   });
 });
@@ -1130,7 +1130,10 @@ describe("scheduler: e. sleep and restarts", () => {
         ["04:00", "running", ""],
       ],
     );
-    assert.match(promptOf(w.sdk.last), /the run for Mon 11-16 12:00 .*late by 45 min: the Mac was asleep/);
+    assert.match(
+      promptOf(w.sdk.last),
+      /the run for Mon 11-16 12:00 .*late by 45 min: this machine was asleep/,
+    );
     // The next tick runs nothing more: at most once per slot.
     const q2 = w.sdk.queries.length;
     await w.sched.tick();
@@ -1166,7 +1169,7 @@ describe("scheduler: e. sleep and restarts", () => {
       /Job "Oncall handover" missed today 09:30 .*\(8 h ago\), so it didn't run\. Next: Tue 11-17 09:30/,
     );
     await until(() => q.prompts.length > prompts);
-    assert.match(promptOf(q, prompts), /late by 7 h: the Mac was asleep/);
+    assert.match(promptOf(q, prompts), /late by 7 h: this machine was asleep/);
   });
 
   it("a restart during a run fails it (`restart`), never redoes it, and closes its session", async () => {

@@ -69,7 +69,7 @@ export interface Capabilities {
    */
   stickerRead?: boolean;
   /**
-   * Looking a person up in the company directory (`lookupPerson`): their display name. The last name
+   * Looking a person up in the people directory (`lookupPerson`): their display name. The last name
    * source (`personName`): the platform may refuse it for want of a permission, or keep most people
    * outside the app's contact range (`contactAccess` says which permissions): then everything works as
    * without it.
@@ -221,7 +221,7 @@ export interface MentionSpan {
   id?: string;
 }
 
-/** One person as the company directory gives them (`lookupPerson`). */
+/** One person as the people directory gives them (`lookupPerson`). */
 export interface PersonInfo {
   /** Internal ID. */
   id: string;
@@ -263,7 +263,7 @@ export interface BotRemovedEvent extends EventBase {
   removedBy?: string;
 }
 
-/** People joined a group FUSHI is in; a join from outside the company tells the owner at once. */
+/** People joined a group FUSHI is in; a join from outside your organisation tells the owner at once. */
 export interface MembersAddedEvent extends EventBase {
   type: "members_added";
   chatId: string;
@@ -850,7 +850,7 @@ export interface ChatAdapter {
     options: AttachmentReadOptions,
   ): Promise<AttachmentRead | undefined>;
   /**
-   * One person from the company directory (capability `contactLookup`), cached by the adapter. Undefined
+   * One person from the people directory (capability `contactLookup`), cached by the adapter. Undefined
    * when unknown or not allowed (a missing permission is recorded in `contactAccess`, logged once). Never
    * throws.
    */

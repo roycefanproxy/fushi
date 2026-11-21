@@ -218,7 +218,7 @@ export type LastingReason = "brief" | "approval" | "followup" | "topic";
  * The first lasting thing this episode's sessions created: a coding-handoff brief, an approval (any kind,
  * pending or decided), a scheduled follow-up or job (not deleted), or a link to a topic (the episode's,
  * a session's, or a topic log entry a session wrote). Tool use alone is never lasting, and neither is being in
- * a topic's room (a war room linked by a share: every conversation there reads the topic).
+ * a topic's room (an incident room linked by a share: every conversation there reads the topic).
  */
 export function lastingReason(db: Db, episodeId: string): LastingReason | undefined {
   const r = db

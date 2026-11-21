@@ -91,7 +91,7 @@ export interface HostAccessOptions {
   ownerId: () => string;
   /**
    * A session's outside-content mark now (safeguards §3): a marked session's card offers no allow, a tap
-   * after the mark allows nothing, and its hosts are the company hosts only.
+   * after the mark allows nothing, and its hosts are the internal hosts only.
    */
   outside(sessionId: string): boolean;
   /** The requesting session: its next turn's note, and its process restarted with the new allowlist. */
@@ -138,13 +138,13 @@ export class HostAccess {
     return { allowed: f.allowed, denied: f.denied };
   }
 
-  /** The company hosts now (with any the owner added from a card). */
+  /** The internal hosts now (with any the owner added from a card). */
   internalHosts(): readonly string[] {
     return this.#internal;
   }
 
   /**
-   * What a session's sandbox and risk checks allow: the company hosts and its own allowed hosts. A tainted
+   * What a session's sandbox and risk checks allow: the internal hosts and its own allowed hosts. A tainted
    * session's never include its own (safeguards §3): what the owner allowed it before the mark stays off.
    */
   sessionHosts(sessionId: string): string[] {
@@ -186,12 +186,12 @@ export class HostAccess {
           `${host} takes the owner's own login: no session's sandbox reaches it, and the owner can't allow it from a card. Use a pack tool for it; don't retry from the shell.`,
         );
       } else if (matchesAny(host, this.sessionHosts(b.sessionId))) {
-        // A company host the floor keeps out of the sandbox (safeguards §3): multi-tenant, or not classified.
+        // An internal host the floor keeps out of the sandbox (safeguards §3): multi-tenant, or not classified.
         if (!matchesAny(host, this.floor(b.sessionId, this.sessionHosts(b.sessionId)).allowed)) {
           this.#audit("network.host_blocked", "not_private", refs);
           this.#o.sessions.addNote(
             b.sessionId,
-            `${host} is a company host your sandbox doesn't reach: it isn't classified private (outsiders may read what it receives). Use a pack tool for it, or tell the owner; don't retry from the shell.`,
+            `${host} is an internal host your sandbox doesn't reach: it isn't classified private (outsiders may read what it receives). Use a pack tool for it, or tell the owner; don't retry from the shell.`,
           );
           continue;
         }
@@ -321,10 +321,10 @@ export class HostAccess {
       }
       this.#o.sessions.addNote(
         req.sessionId,
-        `The owner allowed ${req.host} for every session (added to the company hosts). Your sandbox has it from your next turn: retry what was blocked.`,
+        `The owner allowed ${req.host} for every session (added to the internal hosts). Your sandbox has it from your next turn: retry what was blocked.`,
       );
       this.#o.sessions.widened(req.sessionId);
-      resolved = `Allowed for sessions: ${req.host} is now a company host`;
+      resolved = `Allowed for sessions: ${req.host} is now an internal host`;
     } else if (choice === "allow_session") {
       decideHostRequest(this.#o.db, req.requestId, "allowed_session", i.by, at);
       this.#audit("network.host_allowed", "allowed_session", r, undefined, i.by);
@@ -432,7 +432,7 @@ function card(
     return {
       form: "approval",
       title: "A session was refused a host",
-      summary: `A session tried to reach \`${host}\` (from \`${source}\`), which isn't in the company hosts.`,
+      summary: `A session tried to reach \`${host}\` (from \`${source}\`), which isn't in the internal hosts.`,
       action: host,
       reasons: [
         "This session read outside content, so no allow is offered: its sandbox can't be widened for one call, and a lasting allow could carry what it read out.",
@@ -444,7 +444,7 @@ function card(
   return {
     form: "approval",
     title: "A session was refused a host",
-    summary: `A session tried to reach \`${host}\` (from \`${source}\`), which isn't in the company hosts.`,
+    summary: `A session tried to reach \`${host}\` (from \`${source}\`), which isn't in the internal hosts.`,
     action: host,
     reasons: [
       `Allow for sessions: added to ${hostsKey} in config.yaml as a private host (sessions.hostKinds.private), for every session from now on.`,

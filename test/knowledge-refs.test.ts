@@ -75,10 +75,10 @@ const SHOP: Record<string, string> = {
   "knowledge/AGENTS.md":
     "---\ntitle: Shop knowledge\ndescription: Where the shop's docs live.\n---\n# Shop knowledge\n\n- [Orders](../services/orders/AGENTS.md)\n",
   "knowledge/internal.md": "# Internal\n\nOwner notes.\n",
-  "services/orders/service.yaml": "resources:\n  - name: acme.svc.orders\n  - name: acme.svc.orders_worker\n",
+  "services/orders/service.yaml": "items:\n  - id: acme.svc.orders\n  - id: acme.svc.orders_worker\n",
   "services/orders/AGENTS.md": "# Orders\n",
-  "services/pay/service.json": '{"resources": [{"name": "acme.svc.pay"}, {"name": "payments-gateway"}]}',
-  "tools/service.yaml": "resources:\n  - name: acme.svc.hidden\n",
+  "services/pay/service.json": '{"items": [{"id": "acme.svc.pay"}, {"id": "payments-gateway"}]}',
+  "tools/service.yaml": "items:\n  - id: acme.svc.hidden\n",
 };
 
 const fromDoc = (h: string, body = ""): string => `---\n${h.trim()}\n---\n${body}`;
@@ -505,7 +505,7 @@ describe("a repo's own knowledge docs (§2.8)", () => {
 });
 
 describe("the service index (§2.8)", () => {
-  const services = { files: "services/**/service.{yaml,json}", name: "resources[].name" };
+  const services = { files: "services/**/service.{yaml,json}", name: "items[].id" };
 
   it("maps each name to the folder holding its file, at the read commit, and rebuilds when it moves", async () => {
     const shop = await TempRepo.create("fushi-svc-");
@@ -522,7 +522,7 @@ describe("the service index (§2.8)", () => {
     assert.equal(index.entries("payments-gateway").length, 1, "a name off the common prefix");
     assert.equal(index.entries("acme.svc.hidden").length, 0, "outside the glob");
     // A local commit isn't read; a fetched one is.
-    await shop.commit({ "services/cart/service.yaml": "resources:\n  - name: acme.svc.cart\n" });
+    await shop.commit({ "services/cart/service.yaml": "items:\n  - id: acme.svc.cart\n" });
     await index.refresh(true);
     assert.equal(index.entries("acme.svc.cart").length, 0);
     await pushed(shop, await git(["rev-parse", "HEAD"], shop.dir));
@@ -531,10 +531,7 @@ describe("the service index (§2.8)", () => {
   });
 
   it("matches whole names only", () => {
-    assert.deepEqual(valuesAt({ resources: [{ name: "a" }, { name: "b" }, {}] }, "resources[].name"), [
-      "a",
-      "b",
-    ]);
+    assert.deepEqual(valuesAt({ items: [{ id: "a" }, { id: "b" }, {}] }, "items[].id"), ["a", "b"]);
     const t = "x acme.svc.orders_v2 acme.svc.orders. (acme.svc.pay) sub.acme.svc.cart acme.svc.cart.v2";
     assert.equal(standsAlone(t, t.indexOf("acme.svc.orders."), "acme.svc.orders".length), true);
     assert.equal(standsAlone(t, t.indexOf("acme.svc.cart"), "acme.svc.cart".length), false);

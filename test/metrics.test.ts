@@ -467,7 +467,7 @@ describe("T19 rows: computed from the audit log and the registry", () => {
     assert.deepEqual(c, { usd: 0.75, turns: 3 });
   });
 
-  it("weeks run Monday 00:00 to Monday 00:00 in the Mac's time zone", () => {
+  it("weeks run Monday 00:00 to Monday 00:00 in this machine's time zone", () => {
     assert.equal(weekStart(new Date(W0), TZ).getTime(), W0);
     assert.equal(weekStart(new Date(W0 + 3 * DAY + 5 * HOUR), TZ).getTime(), W0);
     assert.equal(weekStart(new Date(W0 - 1), TZ).getTime(), W0 - 7 * DAY);
@@ -700,7 +700,7 @@ describe("T19 weekly job: offered once, created by the owner's tap, run in code"
     assert.equal(savedCard(w.db, new Date(W0).toISOString())?.answer, "one_to_two_hours");
   });
 
-  it("a late slot still runs once, for the same week (the Mac asleep from Monday 08:59 to Tuesday 15:00)", async () => {
+  it("a late slot still runs once, for the same week (the machine asleep from Monday 08:59 to Tuesday 15:00)", async () => {
     const w = jobWorld();
     await w.reports.offer();
     await w.tap(w.cards[0] as DmCard, "create");

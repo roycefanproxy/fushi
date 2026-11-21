@@ -6,7 +6,7 @@
 // owner's checkout): the clone is a git dir, the default branch resolves there, and its `writable` paths stay
 // clear of the home, the runtime home, `~/.ssh`, `~/.claude`, LaunchAgents, its checkout and the other repos.
 // A failing `code` entry loads as `read` and the owner is told why, once. So does a `code` entry whose
-// `remote` is a folder on this Mac (an imported repo): a push there would run that repo's own receiving side
+// `remote` is a folder on this machine (an imported repo): a push there would run that repo's own receiving side
 // (its hooks and config) outside the sandbox, so coding needs the repo's code-host remote. A legacy `code`
 // entry that passes T12's checks keeps its open coding sessions in the owner's checkout (Q5) but starts none.
 // A file that doesn't parse keeps the last valid registry and holds new coding starts.
@@ -26,8 +26,8 @@ import {
 import type { CloneRow } from "../registry/clones.ts";
 import { secretReadDenies } from "../sessions/profiles.ts";
 
-/** Why a repo whose `remote` is a folder on this Mac stays `read` (the owner's line, the `workspace` view). */
-export const LOCAL_REMOTE_READ = "its remote is a folder on this Mac; coding needs its code-host remote";
+/** Why a repo whose `remote` is a folder on this machine stays `read` (the owner's line, the `workspace` view). */
+export const LOCAL_REMOTE_READ = "its remote is a folder on this machine; coding needs its code-host remote";
 
 export interface RepoRefusal {
   repo: string;

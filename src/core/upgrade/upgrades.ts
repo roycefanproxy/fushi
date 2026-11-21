@@ -260,7 +260,7 @@ const hhmm = (d: Date) =>
 const mins = (ms: number) => Math.max(1, Math.round(ms / 60_000));
 const short = (c: string | undefined) => (c ?? "").slice(0, 7);
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
-/** `2026-11-18 09:12`, the Mac's local time. */
+/** `2026-11-18 09:12`, this machine's local time. */
 const at = (iso: string | undefined) => {
   const d = iso ? new Date(iso) : undefined;
   if (!d || Number.isNaN(d.getTime())) return "unknown";
@@ -1258,14 +1258,14 @@ export class Upgrades {
     let line: string;
     let reason: string;
     if (st.state === "switching" && !used) {
-      reason = "it never started (the Mac restarted before it did)";
-      line = `The upgrade to ${st.to.version} stopped before ${st.to.version} started (the Mac restarted). Still on ${this.#o.live.version}. \`/fushi upgrade\` to try again.`;
+      reason = "it never started (the machine restarted before it did)";
+      line = `The upgrade to ${st.to.version} stopped before ${st.to.version} started (the machine restarted). Still on ${this.#o.live.version}. \`/fushi upgrade\` to try again.`;
     } else {
       reason =
         st.reason ??
         (st.state === "promoted"
           ? "it promoted itself, but this start runs the old version"
-          : "it stopped before confirming (a crash, a refused start, or the Mac restarted during its trial)");
+          : "it stopped before confirming (a crash, a refused start, or the machine restarted during its trial)");
       const down = mins(now.getTime() - Date.parse(st.switchedAt));
       line = `${st.to.version} didn't confirm: ${reason}. Still on ${this.#o.live.version} (down ${down} min). Log: ${this.#o.logDir.replace(/\/upgrade$/, "")}/fushid.err.log from ${hhmm(new Date(st.switchedAt))}.`;
     }

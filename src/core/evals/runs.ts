@@ -535,7 +535,7 @@ export function progressLine(g: VariantGrade): string {
   return `${g.caseId} ${g.variant} ${ok ? "✓" : "✗"} ${g.turns} turns ${cost}`;
 }
 
-/** `2026-11-20T1402`, the Mac's local time. */
+/** `2026-11-20T1402`, this machine's local time. */
 function runStamp(d: Date): string {
   const p = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;

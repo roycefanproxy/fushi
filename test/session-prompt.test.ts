@@ -66,7 +66,8 @@ describe("session prompt: the fixed rules", () => {
 
   it("group rules keep the long numeric ID rule and drop what the tools already say", () => {
     const g = text("group");
-    assert.match(g, /never repeat a long numeric ID .*"the room you gave"/);
+    assert.match(g, /never repeat a long numeric ID .*"the ID you gave"/);
+    assert.doesNotMatch(g, /the room you gave|a room, conversation/);
     assert.doesNotMatch(g, /say you will ask the owner|Never include user-level data/);
   });
 });
@@ -85,7 +86,9 @@ describe("session prompt: the turn header", () => {
 
   it("points a serious turn to the triage guidance, and only a serious one", () => {
     assert.ok(renderTurn([base], { dial: "serious" }).split("\n").includes(INCIDENT_LINE));
-    assert.match(INCIDENT_LINE, /search the knowledge library for triage guidance \("alert triage"\)/);
+    assert.match(INCIDENT_LINE, /search the knowledge library for its triage guidance before naming a cause/);
+    // No doc title: a library names its own guidance.
+    assert.doesNotMatch(`${INCIDENT_LINE}\n${KNOWLEDGE_RULE}`, /"alert triage"|a drill/);
     for (const dial of ["light", "relaxed"] as const)
       assert.doesNotMatch(renderTurn([base], { dial }), /incident|triage/);
   });

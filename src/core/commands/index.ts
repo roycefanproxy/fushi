@@ -197,7 +197,7 @@ export interface OwnerCommandsOptions {
   env?: () => EnvReport;
   /**
    * Topics (T11): `/fushi topics …` answered from the registry, and an allowed group's pending shares
-   * (a war room an alert source shared before FUSHI was allowed there) linked once the owner allows it.
+   * (an incident room an alert source shared before FUSHI was allowed there) linked once the owner allows it.
    */
   topics?: { command(args: readonly string[]): string; groupAllowed(chatId: string): void };
   /** Coding sessions (T12): `/fushi coding [<n>] | close | keep | mr | done`. */
@@ -382,7 +382,7 @@ export class OwnerCommandHandler implements OwnerCommands {
     void this.#serial(async () => {
       const place = await this.#place(i.chatId);
       await this.#say(
-        `${plural(i.count, "person", "people")} from outside the company joined ${place}. FUSHI won't post there while ${i.count === 1 ? "they're a member" : "they're members"}.`,
+        `${plural(i.count, "person", "people")} from outside your organisation joined ${place}. FUSHI won't post there while ${i.count === 1 ? "they're a member" : "they're members"}.`,
       );
     });
   }
@@ -688,7 +688,7 @@ export class OwnerCommandHandler implements OwnerCommands {
     const outside = getGroup(this.#o.db, chatId)?.outsideMembers ?? 0;
     if (on && outside > 0) {
       await this.#say(
-        `Not changed: ${plural(outside, "member is", "members are")} from outside the company there, and user-level data never goes to such a group.`,
+        `Not changed: ${plural(outside, "member is", "members are")} from outside your organisation there, and user-level data never goes to such a group.`,
       );
       return { outcome: "refused", refs: { chatId, reason: "outside-members" } };
     }
@@ -701,7 +701,7 @@ export class OwnerCommandHandler implements OwnerCommands {
     }
     await this.#say(
       on
-        ? `${place}: user-level data allowed. Replies there may carry user, conversation, device and message IDs and raw log lines (phone numbers, emails and secrets are still blocked; each such reply is audited), and its sessions get the user-level tools from their next start.`
+        ? `${place}: user-level data allowed. Replies there may carry IDs (such as user, account and record IDs) and raw log lines (phone numbers, emails and secrets are still blocked; each such reply is audited), and its sessions get the user-level tools from their next start.`
         : `${place}: user-level data off. Replies there are checked as in any group again, and the user-level tools are refused there.`,
     );
     return { outcome: "done", refs: { chatId, userLevel: on } };
@@ -1413,7 +1413,7 @@ export class OwnerCommandHandler implements OwnerCommands {
 
   #outsideWarning(meta: GroupMetadata): string | undefined {
     return meta.outsideMembers > 0
-      ? `${plural(meta.outsideMembers, "member is", "members are")} from outside the company. FUSHI won't serve this group while they are members, even if you allow it. Leave group suggested.`
+      ? `${plural(meta.outsideMembers, "member is", "members are")} from outside your organisation. FUSHI won't serve this group while they are members, even if you allow it. Leave group suggested.`
       : undefined;
   }
 
@@ -1599,7 +1599,8 @@ export class OwnerCommandHandler implements OwnerCommands {
           : c.answer === "everyone"
             ? " · everyone"
             : ` · ${plural(c.answer.length, "person", "people")}`;
-      const warn = row && row.outsideMembers > 0 ? ` · ⚠ ${row.outsideMembers} from outside the company` : "";
+      const warn =
+        row && row.outsideMembers > 0 ? ` · ⚠ ${row.outsideMembers} from outside your organisation` : "";
       out.push({
         chatId: c.id,
         line: `${n}. ${await this.#place(c.id)} · ${c.kind} · ${c.mode}${who}${warn}`,
@@ -1609,7 +1610,7 @@ export class OwnerCommandHandler implements OwnerCommands {
       if (acl.chats.some((c) => c.id === row.chatId) || row.status === "left" || row.status === "allowed")
         continue;
       n++;
-      const warn = row.outsideMembers > 0 ? ` · ⚠ ${row.outsideMembers} from outside the company` : "";
+      const warn = row.outsideMembers > 0 ? ` · ⚠ ${row.outsideMembers} from outside your organisation` : "";
       if (row.status === "undecided") {
         const by = row.addedBy ? `, added by ${(await this.#personName(row.addedBy)) ?? "someone"}` : "";
         out.push({
@@ -1888,7 +1889,7 @@ export class OwnerCommandHandler implements OwnerCommands {
       if (!r.ok) return { outcome: "refused", refs: { chatId } };
       if (rest.length === 0) {
         await this.#say(
-          `${place}: allowed as team, answering everyone who @mentions FUSHI.${r.outside > 0 ? ` But not served while ${plural(r.outside, "member is", "members are")} from outside the company.` : ""} \`/fushi allow\` it again to pick whom it answers. ${this.#handleLine(ref ?? chatId, r.handle)}`,
+          `${place}: allowed as team, answering everyone who @mentions FUSHI.${r.outside > 0 ? ` But not served while ${plural(r.outside, "member is", "members are")} from outside your organisation.` : ""} \`/fushi allow\` it again to pick whom it answers. ${this.#handleLine(ref ?? chatId, r.handle)}`,
         );
         return { outcome: "done", refs: { chatId, kind: "team" } };
       }
@@ -2350,7 +2351,7 @@ export class OwnerCommandHandler implements OwnerCommands {
       }
       await settle(
         r.outside > 0
-          ? `✓ Allowed as ${kind}, but not served while ${plural(r.outside, "member is", "members are")} from outside the company.`
+          ? `✓ Allowed as ${kind}, but not served while ${plural(r.outside, "member is", "members are")} from outside your organisation.`
           : `✓ Allowed as ${kind} · answers everyone who @mentions FUSHI · \`/fushi mode ${ref} active\` to read every message · \`/fushi alert-source\` for its alert bots · ${this.#handleLine(ref, r.handle)}`,
       );
       return;
@@ -3265,7 +3266,7 @@ export function queuedEvent(m: QueuedInbound, acl: Acl): MessageEvent {
     chatKind,
     senderId: m.sender,
     senderKind: (str(p.senderKind) ?? (m.alert ? "bot" : "user")) as "user" | "bot",
-    // A row from before the event's own fields were kept: the sender was allowed then, so same company.
+    // A row from before the event's own fields were kept: the sender was allowed then, so same organisation.
     tenantId: str(p.tenantId) ?? acl.owner.tenantId,
     messageId: str(p.messageId) ?? str(turn.messageId) ?? m.dedupId,
     mentions: Array.isArray(p.mentions) ? (p.mentions as string[]) : [],

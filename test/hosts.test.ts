@@ -495,13 +495,13 @@ describe("the blocked-host card", () => {
 
   it("Allow for sessions: fushid adds the host to config.yaml atomically (comments kept), audited, note, restart", async () => {
     const original =
-      "# FUSHI persona config\nsessions:\n  # the company\n  internalHosts:\n    - corp.example\n  warmMinutes: 20\n";
+      "# FUSHI persona config\nsessions:\n  # our own hosts\n  internalHosts:\n    - corp.example\n  warmMinutes: 20\n";
     const t = cardSetup(original);
     await t.hosts.blocked({ sessionId: "s1", hosts: ["api.vendor.example"], source: "Bash: curl" });
     assert.equal(await t.click("allow_all"), "accepted");
     const text = readFileSync(t.configFile, "utf8");
     assert.match(text, /# FUSHI persona config/);
-    assert.match(text, /# the company/);
+    assert.match(text, /# our own hosts/);
     const parsed = PersonaConfig.parse((await import("yaml")).parse(text));
     assert.deepEqual(parsed.sessions.internalHosts, ["corp.example", "api.vendor.example"]);
     assert.equal(parsed.sessions.warmMinutes, 20);
@@ -784,13 +784,13 @@ describe("the network floor (safeguards §3)", () => {
     const [ours, others, typo] = (note ?? "").split("\n\n");
     assert.equal(
       ours,
-      "Company hosts `wiki.example-corp.test`, `*.svc.example-corp.test`, `example-corp.test` aren't classified yet: list each under sessions.hostKinds.private if outsiders can't read what they receive, or sessions.hostKinds.credentialed if they take your login, then restart FUSHI. Until then no session's sandbox reaches them (counted as multi-tenant).",
+      "Internal hosts `wiki.example-corp.test`, `*.svc.example-corp.test`, `example-corp.test` aren't classified yet: list each under sessions.hostKinds.private if outsiders can't read what they receive, or sessions.hostKinds.credentialed if they take your login, then restart FUSHI. Until then no session's sandbox reaches them (counted as multi-tenant).",
     );
-    // The hosts outside the company's domains keep the general line; the classified ones are in neither.
+    // The hosts outside your organisation's domains keep the general line; the classified ones are in neither.
     assert.match(others ?? "", /^These hosts aren't classified, .*: corp\.example, docs\.vendor\.example\./);
     for (const h of ["docs.example-corp.test", "pkg.example-corp.test", "api.example-corp.test"])
       assert.doesNotMatch(note ?? "", new RegExp(`\\b${h.replaceAll(".", "\\.")}\\b`), h);
-    // A company host outside every company domain is named, informational only.
+    // An internal host outside every company.domains entry is named, informational only.
     assert.equal(
       typo,
       "Not under company.domains (a typo?), in sessions.internalHosts: corp.example. Nothing changes: just a check.",
@@ -802,9 +802,9 @@ describe("the network floor (safeguards §3)", () => {
         { private: [], multiTenant: [] },
         { domains: ["example-corp.test"] },
       ),
-      "Company host `wiki.example-corp.test` isn't classified yet: list it under sessions.hostKinds.private if outsiders can't read what it receives, or sessions.hostKinds.credentialed if it takes your login, then restart FUSHI. Until then no session's sandbox reaches it (counted as multi-tenant).",
+      "Internal host `wiki.example-corp.test` isn't classified yet: list it under sessions.hostKinds.private if outsiders can't read what it receives, or sessions.hostKinds.credentialed if it takes your login, then restart FUSHI. Until then no session's sandbox reaches it (counted as multi-tenant).",
     );
-    // Classified explicitly (any kind): no company line, and the kind decides.
+    // Classified explicitly (any kind): no company.domains line, and the kind decides.
     for (const k of [
       { private: ["example-corp.test"], multiTenant: [] },
       { private: [], multiTenant: ["wiki.example-corp.test"] },
@@ -820,7 +820,7 @@ describe("the network floor (safeguards §3)", () => {
       ),
       floorNote(["wiki.example-corp.test"], { private: [], multiTenant: [] }),
     );
-    // Everything classified and every company host under a domain: nothing to say.
+    // Everything classified and every internal host under a domain: nothing to say.
     assert.equal(
       floorNote(
         ["wiki.example-corp.test", "10.1.2.3"],
@@ -834,7 +834,7 @@ describe("the network floor (safeguards §3)", () => {
     );
   });
 
-  it("a multi-tenant host gets no card; a company host outside the floor gets a note, not a card", async () => {
+  it("a multi-tenant host gets no card; an internal host outside the floor gets a note, not a card", async () => {
     const t = cardSetup("sessions:\n  internalHosts: [corp.example, wiki.other.example]\n", new Set(), {
       internalHosts: ["corp.example", "wiki.other.example"],
       hostKinds: kinds,

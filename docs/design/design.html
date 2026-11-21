@@ -318,7 +318,7 @@ section.parta > h2 { font-size: 32px; }
 <tr><td><strong>Repo registry</strong></td><td><code>~/.fushi/repos.yaml</code>: the repos FUSHI may work on, with each repo's <code>.git</code>, default branch, worktree folder, branch prefix, allowed use (<code>read</code> code only, or <code>code</code> for coding sessions too), extra writable folders and hosts. A repo is registered read-only first; reloaded live when it changes.</td></tr>
 <tr><td><strong>Tier</strong> <span class="st m1">M1</span></td><td>Who is asking, once per-person permissions exist: T0 Owner, T1 Team, T2 Internal guest, T3 External. In M0 there is only the owner and the allowlist.</td></tr>
 <tr><td><strong>Audience group</strong> <span class="st m1">M1</span></td><td>How much code may leave in a reply: team, partners (QA and PM on the team's product area) or colleagues.</td></tr>
-<tr><td><strong>Data label</strong> <span class="st m1">M1</span></td><td>The most sensitive data class a session has seen: <em>aggregate</em> or <em>user-level</em>, with the data's residency region recorded alongside. It only goes up and limits where the session can reply. M0 needs no session labels, because group sessions can't fetch user-level data.</td></tr>
+<tr><td><strong>Data label</strong> <span class="st m1">M1</span></td><td>The most sensitive data class a session has seen: <em>aggregate</em> or <em>user-level</em>, with the data's residency label (an opaque string the pack sets) recorded alongside. It only goes up and limits where the session can reply. M0 needs no session labels, because group sessions can't fetch user-level data.</td></tr>
 <tr><td><strong>Risky action</strong></td><td>A tool call that needs the owner's tap, even in an owner session: the kinds listed in <a href="#risky">Owner powers</a>, plus any manifest tool marked <code>risky</code>. The <strong>floor</strong> is what is never allowed from chat, even with a tap: changing FUSHI itself.</td></tr>
 <tr><td><strong>Guard</strong></td><td><code>fushid</code>'s hook on every tool call a session proposes, subagents included, failing closed: it checks the call against the profile, refuses floor calls, and holds a risky call until the owner decides; on approval it releases exactly that call, with its recorded input, to run in the session's own sandbox.</td></tr>
 <tr><td><strong>Approval</strong></td><td>A pending risky action, request beyond the group profile, coding brief, job, or memory write from a session that has read outside content, stored in the registry with the exact action and its hash. Only the owner decides it, on a card (in the owner's DM; a job's card in the chat the job will post to) or with <code>fushi approvals</code>. Unanswered, it expires as denied after 24 hours (<a href="#approvals">Approvals</a>).</td></tr>
@@ -615,7 +615,7 @@ section.parta > h2 { font-size: 32px; }
   <li><strong>Integrations are packs, not core code.</strong> A skill holds the how-to and CLI commands; a tool manifest declares each typed tool built on those commands. The core has one generic manifest runner and no company code.</li>
   <li><strong>Owner sessions use the skills directly</strong> (free-form). <strong>Group sessions get only manifest-declared tools:</strong> the same skills and CLIs underneath, but they can't leave the declared scope.</li>
   <li><strong>Manifests are reviewed like code,</strong> because they define what group sessions can run. They are pinned with their pack (fixed version and hash).</li>
-  <li><strong>Each manifest declares the data class</strong> its tool returns, aggregate or user-level with its region, so the group profile and the M1 labels work for any integration.</li>
+  <li><strong>Each manifest declares the data class</strong> its tool returns, aggregate or user-level with its residency label, so the group profile and the M1 labels work for any integration.</li>
   <li><strong>A company's policy is configuration in its pack,</strong> never core logic.</li>
   <li><strong>Hosting is configuration.</strong> The same executable runs as a laptop user service, on a server or in a container (<a href="#runs">Where it runs</a>).</li>
   <li><strong>Outbound connections only.</strong> Lark's long connection, Slack Socket Mode, Telegram long polling and Discord's gateway all fit. Platforms that only push to a public webhook (Teams, for example) would need a relay that breaks "no ports", so they are excluded unless a relay is built deliberately.</li>
@@ -1170,7 +1170,7 @@ section.parta > h2 { font-size: 32px; }
   <li><strong>Secrets never reach a session.</strong> <code>fushid</code> reads them itself and strips them from every session's environment (<a href="#secrets">Secrets &amp; signing</a>).</li>
   <li><strong>Each profile gets its own environment.</strong> <code>fushid</code> captures the owner's login-shell environment (re-captured when the shell's config files change) and drops secrets by name (<code>*TOKEN*</code>, <code>*SECRET*</code>, <code>*PASSWORD*</code>, <code>*_KEY</code>, <code>*COOKIE*</code>, <code>*SESSION*</code> and the like) and by value (JWTs, bearer tokens, PEM blocks, credentials in URLs, long random strings). Owner sessions get the filtered set; coding sessions an allowlist (basics, the SSH agent, language toolchains, proxies); group sessions only <code>fushid</code>'s own basics. <code>fushi env</code> and <code>/fushi env</code> list names only.</li>
   <li><strong>The network is allowlisted.</strong> Sessions reach only the company hosts the persona config lists (<code>sessions.companyHosts</code>, with strict <code>*.example.com</code> wildcards). When the sandbox refuses a host, read from Claude Code's own sandbox-violation report, the owner gets a card: Allow for sessions (added to the config), Allow for this session, or Deny; at most one card per host an hour. A <code>WebFetch</code> of a host outside the company hosts and <code>sessions.publicDocHosts</code> is risky; <code>WebSearch</code> stays allowed. Manifest tools reach only the hosts their manifest declares (<a href="#manifests">Tool manifest format</a>).</li>
-  <li><strong>Metrics tools return service-level aggregates only</strong> (no per-user or per-account breakdowns), in the region the policy sets (the home region by default). That is what keeps group aggregates safe without quotas or minimum group sizes.</li>
+  <li><strong>Metrics tools return service-level aggregates only</strong> (no per-user or per-account breakdowns), in the scope the pack's policy sets. That is what keeps group aggregates safe without quotas or minimum group sizes.</li>
   <li><strong>Code reading</strong> in group sessions goes only through the generic pack's typed code tools (<code>git grep</code>, <code>git show</code>, <code>git log</code> on the shared <code>.git</code> at a chosen commit). They get results, never checked-out files. See <a href="#code-source">Where code lives</a>.</li>
   <li><strong>The manifest runner and the manifests are the most security-critical parts of the system.</strong> A bug in the runner or a loose manifest turns into extra access, so the runner stays small, schema-driven and heavily tested, and every manifest is reviewed like code.</li>
   <li><strong>Owner sessions</strong> run as the owner's OS user and may use the owner's credentials; that is accepted, since they are the owner's. Using them normally (git or ssh with Kerberos or an SSH agent, CLIs with their own tokens) is not risky; reading or exporting them is (<a href="#risky">Risky actions</a>).</li>
@@ -1224,7 +1224,7 @@ section.parta > h2 { font-size: 32px; }
   <rect x="410" y="65" width="170" height="120" rx="8" class="bx-hard"/>
   <text x="495" y="100" text-anchor="middle" class="th">2 Data class</text>
   <text x="495" y="124" text-anchor="middle" class="tm">aggregate · user-level</text>
-  <text x="495" y="140" text-anchor="middle" class="tm">region: data residency</text>
+  <text x="495" y="140" text-anchor="middle" class="tm">residency label</text>
   <line x1="580" y1="125" x2="606" y2="125" class="ar-h" marker-end="url(#a7)"/><text x="593" y="115" text-anchor="middle" class="th">+</text>
   <rect x="610" y="80" width="170" height="90" rx="8" class="bx-hard"/>
   <text x="695" y="104" text-anchor="middle" class="th">3 Live grants</text>
@@ -1249,7 +1249,7 @@ section.parta > h2 { font-size: 32px; }
 <tr><th>Layer</th><th>What it sets</th><th>Checked against</th></tr>
 <tr><td>Where (the chat)</td><td>The session profile, mode, which tiers may talk there, capabilities, data scope. Every group post is written for its least-privileged member, threads included.</td><td>ACL file, membership checked before every send</td></tr>
 <tr><td>Live grants</td><td>On shift for the alerting service; incident grant approved by the incident owner or you. Each expires on its own.</td><td>Oncall schedule API, stored grants</td></tr>
-<tr><td>Data class</td><td>Aggregate or user-level, with region</td><td>Tool manifests</td></tr>
+<tr><td>Data class</td><td>Aggregate or user-level, with a residency label</td><td>Tool manifests</td></tr>
 <tr><td>Code disclosure</td><td>Audience group: team and partners may get snippets (reviewed); colleagues get prose, file:line links and generalized pseudo-code</td><td>Audience groups in the ACL, outbound <a href="#code">code review</a></td></tr>
 <tr><td>Reply destination</td><td>Group, DM, or visible-only-to-asker, set by the session's data label</td><td>Session label in the registry</td></tr>
 </table></div>
@@ -1258,7 +1258,6 @@ section.parta > h2 { font-size: 32px; }
 <tr><th></th><th>Team</th><th>Entitled responder (on shift or granted)</th><th>Partner</th><th>Colleague</th></tr>
 <tr><td>User-level: one subject, short window, with a reason</td><td class="y">by DM</td><td class="y">by DM, during the shift or incident only</td><td class="no">no</td><td class="no">no</td></tr>
 <tr><td>User-level: broad or listing</td><td class="no">no (time-limited widening by owner card)</td><td class="no">no (same)</td><td class="no">no</td><td class="no">no</td></tr>
-<tr><td>User data from restricted regions in chat</td><td class="no">no → compliant tool link</td><td class="no">no → compliant tool link</td><td class="no">no</td><td class="no">no</td></tr>
 <tr><td>Code snippets in replies</td><td class="y">yes, reviewed</td><td class="part">per their audience group</td><td class="y">yes, reviewed</td><td class="part">prose, links, generalized pseudo-code</td></tr>
 <tr><td>Code reading</td><td class="y">company-readable plus team repos</td><td class="y">per their tier</td><td class="y">company-readable repos</td><td class="y">company-readable repos</td></tr>
 </table></div>
@@ -1448,7 +1447,7 @@ section.parta > h2 { font-size: 32px; }
   <li><strong>Purpose:</strong> cite an open alert or ticket from the alerting or user-feedback system (never one the requester created); the subject must appear in it.</li>
   <li><strong>Fields:</strong> timeline, error codes, server states, durations, handling data centre. Never phone, names, message content, IPs, location or contacts.</li>
   <li><strong>Conclusions plus links:</strong> FUSHI posts its finding and a link to the official tool, where raw data shows under the clicker's own permissions.</li>
-  <li><strong>Visibility:</strong> by DM to the entitled asker, or a visible-only-to-asker card if Lark supports it (to verify). Never in a group or its threads. Optional recall after some hours. Home region only.</li>
+  <li><strong>Visibility:</strong> by DM to the entitled asker, or a visible-only-to-asker card if Lark supports it (to verify). Never in a group or its threads. Optional recall after some hours.</li>
   <li><strong>Oversight:</strong> every lookup audited; daily digest to the owner; alerts on lookups without an incident or off-shift.</li>
   <li><strong>Docs:</strong> before summarising a doc for someone, check that the asker can open it. The Lark adapter does this with Lark's own permission check.</li>
 </ul>
@@ -1571,7 +1570,7 @@ section.parta > h2 { font-size: 32px; }
   <text x="10" y="24" class="tc">M1 · session high-water mark, tracked by fushid</text>
 </svg>
 </div>
-<figcaption>Coarse on purpose: a harmless reply from a session that saw user data still goes only to a DM. Threads count as the group, because every member can read them. The label's region also keeps user data from restricted regions out of every chat.</figcaption>
+<figcaption>Coarse on purpose: a harmless reply from a session that saw user data still goes only to a DM. Threads count as the group, because every member can read them. Which sinks a residency label rules out is the pack's policy, not core's.</figcaption>
 </figure>
 </div>
 <p><strong>Not deterministic, and how it's contained:</strong> reply wording (bounded by the group profile, the overlap check and field allowlists); which episode an unclear message belongs to (only this chat's episodes; FUSHI asks when two or more fit, and anything else is chat); classification correctness (tool manifests and allowlists are reviewed as security code); owner free-form access (by design, with the floor and a tap for each risky action); shell command classification (pattern matching a shell can evade, backed by the sandbox's path and network rules and protected branches). From M1: ticket trust (only system-created alerts and feedback tickets count) and the code reviewer's judgment (backed by the overlap check, fails closed).</p>
@@ -2046,7 +2045,7 @@ section.parta > h2 { font-size: 32px; }
 </ul>
 <h3>A typical loop</h3>
 <ol>
-  <li>Alert → typed tools: error rate and top log patterns (home region).</li>
+  <li>Alert → typed tools: error rate and top log patterns.</li>
   <li><code>deployed_version(service, region, alert time)</code> → commit <code>a1b2c3</code>.</li>
   <li>Code-search subagent at <code>a1b2c3</code>: log template → <code>handler.go:212</code> → downstream RPC.</li>
   <li>Typed tool: that RPC's latency and errors in the window.</li>

@@ -76,9 +76,9 @@ export function spawnGit(o: { secrets: () => Secrets; baseEnv?: NodeJS.ProcessEn
 }
 
 const FULL = /^[0-9a-f]{40}$/;
-/** `pushTree`'s refusal of a remote that is a folder on this Mac. */
+/** `pushTree`'s refusal of a remote that is a folder on this machine. */
 export const LOCAL_PUSH_REFUSED =
-  "the repo's remote is a folder on this Mac, and fushid pushes only to a code host";
+  "the repo's remote is a folder on this machine, and fushid pushes only to a code host";
 /** A branch fushid pushes: letters, digits, `.`, `_`, `-`, `/`; never `..`, `@{` or a `.lock` end. */
 const BRANCH = /^(?!.*\.\.)(?!.*\.lock$)[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
 const LOCKED = /unable to lock ref|index\.lock|cannot lock ref|\.lock': File exists/i;
@@ -477,7 +477,7 @@ export class Trees {
    * must still be `remote` with no `pushurl` (fushid wrote that config and the session can't), and the branch
    * must exist. One branch, no force, no delete, no tags, hooks off, the stock receive-pack: nothing else can
    * be pushed this way. Every command is pinned to the tree's own `.git` (`treeGit`). Never to a folder on
-   * this Mac (`isLocalRemote`): git would run `git-receive-pack` in that repo, with its own hooks and
+   * this machine (`isLocalRemote`): git would run `git-receive-pack` in that repo, with its own hooks and
    * `receive.*` config, which fushid's flags don't reach; the registry never lets such a repo code either.
    */
   async pushTree(o: {

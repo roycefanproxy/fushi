@@ -5,7 +5,7 @@
 // itself, each change reported to the lifecycle. The SDK's own loop is slow (its first retry after a random
 // 0–30 s, then every interval the server sets, about 2 min, and the server's pong overwrites any value
 // set here), so the adapter drives reconnection: a watch ticks every 5 s; a tick much later than due means
-// the Mac slept, and the adapter reconnects at once (or keeps a connection the SDK still has open after a
+// the machine slept, and the adapter reconnects at once (or keeps a connection the SDK still has open after a
 // short nap); while disconnected each tick checks the platform's endpoint is reachable and, once it is,
 // replaces the long connection with a fresh one, backing off (5 s doubling to 60 s) while reachable
 // attempts keep failing. A replaced connection is closed first, so there is never a second live client

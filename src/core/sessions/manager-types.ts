@@ -251,7 +251,7 @@ export interface SessionManagerOptions {
   /** The chat's display name and member count, for the header and the card. */
   chatInfo?: (chatId: string) => { name?: string; members?: number };
   /**
-   * The hosts a session's sandbox and risk checks allow (the company hosts, plus any the owner allowed for
+   * The hosts a session's sandbox and risk checks allow (the internal hosts, plus any the owner allowed for
    * it from a blocked-host card); defaults to persona `sessions.internalHosts`. Read at each process start.
    */
   networkHosts?: (sessionId: string) => readonly string[];
@@ -415,7 +415,7 @@ export interface SessionManagerOptions {
   skills?: SessionSkills;
   /**
    * Skills and packs: user-level data allowed in this group chat now (the ACL's `userLevel`, or an open
-   * incident's war room; never with outside members). Its group session gets the `user-level` group tools.
+   * incident's room; never with outside members). Its group session gets the `user-level` group tools.
    */
   userLevel?: (chatId: string) => boolean;
   /** Person-identifying patterns from the loaded packs' policies (T14), for the reply checks. */

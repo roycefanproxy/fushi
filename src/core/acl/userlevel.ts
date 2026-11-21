@@ -1,9 +1,11 @@
 // User-level data per chat (skills and packs, owner decision 2026-11-14). A group chat allows user-level
 // data when the owner turned it on (ACL `userLevel: allowed`: `/fushi userlevel <chat> on`, the setup card)
-// or, automatically, while it is the war room of an open incident topic (the alarm bot shared it, T11):
-// it switches off when the incident is resolved or archived. Never while the group has members from outside
-// the company (the ACL's `allowExternalMembers`, or the membership the adapter last saw). Decided on every
-// use, from the ACL and the registry: there is no state to go stale.
+// or, automatically, while it is the incident room of an open incident topic (the alert source shared it,
+// T11): it switches off when the incident is resolved or archived. Never while the group has members from
+// outside your organisation (the ACL's `allowExternalMembers`, or the membership the adapter last saw).
+// Decided on every use, from the ACL and the registry: there is no state to go stale. Who may see
+// user-level data during an incident is a data-access policy core applies to every install today; it moves
+// to M1's entitlement sources (docs/design/genericity.md §3.5), and the outside-members refusal stays.
 import type { Acl } from "../config/schema.ts";
 import { type Db, getGroup } from "../registry/index.ts";
 import { roomTopic } from "../topics/store.ts";
@@ -12,7 +14,7 @@ export type UserLevelWhy = "owner" | "incident";
 
 export interface UserLevelState {
   allowed: boolean;
-  /** Why it is allowed: the owner's setting, or an open incident's war room (with its topic). */
+  /** Why it is allowed: the owner's setting, or an open incident's room (with its topic). */
   why?: UserLevelWhy;
   topicId?: string;
   /** Why not, when the owner's setting or an incident would allow it. */

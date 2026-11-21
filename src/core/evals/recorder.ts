@@ -48,8 +48,6 @@ export interface LiveRecording {
   argv?: string[];
   args?: Record<string, string | number>;
   window?: ResolvedWindow | null;
-  /** The call's `region` argument, when it has one (the capture shape's field). */
-  region?: string | null;
   exitCode?: number | null;
   timedOut?: boolean;
   truncated?: boolean;
@@ -200,7 +198,6 @@ export function recordingOf(spec: ToolSpec, ctx: RecordContext, r: RunRecord): L
   };
   // User-level data is never recorded: the tool and its argument names, so its replay is a coverage gap.
   if (spec.dataClass === "user-level") return { ...base, argNames: Object.keys(r.args) };
-  const region = r.args.region;
   // A tool that shapes its output (`reduce`, `project`, `drop`, `jsonStart`) keeps only what the session was
   // served: its raw output and stderr (log lines, dropped fields) are never recorded. A recording made before
   // this rule (`stdoutIs: raw`) is still read and shaped again when served.
@@ -211,7 +208,6 @@ export function recordingOf(spec: ToolSpec, ctx: RecordContext, r: RunRecord): L
     argv: r.argv,
     args: r.args,
     window: resolveWindow(spec, r.args, r.at) ?? null,
-    region: typeof region === "string" ? region : null,
     exitCode: r.exitCode,
     timedOut: r.timedOut,
     truncated: served ? r.result.truncated : r.truncated,

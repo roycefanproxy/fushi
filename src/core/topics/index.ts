@@ -1,5 +1,5 @@
 // T11: minimal topics (walkthrough docs/m0/walkthroughs/topics.md): the append-only log with two entry
-// classes, kinds, linking by keys and shared war rooms, merges and relations, the lifecycle. The Linker is
+// classes, kinds, linking by keys and shared incident rooms, merges and relations, the lifecycle. The Linker is
 // the only code that creates, links, merges or relates; the model may only suggest, through a card.
 export {
   keyWords,

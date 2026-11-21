@@ -21,7 +21,7 @@ export interface LarkClient {
       messageResource: Pick<V1["messageResource"], "get">;
     };
   };
-  /** The company directory: a person's name (`lookupPerson`), inside the app's contact range. */
+  /** The people directory: a person's name (`lookupPerson`), inside the app's contact range. */
   contact: {
     v3: {
       user: Pick<Contact["user"], "get">;

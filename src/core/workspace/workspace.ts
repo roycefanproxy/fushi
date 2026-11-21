@@ -24,7 +24,7 @@ import { folderInode, LOCAL_REMOTE_READ, originUrlOf, type RepoRefusal, within }
 import { type RepoChange, validBranchName, writeRepos } from "./reposfile.ts";
 import type { TreeFact } from "./starter.ts";
 
-/** Code hosts a `clone` may name besides the company hosts. */
+/** Code hosts a `clone` may name besides the internal hosts. */
 export const KNOWN_CODE_HOSTS: readonly string[] = [
   "github.com",
   "gitlab.com",
@@ -375,10 +375,10 @@ export class Workspace {
     if (bad) return { ok: false, reason: bad };
     const host = remoteHost(remote);
     if (host === undefined)
-      return { ok: false, reason: "a clone is from a code host; a folder on this Mac is an `import`" };
+      return { ok: false, reason: "a clone is from a code host; a folder on this machine is an `import`" };
     const hosts = [...this.#o.internalHosts(), ...KNOWN_CODE_HOSTS];
     if (!matchesAny(host, hosts))
-      return { ok: false, reason: `${host} is neither a company host nor a known code host` };
+      return { ok: false, reason: `${host} is neither an internal host nor a known code host` };
     const existing = this.#o.repos.current().find((r) => r.remote === remote);
     if (existing) return { ok: false, reason: `${remote} is already ${existing.id}` };
     const defaultBranch = branch ?? "main";
@@ -431,7 +431,7 @@ export class Workspace {
     if (host !== undefined && !matchesAny(host, [...this.#o.internalHosts(), ...KNOWN_CODE_HOSTS]))
       return {
         ok: false,
-        reason: `its origin's host ${host} is neither a company host nor a known code host`,
+        reason: `its origin's host ${host} is neither an internal host nor a known code host`,
       };
     const dup = this.#o.repos.current().find((x) => x.remote === origin);
     if (dup) return { ok: false, reason: `${origin} is already ${dup.id}` };
@@ -500,7 +500,7 @@ export class Workspace {
   ):
     | { ok: true; real: string; gitDir: string; origin: string | undefined; inode: string; branch: string }
     | { ok: false; reason: string } {
-    if (!path) return { ok: false, reason: "`path` is the repo's folder on this Mac" };
+    if (!path) return { ok: false, reason: "`path` is the repo's folder on this machine" };
     const home = this.#home();
     const abs = path === "~" ? home : path.startsWith("~/") ? join(home, path.slice(2)) : path;
     if (!isAbsolute(abs)) return { ok: false, reason: "`path` must be absolute (or start with ~/)" };

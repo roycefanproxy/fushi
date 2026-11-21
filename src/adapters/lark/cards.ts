@@ -287,7 +287,7 @@ export function renderCard(message: CardMessage): object {
         `**Group:** ${mdText(g.name, 200)}`,
         `**Added by:** ${mdText(g.addedByName ?? (message.addedBy ? "a member" : "unknown"), 200)}`,
         `**Members:** ${g.memberCount}`,
-        `**From outside the company:** ${g.outsideMembers}`,
+        `**From outside your organisation:** ${g.outsideMembers}`,
         `**Other bots:** ${g.otherBotCount}`,
         `**Suggested kind:** ${message.suggestedKind}${message.suggestedWhy ? ` (${mdText(message.suggestedWhy, 100)})` : ""}`,
       ];
@@ -355,7 +355,7 @@ export function setupListCard(m: Extract<OutboundMessage, { form: "setup_list" }
     const facts = [
       `**${mdText(g.name || g.chatId, 120)}**`,
       ...(g.memberCount > 0 ? [`${g.memberCount} members`] : []),
-      ...(g.outsideMembers > 0 ? [`⚠ ${g.outsideMembers} from outside the company`] : []),
+      ...(g.outsideMembers > 0 ? [`⚠ ${g.outsideMembers} from outside your organisation`] : []),
       `suggested: ${r.suggestedKind}${r.suggestedWhy ? ` (${mdText(r.suggestedWhy, 60)})` : ""}`,
       ...(g.addedByName ? [`added by ${mdText(g.addedByName, 60)}`] : []),
     ];

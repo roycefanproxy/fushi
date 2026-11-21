@@ -29,7 +29,7 @@ const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const RECORDING = /^(\d{2,})-[a-z][a-z0-9_]{0,63}\.json$/;
 const RUN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/;
 
-/** The Mac's local date of `d`, `YYYY-MM-DD`: a recordings folder's name. */
+/** This machine's local date of `d`, `YYYY-MM-DD`: a recordings folder's name. */
 export function localDate(d: Date): string {
   const p = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;

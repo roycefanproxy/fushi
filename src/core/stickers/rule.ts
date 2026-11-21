@@ -2,7 +2,7 @@
 // that shows a real person is never sent while unlabelled (or skipped, or not yet described). A labelled
 // one goes only where the labelled person is: a group they are a member of, or a DM with them. The owner
 // may widen that on the sticker card: groups FUSHI is in, and DMs with people they name. A group with
-// anyone from outside the company is refused whatever the owner allowed. The same rule decides where a
+// anyone from outside your organisation is refused whatever the owner allowed. The same rule decides where a
 // session may read the person's name; elsewhere it reads "a colleague's photo". Reading and describing a
 // sticker are always allowed. Every unknown (a member list that can't be read, a label by name only where
 // membership would decide) refuses. Departments play no part: the chat platform's app can't read them.
@@ -49,7 +49,7 @@ export async function stickerAudience(
     if (outsideMembers(m, deps.ownerTenant()) > 0)
       return {
         ok: false,
-        reason: "it shows a real person and this group has people from outside the company",
+        reason: "it shows a real person and this group has people from outside your organisation",
       };
     if (note.audience?.groups.includes(chatId)) return { ok: true };
     if (note.personId === undefined)

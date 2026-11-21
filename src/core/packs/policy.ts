@@ -1,5 +1,5 @@
 // A pack's policy (T14, walkthrough knowledge.md §2.7): `policy.yaml` declares how to read the cards its
-// company's alert sources post (keys from the title, labelled fields, tags and link parameters; which keys
+// organisation's alert sources post (keys from the title, labelled fields, tags and link parameters; which keys
 // make one incident; which fields are people), incident-room groups an alert source shares, exact-ID
 // patterns for routing, and extra person-identifying patterns for the reply checks. Data, checked at load:
 // a bad policy refuses its pack. The core's card reader turns a card into text first (title on the first line,

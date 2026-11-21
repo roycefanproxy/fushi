@@ -3,10 +3,10 @@
 // optionally followed by `[]` (every item of that list); a path may open with `[]` alone when the file
 // itself is a list. Pure.
 
-/** A field path: `resources[].name`, `groups[].members[]`, `[].name`. */
+/** A field path: `items[].id`, `zones[].aliases[]`, `[].name`. */
 export const FIELD_PATH = /^(?:\[\]|[A-Za-z0-9_-]+(?:\[\])?)(?:\.[A-Za-z0-9_-]+(?:\[\])?)*$/;
 
-/** The values at a field path such as `resources[].name` (`[]`: every item of a list). */
+/** The values at a field path such as `items[].id` (`[]`: every item of a list). */
 export function valuesAt(data: unknown, fieldPath: string): unknown[] {
   let cur: unknown[] = [data];
   for (const seg of fieldPath.split(".")) {

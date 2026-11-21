@@ -16,7 +16,7 @@
 // Each probe name is new to the run, so a request for it is this test's and no other's. Each watched path
 // has a control outside the sandbox that the same watcher does see; for the proxy, the control is an
 // allowed name, which the CLI does look up. Nothing here needs the internet: the names are under `.test`
-// and the servers are on localhost (the controls' lookups may still reach the Mac's own DNS server).
+// and the servers are on localhost (the controls' lookups may still reach this machine's own DNS server).
 import assert from "node:assert/strict";
 import { lookup } from "node:dns/promises";
 import { mkdtempSync, readFileSync } from "node:fs";
@@ -48,7 +48,7 @@ const LOCAL_URLS = [
 ];
 
 describe("WebFetch never reaches this machine, in any profile (safeguards §3)", () => {
-  it("owner: localhost, 127.0.0.0/8, 0.0.0.0 and ::1, however spelled, are denied with no tap, even listed as company hosts; a company host still runs", async () => {
+  it("owner: localhost, 127.0.0.0/8, 0.0.0.0 and ::1, however spelled, are denied with no tap, even listed as internal hosts; an internal host still runs", async () => {
     const h = harness({ persona: { sessions: { internalHosts: ["corp.example", "127.0.0.1"] } } });
     const { q } = await started(h, "e1", dm("hi"));
     let n = 0;

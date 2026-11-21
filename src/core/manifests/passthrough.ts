@@ -1,4 +1,4 @@
-// Passthrough tools (owner decision 2026-11-20, safeguards §3): a pack lets owner sessions run a company
+// Passthrough tools (owner decision 2026-11-20, safeguards §3): a pack lets owner sessions run a credentialed
 // CLI's read subcommands through the manifest runner, so the session never needs the CLI's hosts in its own
 // sandbox. The tool's one argument is the argv after the tool's fixed `command`: an array of strings, never
 // a shell string. The runner checks it here before anything runs, and refuses with a reason the session

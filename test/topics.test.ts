@@ -54,19 +54,19 @@ const DAN = "lark:dan";
 const BOT = "lark:alertbot";
 const DM = "lark:oc_dm";
 const O = "lark:oc_oncall";
-const W = "lark:oc_war";
+const W = "lark:oc_room";
 const G = "lark:oc_team";
 const R = "lark:oc_release";
-const A = "lark:oc_alarms";
+const A = "lark:oc_alerts";
 const X = "lark:oc_x_room";
 const NOT_ALLOWED = "lark:oc_not_allowed";
 const NAMES: Record<string, string> = {
   [O]: "Payments oncall",
-  [W]: "Checkout war room",
+  [W]: "Checkout incident room",
   [G]: "Checkout team",
   [R]: "Release notes",
-  [A]: "P0 alarms",
-  [X]: "Downstream payments-db High Error Rate - checkout-api",
+  [A]: "P0 alerts",
+  [X]: "payments-db error rate above 2% for checkout-api",
 };
 
 const acl = aclSchema(["lark"]).parse({
@@ -82,9 +82,9 @@ const acl = aclSchema(["lark"]).parse({
   alertSources: [{ id: BOT, chats: "all" }],
 });
 
-const RULE = "Downstream payments-db High Error Rate - checkout-api";
+const RULE = "payments-db error rate above 2% for checkout-api";
 const errorCard = (region = "region-a", state = "firing") =>
-  `[${state}][warning][${region}][P1] ${RULE}\nservice: checkout-api\ncluster: default\nrule: ${RULE}\noncall: Carol\nhttps://metrics.example.com/d/1`;
+  `[${state.toUpperCase()}:1] ${RULE} (${region}, P1)\nservice: checkout-api\ncluster: default\nrule: ${RULE}\noncall: Carol\nhttps://metrics.example.com/d/1`;
 const PANIC =
   "checkout-api(prod) panic\ninstance: pod-7\ncommit: 9f1c2d3\nassignee: Dan\nhttps://errors.example.com/x?error_id=7f3a9c";
 const MR = "https://code.example.com/pay/checkout/-/merge_requests/1234";
@@ -98,14 +98,14 @@ const policySpec = {
     {
       source: BOT,
       fields: {
-        rule: "\\[P\\d\\]\\s+([^\\n]+)",
-        region: "\\]\\[(region-[a-z0-9]+)\\]\\[P\\d\\]",
+        rule: "^\\[[A-Z]+(?::\\d+)?\\] ([^\\n(]+?)(?: \\(|\\n|$)",
+        region: "\\((region-[a-z0-9]+), P\\d\\)",
         service: "service: ([\\w-]+)",
         error_id: "error_id=([0-9a-f]+)",
       },
       linkIds: ["error_id"],
       key: { fields: ["rule", "region"], windowMinutes: 360 },
-      resolved: "^\\[(?:resolved|recovered)\\]|^resolved:",
+      resolved: "^\\[(?:resolved|recovered)(?::\\d+)?\\]|^resolved:",
     },
   ],
 };
@@ -422,7 +422,7 @@ describe("topics (b): the same ID in two groups links them (T11 acceptance)", ()
     assert.equal(started?.seed?.topicId, "T1");
     assert.equal(
       h.owner.texts()[0],
-      'New incident T1 ALR-88123: the same ID came up in "Payments oncall" and "Checkout war room". Reply "not related" to this to unlink "Checkout war room".',
+      'New incident T1 ALR-88123: the same ID came up in "Payments oncall" and "Checkout incident room". Reply "not related" to this to unlink "Checkout incident room".',
     );
     // Groups hear nothing about the link.
     assert.equal(h.groupSent.length, 0);
@@ -510,9 +510,9 @@ describe("topics (b): the same ID in two groups links them (T11 acceptance)", ()
   });
 });
 
-// ---- c. Alarm cards with no short ID, and the shared war room ----
+// ---- c. Alert cards with no short ID, and the shared incident room ----
 
-describe("topics (c): an alarm card and the war room the alarm bot shares", () => {
+describe("topics (c): an alert card and the incident room the alert source shares", () => {
   it("one topic for the P1 card and the shared room; same service, other rule, other region or after the window links nothing", async () => {
     const h = harness();
     const e30 = episode(await h.send(A, errorCard(), { from: BOT }));
@@ -532,7 +532,7 @@ describe("topics (c): an alarm card and the war room the alarm bot shares", () =
     assert.equal(topicStore.roomTopic(h.db, X)?.topicId, "T1");
     assert.match(
       h.owner.texts()[0] as string,
-      /^New incident T1 .*: the alarm bot shared its war room into "P0 alarms"\./,
+      /^New incident T1 .*: the alert source shared its incident room into "P0 alerts"\./,
     );
     assert.equal(h.groupSent.length, 0);
     // Carol asks in the room: the session reads and writes the topic; the room promotes nothing by itself.
@@ -555,7 +555,7 @@ describe("topics (c): an alarm card and the war room the alarm bot shares", () =
     assert.equal(h.topics().length, 1);
   });
 
-  it("the alarm's resolved message resolves the incident; a person's message can only mitigate it (Q4)", async () => {
+  it("the alert source's resolved message resolves the incident; a person's message can only mitigate it (Q4)", async () => {
     const h = harness();
     const e30 = episode(await h.send(A, errorCard(), { from: BOT }));
     await h.send(A, "", { from: BOT, contentType: "shared_chat", sharedChat: { chatId: X, name: RULE } });
@@ -573,7 +573,7 @@ describe("topics (c): an alarm card and the war room the alarm bot shares", () =
     h.clock.advance(30);
     await h.send(A, errorCard("region-a", "resolved"), { from: BOT });
     assert.equal(topicStore.getTopic(h.db, "T1")?.status, "resolved");
-    assert.match(h.owner.texts().at(-1) as string, /T1 resolved \(the alarm's resolved message\)/);
+    assert.match(h.owner.texts().at(-1) as string, /T1 resolved \(the alert source's resolved message\)/);
     void e30;
     // A new alert with the key reopens a resolved (not archived) incident.
     h.clock.advance(10);
@@ -581,7 +581,7 @@ describe("topics (c): an alarm card and the war room the alarm bot shares", () =
     assert.equal(topicStore.getTopic(h.db, "T1")?.status, "open");
   });
 
-  it("8: the war room allows user-level data while its incident is open; the owner hears when it starts and ends", async () => {
+  it("8: the incident room allows user-level data while its incident is open; the owner hears when it starts and ends", async () => {
     const h = harness();
     await h.send(A, errorCard(), { from: BOT });
     assert.equal(userLevelState(h.db, h.acl(), X).allowed, false);
@@ -621,7 +621,7 @@ describe("topics (c): an alarm card and the war room the alarm bot shares", () =
     await h.linker.idle();
     assert.deepEqual(h.topics(), ["T1"]);
     assert.ok(h.chatsOf("T1").includes(NOT_ALLOWED));
-    assert.match(h.owner.texts().at(-1) as string, /the war room the alarm bot shared at/);
+    assert.match(h.owner.texts().at(-1) as string, /the incident room the alert source shared at/);
   });
 
   it("a share whose name matches no alert still links the two chats (Q8); a person's share is ordinary input", async () => {
@@ -633,7 +633,7 @@ describe("topics (c): an alarm card and the war room the alarm bot shares", () =
     });
     assert.deepEqual(h.chatsOf("T1"), [A, X].sort());
     const later = episode(
-      await h.send(A, "[firing][warning][region-a][P1] Something else\nservice: s", { from: BOT }),
+      await h.send(A, "[FIRING:1] Something else (region-a, P1)\nservice: s", { from: BOT }),
     );
     assert.equal(getEpisode(h.db, later)?.topicId, "T1");
     const h2 = harness();
@@ -642,16 +642,13 @@ describe("topics (c): an alarm card and the war room the alarm bot shares", () =
   });
 });
 
-describe("topics (c): a war room named by the pack's pattern, its rule cut short", () => {
-  // Rooms named `[<region>][<MM-DD>]-[<P>] <rule>`, cut with "..." past about 40 characters.
-  const ROOMS = [
-    "^\\[(?<region>[A-Z]{2})\\]\\[(?<date>[0-9]{2}-[0-9]{2})\\]-\\[(?<priority>P[0-9])\\] (?<rule>.+)$",
-  ];
-  const OTHER = "Queue backlog growing - billing-worker";
-  const otherCard = () =>
-    `[firing][critical][region-a][P2] ${OTHER}\nservice: billing-worker\nrule: ${OTHER}`;
+describe("topics (c): an incident room named by the pack's pattern, its rule cut short", () => {
+  // Rooms named `INC-<number> <rule>`, cut with "..." past about 40 characters.
+  const ROOMS = ["^INC-(?<id>[0-9]+) (?<rule>.+)$"];
+  const OTHER = "queue backlog growing on billing-worker";
+  const otherCard = () => `[FIRING:1] ${OTHER} (region-a, P2)\nservice: billing-worker\nrule: ${OTHER}`;
   const room = (rule: string, cut = 30) =>
-    `[RA][11-13]-[P1] ${rule.length > cut ? `${rule.slice(0, cut)}...` : rule}`;
+    `INC-4211 ${rule.length > cut ? `${rule.slice(0, cut)}...` : rule}`;
 
   it("links the share to the alert whose rule the room's cut rule begins, not to the chat's latest alert", async () => {
     const h = harness({}, { incidentRooms: ROOMS });
@@ -712,7 +709,7 @@ describe("topics (c): a war room named by the pack's pattern, its rule cut short
     await h2.send(A, "", {
       from: BOT,
       contentType: "shared_chat",
-      sharedChat: { chatId: X, name: room("Disk usage high - search-indexer") },
+      sharedChat: { chatId: X, name: room("disk usage high on search-indexer") },
     });
     assert.equal(getEpisode(h2.db, e31)?.topicId, undefined);
     assert.deepEqual(h2.chatsOf("T1"), [A, X].sort());
@@ -744,7 +741,7 @@ describe("topics (d): the owner's DM never creates a topic (Q1)", () => {
     await h.send(O, "[P2] alert ALR-1", { from: BOT });
     await h.send(W, "ALR-1?", { from: BOB });
     const list = h.linker.command([]);
-    assert.match(list, /^1\. T1 ALR-1 · incident · open · "Payments oncall", "Checkout war room"/);
+    assert.match(list, /^1\. T1 ALR-1 · incident · open · "Payments oncall", "Checkout incident room"/);
     const show = h.linker.command(["1"]);
     assert.match(show, /^T1 ALR-1 · incident · open/);
     assert.match(show, /created \(key\)/);
@@ -788,7 +785,7 @@ describe("topics (e): the owner creates a topic; the model may only suggest one 
     const r = await h.linker.suggestTopic(h.ctx(e7), {
       title: "checkout 5xx region A",
       kind: "incident",
-      reason: "a war room chases it too",
+      reason: "an incident room chases it too",
     });
     assert.deepEqual(r, { ok: true, text: "Suggested to the owner; say nothing about it to anyone." });
     assert.deepEqual(h.topics(), [], "a suggestion creates nothing");
@@ -858,7 +855,7 @@ describe("topics (f): the owner links chats; an unlink sticks", () => {
     const r = await h.send(DM, "not related", { parentId: notice });
     assert.equal(r.kind, "recorded");
     assert.deepEqual(h.chatsOf("T1"), [O]);
-    assert.match(h.owner.texts().at(-1) as string, /Unlinked "Checkout war room" from T1/);
+    assert.match(h.owner.texts().at(-1) as string, /Unlinked "Checkout incident room" from T1/);
     await h.send(W, "ALR-88123 back again?", { from: BOB });
     assert.deepEqual(h.chatsOf("T1"), [O], "an unlink sticks");
   });

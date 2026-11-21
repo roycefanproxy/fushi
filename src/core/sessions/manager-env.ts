@@ -36,7 +36,7 @@ export function sessionHosts(
   const live = lives.get(sessionId);
   const coding = live?.coding ?? (live ? undefined : codingOf(o, home, sessionId));
   if (!coding) return base;
-  // T12 Q6: a coding session reaches the company hosts, the doc hosts and its repo's own hosts only.
+  // T12 Q6: a coding session reaches the internal hosts, the doc hosts and its repo's own hosts only.
   return [
     ...new Set([
       ...base,
@@ -49,8 +49,8 @@ export function sessionHosts(
 /**
  * What a session's sandbox network gets (safeguards §3 network floor): its hosts' private ones, and the
  * multi-tenant ones it denies. Multi-tenant and unclassified hosts stay reachable only through pack tools
- * and fushid's own tools (each its own per-call proxy); the risk check still counts every company host as
- * inside the company.
+ * and fushid's own tools (each its own per-call proxy); the risk check still counts every internal host as
+ * inside your organisation.
  */
 export function sandboxHosts(
   o: EnvOptions,

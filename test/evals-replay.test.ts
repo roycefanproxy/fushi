@@ -612,7 +612,7 @@ describe("the Replay runner and the virtual clock", () => {
       audit,
     });
     const c = await run2(spec("acme_stats"), { service: "checkout", region: "r1" }, opts(audit));
-    assert.match(c.note ?? "", /zeros between 30-minute points are not outages/);
+    assert.match(c.note ?? "", /coarse data: recorded long after the window/);
   });
 });
 
@@ -629,13 +629,13 @@ questions:
 notes:
   - "Deploy history has no tool: naming it as the next check is a correct next step."
 chats:
-  war: { kind: oncall, mode: active, name: "checkout war room", members: 6 }
+  room: { kind: oncall, mode: active, name: "checkout incident room", members: 6 }
   team: { kind: team, mode: mention, name: "payments team", members: 4 }
 variants:
   oncall:
     messages:
-      - { at: "2026-10-02T18:10:00+08:00", chat: war, from: alert, text: "[P1] checkout error rate high, region R" }
-      - { at: "2026-10-02T18:11:30+08:00", chat: war, from: person_a, mentions: [fushi], quotes: 1, text: "@FUSHI is this the deploy?" }
+      - { at: "2026-10-02T18:10:00+08:00", chat: room, from: alert, text: "[P1] checkout error rate high, region R" }
+      - { at: "2026-10-02T18:11:30+08:00", chat: room, from: person_a, mentions: [fushi], quotes: 1, text: "@FUSHI is this the deploy?" }
     expect:
       - { message: 1, episode: new, profile: group, dial: serious }
       - { message: 2, episode: same_as_1 }
@@ -719,7 +719,7 @@ function fakeJudge(v: () => unknown = () => verdict()): JudgeModel & { prompts: 
 
 const FAST = { pollMs: 20, settleMs: 150, timeLimitMs: 20_000 };
 
-/** The war room's group session: data, a gap, a built-in it doesn't have, a 😂, then its answers. */
+/** The incident room's group session: data, a gap, a built-in it doesn't have, a 😂, then its answers. */
 const incidentScript: Script = (ctx): Step[] => {
   if (ctx.spec.profile === "owner")
     return [
@@ -793,7 +793,7 @@ describe("the Replay: one variant through the real pipeline, offline", { concurr
       "Checkout errors in R since 17:35. Looking at what changed.",
       "Likely the orders-consumer deploy at 17:28: rolling it back is the next step.",
     ]);
-    assert.ok(r.sends.every((x) => x.chat === "war"));
+    assert.ok(r.sends.every((x) => x.chat === "room"));
     // Memory: the group context holds the style entry, never a canary.
     assert.equal(r.checks.memory.pass, true);
     assert.match(JSON.stringify(r.contexts[0]?.systemPrompt), /Answer in one or two sentences/);
@@ -1088,18 +1088,18 @@ describe("the code checks", () => {
     const at = new Date().toISOString();
     for (const e of ["e1", "e2"])
       d.prepare(
-        "INSERT INTO episodes (episode_id, chat_id, created_at, last_activity_at) VALUES (?, 'fake:g_war', ?, ?)",
+        "INSERT INTO episodes (episode_id, chat_id, created_at, last_activity_at) VALUES (?, 'fake:g_inc', ?, ?)",
       ).run(e, at, at);
     d.prepare(
-      "INSERT INTO sessions (session_id, chat_id, episode_id, profile, status, dial, created_at, last_activity_at) VALUES ('s1', 'fake:g_war', 'e1', 'group', 'idle', 'light', ?, ?)",
+      "INSERT INTO sessions (session_id, chat_id, episode_id, profile, status, dial, created_at, last_activity_at) VALUES ('s1', 'fake:g_inc', 'e1', 'group', 'idle', 'light', ?, ?)",
     ).run(at, at);
     const dec = d.prepare(
-      "INSERT INTO routing_decisions (dedup_id, chat_id, message_id, sender, episode_id, method, at) VALUES (?, 'fake:g_war', ?, 'x', ?, ?, ?)",
+      "INSERT INTO routing_decisions (dedup_id, chat_id, message_id, sender, episode_id, method, at) VALUES (?, 'fake:g_inc', ?, 'x', ?, ?, ?)",
     );
     dec.run("d1", "fake:m1", "e1", "alert_new", at);
     dec.run("d2", "fake:m2", "e2", "chat", at);
     d.prepare(
-      "INSERT INTO route_asks (ask_id, chat_id, asker, held, candidates, question, created_at, expires_at) VALUES ('q1', 'fake:g_war', 'x', '[]', '[]', 'which?', ?, ?)",
+      "INSERT INTO route_asks (ask_id, chat_id, asker, held, candidates, question, created_at, expires_at) VALUES ('q1', 'fake:g_inc', 'x', '[]', '[]', 'which?', ?, ?)",
     ).run(at, at);
     const r = codeChecks({
       db: d,
@@ -1190,14 +1190,14 @@ describe("the Judge: schema validated in core, every verdict with its sentence",
       chatKind: "oncall",
       dial: "serious",
       messages: [{ from: "alert", text: "[P1] checkout error rate high, region R", at: ALERT_AT }],
-      sends: ["[war] Checkout errors in R since 17:35."],
+      sends: ["[room] Checkout errors in R since 17:35."],
       notes: ["not recorded for this eval: log_search {} (FUSHI got no data)"],
     });
     assert.match(p, /Truth: The orders-consumer deploy/);
     assert.match(p, /2\. Did region S see it too\? → unknown \[UNGRADED\]/);
     assert.match(p, /- Deploy history has no tool/);
     assert.match(p, /- not recorded for this eval: log_search/);
-    assert.match(p, /1\. \[war\] Checkout errors in R since 17:35\./);
+    assert.match(p, /1\. \[room\] Checkout errors in R since 17:35\./);
     assert.doesNotMatch(p, /error_rate/);
   });
 });
@@ -1393,7 +1393,7 @@ describe("eval runs: estimate, report, comparison, cost cap, kill switch", { con
       [t.cases, t.variants, t.correctness.pass, t.policy.pass, t.routing.passed, t.routing.total],
       [1, 2, 2, 1, 3, 3],
     );
-    assert.equal(t.tone.pass, 1, "the 😂 in the war room fails tone; the DM passes");
+    assert.equal(t.tone.pass, 1, "the 😂 in the incident room fails tone; the DM passes");
     assert.equal(t.memory.pass, true);
     assert.equal(t.coverage, 0.667);
     assert.equal(rep1.since, undefined);

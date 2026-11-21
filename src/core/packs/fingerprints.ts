@@ -1,5 +1,5 @@
 // CLI fingerprints (skills and packs, owner decision 2026-11-14): the programs tool manifests run as
-// `command[0]` (the company CLIs on PATH, interpreters) are hashed when the packs load. When one changes,
+// `command[0]` (the credentialed CLIs on PATH, interpreters) are hashed when the packs load. When one changes,
 // the owner is told once in the DM, naming the tools that run it. Nothing is ever blocked: it is the same
 // supply-chain view one level below the pinned sources.
 import { createHash } from "node:crypto";

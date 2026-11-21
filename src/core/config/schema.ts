@@ -42,10 +42,10 @@ export function aclSchema(adapters: readonly string[]) {
       .optional(),
     /**
      * User-level data in this chat (skills and packs, owner decision 2026-11-14): `allowed` lets replies here
-     * carry identifiers (user, conversation, device and message IDs, raw log lines) and gives the chat's
+     * carry identifiers (IDs such as user, account and record IDs, raw log lines) and gives the chat's
      * group session the packs' `user-level` group tools. Phone numbers, emails and secrets are still
      * blocked. Off unless the owner turns it on (`/fushi userlevel <chat> on`, or the setup card); never in
-     * effect while the group has members from outside the company.
+     * effect while the group has members from outside your organisation.
      */
     userLevel: z.literal("allowed").optional(),
   };
@@ -281,7 +281,7 @@ export const PersonaConfig = z
       .object({
         /**
          * Internal hosts, the organisation's own: the sandbox's network allowlist for owner and coding
-         * sessions and the risk classifier's "inside the company" test (src/core/network/hosts.ts):
+         * sessions and the risk classifier's "inside your organisation" test (src/core/network/hosts.ts):
          * `example.com` matches itself and its subdomains, `*.example.com` its subdomains only, an IPv4
          * address only itself. fushid adds to it when the owner taps "Allow for sessions" on a blocked-host
          * card (never the model). The deprecated `companyHosts` below is merged in at load.
@@ -297,11 +297,11 @@ export const PersonaConfig = z
         companyHosts: hostPatternArray(INTERNAL_HOSTS_MAX).optional(),
         /**
          * Public documentation hosts a session's `WebFetch` may read without the owner's tap, besides the
-         * company hosts. Same patterns; empty by default.
+         * internal hosts. Same patterns; empty by default.
          */
         publicDocHosts: hostPatternList(50),
         /**
-         * Documentation hosts a coding session may reach (T12, Q6), besides the company hosts: its `WebFetch`
+         * Documentation hosts a coding session may reach (T12, Q6), besides the internal hosts: its `WebFetch`
          * and its process's network allowlist. Owner-maintained; fushid reads it again when config.yaml
          * changes. Content fetched from them marks the session. Same patterns; empty by default.
          */
@@ -311,7 +311,7 @@ export const PersonaConfig = z
          * only `internalHosts`, `docHosts` and repo `hosts` entries a `private` pattern covers (the same
          * pattern, or a wider one). `multiTenant` hosts (package registries, code hosts, SaaS APIs where any
          * tenant can receive data) are denied in every sandbox, and reached only through pack tools and
-         * fushid's own tools. `credentialed` hosts (a company API that accepts the owner's own login token,
+         * fushid's own tools. `credentialed` hosts (an internal API that accepts the owner's own login token,
          * which a CLI keeps in the home an owner session can read) are the same: denied in every sandbox,
          * reached only through manifest tools' per-call proxy, and never allowed from a host card. An entry
          * no kind covers counts as multi-tenant (fail closed); fushid lists those at start for the owner to
@@ -588,7 +588,7 @@ export const PersonaConfig = z
       .strict()
       .prefault({}),
     /**
-     * The company's own registrable domains (`example-corp.test`), the one list of company-owned names: each
+     * Your organisation's own registrable domains (`example-corp.test`), the one list of organisation-owned names: each
      * covers the domain, its apex and every subdomain. The researcher never fetches them (safeguards §5, and
      * it isn't offered while the list is empty); the network floor's start note names a listed host under
      * them that no `sessions.hostKinds` entry classifies (§3: it still counts as multi-tenant). What a
@@ -603,14 +603,22 @@ export const PersonaConfig = z
       .prefault({}),
     /**
      * The quarantined researcher (safeguards §5): web research for group sessions and owner sessions,
-     * from people's own words. Its `WebFetch` runs on this machine, inside the company network, so it is
-     * offered only once `enabled` is true and `company.domains` names the company's own domains (refused,
-     * besides `sessions.internalHosts` and the floor's private and credentialed hosts). Off by default. Read
-     * at start.
+     * from people's own words. Its `WebFetch` runs on this machine, inside your organisation's network, so
+     * it is offered only once `enabled` is true and `company.domains` names your organisation's own domains
+     * (refused, besides `sessions.internalHosts` and the floor's private and credentialed hosts), or
+     * `internalNetwork` says there is no such network. Off by default. Read at start.
      */
     research: z
       .object({
         enabled: z.boolean().default(false),
+        /**
+         * Whether this machine is on an internal network whose names a fetch could reach (an intranet, a
+         * VPN). True by default, which fails closed: no research until `company.domains` lists your
+         * organisation's own domains. Set it false only for an install with no internal network at all;
+         * research is then offered with `company.domains` empty (any domains listed are still refused), and
+         * `fushi doctor` says so.
+         */
+        internalNetwork: z.boolean().default(true),
         /**
          * Deprecated (v0.3.2's name for `company.domains`): still accepted, so a config written for it loads
          * (and a rollback to a release that knew only this name still loads the new one's config), and
@@ -885,7 +893,7 @@ export const RepoEntry = z
       .optional(),
     /**
      * The repo's service index (knowledge walkthrough §2.8): the tracked files matching `files` (a glob,
-     * repo-relative, YAML or JSON) at the repo's read commit, and the field path in each (`resources[].name`)
+     * repo-relative, YAML or JSON) at the repo's read commit, and the field path in each (`items[].id`)
      * that holds the service names. fushid maps each name to the folder holding its file, and rebuilds the
      * map when the commit moves. Sessions get a hint when a message or a tool call names one, and
      * `service_lookup`.
@@ -898,7 +906,7 @@ export const RepoEntry = z
           .max(200)
           .regex(/^[A-Za-z0-9._*?/{},-]+$/, "a glob of repo-relative paths")
           .refine((p) => !p.startsWith("/") && !p.split("/").some((x) => x === ".."), "relative, no .."),
-        name: z.string().min(1).max(200).regex(FIELD_PATH, "a field path like resources[].name"),
+        name: z.string().min(1).max(200).regex(FIELD_PATH, "a field path like items[].id"),
       })
       .strict()
       .optional(),
@@ -980,7 +988,7 @@ export function remoteProblem(url: string): string | undefined {
 }
 
 /**
- * Whether a remote is a folder on this Mac (an absolute or `~/` path, or a `file://` URL): git serves a fetch
+ * Whether a remote is a folder on this machine (an absolute or `~/` path, or a `file://` URL): git serves a fetch
  * from it, and receives a push into it, with that repo's own config and hooks, outside any sandbox. Such a
  * repo is never `allow: code` (src/core/workspace/repos.ts), and fushid never pushes to one.
  */

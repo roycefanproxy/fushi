@@ -824,7 +824,7 @@ describe("approvals (e): the chat platform down", () => {
 });
 
 describe("approvals (f): 24 h expiry", () => {
-  it("the sweeper denies on the wall clock (a timer a sleeping Mac delayed), the session told, the card edited", async () => {
+  it("the sweeper denies on the wall clock (a timer a sleeping machine delayed), the session told, the card edited", async () => {
     const s = setup();
     const g = guardFor(s);
     const held = g.pre("Bash", { command: "rm -rf ~/a" }, "t1");
@@ -833,7 +833,7 @@ describe("approvals (f): 24 h expiry", () => {
       { request: "x", why: "y" },
     );
     await s.flush();
-    // The wall clock jumps past the expiry without the timers firing (the Mac slept).
+    // The wall clock jumps past the expiry without the timers firing (the machine slept).
     s.clock.now = T0 + APPROVAL_TTL_MS + 1000;
     assert.equal(s.desk.sweep(), 2);
     assert.equal((await held).permissionDecisionReason, "No decision in 24 hours.");

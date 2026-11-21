@@ -640,7 +640,7 @@ export function buildFushiServer(o: FushiToolsOptions): FushiServer {
       tool(
         "session_note",
         [
-          "Record facts of this session for its session card (kept across compaction): the task for this session only, the deployed commit you read code at, a short label.",
+          "Record facts of this session for its session card (kept across compaction): the task for this session only, the commit you read code at (a deployed one, if a pack provides it), a short label.",
           ...(withNow
             ? [
                 "`now`: one line on what you are doing right now; it shows at the top of your progress card, replaced each time, and notifies nobody (not kept).",
@@ -653,7 +653,7 @@ export function buildFushiServer(o: FushiToolsOptions): FushiServer {
             .string()
             .regex(/^[0-9a-f]{7,40}$/)
             .optional()
-            .describe("The deployed commit hash."),
+            .describe("The commit hash you read code at (a deployed one, if a pack provides it)."),
           label: z.string().max(60).optional().describe("A short label for this thread."),
           ...(withNow
             ? {
@@ -854,7 +854,10 @@ export function buildFushiServer(o: FushiToolsOptions): FushiServer {
         {
           goal: z.enum(["fix", "reproduce"]).describe("`fix` or `reproduce`."),
           repo: z.string().max(64).describe("A repo registry id that allows coding."),
-          base: z.string().max(200).describe("The deployed commit hash, or the repo's default branch."),
+          base: z
+            .string()
+            .max(200)
+            .describe("A deployed commit hash, if a pack provides one, else the repo's default branch."),
           evidence: z.array(z.string().max(500)).max(10).optional().describe("Links to the findings."),
           suspectedLocation: z.string().max(300).optional().describe("`file:line@commit`."),
           scope: z.string().max(2000).describe("What to change."),
@@ -1056,7 +1059,7 @@ export function buildFushiServer(o: FushiToolsOptions): FushiServer {
     tools.push(
       tool(
         "workspace_request",
-        "Ask fushid to change your workspace or the owner's Mac, on the owner's own request in this turn only; the owner gets a card showing the exact change and nothing happens before their tap. Actions: `install` (exactly `brew install|reinstall|upgrade|uninstall <formula…>`, `pnpm add -g <package…>` or `npm install -g <package…>` with names only, or a project's dependencies with `pnpm install --frozen-lockfile` or `npm ci` and `path`, a folder granted to you, run with install scripts off; never run a package manager with Bash), `clone` (`remote`: a repo on a company or known code host; optional `defaultBranch`, `name`, `purpose`), `convert` (`repo`: one that reads the owner's checkout gets FUSHI's own clone from its origin), `import` (`path`: a git repo folder on this Mac becomes a FUSHI clone of it), `remove` (`repo`: off FUSHI's repo list; the owner's checkout is never touched), `close` (`tree`: a coding tree's id or branch), `rename` (`repo` and its new `name`). `repo` is the repo's id (from `workspace`); never use Bash for these.",
+        "Ask fushid to change your workspace or this machine, on the owner's own request in this turn only; the owner gets a card showing the exact change and nothing happens before their tap. Actions: `install` (exactly `brew install|reinstall|upgrade|uninstall <formula…>`, `pnpm add -g <package…>` or `npm install -g <package…>` with names only, or a project's dependencies with `pnpm install --frozen-lockfile` or `npm ci` and `path`, a folder granted to you, run with install scripts off; never run a package manager with Bash), `clone` (`remote`: a repo on an internal or known code host; optional `defaultBranch`, `name`, `purpose`), `convert` (`repo`: one that reads the owner's checkout gets FUSHI's own clone from its origin), `import` (`path`: a git repo folder on this machine becomes a FUSHI clone of it), `remove` (`repo`: off FUSHI's repo list; the owner's checkout is never touched), `close` (`tree`: a coding tree's id or branch), `rename` (`repo` and its new `name`). `repo` is the repo's id (from `workspace`); never use Bash for these.",
         {
           action: z
             .enum(["install", "clone", "convert", "import", "remove", "close", "rename"])
@@ -1131,7 +1134,7 @@ export function buildFushiServer(o: FushiToolsOptions): FushiServer {
             .max(200)
             .optional()
             .describe("A 5-field cron expression (`30 9 * * 1-5`: weekdays 09:30); required for a new job."),
-          timeZone: z.string().max(64).optional().describe("An IANA time zone; default the owner's Mac's."),
+          timeZone: z.string().max(64).optional().describe("An IANA time zone; default this machine's."),
           destination: z
             .string()
             .max(200)
@@ -1171,7 +1174,9 @@ export function buildFushiServer(o: FushiToolsOptions): FushiServer {
             .string()
             .max(40)
             .optional()
-            .describe("An RFC 3339 time with its offset (`2026-11-13T17:00:00+08:00`)."),
+            .describe(
+              "An RFC 3339 time with its offset (`2026-11-13T17:00:00Z`, or with a local offset such as `-05:00`).",
+            ),
           condition: z
             .object({
               tool: z.string().min(1).max(64).describe("A manifest tool this session has, by name."),

@@ -231,7 +231,7 @@ describe("Lark inbound normalisation", () => {
     assert.equal(e.senderId, "lark:ou_alertbot");
   });
 
-  it("carries the sender's own tenant (another company), and fails closed when it is missing", async () => {
+  it("carries the sender's own tenant (another organisation), and fails closed when it is missing", async () => {
     const { platform, events } = await started();
     await platform.message({
       id: "om_5",
@@ -2434,7 +2434,7 @@ describe("Lark cards and shared groups someone sent", () => {
   const APP = "cli_0123456789abcdef";
   /** A card from an alerting bot, in the shape the message list gives back. */
   const ALERT_CARD = {
-    title: " [Firing][P1] ledger-api High Error Rate - checkout-svc",
+    title: " [FIRING:1] LedgerErrorRate (checkout-svc P1)",
     elements: [
       [
         { tag: "text", text: "Service:" },
@@ -2451,7 +2451,7 @@ describe("Lark cards and shared groups someone sent", () => {
     ],
   };
   const ALERT_TEXT = [
-    "[Firing][P1] ledger-api High Error Rate - checkout-svc",
+    "[FIRING:1] LedgerErrorRate (checkout-svc P1)",
     "Service: checkout-svc",
     "🔗 Details (https://alerts.example.test/v?error_id=e-77&from=1)",
     "@Alice take a look",
@@ -2618,7 +2618,7 @@ describe("Lark cards and shared groups someone sent", () => {
     assert.equal(lines[0], "[forwarded history: 1 message]");
     assert.match(
       lines[1] ?? "",
-      /^\[bot 1 · 2026-11-13 06:20Z\] \[Firing\]\[P1\] ledger-api High Error Rate/,
+      /^\[bot 1 · 2026-11-13 06:20Z\] \[FIRING:1\] LedgerErrorRate \(checkout-svc P1\)/,
     );
     assert.ok(fw.text.includes("  🔗 Details (https://alerts.example.test/v?error_id=e-77&from=1)"), fw.text);
     assert.ok(fw.text.includes("  @Alice take a look"), fw.text);

@@ -140,7 +140,7 @@ describe("Lark `fits`: today's exact limits", () => {
       },
       suggestedKind: "oncall",
       suggestedWhy: 'the name says "oncall"',
-      warning: "3 members are from outside the company. Leave group suggested.",
+      warning: "3 members are from outside your organisation. Leave group suggested.",
       token: { purpose: "setup", refId: `lark:oc_${n}`, hash: "a".repeat(64), nonce: "0".repeat(32) },
       buttons: [
         { label: "Allow as oncall", choice: "allow_oncall", style: "primary" },

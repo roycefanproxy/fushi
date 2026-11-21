@@ -301,7 +301,7 @@ export const ToolSpec = z
      * duration such as `1h`, ending at the call); `startAgo` and `endAgo` a past one, as a pair (each a
      * duration or such an enum: the window starts and ends that long before the call); `start` and `end`
      * an absolute one (text or epoch seconds; `end` defaults to the call's time), read in `zone` (an
-     * offset such as `+08:00`; UTC when absent) when they carry none.
+     * offset such as `-05:00`; UTC when absent) when they carry none.
      */
     window: z
       .object({
@@ -314,7 +314,7 @@ export const ToolSpec = z
         end: z.string().optional(),
         zone: z
           .string()
-          .regex(/^(?:Z|[+-](?:0\d|1[0-4]):[0-5]\d)$/, "an offset such as +08:00, or Z")
+          .regex(/^(?:Z|[+-](?:0\d|1[0-4]):[0-5]\d)$/, "an offset such as -05:00, or Z")
           .optional(),
       })
       .strict()

@@ -77,7 +77,7 @@ describe("who sees which doc (§2.3)", () => {
     assert.deepEqual(ids(plain), ids(team));
     assert.deepEqual(ids(coding), []);
   });
-  it("e.2′ never a restricted doc where outside-company members are, even when listed", () => {
+  it("e.2′ never a restricted doc where members from outside your organisation are, even when listed", () => {
     assert.ok(!ids({ ...sec, outsideMembers: true }).includes("acme/security/gateway-auth-bypass"));
   });
 });

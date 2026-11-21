@@ -231,7 +231,7 @@ const job: v1.JobSummary = {
   kind: "timed",
   label: "oncall handover",
   schedule: "30 9 * * 1-5",
-  timeZone: "Asia/Singapore",
+  timeZone: "Europe/Paris",
   destinationChatId: "lark:oc_2b9d",
   brief: "Post the oncall handover: open alerts, incidents in the last 24 h, who is on call.",
   posts: "always",
@@ -462,7 +462,7 @@ const methodExamples: { [M in v1.MethodName]: Example<M> } = {
           recordings: 15,
           usable: 12,
           coarse: 0,
-          window: { start: "2026-10-02T17:00:00+08:00", end: "2026-10-02T19:30:00+08:00" },
+          window: { start: "2026-10-02T17:00:00Z", end: "2026-10-02T19:30:00Z" },
           problems: [],
           details: [
             "07-log_search.json: artifact",
@@ -539,9 +539,9 @@ const methodExamples: { [M in v1.MethodName]: Example<M> } = {
     params: { last: true },
     result: {
       window: {
-        from: "2026-11-08T16:00:00.000Z",
-        to: "2026-11-15T16:00:00.000Z",
-        timeZone: "Asia/Singapore",
+        from: "2026-11-08T23:00:00.000Z",
+        to: "2026-11-15T23:00:00.000Z",
+        timeZone: "Europe/Paris",
       },
       reliability: {
         questions: 14,
@@ -565,7 +565,7 @@ const methodExamples: { [M in v1.MethodName]: Example<M> } = {
         approvals: { count: 0, lines: [] },
       },
       cost: { usd: 3.1, turns: 52 },
-      lines: ["**Last week** · Mon 11-09 – Sun 11-15 (Asia/Singapore)"],
+      lines: ["**Last week** · Mon 11-09 – Sun 11-15 (Europe/Paris)"],
     },
   },
   "daemon.env": {
@@ -680,7 +680,7 @@ const methodExamples: { [M in v1.MethodName]: Example<M> } = {
     result: {
       fact: {
         ...fact,
-        text: "The oncall handover summary goes to the oncall group at 09:30 on weekdays, Singapore time.",
+        text: "The oncall handover summary goes to the oncall group at 09:30 on weekdays, local time.",
       },
     },
   },

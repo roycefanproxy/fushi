@@ -1,5 +1,5 @@
 // T14: loading packs (skills, tool manifests, policy and knowledge docs: data, not code), linking their
-// skills into owner sessions, and the packs' policy (alert keys, war rooms, ID and person patterns). Skills
+// skills into owner sessions, and the packs' policy (alert keys, incident rooms, ID and person patterns). Skills
 // and packs: pinned source snapshots, the lock, each session's explicit skill set, updates, fingerprints.
 export * from "./fingerprints.ts";
 export * from "./git.ts";

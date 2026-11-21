@@ -563,7 +563,7 @@ export function compose(o: ComposeOptions): Fushid {
     requested: () => card.changed(),
     resolved: () => card.changed(),
   });
-  // T10: expiry on the wall clock each minute (a timer can fire late after the Mac slept). T17: the save
+  // T10: expiry on the wall clock each minute (a timer can fire late after the machine slept). T17: the save
   // cards due (an incident episode quiet for the chat window) go, and open ones past 7 days expire.
   const sweeper = setInterval(() => {
     s.desk.sweep();
@@ -770,7 +770,7 @@ export function compose(o: ComposeOptions): Fushid {
     voice: base.voice,
     people: base.people,
     ...(base.shell ? { env: () => base.shell?.report() as ReturnType<ShellEnv["report"]> } : {}),
-    // T11: `/fushi topics …`, and pending war-room shares linked when the owner allows the group.
+    // T11: `/fushi topics …`, and pending incident-room shares linked when the owner allows the group.
     topics: { command: (a) => s.linker.command(a), groupAllowed: (chatId) => s.linker.groupAllowed(chatId) },
     // T12: `/fushi coding …`.
     coding: { command: (a, by) => s.coding.command(a, by) },
@@ -967,7 +967,7 @@ export function compose(o: ComposeOptions): Fushid {
             // The upgrade's lines a start owes (the last switch's outcome), once the chat can take them.
             void upgrades.connected().catch((err: unknown) => log(`upgrade: ${(err as Error).message}`));
             // A parked spare for the routing model, so the first unclear message doesn't wait for a start;
-            // one that failed while the network was down (or the Mac asleep) is retried now.
+            // one that failed while the network was down (or the machine asleep) is retried now.
             s.routeModel.rewarm?.();
           },
           disconnected: (error) => {
@@ -1439,7 +1439,7 @@ function sessionsAndRouting(
     );
   // The network floor (safeguards §3): a host no kind covers counts as multi-tenant and leaves every
   // sandbox; the owner is told which, once per start, to classify them in config.yaml (a host under
-  // `company.domains` gets its own line, and a company host outside them is named: a possible typo).
+  // `company.domains` gets its own line, and an internal host outside them is named: a possible typo).
   {
     const kinds = config.persona.sessions.hostKinds;
     const listed = [
@@ -1692,8 +1692,9 @@ function sessionsAndRouting(
     onStderr: (t) => log(`research model: ${t.trim().slice(0, 300)}`),
     log,
   });
-  // Offered only once the owner turned it on and named the company's domains (its fetches run inside the
-  // company network); otherwise the owner hears why once (per reason), and `fushi doctor` says it.
+  // Offered only once the owner turned it on and named your organisation's domains (its fetches run inside
+  // your organisation's network), or said this machine has no internal network (`research.internalNetwork:
+  // false`); otherwise the owner hears why once (per reason), and `fushi doctor` says it.
   const researchReady = researchReadiness(config.persona);
   // The deprecated `research.companyDomains` is read as part of `company.domains`; the owner hears once to
   // move it.
@@ -2115,7 +2116,7 @@ function sessionsAndRouting(
     // `daemon.status`'s `research`: only where the runtime can research at all.
     research: researchModel
       ? researchReady.offered
-        ? { offered: true }
+        ? { offered: true, ...(researchReady.note ? { note: researchReady.note } : {}) }
         : { offered: false, missing: researchReady.missing }
       : undefined,
   };
@@ -2408,7 +2409,7 @@ function installedPacks(
     get dirs() {
       return { bundled, knowledge: state.load.knowledgeDirs };
     },
-    // T11's TopicPolicy port, backed by the packs' policy in force (alert keys, ID patterns, war rooms; person fields kept).
+    // T11's TopicPolicy port, backed by the packs' policy in force (alert keys, ID patterns, incident rooms; person fields kept).
     topicPolicy: {
       idAnchors: (text: string) => topicPolicy.idAnchors(text),
       alertKeys: (a: Parameters<TopicPolicy["alertKeys"]>[0]) => topicPolicy.alertKeys(a),

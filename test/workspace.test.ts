@@ -381,7 +381,7 @@ describe("workspace: an imported folder can't be `allow: code`", () => {
     const local = checkRegistry(t.entry(t.gitDir), t.paths, home, t.ready(t.gitDir));
     assert.equal(local.repos[0]?.allow, "read");
     assert.deepEqual(local.refused, [
-      { repo: "lib", reason: "its remote is a folder on this Mac; coding needs its code-host remote" },
+      { repo: "lib", reason: "its remote is a folder on this machine; coding needs its code-host remote" },
     ]);
     assert.deepEqual(local.notes, [
       "lib: set `remote:` to its code host (its origin, `git@github.com:acme/lib.git`), then coding is allowed.",
@@ -410,7 +410,7 @@ describe("workspace: the live view, scoped", () => {
     const w = await world({
       workspace: true,
       extraYaml: () =>
-        `  - id: acme_monorepo\n    gitDir: ${join(side.work, ".git")}\n    worktreeDir: ${join(side.work, ".worktrees")}\n    defaultBranch: main\n    allow: read\n    purpose: the messaging backend\n`,
+        `  - id: acme_app\n    gitDir: ${join(side.work, ".git")}\n    worktreeDir: ${join(side.work, ".worktrees")}\n    defaultBranch: main\n    allow: read\n    purpose: the main backend\n`,
     });
     const tip = (await git(["-C", side.work, "rev-parse", "HEAD"])).trim();
     const v = await w.workspace.view({ profile: "owner" });
@@ -426,7 +426,7 @@ describe("workspace: the live view, scoped", () => {
     assert.match(
       v,
       new RegExp(
-        `- acme_monorepo · name: acme_monorepo · purpose: the messaging backend\\n  kind: reads your checkout \\(FUSHI has no clone of it\\) · path: ${side.work}`,
+        `- acme_app · name: acme_app · purpose: the main backend\\n  kind: reads your checkout \\(FUSHI has no clone of it\\) · path: ${side.work}`,
       ),
     );
     assert.match(v, new RegExp(`default branch: main at ${tip}`));
@@ -441,7 +441,7 @@ describe("workspace: the live view, scoped", () => {
     assert.match(await w.workspace.view({ profile: "owner" }), /dirty \(uncommitted changes\)/);
     // Coding: its own repo and tree only.
     const mine = await w.workspace.view({ profile: "coding", repoId: "mono", sessionId: s.sid });
-    assert.ok(!mine.includes("acme_monorepo"));
+    assert.ok(!mine.includes("acme_app"));
     assert.match(mine, /- mono · branch fushi\//);
     const other = await w.workspace.view({ profile: "coding", repoId: "mono", sessionId: "s-other" });
     assert.match(other, /Coding trees:\n- none/);
@@ -449,7 +449,7 @@ describe("workspace: the live view, scoped", () => {
     const group = await w.workspace.view({ profile: "group" });
     assert.equal(
       group,
-      "Repos open to this group (live, from fushid):\n- mono · name: mono\n- acme_monorepo · name: acme_monorepo · purpose: the messaging backend",
+      "Repos open to this group (live, from fushid):\n- mono · name: mono\n- acme_app · name: acme_app · purpose: the main backend",
     );
     assert.ok(!group.includes("/"));
   });
@@ -484,7 +484,7 @@ describe("workspace_fetch: FUSHI's clone now, once a minute; never the owner's c
     const w = await world({
       workspace: true,
       extraYaml: () =>
-        `  - id: acme_monorepo\n    gitDir: ${join(side.work, ".git")}\n    worktreeDir: ${join(side.work, ".worktrees")}\n    defaultBranch: main\n    allow: read\n`,
+        `  - id: acme_app\n    gitDir: ${join(side.work, ".git")}\n    worktreeDir: ${join(side.work, ".worktrees")}\n    defaultBranch: main\n    allow: read\n`,
     });
     writeFileSync(join(w.mono, "pay", "more.go"), "package pay\n");
     await git(["-C", w.mono, "add", "."]);
@@ -499,17 +499,17 @@ describe("workspace_fetch: FUSHI's clone now, once a minute; never the owner's c
     assert.match(again.text, /once a minute per repo/);
     w.clock.now += 61_000;
     assert.ok((await w.workspace.fetch("mono", { profile: "owner" }, OWNER)).ok);
-    const legacy = await w.workspace.fetch("acme_monorepo", { profile: "owner" }, OWNER);
+    const legacy = await w.workspace.fetch("acme_app", { profile: "owner" }, OWNER);
     assert.equal(legacy.ok, false);
     assert.match(legacy.text, /reads your checkout: FUSHI never fetches it. Fetch it yourself/);
     // A coding session fetches only its own repo.
-    const no = await w.workspace.fetch("acme_monorepo", { profile: "coding", repoId: "mono" }, OWNER);
-    assert.match(no.text, /no repo "acme_monorepo"/);
+    const no = await w.workspace.fetch("acme_app", { profile: "coding", repoId: "mono" }, OWNER);
+    assert.match(no.text, /no repo "acme_app"/);
   });
 });
 
 describe("workspace_request: each action's card and result", () => {
-  it("clone: a company or known code host only; a new owner-only read entry with a generated id", async () => {
+  it("clone: an internal or known code host only; a new owner-only read entry with a generated id", async () => {
     const w = await world({ workspace: true });
     const dir = outsideTmp();
     const fake = {
@@ -529,7 +529,7 @@ describe("workspace_request: each action's card and result", () => {
     });
     assert.match(
       (ws.plan({ action: "clone", remote: "https://evil.example/x.git" }) as { reason: string }).reason,
-      /neither a company host nor a known code host/,
+      /neither an internal host nor a known code host/,
     );
     assert.match(
       (ws.plan({ action: "clone", remote: w.origin }) as { reason: string }).reason,
@@ -568,37 +568,37 @@ describe("workspace_request: each action's card and result", () => {
     const w = await world({
       workspace: true,
       extraYaml: () =>
-        `  - id: acme_monorepo\n    gitDir: ${join(side.work, ".git")}\n    worktreeDir: ${join(side.work, ".worktrees")}\n    defaultBranch: main\n    allow: read\n`,
+        `  - id: acme_app\n    gitDir: ${join(side.work, ".git")}\n    worktreeDir: ${join(side.work, ".worktrees")}\n    defaultBranch: main\n    allow: read\n`,
     });
     const ws = w.workspace;
-    const conv = { action: "convert", repo: "acme_monorepo" };
+    const conv = { action: "convert", repo: "acme_app" };
     const p = ws.plan(conv);
     assert.ok(p.ok, p.ok ? "" : p.reason);
-    assert.equal(p.plan.title, "Move `acme_monorepo` to FUSHI's own clone?");
+    assert.equal(p.plan.title, "Move `acme_app` to FUSHI's own clone?");
     assert.equal(
       p.plan.action,
-      `repos.yaml: acme_monorepo gets \`remote: ${side.origin}\` (your checkout's origin)`,
+      `repos.yaml: acme_app gets \`remote: ${side.origin}\` (your checkout's origin)`,
     );
     const done = await ws.run(conv, OWNER);
     assert.ok(done.ok, done.text);
-    assert.equal(w.repos.get("acme_monorepo")?.remote, side.origin);
+    assert.equal(w.repos.get("acme_app")?.remote, side.origin);
     assert.match((ws.plan(conv) as { reason: string }).reason, /FUSHI's own clone already/);
     // Rename: only `name`; the id stays the key.
-    const ren = { action: "rename", repo: "acme_monorepo", name: "Messaging" };
+    const ren = { action: "rename", repo: "acme_app", name: "Backend" };
     assert.ok(ws.plan(ren).ok);
     assert.ok((await ws.run(ren, OWNER)).ok);
     const e = (parse(readFileSync(w.paths.reposFile, "utf8")) as { repos: Array<Record<string, unknown>> })
       .repos[1];
-    assert.equal(e?.id, "acme_monorepo");
-    assert.equal(e?.name, "Messaging");
-    const byName = ws.resolveRepo("messaging");
-    assert.equal(byName.ok ? byName.repo.id : byName.reason, "acme_monorepo");
+    assert.equal(e?.id, "acme_app");
+    assert.equal(e?.name, "Backend");
+    const byName = ws.resolveRepo("backend");
+    assert.equal(byName.ok ? byName.repo.id : byName.reason, "acme_app");
     assert.match(
-      (ws.plan({ action: "rename", repo: "mono", name: "messaging" }) as { reason: string }).reason,
-      /already acme_monorepo's name/,
+      (ws.plan({ action: "rename", repo: "mono", name: "backend" }) as { reason: string }).reason,
+      /already acme_app's name/,
     );
     // A changed file between the card and the tap refuses.
-    const rem = { action: "remove", repo: "Messaging" };
+    const rem = { action: "remove", repo: "Backend" };
     const rp = ws.plan(rem);
     assert.ok(rp.ok);
     assert.match(rp.plan.reasons.join(" "), /never touched/);
@@ -607,7 +607,7 @@ describe("workspace_request: each action's card and result", () => {
     assert.ok(ws.plan(rem).ok);
     const removed = await ws.run(rem, OWNER);
     assert.ok(removed.ok, removed.text);
-    assert.equal(w.repos.get("acme_monorepo"), undefined);
+    assert.equal(w.repos.get("acme_app"), undefined);
     assert.match(readFileSync(w.paths.reposFile, "utf8"), /# the owner's note/);
     // The checkout is untouched.
     assert.equal(readFileSync(join(side.work, "README"), "utf8"), "side\n");
@@ -654,40 +654,40 @@ describe("workspace_request: each action's card and result", () => {
     // refused once it was replaced).
     const bad = await w.sdk.last.pre(tool, { action: "clone", remote: "https://evil.example/x.git" }, "t2");
     assert.equal(bad.permissionDecision, "deny");
-    assert.match(String(bad.permissionDecisionReason), /not asked: .*neither a company host/);
+    assert.match(String(bad.permissionDecisionReason), /not asked: .*neither an internal host/);
     assert.equal(w.approvals.list({ status: "pending" }, undefined, 10).length, 0);
   });
 });
 
 describe("workspace: an eval-like replay of the DM that showed FUSHI guessing", () => {
-  it("'pwd of your acme_monorepo', 'sync to latest master', 'clone it into your workspace': the tools answer with facts", async () => {
+  it("'pwd of your acme_app', 'sync to latest master', 'clone it into your workspace': the tools answer with facts", async () => {
     const dir = outsideTmp();
     const side = await repoWithOrigin(dir, "side");
     const w = await world({
       workspace: true,
       extraYaml: () =>
-        `  - id: acme_monorepo\n    gitDir: ${join(side.work, ".git")}\n    worktreeDir: ${join(side.work, ".worktrees")}\n    defaultBranch: main\n    allow: read\n`,
+        `  - id: acme_app\n    gitDir: ${join(side.work, ".git")}\n    worktreeDir: ${join(side.work, ".worktrees")}\n    defaultBranch: main\n    allow: read\n`,
     });
-    const q = await ownerSession(w, "what's the pwd of your acme_monorepo?");
+    const q = await ownerSession(w, "what's the pwd of your acme_app?");
     assert.ok(q.toolNames().includes("workspace") && q.toolNames().includes("workspace_fetch"));
     // The rule every session is given.
     assert.match(
       JSON.stringify(q.options.systemPrompt),
       /Facts about your own environment \(repos, trees, files, versions\) come from your tools. If no tool tells you, say you don't know./,
     );
-    // 1. "pwd of your acme_monorepo": the path is the owner's checkout, read as is; FUSHI has no clone.
+    // 1. "pwd of your acme_app": the path is the owner's checkout, read as is; FUSHI has no clone.
     const view = (await q.tool("workspace", {})).text;
     assert.match(
       view,
       new RegExp(
-        `acme_monorepo · name: acme_monorepo\\n  kind: reads your checkout \\(FUSHI has no clone of it\\) · path: ${side.work}`,
+        `acme_app · name: acme_app\\n  kind: reads your checkout \\(FUSHI has no clone of it\\) · path: ${side.work}`,
       ),
     );
     for (const invented of ["mirror", "~/.fushi/run", "refreshed on a schedule"])
       assert.ok(!view.includes(invented), invented);
     // 2. "sync to latest master": a checkout-read repo isn't FUSHI's to fetch; FUSHI's own clone is, and the
     //    answer names the new tip.
-    const sync = await q.tool("workspace_fetch", { repo: "acme_monorepo" });
+    const sync = await q.tool("workspace_fetch", { repo: "acme_app" });
     assert.equal(sync.isError, true);
     assert.match(sync.text, /reads your checkout: FUSHI never fetches it/);
     writeFileSync(join(w.mono, "pay", "x.go"), "package pay\n");
@@ -698,19 +698,19 @@ describe("workspace: an eval-like replay of the DM that showed FUSHI guessing", 
     const fetched = await q.tool("workspace_fetch", { repo: "mono" });
     assert.match(fetched.text, new RegExp(`master is now at ${tip}`));
     // 3. "clone it into your workspace": a card for the owner, naming the origin it will clone from.
-    const d = q.pre("mcp__fushi__workspace_request", { action: "convert", repo: "acme_monorepo" }, "c1");
+    const d = q.pre("mcp__fushi__workspace_request", { action: "convert", repo: "acme_app" }, "c1");
     await until(() => w.approvals.list({ status: "pending" }, undefined, 10).length === 1);
-    const card = w.workspace.card({ action: "convert", repo: "acme_monorepo" });
-    assert.equal(card?.title, "Move `acme_monorepo` to FUSHI's own clone?");
+    const card = w.workspace.card({ action: "convert", repo: "acme_app" });
+    assert.equal(card?.title, "Move `acme_app` to FUSHI's own clone?");
     assert.ok(card?.action.includes(side.origin));
     const [a] = w.approvals.list({ status: "pending" }, undefined, 10).map((x) => x.item);
     w.approvals.decide(a?.approvalId as string, a?.actionHash as string, "deny", "chat", OWNER);
     assert.equal((await d).permissionDecision, "deny");
-    assert.equal(w.repos.get("acme_monorepo")?.remote, undefined, "nothing changed without the tap");
+    assert.equal(w.repos.get("acme_app")?.remote, undefined, "nothing changed without the tap");
   });
 });
 
-describe("fetches from a folder on this Mac: upload-pack hardened, local transport only", () => {
+describe("fetches from a folder on this machine: upload-pack hardened, local transport only", () => {
   it("every fetch from a local remote (the seed, the first clone, a scheduled fetch, a commit's) names its own upload-pack and allows only file", async () => {
     // The world's `mono` remote is a local bare repo and its seed is the owner's checkout: both local.
     const w = await world({ workspace: true, localRemote: true });
@@ -734,7 +734,7 @@ describe("fetches from a folder on this Mac: upload-pack hardened, local transpo
     // The folder remote keeps mono read, and the view says why.
     assert.match(
       await w.workspace.view({ profile: "owner" }),
-      /allow: read \(read-only: its remote is a folder on this Mac; coding needs its code-host remote\)/,
+      /allow: read \(read-only: its remote is a folder on this machine; coding needs its code-host remote\)/,
     );
     assert.equal(w.repos.get("mono") && (await w.clones.list())[0]?.tip, sha);
     // FUSHI's clone borrows no other repo's objects.

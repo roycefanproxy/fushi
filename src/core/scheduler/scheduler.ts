@@ -1,7 +1,7 @@
 // The scheduler (T13, walkthrough docs/m0/walkthroughs/scheduler.md): timed jobs, follow-ups and the
 // owner's internal-tool logins. Everything that runs is a session: a job run is a fresh session in the
 // destination chat with that chat's profile, linked to its job; a follow-up resumes the session that set
-// it. A 5 s tick on the wall clock finds what is due (a tick much later than due means the Mac slept):
+// it. A 5 s tick on the wall clock finds what is due (a tick much later than due means the machine slept):
 //   - the persisted stop flag is read in the transaction that starts each run, so nothing starts while
 //     FUSHI is stopped; a slot due while stopped is skipped (`stopped`) and never caught up; a follow-up due
 //     while stopped is skipped for good and the owner told at the due time (Q4);
@@ -108,7 +108,7 @@ export function costLine(perDay: number, budget: { minutes: number; usd?: number
 
 /** The tick: due work is looked for this often on the wall clock. */
 export const TICK_MS = 5_000;
-/** A tick at least this much later than due means the Mac slept (the scheduler's own threshold). */
+/** A tick at least this much later than due means the machine slept (the scheduler's own threshold). */
 export const WAKE_GAP_MS = 20_000;
 /** A missed slot older than this when it could run is skipped, not caught up (Q1). */
 export const CATCH_UP_WITHIN_MS = 6 * 60 * 60 * 1000;
@@ -174,7 +174,7 @@ export interface SchedulerOptions {
   held?: () => boolean;
   /**
    * The destination check before a run starts (and before a draft): the chat is still allowlisted, the bot
-   * a member, nobody from outside the company; `ownerSetUp` lets a `post_only` group through.
+   * a member, nobody from outside your organisation; `ownerSetUp` lets a `post_only` group through.
    */
   checkDestination: (chatId: string, ownerSetUp: boolean) => Promise<DestinationCheck>;
   /** A group's display name, where the adapter knows it. */
@@ -201,7 +201,7 @@ export interface SchedulerOptions {
     action: BuiltinAction,
     run: { jobId: string; slot: Date; lateMs: number; manual: boolean; destinationChatId: string },
   ) => Promise<{ ok: true } | { ok: false; error: string }>;
-  /** The Mac's time zone: drafts without one, and the owner's notices. */
+  /** This machine's time zone: drafts without one, and the owner's notices. */
   timeZone?: () => string;
   now?: () => Date;
   setTimer?: (fn: () => void, ms: number) => unknown;
@@ -442,7 +442,7 @@ export class Scheduler {
       const ago = Math.round(lateMs / 3_600_000);
       this.#notice(
         job,
-        `Job "${job.label}" missed ${this.#at(latest, job.timezone)} while the Mac was asleep or FUSHI was down (${ago} h ago), so it didn't run.${next ? ` Next: ${this.#at(next, job.timezone)}.` : ""}`,
+        `Job "${job.label}" missed ${this.#at(latest, job.timezone)} while this machine was asleep or FUSHI was down (${ago} h ago), so it didn't run.${next ? ` Next: ${this.#at(next, job.timezone)}.` : ""}`,
       );
       return;
     }
@@ -657,7 +657,8 @@ export class Scheduler {
     const chat = this.#acl().chats.find((c) => c.id === job.destinationChatId);
     const name = this.#names.get(job.destinationChatId);
     const last = lastRun(this.#o.db, job.jobId, { ran: true });
-    const late = lateMs > 60_000 ? `, late by ${minutes(lateMs)}: the Mac was asleep or FUSHI was down` : "";
+    const late =
+      lateMs > 60_000 ? `, late by ${minutes(lateMs)}: this machine was asleep or FUSHI was down` : "";
     const lines = [
       `[scheduled run] Job ${job.jobId} "${job.label}", the run for ${slotLabel(slot, job.timezone)} (${job.timezone}), started ${this.#at(now, job.timezone)}${late}.`,
       dm
@@ -883,7 +884,11 @@ export class Scheduler {
     if (a.at !== undefined) {
       const at = typeof a.at === "string" ? parseTime(a.at) : undefined;
       if (!at)
-        return { ok: false, reason: "at: an RFC 3339 time with its offset (`2026-11-13T17:00:00+08:00`)" };
+        return {
+          ok: false,
+          reason:
+            "at: an RFC 3339 time with its offset (`2026-11-13T17:00:00Z`, or with a local offset such as `-05:00`)",
+        };
       if (at.getTime() <= now.getTime()) return { ok: false, reason: "at: that time has passed" };
       const id = this.#create(ctx, { note, at, tz, now });
       return {
@@ -1036,7 +1041,8 @@ export class Scheduler {
       return;
     }
     const lateMs = Math.max(0, now.getTime() - due.getTime());
-    const late = lateMs > 60_000 ? ` (late by ${minutes(lateMs)}: the Mac was asleep or FUSHI was down)` : "";
+    const late =
+      lateMs > 60_000 ? ` (late by ${minutes(lateMs)}: this machine was asleep or FUSHI was down)` : "";
     const lines = [
       `[follow-up] You set this at ${this.#at(new Date(job.createdAt), job.timezone)} for ${this.#at(due, job.timezone)}; it is ${this.#at(now, job.timezone)}${late}.`,
       `Note: ${job.task}`,
@@ -2121,7 +2127,7 @@ export class Scheduler {
 
   /** A send or check refusal in the owner's words. */
   #plain(reason: string): string {
-    if (reason === "outside-members") return "it has a member from outside the company";
+    if (reason === "outside-members") return "it has a member from outside your organisation";
     if (reason === "bot-not-member") return "FUSHI is no longer a member";
     if (reason === "chat-not-allowlisted") return "it is no longer allowlisted";
     if (reason === "post-only") return "it is post_only and this job wasn't set up by the owner";

@@ -206,7 +206,7 @@ describe("coding: fushid pushes the session's own branch (push_branch, owner dec
     assert.ok(!w.calls.some((c) => c.args.includes("push")), "no push ran");
   });
 
-  it("a repo whose remote became a folder on this Mac: an open tree's push is refused, audited, and the owner told", async () => {
+  it("a repo whose remote became a folder on this machine: an open tree's push is refused, audited, and the owner told", async () => {
     const w = await world();
     await approve(w);
     const { row, q, sid } = await session(w);
@@ -220,7 +220,7 @@ describe("coding: fushid pushes the session's own branch (push_branch, owner dec
     assert.equal(w.repos.get("mono")?.allow, "read");
     const r = await w.coding.pushBranch(sid, new AbortController().signal);
     assert.equal(r.ok, false);
-    assert.match(r.text, /remote is a folder on this Mac, so fushid doesn't push it/);
+    assert.match(r.text, /remote is a folder on this machine, so fushid doesn't push it/);
     assert.deepEqual(
       audits(w).map((a) => [a.decision, a.reason]),
       [["refused", "local remote"]],
@@ -230,7 +230,7 @@ describe("coding: fushid pushes the session's own branch (push_branch, owner dec
         (m) =>
           m.message.form === "text" &&
           m.message.text.startsWith(
-            `I didn't push \`${row.branch}\` of mono: its remote is a folder on this Mac`,
+            `I didn't push \`${row.branch}\` of mono: its remote is a folder on this machine`,
           ),
       ),
     );

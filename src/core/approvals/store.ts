@@ -5,7 +5,7 @@
 // `remember`'s memory write, the approval desk for a group's request or brief) learns the outcome through
 // `outcome`; listeners (the desk: cards, follow-ups) hear every request and resolution after its commit.
 // Expiry after 24 hours denies (a timer per approval, and `sweep()` on the wall clock, which catches a
-// timer a sleeping Mac delayed); a stop, a kill or a restart denies with its reason. Nothing is ever
+// timer a sleeping machine delayed); a stop, a kill or a restart denies with its reason. Nothing is ever
 // approved automatically. What the console and the cards show passes `redact` (known secret values).
 import { randomUUID } from "node:crypto";
 import { type Approval, error, type Params } from "../../../protocol/v1.ts";
@@ -245,7 +245,7 @@ export class Approvals {
 
   /**
    * Expires every pending approval past its `expiresAt` on the wall clock (the sweeper, each minute): a
-   * timer can fire late after the Mac slept. Returns how many expired.
+   * timer can fire late after the machine slept. Returns how many expired.
    */
   sweep(): number {
     const now = this.#now().toISOString();

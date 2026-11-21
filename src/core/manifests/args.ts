@@ -12,7 +12,7 @@ const common = {
   optional: z.boolean().default(false),
 };
 
-const FieldPath = z.string().min(1).max(200).regex(FIELD_PATH, "a field path like groups[].members[]");
+const FieldPath = z.string().min(1).max(200).regex(FIELD_PATH, "a field path like zones[].aliases[]");
 
 /**
  * Where an enum argument's aliases are (skills walkthrough §4c): a tracked YAML or JSON file of a

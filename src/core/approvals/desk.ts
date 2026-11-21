@@ -733,7 +733,7 @@ export class ApprovalDesk {
       reasons.push("The session had read outside content (messages from others, alerts, logs or web pages).");
     return {
       form: "approval",
-      title: `Run \`${shown}\` on your Mac? (outside the sandbox)`,
+      title: `Run \`${shown}\` on this machine? (outside the sandbox)`,
       summary: [
         `**Asked by** session ${a.sessionId}${label ? ` (${label})` : ""} in the owner's DM`,
         `**Expires** ${shortTime(a.expiresAt)} (then it's denied) · ${a.approvalId}`,

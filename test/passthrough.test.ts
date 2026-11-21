@@ -52,7 +52,7 @@ const pass = PassthroughSpec.parse({
 
 const tool = (over: Record<string, unknown> = {}) => ({
   name: "acme_read",
-  description: "Read from the company CLI.",
+  description: "Read from the credentialed CLI.",
   command: [PROGRAM],
   timeoutMs: 10_000,
   cap: { bytes: 4096, lines: 50 },
@@ -790,7 +790,7 @@ describe("[mac] a passthrough command under the real Seatbelt profile (a tiny fa
 describe("passthrough output marks the session (safeguards §4)", () => {
   const manifest = `tools:
   - name: acme_read
-    description: Read from the company CLI.
+    description: Read from the credentialed CLI.
     command: [${PROGRAM}]
     timeoutMs: 10000
     cap: { bytes: 4096, lines: 50 }

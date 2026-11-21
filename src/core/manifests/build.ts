@@ -270,7 +270,7 @@ function resolveAlias(
   return { value: hit.value };
 }
 
-/** Says which aliases a call gave: "region: `dc-a1` → `region-b`". */
+/** Says which aliases a call gave: "region: `zone-b1` → `region-b`". */
 export function aliasNote(aliased: readonly Aliased[] | undefined): string | undefined {
   if (!aliased || aliased.length === 0) return undefined;
   return aliased.map((a) => `${a.arg}: \`${a.from}\` → \`${a.to}\``).join("; ");

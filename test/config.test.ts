@@ -56,8 +56,8 @@ describe("loadConfig", () => {
       logins: [],
       process: { env: { include: [], exclude: [] } },
       logs: { maxMiB: 10, keep: 5 },
-      // Safeguards §5: the researcher is off until turned on with the company's domains (`company.domains`).
-      research: { enabled: false },
+      // Safeguards §5: the researcher is off until turned on with your organisation's domains (`company.domains`).
+      research: { enabled: false, internalNetwork: true },
       company: { domains: [] },
       evals: { record: true },
       upgrade: { github: UPSTREAM },

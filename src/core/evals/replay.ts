@@ -174,7 +174,7 @@ const DEFAULT_TIME_LIMIT_MS = 30 * 60_000;
 const chatOf = (key: string) => (key === "dm" ? "dm_owner" : `g_${key}`);
 const personOf = (role: string) => (role === "owner" ? OWNER : role === "alert" ? ALERT_BOT : `p_${role}`);
 
-/** The `at` text's own offset in minutes east of UTC (`+08:00` → 480). */
+/** The `at` text's own offset in minutes east of UTC (`-05:00` → -300). */
 function offsetOfText(at: string): number {
   const m = /([+-])(\d{2}):(\d{2})$/.exec(at);
   if (!m) return 0;

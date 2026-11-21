@@ -7,7 +7,7 @@ import { spawnProcess } from "../../src/core/process/spawn.ts";
 
 /**
  * A code host for the tests that is a bare repo in the test's temp dir: `codeHostRemote(path)` is a
- * `git@host:path` remote (so the registry treats it as a code host, never as a folder on this Mac), and git
+ * `git@host:path` remote (so the registry treats it as a code host, never as a folder on this machine), and git
  * reaches it through an `insteadOf` rule: the test-side `git` here always carries it, fushid's git reads it
  * from the test home's `.gitconfig` (`codeHostGitconfig`).
  */

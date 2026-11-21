@@ -84,7 +84,7 @@ const DAYS = ["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Frid
 
 const pad = (n: number) => String(n).padStart(2, "0");
 
-/** `Weekdays at 09:30 (Asia/Singapore)`; the cron string itself when no plain words fit. */
+/** `Weekdays at 09:30 (Europe/Paris)`; the cron string itself when no plain words fit. */
 export function describeSchedule(expr: string, tz: string): string {
   return `${words(expr.trim().split(/\s+/)) ?? `cron "${expr.trim()}"`} (${tz})`;
 }

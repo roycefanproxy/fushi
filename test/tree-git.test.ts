@@ -211,7 +211,7 @@ describe("fushid's git in a coding tree: a planted .git/commondir", () => {
     }
   });
 
-  it("a remote that is a folder on this Mac is refused before any git runs: nothing reaches it", async () => {
+  it("a remote that is a folder on this machine is refused before any git runs: nothing reaches it", async () => {
     const w = await world({ localRemote: true });
     try {
       for (const remote of [w.origin, `file://${w.origin}`]) {

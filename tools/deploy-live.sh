@@ -277,7 +277,7 @@ prepare() {
     "$node" "$here/engines.ts" "$range" "$nodev" || rc=$?
     case $rc in
       0) ;;
-      1) fail engines "$tag needs Node $range; this Mac has $nodev. Upgrade Node at the terminal first." ;;
+      1) fail engines "$tag needs Node $range; this machine has $nodev. Upgrade Node at the terminal first." ;;
       *) fail engines "$tag's engines.node isn't a range I can read: $range" ;;
     esac
   fi
@@ -293,7 +293,7 @@ prepare() {
     if ! (cd "$partial" && "$pnpm" install --frozen-lockfile --offline) >&2; then
       say "pnpm install --offline failed; trying once with --prefer-offline"
       (cd "$partial" && "$pnpm" install --frozen-lockfile --prefer-offline) >&2 ||
-        fail deps "$tag needs packages this Mac doesn't have, and the package registry couldn't be reached."
+        fail deps "$tag needs packages this machine doesn't have, and the package registry couldn't be reached."
     fi
 
     # 6. The release file. The commit is the tag's, so the version shown is the tag.

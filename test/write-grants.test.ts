@@ -754,7 +754,7 @@ describe("workspace_request install: an allowlisted brew command, outside the sa
     const input = { action: "install", command: "brew install jq" };
     const d = q.pre(tool, input, "t1");
     await until(() => cards.length === 1);
-    assert.equal(cards[0]?.title, "Run `brew install --formula jq` on your Mac? (outside the sandbox)");
+    assert.equal(cards[0]?.title, "Run `brew install --formula jq` on this machine? (outside the sandbox)");
     assert.deepEqual(
       cards[0]?.buttons.map((b) => b.label),
       ["Run", "No"],

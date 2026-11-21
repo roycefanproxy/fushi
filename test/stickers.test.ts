@@ -1104,12 +1104,12 @@ describe("sticker send rule", () => {
     });
   });
 
-  it("a group with people from outside the company is refused, even one the person is in or the owner allowed", async () => {
+  it("a group with people from outside your organisation is refused, even one the person is in or the owner allowed", async () => {
     const s = setup({ reply: PERSON });
     const ref = await labelled(s, { audience: { groups: [f("mixed")], people: [] } });
     assert.deepEqual(await check(s, ref, "mixed"), {
       ok: false,
-      reason: "it shows a real person and this group has people from outside the company",
+      reason: "it shows a real person and this group has people from outside your organisation",
     });
     // The platform marking the group as shared with other companies counts the same.
     s.adapter.addGroup("shared", { members: { owner: HOME, bob: HOME }, external: true });
@@ -1193,7 +1193,7 @@ describe("sticker send rule", () => {
     const s = setup({ reply: PERSON });
     const ref = await labelled(s);
     assert.equal(await s.lib.sendRefusal(ref, f("team")), undefined);
-    assert.match((await s.lib.sendRefusal(ref, f("mixed"))) ?? "", /outside the company/);
+    assert.match((await s.lib.sendRefusal(ref, f("mixed"))) ?? "", /outside your organisation/);
     assert.equal(await s.lib.sendRefusal(f("nope"), f("team")), "that sticker isn't in the sticker library");
   });
 });

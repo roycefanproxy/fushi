@@ -1,7 +1,7 @@
 // The knowledge library (T14, walkthrough knowledge.md §2.3–2.5): every loaded pack's docs, held in memory
 // from the start, and what a session may see of them. The filter is here, in fushid's code: an owner
 // session sees every doc; a group session sees group-safe docs, and restricted docs whose audience names its
-// chat's handle while the chat has no outside-company members; a coding session sees none. A doc a session
+// chat's handle while the chat has no members from outside your organisation; a coding session sees none. A doc a session
 // can't see reads exactly like one that doesn't exist. Search is plain keywords: title > headings and
 // summary > body, case-insensitive, CJK by substring. Pure apart from the docs it holds.
 import { profileDef, type SessionProfile } from "../sessions/profile-registry.ts";
@@ -13,7 +13,7 @@ export interface Viewer {
   chatId: string;
   /** The chat's ACL handle, if it has one. */
   handle?: string;
-  /** The chat allows, or now has, members from outside the company: no restricted docs there. */
+  /** The chat allows, or now has, members from outside your organisation: no restricted docs there. */
   outsideMembers: boolean;
 }
 
