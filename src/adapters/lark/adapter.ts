@@ -255,8 +255,21 @@ export const LARK_WATCH_DEFAULTS: Required<LarkWatchOptions> = {
 /** Why the watch replaced the long connection, as logged. */
 export type ForcedReconnect = "wake" | "network back" | "dropped" | "backoff";
 
-/** A failure that a retry won't fix (bad credentials, missing permission). */
-class PermanentError extends AdapterError {}
+/** A failure that a retry won't fix (bad credentials, missing permission), with Lark's code when it gave one. */
+class PermanentError extends AdapterError {
+  readonly code: number | undefined;
+
+  constructor(message: string, code?: number) {
+    super(message);
+    this.code = code;
+  }
+}
+
+/**
+ * Lark's codes for an access token it won't take: missing (99991661), invalid (99991663, 99991665), not a
+ * token at all (99991671) or expired (99991677). A new token fixes them, unlike other refusals.
+ */
+const TOKEN_REFUSED = new Set([99991661, 99991663, 99991665, 99991671, 99991677]);
 
 /** How long a top notice that failed for a reason a retry may fix waits before its one retry. */
 export const TOP_NOTICE_RETRY_MS = 5_000;
@@ -823,7 +836,8 @@ export class LarkAdapter implements ChatAdapter {
     try {
       data = await this.#post(target, rendered, uuid);
     } catch (err) {
-      // Lark refused the rich text (its content, not the connection): the same words as plain text, once.
+      // Lark refused the rich text (its content, not the connection; a refused token was already tried
+      // again in #call): the same words as plain text, once.
       if (rendered.msgType !== "post" || !(err instanceof PermanentError)) throw err;
       this.#log(`post refused, sent as plain text: ${(err as Error).message}`);
       rendered = renderMessage(message, toPlatform, (p) => this.#openIdOf(p), { plain: true });
@@ -1986,8 +2000,27 @@ export class LarkAdapter implements ChatAdapter {
     }
   }
 
-  /** Runs one API call; a nonzero Lark code or an HTTP error becomes an AdapterError without request details. */
+  /**
+   * Runs one API call; a nonzero Lark code or an HTTP error becomes an AdapterError without request details.
+   * When Lark refuses the access token (expired or revoked, as after hours offline), the cached token is
+   * dropped and the same call made once more: the token, not the request, was what Lark refused.
+   */
   async #call<T extends { code?: number | undefined; msg?: string | undefined }>(
+    what: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await this.#callOnce(what, fn);
+    } catch (err) {
+      if (!(err instanceof PermanentError) || err.code === undefined || !TOKEN_REFUSED.has(err.code))
+        throw err;
+      this.#log(`${what}: access token refused (Lark code ${err.code}), trying once more with a new token`);
+      this.#o.sdk.dropToken?.();
+      return this.#callOnce(what, fn);
+    }
+  }
+
+  async #callOnce<T extends { code?: number | undefined; msg?: string | undefined }>(
     what: string,
     fn: () => Promise<T>,
   ): Promise<T> {
@@ -2000,6 +2033,7 @@ export class LarkAdapter implements ChatAdapter {
     if (res && typeof res.code === "number" && res.code !== 0) {
       throw new PermanentError(
         `${what}: Lark code ${res.code}${res.msg ? ` (${String(res.msg).slice(0, 120)})` : ""}`,
+        res.code,
       );
     }
     return res;
@@ -2021,7 +2055,7 @@ function describeFailure(what: string, err: unknown): AdapterError {
     const code = e.response?.data?.code;
     const msg = `${what}: HTTP ${status}${code === undefined ? "" : `, Lark code ${code}`}`;
     return status >= 400 && status < 500 && status !== 408 && status !== 429
-      ? new PermanentError(msg)
+      ? new PermanentError(msg, typeof code === "number" ? code : undefined)
       : new AdapterError(msg);
   }
   return new AdapterError(`${what}: ${String(e?.message ?? err).slice(0, 200)}`);

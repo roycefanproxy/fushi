@@ -82,6 +82,13 @@ export class FakeLarkPlatform {
   botInfoMode: "ok" | "network" | "denied" = "ok";
   /** APIs that fail with a network error until cleared. */
   readonly failing = new Set<string>();
+  /**
+   * Failures queued by API, one per call (`message.create`, `message.reply`, `message.update`): a Lark code
+   * in the answer, or with `status` an HTTP error that carries it.
+   */
+  readonly failNext = new Map<string, { code: number; msg: string; status?: number }[]>();
+  /** How many times the adapter dropped the cached access token (`LarkSdk.dropToken`). */
+  tokenDrops = 0;
   /** Chat history as `im.v1.message.list` returns it (people by open_id), by chat_id. */
   readonly history = new Map<string, HistoryItem[]>();
   /** Pinned message IDs by chat_id, newest first. */
@@ -322,6 +329,17 @@ export class FakeLarkPlatform {
     if (this.failing.has(api)) throw Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT" });
   }
 
+  /** The next queued failure for `api` (see `failNext`): thrown as an HTTP error, or the answer to give. */
+  #queuedFailure(api: string): { code: number; msg: string } | undefined {
+    const f = this.failNext.get(api)?.shift();
+    if (!f) return undefined;
+    if (f.status !== undefined)
+      throw Object.assign(new Error(`Request failed with status code ${f.status}`), {
+        response: { status: f.status, data: { code: f.code, msg: f.msg } },
+      });
+    return { code: f.code, msg: f.msg };
+  }
+
   #sentId(chat: string): string {
     const id = `om_sent_${++this.#next}`;
     this.messages.set(id, chat);
@@ -357,6 +375,8 @@ export class FakeLarkPlatform {
               data: { receive_id: string; msg_type?: string };
             }) => {
               this.#record("message.create", payload);
+              const failed = this.#queuedFailure("message.create");
+              if (failed) return failed;
               if (this.refusePost && payload.data.msg_type === "post")
                 return { code: 230001, msg: "invalid message content" };
               const chat =
@@ -371,6 +391,8 @@ export class FakeLarkPlatform {
             },
             reply: async (payload: { path: { message_id: string }; data?: { msg_type?: string } }) => {
               this.#record("message.reply", payload);
+              const failed = this.#queuedFailure("message.reply");
+              if (failed) return failed;
               if (this.refusePost && payload.data?.msg_type === "post")
                 return { code: 230001, msg: "invalid message content" };
               const chat = this.messages.get(payload.path.message_id);
@@ -379,6 +401,8 @@ export class FakeLarkPlatform {
             },
             update: async (payload: { data?: { msg_type?: string } }) => {
               this.#record("message.update", payload);
+              const failed = this.#queuedFailure("message.update");
+              if (failed) return failed;
               if (this.refusePost && payload.data?.msg_type === "post")
                 return { code: 230001, msg: "invalid message content" };
               return { code: 0, data: {} };
@@ -751,6 +775,9 @@ export class FakeLarkPlatform {
       reachable: async () => {
         this.reachableChecks++;
         return this.reachable;
+      },
+      dropToken: () => {
+        this.tokenDrops++;
       },
     };
   }

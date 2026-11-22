@@ -16,7 +16,13 @@ import { POST_MAX_BYTES, postContent, renderCard, stripMentions } from "../src/a
 import { JOINER } from "../src/adapters/lark/escape.ts";
 import { LarkIdError, toInternal, toPlatform } from "../src/adapters/lark/ids.ts";
 import { type HistoryItem, parseCardValue } from "../src/adapters/lark/normalise.ts";
-import { baseUrl, formatSdkLog, reachable, withRequestTimeout } from "../src/adapters/lark/sdk.ts";
+import {
+  baseUrl,
+  formatSdkLog,
+  reachable,
+  TokenCache,
+  withRequestTimeout,
+} from "../src/adapters/lark/sdk.ts";
 import { contentText } from "../src/core/adapter/content.ts";
 import {
   AdapterError,
@@ -729,6 +735,54 @@ describe("Lark connection and reconnect", () => {
       assert.equal(baseUrl("https://open.example.test"), "https://open.example.test");
     });
 
+    it("the client's token cache: the SDK keeps its token there until expiry, and clear makes it fetch anew", async () => {
+      let now = 1_000;
+      const cache = new TokenCache(() => now);
+      await cache.set("k", "v", 2_000, { namespace: "a" });
+      await cache.set("forever", "w");
+      assert.equal(await cache.get("k", { namespace: "a" }), "v");
+      assert.equal(await cache.get("k", { namespace: "b" }), undefined);
+      now = 2_000;
+      assert.equal(await cache.get("k", { namespace: "a" }), undefined);
+      assert.equal(await cache.get("forever"), "w");
+      cache.clear();
+      assert.equal(await cache.get("forever"), undefined);
+      // The SDK's real client with this cache, over a fake HTTP client: one token fetch serves both calls
+      // until the cache is cleared; the next call then fetches a new token.
+      const fetched: string[] = [];
+      const auth: unknown[] = [];
+      const http = {
+        post: async (url: string) => {
+          fetched.push(url);
+          return { code: 0, tenant_access_token: `t-test-${fetched.length}`, expire: 7200 };
+        },
+        request: async (o: { headers?: Record<string, unknown> }) => {
+          auth.push(o.headers?.Authorization);
+          return { code: 0, data: { message_id: "om_1", chat_id: "oc_1" } };
+        },
+      } as unknown as lark.HttpInstance;
+      const tokens = new TokenCache();
+      const client = new lark.Client({
+        appId: "cli_0123456789abcdef",
+        appSecret: "s",
+        cache: tokens,
+        httpInstance: http,
+        loggerLevel: lark.LoggerLevel.error,
+      });
+      const send = () =>
+        client.im.v1.message.create({
+          params: { receive_id_type: "chat_id" },
+          data: { receive_id: "oc_1", msg_type: "text", content: "{}" },
+        });
+      await send();
+      await send();
+      tokens.clear();
+      await send();
+      assert.equal(fetched.length, 2);
+      assert.ok(fetched.every((u) => u.endsWith("/open-apis/auth/v3/tenant_access_token/internal")));
+      assert.deepEqual(auth, ["Bearer t-test-1", "Bearer t-test-1", "Bearer t-test-2"]);
+    });
+
     it("every REST call has a timeout: one to a server that never answers fails at it, not at the OS's", {
       skip: NO_LOOPBACK,
     }, async () => {
@@ -1001,6 +1055,128 @@ describe("Lark sending", () => {
     const big = "x".repeat(POST_MAX_BYTES);
     await adapter.send({ kind: "chat", chatId: "lark:oc_team" }, { form: "text", text: big });
     assert.equal(lastData(platform).content, JSON.stringify({ text: big }));
+  });
+
+  describe("a refused access token", () => {
+    const TOKEN = { status: 400, code: 99991663, msg: "Invalid access token for authorization." };
+    const creates = (p: FakeLarkPlatform) =>
+      p.calls.filter((c) => c.api === "message.create").map((c) => c.payload.data as { msg_type: string });
+
+    it("drops the cached token and sends the same rich message once more, with no plain fallback", async () => {
+      const { platform, adapter, logs } = await started();
+      platform.failNext.set("message.create", [TOKEN]);
+      const sent = await adapter.send(
+        { kind: "chat", chatId: "lark:oc_team" },
+        { form: "text", text: "**hi**" },
+        { idempotencyKey: "k-token" },
+      );
+      const data = creates(platform);
+      assert.deepEqual(
+        data.map((d) => d.msg_type),
+        ["post", "post"],
+      );
+      assert.deepEqual(data[1], data[0]);
+      assert.equal((data[1] as { uuid?: string }).uuid, "k-token");
+      assert.equal(platform.tokenDrops, 1);
+      assert.match(sent.messageId, /^lark:om_sent_/);
+      assert.ok(logs.some((l) => /send message: access token refused \(Lark code 99991663\)/.test(l)));
+      assert.ok(!logs.some((l) => /plain text/.test(l)));
+      // An expired token in the answer's body (HTTP 200) is the same; a quote-reply and a post edit too.
+      platform.failNext.set("message.reply", [{ code: 99991677, msg: "token expired" }]);
+      const reply = await adapter.send(
+        { kind: "chat", chatId: "lark:oc_team", replyTo: sent.messageId },
+        { form: "text", text: "**re**" },
+      );
+      assert.deepEqual(
+        platform.calls
+          .filter((c) => c.api === "message.reply")
+          .map((c) => (c.payload.data as { msg_type: string }).msg_type),
+        ["post", "post"],
+      );
+      platform.failNext.set("message.update", [TOKEN]);
+      await adapter.edit("lark:oc_team", reply.messageId, { form: "text", text: "**re** edited" });
+      assert.deepEqual(
+        platform.calls
+          .filter((c) => c.api === "message.update")
+          .map((c) => (c.payload.data as { msg_type: string }).msg_type),
+        ["post", "post"],
+      );
+      assert.equal(platform.tokenDrops, 3);
+    });
+
+    it("gets the same one retry for a card and an image message", async () => {
+      const { platform, adapter } = await started();
+      platform.failNext.set("message.create", [TOKEN]);
+      await adapter.send(
+        { kind: "chat", chatId: "lark:oc_team" },
+        { form: "details", title: "Incident", summary: "s", sections: [{ title: "Timeline", body: "t" }] },
+      );
+      platform.failNext.set("message.create", [TOKEN]);
+      await adapter.send({ kind: "chat", chatId: "lark:oc_team" }, { form: "image", image: "lark:img_v3_1" });
+      assert.deepEqual(
+        creates(platform).map((d) => d.msg_type),
+        ["interactive", "interactive", "image", "image"],
+      );
+      assert.equal(platform.tokenDrops, 2);
+      // Refused again on the retry: a card has no plain form, so the send fails with Lark's code.
+      platform.failNext.set("message.create", [TOKEN, TOKEN]);
+      await assert.rejects(
+        adapter.send(
+          { kind: "chat", chatId: "lark:oc_team" },
+          { form: "details", title: "Incident", summary: "s", sections: [] },
+        ),
+        (e: Error) =>
+          e instanceof AdapterError && /send message: HTTP 400, Lark code 99991663/.test(e.message),
+      );
+      assert.equal(creates(platform).length, 6);
+    });
+
+    it("refused twice falls back to plain text, as any refusal does", async () => {
+      const { platform, adapter, logs } = await started();
+      platform.failNext.set("message.create", [TOKEN, TOKEN]);
+      await adapter.send({ kind: "chat", chatId: "lark:oc_team" }, { form: "text", text: "**hi**" });
+      assert.deepEqual(
+        creates(platform).map((d) => d.msg_type),
+        ["post", "post", "text"],
+      );
+      assert.equal(platform.tokenDrops, 1);
+      assert.match(
+        logs.join("\n"),
+        /post refused, sent as plain text: send message: HTTP 400, Lark code 99991663/,
+      );
+    });
+
+    it("a content refusal (code 230028) goes plain at once, with no retry and the token kept", async () => {
+      const { platform, adapter } = await started();
+      platform.failNext.set("message.create", [
+        { status: 400, code: 230028, msg: "The messages do NOT pass the audit." },
+      ]);
+      await adapter.send({ kind: "chat", chatId: "lark:oc_team" }, { form: "text", text: "**hi**" });
+      assert.deepEqual(
+        creates(platform).map((d) => d.msg_type),
+        ["post", "text"],
+      );
+      assert.equal(platform.tokenDrops, 0);
+    });
+
+    it("a 5xx or a network error is thrown as before: no retry here, no plain fallback", async () => {
+      const { platform, adapter } = await started();
+      platform.failNext.set("message.create", [{ status: 503, code: 99991663, msg: "unavailable" }]);
+      await assert.rejects(
+        adapter.send({ kind: "chat", chatId: "lark:oc_team" }, { form: "text", text: "**hi**" }),
+        (e: Error) => e.name === "AdapterError" && /send message: HTTP 503/.test(e.message),
+      );
+      platform.failing.add("message.create");
+      await assert.rejects(
+        adapter.send({ kind: "chat", chatId: "lark:oc_team" }, { form: "text", text: "**hi**" }),
+        /send message: connect ETIMEDOUT/,
+      );
+      assert.deepEqual(
+        creates(platform).map((d) => d.msg_type),
+        ["post", "post"],
+      );
+      assert.equal(platform.tokenDrops, 0);
+    });
   });
 
   it("an ack returns its reaction's handle, and unreact deletes exactly that reaction", async () => {

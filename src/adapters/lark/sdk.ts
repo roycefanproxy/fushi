@@ -73,6 +73,11 @@ export interface LarkSdk {
   connect(handlers: LarkHandlers, callbacks: LarkConnectionCallbacks): LarkConnection;
   /** Whether the platform's endpoint answers at all (any HTTP status); cheap, a few seconds at most. */
   reachable?(): Promise<boolean>;
+  /**
+   * Forgets the client's cached access token, so the next call fetches a new one. The adapter calls it when
+   * Lark refuses the token as invalid or expired; the SDK itself keeps a token until its own expiry time.
+   */
+  dropToken?(): void;
 }
 
 export interface LarkCredentials {
@@ -96,10 +101,13 @@ export function sdkDomain(domain: string | undefined): lark.Domain | string {
 export function realLarkSdk(creds: LarkCredentials, log: LarkLog): LarkSdk {
   const domain = sdkDomain(creds.domain);
   const logger = sdkLogger(log, [creds.appSecret]);
+  const tokens = new TokenCache();
   const client = new lark.Client({
     appId: creds.appId,
     appSecret: creds.appSecret,
     domain,
+    // This client's own token cache, which `dropToken` empties (the SDK's default one is process-wide).
+    cache: tokens,
     logger,
     loggerLevel: lark.LoggerLevel.warn,
     // The SDK's own default client (its interceptors answer with the body, as HttpInstance says), with a
@@ -143,7 +151,54 @@ export function realLarkSdk(creds: LarkCredentials, log: LarkLog): LarkSdk {
       };
     },
     reachable: () => reachable(baseUrl(domain)),
+    dropToken: () => tokens.clear(),
   };
+}
+
+/** A cache key as the SDK passes it (its own symbol for the token). */
+type CacheKey = Parameters<lark.Cache["get"]>[0];
+
+/**
+ * The SDK's token cache (the access token, by key and namespace, until the expiry time the SDK sets), with
+ * `clear`. It holds only what the SDK puts in it and never logs a value.
+ */
+export class TokenCache implements lark.Cache {
+  readonly #values = new Map<string, { value: unknown; expiresAt: number | undefined }>();
+  readonly #now: () => number;
+
+  constructor(now: () => number = Date.now) {
+    this.#now = now;
+  }
+
+  async get(key: CacheKey, options?: { namespace?: string }): Promise<unknown> {
+    const k = cacheKey(key, options?.namespace);
+    const hit = this.#values.get(k);
+    if (!hit) return undefined;
+    if (hit.expiresAt !== undefined && hit.expiresAt <= this.#now()) {
+      this.#values.delete(k);
+      return undefined;
+    }
+    return hit.value;
+  }
+
+  async set(
+    key: CacheKey,
+    value: unknown,
+    expire?: number,
+    options?: { namespace?: string },
+  ): Promise<boolean> {
+    this.#values.set(cacheKey(key, options?.namespace), { value, expiresAt: expire || undefined });
+    return true;
+  }
+
+  /** Forgets everything, so the SDK fetches a new token on its next call. */
+  clear(): void {
+    this.#values.clear();
+  }
+}
+
+function cacheKey(key: CacheKey, namespace: string | undefined): string {
+  return `${namespace ?? ""}\u0000${String(key)}`;
 }
 
 /** The base URL the SDK talks to for a domain (as the SDK's own `formatDomain` maps it). */
