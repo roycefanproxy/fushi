@@ -3,6 +3,7 @@
 // like code: anything the schema can't prove safe is rejected at load time, before a session sees it.
 import { parse } from "yaml";
 import { z } from "zod";
+import { PACK_FILE, readVersion, SchemaVersionError } from "../config/version.ts";
 import { hostPatternList } from "../network/hosts.ts";
 import { ArgSpec, type ArgType } from "./args.ts";
 import { gitCommandProblems, isGitAlias, isGitProgram } from "./git.ts";
@@ -623,6 +624,12 @@ export type ToolsFile = z.infer<typeof ToolsFile>;
 
 export const PackFile = z
   .object({
+    /**
+     * The pack format's version (genericity plan §4.4; src/core/config/version.ts `PACK_FILE`): 1. Absent reads
+     * as 1, with a one-time owner notice; a newer one is refused, naming the version it needs. Required once
+     * v2 exists.
+     */
+    schemaVersion: z.literal(1).optional(),
     name: z.string().regex(PACK_NAME, "lowercase letters, digits and dashes"),
     version: z.string().regex(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, "semantic version"),
     description: z.string().min(1).max(500),
@@ -648,10 +655,6 @@ function checked<T>(raw: unknown, schema: z.ZodType<T>, what: string): T {
   return result.data;
 }
 
-function parseYaml<T>(text: string, schema: z.ZodType<T>, what: string): T {
-  return checked(readYaml(text, what), schema, what);
-}
-
 /** A tool that names its role by an old name (OLD_TOOL_ROLES), read as the new one. */
 export interface OldRoleUse {
   tool: string;
@@ -670,4 +673,16 @@ export function parseToolsYaml(text: string, oldRoles?: OldRoleUse[]): ToolsFile
   }
   return file;
 }
-export const parsePackYaml = (text: string): PackFile => parseYaml(text, PackFile, "pack.yaml");
+/**
+ * pack.yaml, checked: its `schemaVersion` first (a newer one is refused as a SchemaVersionError naming the
+ * version it needs, before any field of that version could fail the schema), then the schema. `declared`
+ * says whether the file states its version (absent reads as 1).
+ */
+export function parsePackFile(text: string): { pack: PackFile; declared: boolean } {
+  const raw = readYaml(text, "pack.yaml");
+  const v = readVersion(raw, PACK_FILE);
+  if (!v.ok) throw new SchemaVersionError(v.problem);
+  return { pack: checked(raw, PackFile, "pack.yaml"), declared: v.declared };
+}
+
+export const parsePackYaml = (text: string): PackFile => parsePackFile(text).pack;

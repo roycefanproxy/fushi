@@ -377,7 +377,7 @@ describe("sessions.companyHosts, the old name of sessions.internalHosts", () => 
     assert.equal(lines[0]?.level, "warn");
     assert.match(
       lines[0]?.detail ?? "",
-      /^config\.yaml uses `sessions\.companyHosts`, the old name of `sessions\.internalHosts` \(read as it\): rename it once/,
+      /^config\.yaml uses `sessions\.companyHosts`, the old name of `sessions\.internalHosts` \(read as it\): `fushi config migrate` renames it/,
     );
     assert.deepEqual(
       stateCheck({ ...status, configRenamed: undefined } as unknown as DaemonStatus, new Date()).map(

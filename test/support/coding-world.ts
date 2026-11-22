@@ -355,7 +355,8 @@ export async function world(o: WorldOptions = {}) {
   });
   const packsHome = join(paths.home, "packs");
   writePack(packsHome, "codehost", {
-    "pack.yaml": "name: codehost\nversion: 1.0.0\ndescription: A code host (test fixture).\n",
+    "pack.yaml":
+      "schemaVersion: 1\nname: codehost\nversion: 1.0.0\ndescription: A code host (test fixture).\n",
     "tools.yaml": CODEHOST_TOOLS,
   });
   const load = loadPacks({

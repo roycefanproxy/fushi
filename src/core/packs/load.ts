@@ -10,13 +10,14 @@ import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from "no
 import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
 import { z } from "zod";
+import { SchemaVersionError } from "../config/version.ts";
 import { type Doc, parseDoc, REPO_DOCS_PACK } from "../knowledge/doc.ts";
 import { Library, type PackIndex } from "../knowledge/library.ts";
 import {
   ManifestError,
   type OldRoleUse,
   type PackFile,
-  parsePackYaml,
+  parsePackFile,
   parseToolsYaml,
   type ToolSpec,
 } from "../manifests/schema.ts";
@@ -119,6 +120,11 @@ export interface PackLoad {
   knowledgeDirs: string[];
   /** Old names a loaded pack's files still use, each read as its new one (fushid logs each once). */
   renamed: RenamedName[];
+  /**
+   * The loaded packs whose `pack.yaml` doesn't say its `schemaVersion`: read as 1 (genericity plan §4.4); the
+   * owner hears once per pack, across restarts.
+   */
+  unversioned: string[];
 }
 
 /** A pack file's old name for a key or role, read as the new one. */
@@ -144,6 +150,8 @@ class PackRefused extends Error {
 
 interface Staged {
   pack: LoadedPack;
+  /** Whether pack.yaml says its `schemaVersion`. */
+  declared: boolean;
   policy?: PolicyFile;
   renamed: RenamedName[];
   docFiles: Array<{ path: string; text: string }>;
@@ -259,6 +267,7 @@ export function loadPacks(o: LoadPacksOptions): PackLoad {
       .filter((s) => s.docFiles.length > 0 || s.index)
       .map((s) => join(s.pack.dir, "knowledge")),
     renamed: staged.flatMap((s) => s.renamed),
+    unversioned: staged.filter((s) => !s.declared).map((s) => s.pack.name),
   };
 }
 
@@ -276,9 +285,12 @@ function stagePack(name: string, o: LoadPacksOptions): Staged {
   const read = (p: string) => files.get(p) as Buffer;
   if (!has("pack.yaml")) throw new PackRefused("no pack.yaml");
   let meta: PackFile;
+  let declared: boolean;
   try {
-    meta = parsePackYaml(read("pack.yaml").toString("utf8"));
+    ({ pack: meta, declared } = parsePackFile(read("pack.yaml").toString("utf8")));
   } catch (err) {
+    // A version refusal names the file itself ("pack.yaml has schemaVersion 2, …").
+    if (err instanceof SchemaVersionError) throw new PackRefused(err.message);
     throw new PackRefused(`pack.yaml: ${(err as Error).message}`);
   }
   if (meta.name !== name) throw new PackRefused(`pack.yaml names it "${meta.name}", not "${name}"`);
@@ -380,6 +392,7 @@ function stagePack(name: string, o: LoadPacksOptions): Staged {
       executables: [...executables(dir, files.keys())],
       scripts,
     },
+    declared,
     ...(policy ? { policy } : {}),
     renamed,
     docFiles,
@@ -488,4 +501,12 @@ export function packNotice(load: PackLoad): string {
     );
   for (const n of load.indexNotes.slice(0, 5)) lines.push(`Index: ${n}.`);
   return lines.join("\n");
+}
+
+/**
+ * The owner's one-time line for a pack whose `pack.yaml` doesn't say its `schemaVersion` (genericity plan
+ * §4.4): it is read as version 1, today's format.
+ */
+export function unversionedPackLine(name: string): string {
+  return `Pack ${name}: its pack.yaml has no \`schemaVersion\`, so FUSHI reads it as version 1, today's pack format. Add \`schemaVersion: 1\` to it to say so. FUSHI says this once.`;
 }

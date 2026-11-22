@@ -5,6 +5,8 @@
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { DaemonStatus } from "../../protocol/v1.ts";
+import { resolvePaths } from "../core/config/load.ts";
+import { versionProblems } from "../core/config/migrate.ts";
 import { checkSocketDir, checkSocketFile } from "../core/protocol/socketdir.ts";
 import { checkSecretsPermissions } from "../core/secrets/file.ts";
 import { linkTarget, unreportedState } from "../core/upgrade/files.ts";
@@ -107,7 +109,7 @@ export function stateCheck(st: DaemonStatus, now: Date): CheckResult[] {
   if (st.research?.offered && st.research.note) infos.push(`web research ${st.research.note}`);
   for (const r of st.configRenamed ?? [])
     warns.push(
-      `config.yaml uses \`${r.old}\`, the old name of \`${r.now}\` (read as it): rename it once you won't go back to a release older than this one (an older one refuses the new name)`,
+      `config.yaml uses \`${r.old}\`, the old name of \`${r.now}\` (read as it): \`fushi config migrate\` renames it, with a backup to put back before going back to an older release`,
     );
   // Safeguards §4: the owner's taint per pack tool (`sessions.taint`). The hash is what a `clean` pins.
   for (const a of st.taint?.active ?? [])
@@ -274,9 +276,28 @@ export function upgradeChecks(home: string): CheckResult[] {
   return out;
 }
 
+/**
+ * The persona's config.yaml and acl.yaml in a `schemaVersion` this FUSHI reads (genericity plan §5.1): a
+ * newer one FAILs, naming it, since fushid then refuses to start; nothing when both are fine.
+ */
+export function configVersionChecks(env: Env): CheckResult[] {
+  const rt = env.runtime;
+  if (!rt) return [];
+  return versionProblems(resolvePaths(rt.home, rt.persona), tilde).map((detail) => ({
+    name: "config files",
+    level: "FAIL" as const,
+    detail,
+  }));
+}
+
 /** Every check; 3 and 4 run after a failure in 1 or 2 as well. */
 export async function runDoctor(env: Env): Promise<DoctorReport> {
-  const checks = [secretsCheck(env.paths), socketCheck(env.paths), ...(await launchdChecks(env))];
+  const checks = [
+    secretsCheck(env.paths),
+    socketCheck(env.paths),
+    ...(await launchdChecks(env)),
+    ...configVersionChecks(env),
+  ];
   const reachable = "daemon reachable";
   let client: Client;
   try {

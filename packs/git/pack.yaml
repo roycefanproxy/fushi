@@ -1,5 +1,6 @@
 # Generic git pack: read-only code tools on a registered repo's .git, at a given commit. No checkout.
 # A manifest-only pack: its tools.yaml sits at the pack root, and the how-to is in each tool's description.
+schemaVersion: 1
 name: git
 version: 0.1.1
 description: Read-only code search, read and history on a registered repo's .git at a given commit.

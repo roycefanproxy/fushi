@@ -84,6 +84,11 @@ export function aclSchema(adapters: readonly string[]) {
     .strict();
   return z
     .object({
+      /**
+       * The file's shape (src/core/config/version.ts `ACL_FILE`): 1, today's; absent reads as 1. A newer one
+       * is refused before this schema runs. ACL v2 (colleague DMs and tiers) will be `schemaVersion: 2`.
+       */
+      schemaVersion: z.literal(1).optional(),
       owner: z.object({ id: iid, tenantId: iid }).strict(),
       chats: z.array(chat).default([]),
       alertSources: z.array(alertSource).default([]),
@@ -183,6 +188,11 @@ const INTERNAL_HOSTS_MAX = 200;
 
 export const PersonaConfig = z
   .object({
+    /**
+     * The file's shape (src/core/config/version.ts `CONFIG_FILE`): 1, today's; absent reads as 1 (`fushi config
+     * migrate` writes it). A newer one is refused before this schema runs, naming the version it needs.
+     */
+    schemaVersion: z.literal(1).optional(),
     /**
      * The chat adapter this persona runs on: a name in fushid's module map (src/daemon/modules.ts). Absent,
      * the map's default. Read at start; the registry records it at the first start, and a later start with

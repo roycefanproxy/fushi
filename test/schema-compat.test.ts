@@ -630,3 +630,32 @@ describe("schema compat: fushid --check --json", () => {
     assert.match(second.schema.reason ?? "", /--restore/);
   });
 });
+
+describe("schema compat: config files' schemaVersion (genericity plan §5.1)", () => {
+  it("--check --json: a config without the field passes; a newer one fails, naming the version it needs", () => {
+    const home = tempDir();
+    const paths = resolvePaths(home);
+    mkdirSync(paths.personaDir, { recursive: true });
+    writeFileSync(paths.aclFile, "owner: { id: 'lark:owner', tenantId: 'lark:t1' }\nchats: []\n");
+    writeFileSync(paths.personaConfigFile, "packs: [git, knowledge]\n");
+    const run = () => {
+      const lines: string[] = [];
+      const code = checkJson(paths, BUILT_IN, (l) => lines.push(l));
+      return { code, out: JSON.parse(lines[0] as string) as { config: { ok: boolean; error?: string } } };
+    };
+    const absent = run();
+    assert.deepEqual([absent.code, absent.out.config], [0, { ok: true }]);
+    // What an older release sees after a newer one's migrate: refused before anything stops.
+    writeFileSync(paths.personaConfigFile, "schemaVersion: 2\npacks: [git, knowledge]\n");
+    const newer = run();
+    assert.equal(newer.code, 1);
+    assert.equal(newer.out.config.ok, false);
+    assert.match(
+      newer.out.config.error ?? "",
+      /config\.yaml has schemaVersion 2, newer than this FUSHI reads \(schemaVersion 1 only\): it needs a FUSHI that reads schemaVersion 2/,
+    );
+    writeFileSync(paths.personaConfigFile, "packs: [git, knowledge]\n");
+    writeFileSync(paths.aclFile, "schemaVersion: 3\nowner: { id: 'lark:owner', tenantId: 'lark:t1' }\n");
+    assert.match(run().out.config.error ?? "", /acl\.yaml has schemaVersion 3, newer than this FUSHI reads/);
+  });
+});

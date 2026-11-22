@@ -21,7 +21,8 @@ export const doc = (h: Record<string, string | string[] | undefined>, body: stri
 /** The acme pack's files by relative path. */
 export function acmeFiles(): Record<string, string> {
   return {
-    "pack.yaml": "name: acme\nversion: 2.3.0\ndescription: An in-house pack (test fixture).\n",
+    "pack.yaml":
+      "schemaVersion: 1\nname: acme\nversion: 2.3.0\ndescription: An in-house pack (test fixture).\n",
     "skills/metrics/SKILL.md":
       "---\nname: metrics\ndescription: Query service metrics.\n---\nUse metrics-cli.\n",
     "skills/metrics/tools.yaml": [

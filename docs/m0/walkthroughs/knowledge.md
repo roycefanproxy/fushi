@@ -177,7 +177,7 @@ The P0 alarms group (an oncall group, `active`) has the alert bot as an alert so
 
 ```
 <pack>/
-  pack.yaml                      name, version, description (T8 schema)
+  pack.yaml                      schemaVersion, name, version, description (T8 schema)
   policy.yaml                    optional: ID patterns, person-identifying patterns, alert shapes (Q3)
   tools.yaml                     optional: a manifest-only pack's tools (packs/git)
   skills/<skill>/SKILL.md        an owner-session skill
@@ -194,13 +194,14 @@ The P0 alarms group (an oncall group, `active`) has the alert bot as an alert so
 | Where | bundled packs (`git`, `knowledge`) in the install's `packs/`; every other pack at `~/.fushi/packs/<name>/`, a reviewed copy the owner puts there by hand in M0 (packs sync is M1) |
 | Which | persona config `packs: [<name>…]`, in load order; default `[git, knowledge]`. Nothing loads because it sits in a folder |
 | Written by | nobody in a session: both pack folders are on the floor (write-denied in every sandbox) |
+| Format version | `pack.yaml`'s `schemaVersion` (genericity plan §4.4): `1`, today's format. Absent reads as 1, and the owner hears once per pack, across restarts: "Pack acme: its pack.yaml has no `schemaVersion`, so FUSHI reads it as version 1, today's pack format. Add `schemaVersion: 1` to it to say so." A fushid reads its own pack version and the one before it; a newer one refuses the pack, naming the version it needs: "pack.yaml has schemaVersion 2, newer than this FUSHI reads (schemaVersion 1 only): it needs a FUSHI that reads schemaVersion 2; upgrade FUSHI to load this pack". Within a version, changes are additive (new optional files and fields); a safety check may still refuse a pack that passed before |
 
 ### 2.2 Loading
 
 | Step | Rule |
 |---|---|
 | When | at start, after config and secrets, before sessions are built; again live when a listed pack, the lock or the list changes ([skills](skills.md)) |
-| Validation | `pack.yaml` and every `tools.yaml` with T8's schemas; `policy.yaml` (§2.7); the layout rules (§2.1); each doc's header (§2.3); the index (§2.4) |
+| Validation | `pack.yaml`'s `schemaVersion` first (§2.1), then `pack.yaml` and every `tools.yaml` with T8's schemas; `policy.yaml` (§2.7); the layout rules (§2.1); each doc's header (§2.3); the index (§2.4) |
 | A bad pack | refused as a whole (manifest, skills, docs, policy): fushid starts without it, audit `packs.refused`, one owner notice |
 | A bad doc | that doc is left out, the pack loads; listed in the notice |
 | Audiences | each restricted doc's handles checked against the ACL's chat handles; one that matches no allowlisted chat is listed in the notice (the doc still loads) |

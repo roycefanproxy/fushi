@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import fc from "fast-check";
 import { checkInternalId } from "../src/core/config/ids.ts";
 import { AclSource, ConfigError, loadConfig, resolvePaths } from "../src/core/config/load.ts";
+import { setPersonaConfig, writeAcl } from "../src/core/config/write.ts";
 import { UPSTREAM } from "../src/core/upgrade/upstream.ts";
 import { LARK_ADAPTERS } from "./support/modules.ts";
 
@@ -307,5 +308,73 @@ describe("AclSource: hot reload", () => {
   it("fails closed when there is no valid ACL at startup", () => {
     const p = withAcl("owner: { id: owner, tenantId: t1 }\n");
     assert.throws(() => new AclSource(p.aclFile, { adapters: LARK_ADAPTERS }), ConfigError);
+  });
+});
+
+describe("schemaVersion in config.yaml and acl.yaml (genericity plan §5.1)", () => {
+  const newer = (file: string) =>
+    `${file} has schemaVersion 2, newer than this FUSHI reads (schemaVersion 1 only): it needs a FUSHI that reads schemaVersion 2; upgrade FUSHI to a release that reads it, or, going back to this release, put back the backup \`fushi config migrate\` left beside the file`;
+
+  it("absent reads as 1: both files load as they are; 1 loads the same", () => {
+    const absent = loadConfig(withAcl(GOOD_ACL, { "personas/fushi/config.yaml": "packs: [git]\n" }), {
+      adapters: LARK_ADAPTERS,
+    });
+    const one = loadConfig(
+      withAcl(`schemaVersion: 1\n${GOOD_ACL}`, {
+        "personas/fushi/config.yaml": "schemaVersion: 1\npacks: [git]\n",
+      }),
+      { adapters: LARK_ADAPTERS },
+    );
+    assert.equal(absent.persona.schemaVersion, undefined);
+    assert.equal(one.persona.schemaVersion, 1);
+    assert.equal(one.acl.schemaVersion, 1);
+    const { schemaVersion: _p, ...persona } = one.persona;
+    const { schemaVersion: _a, ...acl } = one.acl;
+    assert.deepEqual(persona, absent.persona);
+    assert.deepEqual(acl, absent.acl);
+  });
+
+  it("a newer version is refused, naming it, before a key of that version could fail first", () => {
+    const cfg = withAcl(GOOD_ACL, { "personas/fushi/config.yaml": "schemaVersion: 2\nsomethingNew: true\n" });
+    assert.throws(() => loadConfig(cfg, { adapters: LARK_ADAPTERS }), {
+      name: "ConfigError",
+      message: newer(cfg.personaConfigFile),
+    });
+    const acl = withAcl(`schemaVersion: 2\n${GOOD_ACL}\ntiers: []\n`);
+    assert.throws(() => loadConfig(acl, { adapters: LARK_ADAPTERS }), {
+      name: "ConfigError",
+      message: newer(acl.aclFile),
+    });
+    const odd = withAcl(GOOD_ACL, { "personas/fushi/config.yaml": "schemaVersion: one\n" });
+    assert.throws(() => loadConfig(odd, { adapters: LARK_ADAPTERS }), /schemaVersion must be a whole number/);
+  });
+
+  it("an ACL edit to a newer version keeps the last good ACL and says why", () => {
+    const p = withAcl(GOOD_ACL);
+    const bad: string[] = [];
+    const src = new AclSource(p.aclFile, {
+      adapters: LARK_ADAPTERS,
+      onAclInvalid: (e) => bad.push(e.message),
+    });
+    writeFileSync(p.aclFile, `schemaVersion: 2\n${GOOD_ACL}`);
+    utimesSync(p.aclFile, 2_000_000_000, 2_000_000_000);
+    assert.equal(src.current().chats.length, 2);
+    assert.deepEqual(bad, [newer(p.aclFile)]);
+  });
+
+  it("fushid's own writes refuse a newer file and leave it as it is", () => {
+    const p = withAcl(`schemaVersion: 2\n${GOOD_ACL}`, {
+      "personas/fushi/config.yaml": "schemaVersion: 2\n",
+    });
+    assert.throws(() => setPersonaConfig(p.personaConfigFile, ["voice", "on"], true), {
+      name: "ConfigWriteRefused",
+      message: newer("config.yaml"),
+    });
+    assert.throws(
+      () => writeAcl(p.aclFile, { op: "kind", chatId: "lark:team", kind: "oncall" }, LARK_ADAPTERS),
+      { name: "ConfigWriteRefused", message: newer("acl.yaml") },
+    );
+    assert.equal(readFileSync(p.personaConfigFile, "utf8"), "schemaVersion: 2\n");
+    assert.equal(readFileSync(p.aclFile, "utf8"), `schemaVersion: 2\n${GOOD_ACL}`);
   });
 });

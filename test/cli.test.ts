@@ -561,9 +561,23 @@ describe("built only on the protocol", () => {
       /^\.\.\/core\/packs\/report\.ts$/,
       // The upgrade's files (next, current, state.json): a leaf module, node built-ins only.
       /^\.\.\/core\/upgrade\/files\.ts$/,
+      // `fushi config migrate` and doctor's schemaVersion check: the persona's config files, read and
+      // rewritten on disk (fushid reads them live), never fushid's state.
+      /^\.\.\/core\/config\/migrate\.ts$/,
       /^node:/,
     ];
-    for (const f of ["main", "client", "commands", "context", "doctor", "format", "help", "io", "targets"]) {
+    for (const f of [
+      "main",
+      "client",
+      "commands",
+      "config",
+      "context",
+      "doctor",
+      "format",
+      "help",
+      "io",
+      "targets",
+    ]) {
       const text = readFileSync(join(dir, `${f}.ts`), "utf8");
       for (const m of text.matchAll(/^\s*(?:import|export)[^"']*?from\s+["']([^"']+)["']/gm)) {
         const spec = m[1] as string;

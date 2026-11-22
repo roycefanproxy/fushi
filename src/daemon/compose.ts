@@ -82,6 +82,7 @@ import {
   ToolFingerprints,
   taintNotice,
   taintReport,
+  unversionedPackLine,
 } from "../core/packs/index.ts";
 import { PeopleAccess, PeopleNotes } from "../core/people/index.ts";
 import { ShellEnv } from "../core/process/shellenv.ts";
@@ -438,8 +439,9 @@ export function compose(o: ComposeOptions): Fushid {
     paths: o.paths,
     db,
     serverVersion: pkg.version,
-    // Old config.yaml key names, still read (`fushi doctor` says to rename them).
-    configRenamed: () => renamedConfigKeys(o.config.persona),
+    // Old config.yaml key names, still read (`fushi doctor` says to rename them): the file as it is now, so a
+    // `fushi config migrate` while fushid runs clears it.
+    configRenamed: () => renamedConfigKeys(base.personaLive.current()),
     ...(o.commit ? { commit: o.commit } : {}),
     ...(o.version ? { version: o.version } : {}),
     ...(trial ? { trial: () => trial.active() } : {}),
@@ -1450,7 +1452,7 @@ function sessionsAndRouting(
   // An old config.yaml key name is read as its new one: one line at start (and `fushi doctor` says it).
   for (const r of renamedConfigKeys(config.persona))
     log(
-      `config: ${r.old} is the old name of ${r.now}, read as it: rename it once you won't go back to a release older than this one (an older one refuses the new name)`,
+      `config: ${r.old} is the old name of ${r.now}, read as it: \`fushi config migrate\` renames it, with a backup to put back before going back to an older release (an older one refuses the new name)`,
     );
   // The network floor (safeguards §3): a host no kind covers counts as multi-tenant and leaves every
   // sandbox; the owner is told which, to classify them in config.yaml (a host under `company.domains` gets
@@ -1715,7 +1717,9 @@ function sessionsAndRouting(
   // The deprecated `research.companyDomains` is read as part of `company.domains`; the owner hears once to
   // move it.
   if (config.persona.research.companyDomains !== undefined) {
-    log("config: research.companyDomains is deprecated, read as part of company.domains");
+    log(
+      "config: research.companyDomains is deprecated, read as part of company.domains: `fushi config migrate` moves it",
+    );
     tellCompanyDomainsAliasOnce({
       db,
       audit,
@@ -2293,6 +2297,20 @@ function installedPacks(
       if (renamedLogged.has(line)) continue;
       renamedLogged.add(line);
       log(line);
+    }
+    // A pack.yaml without `schemaVersion` is read as 1 (genericity plan §4.4): the owner hears once per pack,
+    // across restarts (slot `pack-schema:<name>`); a pack that later says its version clears the slot.
+    const unversioned = new Set(load.unversioned);
+    for (const p of load.packs) {
+      const slot = `pack-schema:${p.name}`;
+      if (!unversioned.has(p.name)) {
+        b.onceNotices.clear(slot);
+        continue;
+      }
+      if (!b.onceNotices.claim(slot, "absent")) continue;
+      const line = unversionedPackLine(p.name);
+      log(`packs: ${line}`);
+      notify(line);
     }
     for (const p of load.packs) {
       const was = before?.packs.find((x) => x.name === p.name);

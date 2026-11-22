@@ -41,7 +41,7 @@ export function researchOffLine(missing: string): string {
  * (v0.3.2's name): FUSHI reads it as part of `company.domains` until it's moved.
  */
 export const COMPANY_DOMAINS_ALIAS_LINE =
-  "config.yaml still lists domains under `research.companyDomains`, the old name: FUSHI reads them as part of `company.domains`, the one list of your organisation's own domains. Move them there (`company:` then `domains: [...]` at the top level) and remove `research.companyDomains`; FUSHI reads it when it starts.";
+  "config.yaml still lists domains under `research.companyDomains`, the old name: FUSHI reads them as part of `company.domains`, the one list of your organisation's own domains. Run `fushi config migrate` at the terminal to move them there (it keeps a backup of the file; `--dry-run` shows the change first), or move them by hand (`company:` then `domains: [...]` at the top level); FUSHI reads it when it starts.";
 
 /**
  * Tells the owner once (ever, per registry) that config.yaml still uses `research.companyDomains`; the

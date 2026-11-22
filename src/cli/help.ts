@@ -272,6 +272,18 @@ export const GROUPS: readonly GroupHelp[] = [
     ],
   },
   {
+    name: "config",
+    title: "Config files",
+    commands: [
+      {
+        usage: "fushi config migrate [--dry-run]",
+        does: "rewrites config.yaml and acl.yaml to the current shape (schemaVersion, renamed keys), a backup beside each; refused while an upgrade is on trial",
+        example: "fushi config migrate --dry-run",
+        options: [["--dry-run", "show the change as a diff; write nothing"]],
+      },
+    ],
+  },
+  {
     name: "process",
     title: "The fushid process",
     commands: [
@@ -343,6 +355,7 @@ export const COMMANDS: Record<string, string> = {
   eval: "eval",
   evals: "eval",
   secret: "secret",
+  config: "config",
   install: "process",
   uninstall: "process",
   shutdown: "process",
@@ -361,7 +374,7 @@ export function overview(): string[] {
     lines.push(`  e.g. ${g.commands[0]?.example ?? ""}`, "");
   }
   lines.push(
-    "fushi help <group> shows a group's options: status, stop, sessions, approvals, memory, jobs, secret, process.",
+    "fushi help <group> shows a group's options: status, stop, sessions, approvals, memory, jobs, secret, config, process.",
   );
   return lines;
 }

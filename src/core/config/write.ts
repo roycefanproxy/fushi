@@ -21,6 +21,7 @@ import { basename, dirname, join } from "node:path";
 import { type Document, isMap, isSeq, parseDocument } from "yaml";
 import type { z } from "zod";
 import { type Acl, type AclChat, aclSchema, CHAT_HANDLE, PersonaConfig } from "./schema.ts";
+import { ACL_FILE, CONFIG_FILE, type VersionedFile, versionProblem } from "./version.ts";
 
 /** A write refused before anything changed: the file stays as it was. */
 export class ConfigWriteRefused extends Error {
@@ -34,13 +35,14 @@ type Schema<T> = {
 /**
  * Re-reads `file`, applies `edit` to its YAML document, validates the result with `schema` and writes it
  * atomically. `edit` returns false for a change that changes nothing: then nothing is written. Returns the
- * parsed result (before and after).
+ * parsed result (before and after). With `version` (config.yaml, acl.yaml), a file whose `schemaVersion`
+ * this code doesn't read is refused as it is, by name: nothing is written into a newer release's file.
  */
 export function editYamlFile<T>(
   file: string,
   schema: Schema<T>,
   edit: (doc: Document, current: T | undefined) => boolean,
-  options: { required?: boolean } = {},
+  options: { required?: boolean; version?: VersionedFile } = {},
 ): { before: T | undefined; after: T; changed: boolean } {
   let text = "";
   let mode = 0o600;
@@ -56,6 +58,8 @@ export function editYamlFile<T>(
     throw new ConfigWriteRefused(`cannot parse ${basename(file)}: ${doc.errors[0]?.message}`);
   if (doc.contents === null) (doc as { contents: unknown }).contents = doc.createNode({});
   if (!isMap(doc.contents)) throw new ConfigWriteRefused(`${basename(file)} is not a mapping`);
+  const problem = options.version ? versionProblem(doc.toJS(), options.version) : undefined;
+  if (problem) throw new ConfigWriteRefused(problem);
   const was = schema.safeParse(doc.toJS());
   const before = was.success ? was.data : undefined;
   if (!edit(doc, before)) {
@@ -64,13 +68,22 @@ export function editYamlFile<T>(
   }
   const parsed = schema.safeParse(doc.toJS());
   if (!parsed.success) throw new ConfigWriteRefused(issueLine(parsed.error));
+  writeFileAtomic(file, doc.toString(), mode);
+  return { before, after: parsed.data, changed: true };
+}
+
+/**
+ * Replaces `file` with `text` atomically: a temp file in the same folder, created with mode `mode` exactly,
+ * fsynced, then renamed over it. A failure leaves the old file and no temp file.
+ */
+export function writeFileAtomic(file: string, text: string, mode: number): void {
   const tmp = join(dirname(file), `.${basename(file)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
   try {
     const fd = openSync(tmp, "wx", mode);
     try {
       // The old file's mode exactly: `open`'s mode passes through the umask (077 in a coding sandbox).
       fchmodSync(fd, mode);
-      writeSync(fd, doc.toString());
+      writeSync(fd, text);
       fsyncSync(fd);
     } finally {
       closeSync(fd);
@@ -82,7 +95,6 @@ export function editYamlFile<T>(
     } catch {}
     throw err;
   }
-  return { before, after: parsed.data, changed: true };
 }
 
 /** `alertSources.0.chats.0: chat not in the allowlist`: the first issue, by its path. */
@@ -129,6 +141,7 @@ export interface AclWriteResult {
 export function writeAcl(file: string, change: AclChange, adapters: readonly string[]): AclWriteResult {
   return editYamlFile(file, aclSchema(adapters), (doc, acl) => applyAcl(doc, acl, change), {
     required: true,
+    version: ACL_FILE,
   });
 }
 
@@ -264,11 +277,16 @@ export function setPersonaConfig(
   path: readonly string[],
   value: unknown,
 ): { before: PersonaConfig | undefined; after: PersonaConfig; changed: boolean } {
-  return editYamlFile(file, PersonaConfig, (doc) => {
-    if (JSON.stringify(doc.getIn(path)) === JSON.stringify(value)) return false;
-    doc.setIn(path, value);
-    return true;
-  });
+  return editYamlFile(
+    file,
+    PersonaConfig,
+    (doc) => {
+      if (JSON.stringify(doc.getIn(path)) === JSON.stringify(value)) return false;
+      doc.setIn(path, value);
+      return true;
+    },
+    { version: CONFIG_FILE },
+  );
 }
 
 /** Adds one entry to a list in config.yaml (`sessions.hostKinds.private`); false when already listed. */
@@ -277,11 +295,16 @@ export function addPersonaConfigItem(
   path: readonly string[],
   item: string,
 ): { added: boolean; after: PersonaConfig } {
-  const r = editYamlFile(file, PersonaConfig, (doc) => {
-    if (listItems(doc, path).includes(item)) return false;
-    appendItem(doc, path, item);
-    return true;
-  });
+  const r = editYamlFile(
+    file,
+    PersonaConfig,
+    (doc) => {
+      if (listItems(doc, path).includes(item)) return false;
+      appendItem(doc, path, item);
+      return true;
+    },
+    { version: CONFIG_FILE },
+  );
   return { added: r.changed, after: r.after };
 }
 
@@ -296,16 +319,21 @@ export function addInternalHostItem(
   host: string,
 ): { added: boolean; key: "internalHosts" | "companyHosts"; after: PersonaConfig } {
   let key: "internalHosts" | "companyHosts" = "internalHosts";
-  const r = editYamlFile(file, PersonaConfig, (doc) => {
-    key = doc.hasIn(["sessions", "companyHosts"]) ? "companyHosts" : "internalHosts";
-    const listed = [
-      ...listItems(doc, ["sessions", "internalHosts"]),
-      ...listItems(doc, ["sessions", "companyHosts"]),
-    ];
-    if (listed.includes(host)) return false;
-    appendItem(doc, ["sessions", key], host);
-    return true;
-  });
+  const r = editYamlFile(
+    file,
+    PersonaConfig,
+    (doc) => {
+      key = doc.hasIn(["sessions", "companyHosts"]) ? "companyHosts" : "internalHosts";
+      const listed = [
+        ...listItems(doc, ["sessions", "internalHosts"]),
+        ...listItems(doc, ["sessions", "companyHosts"]),
+      ];
+      if (listed.includes(host)) return false;
+      appendItem(doc, ["sessions", key], host);
+      return true;
+    },
+    { version: CONFIG_FILE },
+  );
   return { added: r.changed, key, after: r.after };
 }
 

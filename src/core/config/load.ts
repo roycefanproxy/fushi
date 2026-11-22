@@ -13,6 +13,7 @@ import {
   RepoRegistry,
   type ResolvedRepo,
 } from "./schema.ts";
+import { ACL_FILE, CONFIG_FILE, type VersionedFile, versionProblem } from "./version.ts";
 
 export class ConfigError extends Error {
   override name = "ConfigError";
@@ -157,7 +158,8 @@ export function loadConfig(paths: Paths, options: LoadOptions): LoadedConfig {
   if (!isDirectory(paths.personaDir)) throw new ConfigError(`missing persona folder: ${paths.personaDir}`);
   const aclSource = new AclSource(paths.aclFile, options);
   const raw = parseFile(paths.reposFile, RepoRegistry, false) ?? RepoRegistry.parse({});
-  const persona = parseFile(paths.personaConfigFile, PersonaConfig, false) ?? PersonaConfig.parse({});
+  const persona =
+    parseFile(paths.personaConfigFile, PersonaConfig, false, CONFIG_FILE) ?? PersonaConfig.parse({});
   return {
     paths,
     acl: aclSource.current(),
@@ -267,7 +269,7 @@ export class AclSource {
   }
 
   #read(): Acl {
-    const acl = parseFile(this.file, this.#schema, true);
+    const acl = parseFile(this.file, this.#schema, true, ACL_FILE);
     if (!acl) throw new ConfigError(`missing ACL file: ${this.file}`);
     return acl;
   }
@@ -291,10 +293,16 @@ function isDirectory(path: string): boolean {
   }
 }
 
+/**
+ * A YAML file checked with `schema`; undefined when it doesn't exist and isn't `required`. With `version`
+ * (config.yaml, acl.yaml), its `schemaVersion` is checked first: a version this code doesn't read is refused
+ * by name, before the schema could refuse one of that version's own keys.
+ */
 export function parseFile<T>(
   file: string,
   schema: { safeParse(v: unknown): { success: true; data: T } | { success: false; error: unknown } },
   required: boolean,
+  version?: VersionedFile,
 ): T | undefined {
   if (!existsSync(file)) {
     if (required) throw new ConfigError(`missing config file: ${file}`);
@@ -306,6 +314,8 @@ export function parseFile<T>(
   } catch (err) {
     throw new ConfigError(`cannot parse ${file}: ${(err as Error).message}`);
   }
+  const problem = version ? versionProblem(raw, version, file) : undefined;
+  if (problem) throw new ConfigError(problem);
   const result = schema.safeParse(raw);
   if (!result.success) throw new ConfigError(`invalid ${file}: ${String(result.error)}`);
   return result.data;
@@ -333,7 +343,7 @@ export class PersonaConfigSource {
     const stamp = stampOf(this.file);
     if (stamp === this.#stamp || stamp === this.#badStamp) return this.#config;
     try {
-      this.#config = parseFile(this.file, PersonaConfig, false) ?? PersonaConfig.parse({});
+      this.#config = parseFile(this.file, PersonaConfig, false, CONFIG_FILE) ?? PersonaConfig.parse({});
       this.#stamp = stamp;
       this.#badStamp = undefined;
     } catch (err) {

@@ -293,7 +293,7 @@ Per the review (Appendix B), this plan makes only the **public renames** and wor
 
 A pack can only add checks. It never adds prompt text.
 
-**Status (2026-11-21).** PR 13 landed as two PRs. The tables below are the plan as written (line numbers from `85a0904`); where the owner decided otherwise, this list wins.
+**Status (2026-11-22).** PR 13 landed as two PRs; PRs 11 and 14 as one. The tables below are the plan as written (line numbers from `85a0904`); where the owner decided otherwise, this list wins.
 - **PR A (#8), names with aliases.** `sessions.companyHosts` → `sessions.internalHosts`, not `privateHosts` (that name clashes with `sessions.hostKinds.private` and the researcher's own `privateHosts` list); the old key is still read and merged, and "Allow for sessions" writes to the key the file already has. Pack policy `war_rooms` → `incident_rooms`, both read. Code-host roles `mr_open_draft` / `mr_status` → `change_open_draft` / `change_status`, old names normalised when a manifest is parsed. One `UPSTREAM` constant (CS8). Kept by the owner: `company.domains`, the `draft_mr` tool, `/fushi coding mr` and the `mr_*` columns.
 - **PR B, wording, examples and fixtures.**
   - Text: CS3-CS5 ("your organisation", "internal host", "people directory", "credentialed CLI"), CS17 ("incident room", "the alert source", every form), CS23 and the group rule's ID list ("IDs such as …", "the ID you gave"), "this machine" for the Mac, CS10 (the language's own doc tool), CS11 (`Z` or `-05:00` in examples; `Europe/Paris` as the example zone), CS18 (no doc title, no "real or a drill").
@@ -305,6 +305,12 @@ A pack can only add checks. It never adds prompt text.
     - CS26: the reply-language line is one script-neutral rule for any message with letters ("reply in the language of the message you answer; keep it even when alert cards, logs or docs are in another language"); no language is guessed in code. The CJK intent words stay.
     - One new config key, `research.internalNetwork` (default `true`): `false` says the machine has no internal network, so research may be offered with `company.domains` empty; `fushi doctor` says so. The default still fails closed.
     - Region is not core: the region-as-compliance rows (home region, restricted regions) left `design.html`; a residency label the pack sets is M1 (G5).
+- **PRs 11 and 14 landed as one PR (#17, 2026-11-22): schema versions.** `fushi init` (PR 15) writes versioned files from here on.
+  - `pack.yaml`, `config.yaml` and `acl.yaml` take `schemaVersion: 1` (`z.literal(1).optional()`; `src/core/config/version.ts` holds each file's current and oldest version). Absent reads as 1. The version is checked before the file's schema, so a newer file is refused by its version, not by one of that version's new keys: "`<file>` has schemaVersion 2, newer than this FUSHI reads (schemaVersion 1 only): it needs a FUSHI that reads schemaVersion 2; upgrade FUSHI …". The refusal names the version the file needs, not a release: no FUSHI release that reads it exists yet.
+  - A pack without the field: one owner DM per pack, across restarts (once store slot `pack-schema:<name>`, cleared when the pack declares it). A newer pack is refused as a whole, by version. The bundled `git` and `knowledge` packs and the shared test fixtures declare `schemaVersion: 1`; the bundled packs' own `version` didn't move. `TOOL_ROLES`' `change_open_draft` and `change_status` had already landed in PR A; `test/pack-schema.test.ts` covers both role names anyway.
+  - A newer `config.yaml` or `acl.yaml` refuses fushid's start (exit 78), `fushid --check` (so an older release's prepare refuses going back before anything stops) and fushid's own writes; a live ACL edit to one keeps the last good ACL. `fushi doctor` FAILs it from the files themselves, so it works while fushid is down.
+  - **`fushi config migrate [--dry-run]`** works on the files, not through the console socket (fushid reads both files live; it needs no protocol change and runs while fushid is down). It adds `schemaVersion: 1`, renames `sessions.companyHosts` → `sessions.internalHosts` and moves `research.companyDomains` → `company.domains` (merging into a list already there in the loader's order). Only the persona's files: pack aliases (`war_rooms`, the `mr_*` roles) stay the pack author's. It keeps comments and order: a key rename and the version line are text edits at the node's place, and only a move between maps re-renders through the YAML document. The result must parse to the same config (old names folded in) or nothing is written. Each written file gets `<file>.pre-migrate-<UTC time>.bak` beside it first. A second run is a no-op with no backup. `--dry-run` prints a unified diff. The `config.deprecated` DM, the start log and doctor's renamed-key line now name it.
+  - **Added: a rollback guard.** Migrate refuses to write while `app/next` exists or the newest upgrade is `switching` or `trial` and unreported, since a trial that doesn't confirm falls back to a release that may refuse `schemaVersion`. The dry run still runs and says so. The runbook says how to put the backups back before going back below this release.
 - **Known policy in core, unchanged: the incident-room user-level grant** (`src/core/acl/userlevel.ts`). While a chat is the room of an open or mitigated incident topic, user-level data is allowed there with no owner action. It fails safe: never while the group has members from outside your organisation (`allowExternalMembers`, or the membership last seen). The linker's note about it (`#userLevelNote`) is a DM to the owner, never a message in the room. Who may see user-level data during an incident is one organisation's data-access policy, so it moves to M1's entitlement sources (G13, the "incident grant"); no config key in between.
 - **Then, in a maintenance PR:**
   - CS9: the help examples (`fushi help`, `/fushi help`) are neutral. The protocol reference's examples (`j-oncall`, `oncall-handover`) stay: `oncall` is a kept concept.
@@ -933,10 +939,10 @@ Marks:
 | 8 | feat: Linux sandbox for manifest tools and setup steps | **B** (Linux only) | — | macOS goldens unchanged |
 | 9 | refactor: platform sandbox and path aliases | no | — | Goldens (macOS profiles byte-identical); `[sandbox]` suite on both OSes |
 | 10 | feat: Linux platform: systemd, notifications, images | **B** (Linux only) | — | — |
-| 11 | feat: pack schema version | **B** (a one-time notice for packs without it) | **gate** | — |
+| 11 | feat: pack schema version (**done**, with 14) | **B** (a one-time notice for packs without it) | **gate** | — |
 | 12 | refactor: profile registry | no | **gate** | Goldens: Claude options for each profile byte-identical; full suite |
 | 13 | refactor: public names and wording | **B** (renamed keys with aliases; copy) | — | — |
-| 14 | feat: schema version for config and ACL | **B** (accepts the field; `fushi config migrate`) | **gate** | — |
+| 14 | feat: schema version for config and ACL (**done**, with 11) | **B** (accepts the field; `fushi config migrate`) | **gate** | — |
 | 15 | feat: fushi init | **B** (new command) | — | — |
 | 16 | docs: index, quickstart, concepts, security model, references, pack guide | no (docs only) | — | — |
 
@@ -1072,7 +1078,7 @@ Marks:
 
 ### 6.4 Phase D: formats, renames, onboarding, docs
 
-**PR 11: pack schema version.** **B**: a one-time notice for packs without the field.
+**PR 11: pack schema version.** **B**: a one-time notice for packs without the field. **Landed together with PR 14 in one PR (#17)**; what it did, and where it differs from this entry, are in §3.5's status list.
 - §4.4. `packs/git/pack.yaml` and `packs/knowledge/pack.yaml` gain `schemaVersion: 1`. `TOOL_ROLES` also accepts `change_open_draft` and `change_status` (CS6).
 - Acceptance:
   - `packs.test.ts`, `packs-daemon.test.ts`, `skills-sources.test.ts`;
@@ -1098,7 +1104,7 @@ Marks:
   - the eval suite re-run for the prompt wording;
   - new `test/public-repo-guard.test.ts`: no tracked file has a hostname outside an allowlist (`example.com`, `example.org`, `*.example.test`, `*.corp` placeholders, and the public services FUSHI talks to). **The word deny list isn't tracked:** the test reads it from `docs/internal/deny-words.txt` (gitignored) or `FUSHI_DENY_WORDS_FILE`, and CI supplies it from a secret. Without one, the test passes and says it ran the hostname check only.
 
-**PR 14: schema version for config and ACL.** **B**: accepts the field; adds `fushi config migrate`.
+**PR 14: schema version for config and ACL.** **B**: accepts the field; adds `fushi config migrate`. **Landed together with PR 11 in one PR (#17)** (§3.5's status list).
 - §5.1.
 - Acceptance: `config.test.ts`, `schema-compat.test.ts`; new cases: "absent reads as 1", "a newer version is refused", "migrate rewrites with a backup".
 

@@ -159,6 +159,7 @@ The help lists these groups in this order.
 | Memory | `fushi memory [list] [persona\|repo:<id>]` · `show <fact>` · `forget <fact> [--yes]` | `memory.*` | forget | forget | `/fushi memory list\|show\|forget` |
 | Jobs | `fushi jobs [list]` · `pause\|resume\|delete <id>` | `jobs.*` | pause, resume, delete | delete | `/fushi jobs …` |
 | Secrets | `fushi secret set <NAME>` | `events.subscribe`, `secrets.set` | yes | — | — (never in chat) |
+| Config files | `fushi config migrate [--dry-run]` | none: the persona's `config.yaml` and `acl.yaml` on disk, each with a backup (fushid reads them live; [runbook](../../runbook.md#config-file-versions-and-fushi-config-migrate)) | — | — | — |
 | Help | `fushi help [<group>]` | none | — | — | `/fushi help` |
 
 Not on the console, as in owner commands §2.1: the ACL and groups (edit the ACL file), `/fushi stop` alone for one chat, `/fushi handle` (the away list is picked in the DM), voice, stickers and `/fushi saved`. `fushi shutdown` arrives with `daemon.shutdown` in T16.

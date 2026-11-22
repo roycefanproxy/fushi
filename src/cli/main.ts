@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // The `fushi` command (T15): the owner's terminal for fushid, built only on the console protocol. Every
-// subcommand goes through the socket; doctor's permission checks are the only files it looks at, and it
-// writes none. Exit codes: 0 done (a no-op included), 1 refused or failed, 2 usage, 3 fushid not reachable
-// (walkthrough docs/m0/walkthroughs/fushi-command.md §2.4).
+// subcommand goes through the socket but `fushi config migrate`, which rewrites the persona's config files
+// itself (fushid reads them live); doctor's permission checks and the config files' `schemaVersion` are the
+// only files it looks at. Exit codes: 0 done (a no-op included), 1 refused or failed, 2 usage, 3 fushid not
+// reachable (walkthrough docs/m0/walkthroughs/fushi-command.md §2.4).
 import { homedir } from "node:os";
 import pkg from "../../package.json" with { type: "json" };
 import { resolvePaths } from "../core/config/load.ts";
@@ -41,6 +42,7 @@ import {
   status,
   stopAll,
 } from "./commands.ts";
+import { configMigrate } from "./config.ts";
 import { Ctx, type Env, NOT_UNDERSTOOD, unreachableLine } from "./context.ts";
 import { printDoctor, runDoctor } from "./doctor.ts";
 import { Exit } from "./format.ts";
@@ -94,6 +96,7 @@ const SUBCOMMANDS: Record<string, readonly string[]> = {
   releases: ["fetch"],
   eval: ["list", "show", "cause", "delete", "forget", "run", "lint", "check", "fill"],
   secret: ["set"],
+  config: ["migrate"],
 };
 
 function unknown(word: string, names: readonly string[], prefix: string, helpWith: string): Exit {
@@ -164,6 +167,15 @@ async function dispatch(argv: readonly string[], ctx: Ctx): Promise<number> {
       // No options either: a value given any way but the terminal is refused before anything is sent.
       if (args.some((x) => x.startsWith("-"))) throw new Exit(2, "usage: fushi secret set <NAME>");
       return secretSet(ctx, { pos: args, flags: new Set(), values: new Map() });
+    }
+    case "config": {
+      const [verb, ...args] = rest;
+      const usage = usageOf("config", 0);
+      if (verb !== "migrate") {
+        if (verb === undefined || verb.startsWith("-")) throw new Exit(2, `usage: ${usage}`);
+        throw unknown(verb, SUBCOMMANDS.config ?? [], "fushi config ", "fushi help config");
+      }
+      return configMigrate(ctx.env, flagsOnly(args, ["--dry-run"], usage));
     }
     case "install":
       return install(ctx, flagsOnly(rest, ["--yes", "--take-over"], usageOf("process", 0)));
