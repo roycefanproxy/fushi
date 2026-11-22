@@ -2041,7 +2041,7 @@ export class TopicLinker {
 /** How a key reads in a line: the ID itself (`ALR-88123`), an MR's number, an incident key's rule. */
 export function keyWords(k: Anchor): string {
   const v = k.anchor.slice(k.anchor.indexOf(":") + 1);
-  if (k.kind === "mr") return `MR ${v.slice(v.lastIndexOf("/") + 1)}`;
+  if (k.kind === "mr") return `PR ${v.slice(v.lastIndexOf("/") + 1)}`;
   if (k.kind === "issue") return `issue ${v.slice(v.lastIndexOf("/") + 1)}`;
   if (k.kind === "incident") return v.split("|")[0] ?? v;
   return v;

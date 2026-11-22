@@ -65,8 +65,8 @@ export function draftMrHold(input: Record<string, unknown>): PublishHold {
   return {
     input: { title: input.title, description: input.description },
     shown: {
-      title: "Open this draft MR?",
-      summary: `Draft MR: ${oneLine(title, 200)}`,
+      title: "Open this draft PR?",
+      summary: `Draft PR: ${oneLine(title, 200)}`,
       detail: `Title: ${title}\n\n${description}`,
       run: "Open",
     },

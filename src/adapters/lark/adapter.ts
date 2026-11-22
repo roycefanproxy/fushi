@@ -258,6 +258,9 @@ export type ForcedReconnect = "wake" | "network back" | "dropped" | "backoff";
 /** A failure that a retry won't fix (bad credentials, missing permission). */
 class PermanentError extends AdapterError {}
 
+/** How long a top notice that failed for a reason a retry may fix waits before its one retry. */
+export const TOP_NOTICE_RETRY_MS = 5_000;
+
 const CACHE_MAX = 5_000;
 
 function remember<K, V>(map: Map<K, V>, key: K, value: V, max = CACHE_MAX): void {
@@ -1136,15 +1139,29 @@ export class LarkAdapter implements ChatAdapter {
     return out;
   }
 
+  /**
+   * One retry, TOP_NOTICE_RETRY_MS later, when the put failed for a reason a retry may fix (the network, a
+   * 5xx): it runs at a connection, often just after a wake while the network is still coming back, and the
+   * caller's fallback (a pin) is for a chat that refuses top notices. A refusal (a Lark code, a 4xx) throws
+   * at once. Logs nothing of its own.
+   */
   async setTopNotice(chatId: string, messageId: string): Promise<void> {
     const own = this.#o.store.ownMessage(messageId);
     if (!own || own.chatId !== chatId) throw new SendRefused("not FUSHI's message in this chat");
-    await this.#call("top notice", () =>
-      this.#o.sdk.client.im.v1.chatTopNotice.putTopNotice({
-        path: { chat_id: toPlatform(chatId) },
-        data: { chat_top_notice: [{ action_type: "1", message_id: toPlatform(messageId) }] },
-      }),
-    );
+    const put = () =>
+      this.#call("top notice", () =>
+        this.#o.sdk.client.im.v1.chatTopNotice.putTopNotice({
+          path: { chat_id: toPlatform(chatId) },
+          data: { chat_top_notice: [{ action_type: "1", message_id: toPlatform(messageId) }] },
+        }),
+      );
+    try {
+      await put();
+    } catch (err) {
+      if (err instanceof PermanentError) throw err;
+      await new Promise<void>((resolve) => this.#setTimer(resolve, TOP_NOTICE_RETRY_MS));
+      await put();
+    }
   }
 
   async pin(chatId: string, messageId: string): Promise<void> {

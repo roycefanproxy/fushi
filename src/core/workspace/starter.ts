@@ -1018,7 +1018,7 @@ export class CodingDesk implements CodingStarter {
     return this.#serial(async () => {
       const row = worktreeOfSession(this.#o.db, sessionId);
       if (!row || !this.#o.repos.get(row.repoId)) return "this session has no recorded worktree";
-      if (row.mrState === "opened" && row.mrUrl) return `The draft MR is already open: ${row.mrUrl}`;
+      if (row.mrState === "opened" && row.mrUrl) return `The draft PR is already open: ${row.mrUrl}`;
       if (this.#brief(row.briefId)?.goal === "reproduce" || !this.#o.host.tool("change_open_draft"))
         return (await this.#draftMr(sessionId, { title: "", description: "" }, new AbortController().signal))
           .text;
@@ -1035,14 +1035,14 @@ export class CodingDesk implements CodingStarter {
     const repo = row ? this.#o.repos.get(row.repoId) : undefined;
     if (!row || !repo) return { ok: false, text: "this session has no recorded worktree" };
     if (row.mrState === "opened" && row.mrUrl)
-      return { ok: true, text: `The draft MR is already open: ${row.mrUrl}` };
+      return { ok: true, text: `The draft PR is already open: ${row.mrUrl}` };
     const refs = { worktreeId: row.worktreeId, sessionId };
     // Reproducing a bug changes no code: a `reproduce` brief ends with a report, never an MR.
     if (this.#brief(row.briefId)?.goal === "reproduce") {
       this.#audit("mr.refused", "reproduce", refs);
       return {
         ok: false,
-        text: "This is a reproduce brief: it ends with a report (how to trigger the bug, what you observed, the evidence), never an MR.",
+        text: "This is a reproduce brief: it ends with a report (how to trigger the bug, what you observed, the evidence), never a PR.",
       };
     }
     const root = this.#root(sessionId);
@@ -1050,10 +1050,10 @@ export class CodingDesk implements CodingStarter {
       this.#audit("mr.no_tool", "none", refs);
       const n = this.#number(row.worktreeId);
       await this.#o.dmLine(
-        `This session pushed \`${row.branch}\`; no MR tool is installed, so open the draft MR yourself and send me its link with \`/fushi coding mr ${n} <url>\`.`,
+        `This session pushed \`${row.branch}\`; no PR tool is installed, so open the draft PR yourself and send me its link with \`/fushi coding mr ${n} <url>\`.`,
         root,
       );
-      return { ok: false, text: "No MR tool is installed: the branch is pushed; tell the owner." };
+      return { ok: false, text: "No PR tool is installed: the branch is pushed; tell the owner." };
     }
     const tip = await this.#tip(row, repo);
     const r = await this.#o.host.openDraft(
@@ -1070,16 +1070,16 @@ export class CodingDesk implements CodingStarter {
       this.#audit("mr.refused", r.kind, { ...refs, ...(r.url ? { url: r.url } : {}) }, r.reason);
       if (r.kind === "refused")
         await this.#o.dmLine(
-          `The MR tool's answer isn't a draft MR (${r.reason}), so I didn't record it${r.url ? `: check ${r.url} on the code host` : ""}.`,
+          `The PR tool's answer isn't a draft PR (${r.reason}), so I didn't record it${r.url ? `: check ${r.url} on the code host` : ""}.`,
           root,
         );
-      return { ok: false, text: `The draft MR wasn't recorded: ${r.reason}.` };
+      return { ok: false, text: `The draft PR wasn't recorded: ${r.reason}.` };
     }
     if (!tip || !(r.value.sha === tip || tip.startsWith(r.value.sha))) {
-      this.#audit("mr.refused", "tip", { ...refs, url: r.value.url }, "the MR's tip isn't the branch's");
+      this.#audit("mr.refused", "tip", { ...refs, url: r.value.url }, "the PR's tip isn't the branch's");
       return {
         ok: false,
-        text: `The MR (${r.value.url}) doesn't have your branch's last commit: push \`${row.branch}\` first, then call draft_mr again.`,
+        text: `The PR (${r.value.url}) doesn't have your branch's last commit: push \`${row.branch}\` first, then call draft_mr again.`,
       };
     }
     const now = this.#now().toISOString();
@@ -1092,11 +1092,11 @@ export class CodingDesk implements CodingStarter {
       lastActivityAt: now,
     });
     this.#audit("mr.opened", "opened", { ...refs, url: r.value.url });
-    await this.#o.dmLine(`Draft MR opened: ${r.value.url} (${row.branch} → ${repo.defaultBranch}).`, root);
-    this.#topicNote(sessionId, `Fix MR opened: ${r.value.url}`, r.value.url);
+    await this.#o.dmLine(`Draft PR opened: ${r.value.url} (${row.branch} → ${repo.defaultBranch}).`, root);
+    this.#topicNote(sessionId, `Fix PR opened: ${r.value.url}`, r.value.url);
     return {
       ok: true,
-      text: `Draft MR opened: ${r.value.url}. fushid watches it; tell the owner in your reply.`,
+      text: `Draft PR opened: ${r.value.url}. fushid watches it; tell the owner in your reply.`,
     };
   }
 
@@ -1220,7 +1220,7 @@ export class CodingDesk implements CodingStarter {
     );
     return {
       ok: true,
-      text: `${r.upToDate ? "Already pushed" : "Pushed"}: ${row.branch} at ${r.tip} is on the code host${fetched && !fetched.ok ? " (FUSHI's clone fetches it at its next fetch)" : ""}. If its MR isn't open yet, open it with draft_mr.`,
+      text: `${r.upToDate ? "Already pushed" : "Pushed"}: ${row.branch} at ${r.tip} is on the code host${fetched && !fetched.ok ? " (FUSHI's clone fetches it at its next fetch)" : ""}. If its PR isn't open yet, open it with draft_mr.`,
     };
   }
 
@@ -1271,7 +1271,7 @@ export class CodingDesk implements CodingStarter {
     if (!row) return [];
     const lines = [`Base commit: ${row.baseCommit ?? row.base}`];
     lines.push(
-      row.mrUrl ? `MR: ${row.mrUrl} (${row.mrState ?? "opened"})` : "MR: none yet (open it with draft_mr)",
+      row.mrUrl ? `PR: ${row.mrUrl} (${row.mrState ?? "opened"})` : "PR: none yet (open it with draft_mr)",
     );
     return lines;
   }
@@ -1332,7 +1332,7 @@ export class CodingDesk implements CodingStarter {
     const why: string[] = [];
     if (changes === undefined) why.push("its status couldn't be read");
     else if (changes > 0) why.push(`${changes} file${changes === 1 ? "" : "s"} changed and not committed`);
-    if (!pushed) why.push(row.mrSha ? "commits the MR doesn't have" : "commits not in any MR");
+    if (!pushed) why.push(row.mrSha ? "commits the PR doesn't have" : "commits not in any PR");
     updateWorktree(db, row.worktreeId, { state: "kept", reason });
     this.#audit(
       "worktree.kept",
@@ -1434,7 +1434,7 @@ export class CodingDesk implements CodingStarter {
     const at = this.#now().toISOString();
     if (!r.ok) {
       updateWorktree(this.#o.db, row.worktreeId, { mrCheckedAt: at });
-      if (r.kind !== "no_tool") this.#log(`coding: MR check of ${row.mrUrl}: ${r.reason}`);
+      if (r.kind !== "no_tool") this.#log(`coding: PR check of ${row.mrUrl}: ${r.reason}`);
       return;
     }
     const after = updateWorktree(this.#o.db, row.worktreeId, {
@@ -1460,10 +1460,10 @@ export class CodingDesk implements CodingStarter {
         : state === "closed"
           ? "closed without merging"
           : "done (the owner said so)";
-    if (row.sessionId) this.#topicNote(row.sessionId, `Fix MR ${what}: ${url}`.trim(), url);
+    if (row.sessionId) this.#topicNote(row.sessionId, `Fix PR ${what}: ${url}`.trim(), url);
     if (row.draftedBy && row.draftedBy !== row.sessionId)
-      this.#o.sessions.addNote(row.draftedBy, `The coding session's MR was ${what}: ${url}.`);
-    const mr = row.mrId ? `MR ${row.mrId}` : "The MR";
+      this.#o.sessions.addNote(row.draftedBy, `The coding session's PR was ${what}: ${url}.`);
+    const mr = row.mrId ? `PR ${row.mrId}` : "The PR";
     const line =
       state === "merged"
         ? `${mr} merged. I closed this coding session; the branch stays on the code host.`
@@ -1548,7 +1548,7 @@ export class CodingDesk implements CodingStarter {
       if (now - last >= cfg.idleCardDays * DAY_MS) {
         updateWorktree(this.#o.db, row.worktreeId, { idleCardAt: new Date(now).toISOString() });
         await this.#card("idle", row, `"${this.#label(row)}" has been quiet for ${cfg.idleCardDays} days`, [
-          `No turn, no message and no MR change since ${new Date(last).toISOString().slice(0, 16).replace("T", " ")}.`,
+          `No turn, no message and no PR change since ${new Date(last).toISOString().slice(0, 16).replace("T", " ")}.`,
           `Unanswered, it closes in ${cfg.idleCloseDays} days (its worktree removed if clean).`,
         ]);
       }
@@ -1739,14 +1739,14 @@ export class CodingDesk implements CodingStarter {
         : `The worktree ${r.path} couldn't be removed.`;
     }
     this.#closeSession(r, "abandoned", by);
-    return `Closed "${this.#label(r)}".${r.mrState === "opened" && r.mrUrl ? ` Its draft MR ${r.mrUrl} is still open: close it on the code host if you don't need it.` : ""}`;
+    return `Closed "${this.#label(r)}".${r.mrState === "opened" && r.mrUrl ? ` Its draft PR ${r.mrUrl} is still open: close it on the code host if you don't need it.` : ""}`;
   }
 
   /** `/fushi coding mr <n> <url>`: only when no `change_open_draft` tool is installed. */
   async #recordMr(r: WorktreeRow, url: string | undefined): Promise<string> {
     if (this.#o.host.tool("change_open_draft"))
-      return "The MR tool is installed: the session opens its MR with draft_mr.";
-    if (!url || !URL_RE.test(url)) return "mr: give the MR's link, e.g. `/fushi coding mr 1 https://…`.";
+      return "The PR tool is installed: the session opens its PR with draft_mr.";
+    if (!url || !URL_RE.test(url)) return "mr: give the PR's link, e.g. `/fushi coding mr 1 https://…`.";
     if (!(r.state === "active" || r.state === "paused") || !r.sessionId)
       return `"${this.#label(r)}" isn't running.`;
     const repo = this.#o.repos.get(r.repoId);
@@ -1758,9 +1758,9 @@ export class CodingDesk implements CodingStarter {
       mrCheckedAt: this.#now().toISOString(),
     });
     this.#audit("mr.opened", "opened", { worktreeId: r.worktreeId, url, via: "owner" });
-    this.#topicNote(r.sessionId, `Fix MR opened: ${url}`, url);
-    this.#o.sessions.addNote(r.sessionId, `The owner recorded your MR: ${url}.`);
-    return `Recorded the MR of "${this.#label(r)}": ${url}.`;
+    this.#topicNote(r.sessionId, `Fix PR opened: ${url}`, url);
+    this.#o.sessions.addNote(r.sessionId, `The owner recorded your PR: ${url}.`);
+    return `Recorded the PR of "${this.#label(r)}": ${url}.`;
   }
 
   #listText(rows: readonly WorktreeRow[]): string {
@@ -1769,7 +1769,7 @@ export class CodingDesk implements CodingStarter {
     return [
       "Coding sessions:",
       ...rows.map((r, i) => {
-        const mr = r.mrUrl ? `MR ${r.mrId ?? r.mrUrl} ${r.mrState ?? "opened"}` : "no MR";
+        const mr = r.mrUrl ? `PR ${r.mrId ?? r.mrUrl} ${r.mrState ?? "opened"}` : "no PR";
         const state =
           r.state === "queued"
             ? "waiting to start"
@@ -1794,7 +1794,7 @@ export class CodingDesk implements CodingStarter {
       `**${this.#label(r)}** (${r.state}${r.reason ? `: ${r.reason}` : ""})`,
       `brief ${r.briefId} (${r.approvalId}) · base ${r.baseCommit ?? r.base}`,
       `worktree ${r.path} · branch ${r.branch}`,
-      r.mrUrl ? `MR ${r.mrUrl} (${r.mrState ?? "opened"})` : "no MR yet",
+      r.mrUrl ? `PR ${r.mrUrl} (${r.mrState ?? "opened"})` : "no PR yet",
       ...(brief ? ["", renderBrief(brief)] : []),
     ].join("\n");
   }

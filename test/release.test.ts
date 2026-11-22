@@ -107,7 +107,8 @@ const ran = (conclusion: string) => ({
 });
 
 // `gh pr list`, `gh run list`, `gh api …/actions/runs/R/jobs`, `gh api …/actions/runs/R` and
-// `gh api …/commits/M` print $FAKE_STATE/{pr,runs,jobs,run,commit}.json; `gh pr view N` prints
+// `gh api …/commits/M` print $FAKE_STATE/{pr,runs,jobs,run,commit}.json (`…/actions/runs/R` prints
+// $FAKE_STATE/run-R.json instead when there is one); `gh pr view N` prints
 // $FAKE_STATE/title-N and `gh api …/pulls/N` (with --jq .merge_commit_sha) $FAKE_STATE/pull-N (none: exit
 // 1, as gh does for a PR this repo hasn't); `gh repo view` prints $FAKE_STATE/repo; `gh release create`
 // copies its notes file to $FAKE_STATE/notes.md and exits with $FAKE_STATE/release-exit (default 0), and
@@ -121,7 +122,7 @@ case "$1:$2" in
   pr:view) cat "$FAKE_STATE/title-$3" 2>/dev/null || exit 1 ;;
   run:list) cat "$FAKE_STATE/runs.json" ;;
   api:*/actions/runs/*/jobs) cat "$FAKE_STATE/jobs.json" ;;
-  api:*/actions/runs/*) cat "$FAKE_STATE/run.json" ;;
+  api:*/actions/runs/*) cat "$FAKE_STATE/run-\${2##*/}.json" 2>/dev/null || cat "$FAKE_STATE/run.json" ;;
   api:*/commits/*) cat "$FAKE_STATE/commit.json" ;;
   api:*/pulls/*) cat "$FAKE_STATE/pull-\${2##*/}" 2>/dev/null || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; } ;;
   repo:view) case "$*" in *isPrivate*) cat "$FAKE_STATE/private" 2>/dev/null || echo false ;; *) cat "$FAKE_STATE/repo" ;; esac ;;
@@ -300,6 +301,18 @@ async function setup(
     run: (o: Record<string, unknown> = {}) =>
       answer("run.json", {
         id: 7,
+        event: "pull_request",
+        status: "completed",
+        conclusion: "success",
+        head_sha: prHead,
+        display_title: `feat: b · tested ${TESTED}`,
+        pull_requests: [],
+        ...o,
+      }),
+    /** Run `id`, as `gh api repos/{owner}/{repo}/actions/runs/<id>` gives it: run 7's answer with `o`. */
+    runOf: (id: number, o: Record<string, unknown> = {}) =>
+      answer(`run-${id}.json`, {
+        id,
         event: "pull_request",
         status: "completed",
         conclusion: "success",
@@ -502,7 +515,7 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     const log = s.ghLog();
     assert.deepEqual(log.slice(0, 7), [
       `pr list --state merged --base main --search ${s.merge} --json number,headRefOid,mergeCommit`,
-      `run list --workflow CI --event pull_request --commit ${s.prHead} --limit 1 --json databaseId`,
+      `run list --workflow CI --event pull_request --commit ${s.prHead} --limit 20 --json databaseId,startedAt,createdAt,attempt`,
       "api repos/{owner}/{repo}/actions/runs/7",
       `api repos/{owner}/{repo}/commits/${TESTED}`,
       "api repos/{owner}/{repo}/actions/runs/7/jobs",
@@ -764,6 +777,76 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     await refused(s, await s.release("0.1.0"), "ci", /CI run 7 tested head d{12}, not PR #12's head/);
   });
 
+  it("takes the PR head's latest CI run by startedAt, whatever order gh lists them in: past a cancelled older duplicate, to a re-run older run, to the higher id on a tie", async (t) => {
+    const s = await setup(t);
+    const cancelled = { status: "completed", conclusion: "cancelled" };
+    // A push that started CI twice: the older run cancelled, the newer one passed. gh lists the older first.
+    s.gh.runs([
+      {
+        databaseId: 44921634673,
+        attempt: 1,
+        createdAt: "2026-11-21T15:54:13Z",
+        startedAt: "2026-11-21T15:54:13Z",
+      },
+      {
+        databaseId: 44921636070,
+        attempt: 1,
+        createdAt: "2026-11-21T15:54:14Z",
+        startedAt: "2026-11-21T15:54:14Z",
+      },
+    ]);
+    s.gh.runOf(44921634673, cancelled);
+    s.gh.runOf(44921636070);
+    const r = await s.release("0.1.0");
+    assert.equal(r.code, 0, r.err + r.out);
+    assert.match(
+      r.out,
+      /release: PR #12's head has 2 CI runs; the latest is run 44921636070 \(attempt 1\)\n/,
+    );
+    assert.match(r.out, /release: CI run 44921636070 passed for PR #12/);
+    assert.ok(s.ghLog().includes("api repos/{owner}/{repo}/actions/runs/44921636070"));
+    assert.ok(
+      !s.ghLog().includes("api repos/{owner}/{repo}/actions/runs/44921634673"),
+      "the older run unread",
+    );
+    assert.match(s.notes(), /^ci run 44921636070 \(PR #12\) · /);
+
+    // The older run re-run: its startedAt is its newest attempt's, now the latest; the newer run failed.
+    const s2 = await setup(t);
+    s2.gh.runs([
+      { databaseId: 9, attempt: 1, createdAt: "2026-11-21T15:54:14Z", startedAt: "2026-11-21T15:54:14Z" },
+      { databaseId: 8, attempt: 2, createdAt: "2026-11-21T15:54:13Z", startedAt: "2026-11-21T16:30:00Z" },
+    ]);
+    s2.gh.runOf(9, { conclusion: "failure" });
+    s2.gh.runOf(8);
+    const r2 = await s2.release("0.1.0");
+    assert.equal(r2.code, 0, r2.err + r2.out);
+    assert.match(r2.out, /the latest is run 8 \(attempt 2\)/);
+    assert.match(s2.notes(), /^ci run 8 \(PR #12\) · /);
+
+    // The same startedAt: the higher id. The latest is what counts: cancelled refuses, though 8 passed.
+    const s3 = await setup(t);
+    const at = "2026-11-21T15:54:13Z";
+    s3.gh.runs([
+      { databaseId: 8, attempt: 1, createdAt: at, startedAt: at },
+      { databaseId: 9, attempt: 1, createdAt: at, startedAt: at },
+    ]);
+    s3.gh.runOf(8);
+    s3.gh.runOf(9, cancelled);
+    await refused(s3, await s3.release("0.1.0"), "ci", /CI run 9 \(PR #12\) ended cancelled/);
+    // A latest run still running is still running, whatever an older one did.
+    s3.gh.runOf(9, { status: "in_progress", conclusion: null });
+    await refused(s3, await s3.release("0.1.0"), "ci", /CI run 9 \(PR #12\) is still in_progress/);
+    // No startedAt (gh older than the field, say): createdAt orders them.
+    s3.gh.runs([
+      { databaseId: 9, createdAt: "2026-11-21T15:54:13Z" },
+      { databaseId: 8, createdAt: "2026-11-21T15:54:14Z" },
+    ]);
+    const r3 = await s3.release("0.1.0");
+    assert.equal(r3.code, 0, r3.err + r3.out);
+    assert.match(r3.out, /the latest is run 8 \(attempt 1\)/);
+  });
+
   it("refuses a run without a passing mac job: one from before that job, or one whose mac job didn't succeed", async (t) => {
     const s = await setup(t);
     const check = { id: 70, name: "check", status: "completed", conclusion: "success" };
@@ -995,7 +1078,7 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     // gh was asked the same as for a merge commit: the run is at the PR's head, not at HEAD.
     assert.deepEqual(s.ghLog().slice(0, 2), [
       `pr list --state merged --base main --search ${s.merge} --json number,headRefOid,mergeCommit`,
-      `run list --workflow CI --event pull_request --commit ${s.prHead} --limit 1 --json databaseId`,
+      `run list --workflow CI --event pull_request --commit ${s.prHead} --limit 20 --json databaseId,startedAt,createdAt,attempt`,
     ]);
     // The notes take the squash commit's subject, its (#12) this repo's PR.
     assert.equal(

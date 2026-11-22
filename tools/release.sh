@@ -11,8 +11,12 @@
 # 4. CI passed on the PR that landed as HEAD (every change reaches main through a PR, and CI runs once,
 #    there): HEAD is a PR's squash commit (PRs are squash-merged) or, as before that, its merge commit, and
 #    `gh pr list --state merged --search HEAD` names the PR whose mergeCommit is HEAD (for a merge commit,
-#    with HEAD's second parent as its head); that PR's latest CI run (`gh run list`, then `gh api
-#    .../actions/runs/R`) is event pull_request, completed, success, at the PR's head; and the merge it
+#    with HEAD's second parent as its head); that PR's latest CI run at its head (`gh run list`, up to 20
+#    runs in no promised order: the newest startedAt, which a re-run's newest attempt sets, so an older run
+#    re-run becomes the latest; the higher databaseId on a tie. A push that starts CI twice leaves a
+#    cancelled duplicate, so far always the older run: 44921634673, cancelled, started 15:54:13, beside
+#    44921636070, success, 15:54:14), then `gh api .../actions/runs/R`, is event pull_request, completed,
+#    success, at the PR's head; and the merge it
 #    tested (refs/pull/P/merge, named at the end of the run's title, `gh api .../commits/M`) is of the PR's
 #    head onto HEAD's first parent, with HEAD's tree (`commit.tree.sha` against `git rev-parse HEAD^{tree}`),
 #    so what CI tested is exactly what landed, by content; and the run's jobs
@@ -189,10 +193,26 @@ else
 fi
 pr_head=$pr_headref
 
-runs_json=$("$gh" run list --workflow CI --event pull_request --commit "$pr_head" --limit 1 --json databaseId) ||
-  fail "ci" "gh run list failed (is gh logged in?)"
-ci_run=$(printf '%s' "$runs_json" | FIELDS="databaseId" pickjson) || fail "ci" "can't read gh's answer: $runs_json"
+# The latest run at the PR's head: gh promises no order, and a push that started CI twice leaves a cancelled
+# duplicate beside the run that counts. Newest startedAt first (a re-run's newest attempt sets it; createdAt
+# when gh has none), then the higher databaseId. The checks below apply to that run alone: still running is
+# still running, and a cancelled latest run is refused like any other ending.
+runs_json=$("$gh" run list --workflow CI --event pull_request --commit "$pr_head" --limit 20 \
+  --json databaseId,startedAt,createdAt,attempt) || fail "ci" "gh run list failed (is gh logged in?)"
+ci_run=$(printf '%s' "$runs_json" | "$node" -e '
+  let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
+    const runs = JSON.parse(s || "null");
+    if (!Array.isArray(runs)) throw new Error("not an array");
+    const at = (r) => Date.parse(r.startedAt || r.createdAt || "") || 0;
+    const latest = runs
+      .filter((r) => Number(r?.databaseId) > 0)
+      .sort((a, b) => at(b) - at(a) || Number(b.databaseId) - Number(a.databaseId))[0];
+    console.log(latest ? `${latest.databaseId} ${latest.attempt || 1} ${runs.length}` : "none");
+  });') || fail "ci" "can't read gh's answer: $runs_json"
+read -r ci_run ci_attempt ci_runs <<<"$ci_run"
 [ "$ci_run" != "none" ] || fail "ci" "PR #$pr_number has no CI run for its head ${pr_head:0:12}"
+[ "$ci_runs" = 1 ] ||
+  say "PR #$pr_number's head has $ci_runs CI runs; the latest is run $ci_run (attempt $ci_attempt)"
 run_json=$("$gh" api "repos/{owner}/{repo}/actions/runs/$ci_run") || fail "ci" "gh api for CI run $ci_run failed"
 run=$(printf '%s' "$run_json" | FIELDS="event status conclusion head_sha" pickjson) ||
   fail "ci" "can't read gh's answer for CI run $ci_run"

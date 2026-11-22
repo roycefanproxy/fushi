@@ -332,7 +332,7 @@ export class Workspace {
       action: `close ${t.worktreeId} (${t.path})`,
       reasons: [
         `"${t.label}": ${t.dirty === true ? "it has uncommitted changes, so you'll get the keep card" : t.dirty === false ? "clean" : "clean or dirty unknown"}.`,
-        "Its session ends; the tree goes when it is clean and pushed, else the keep card asks. The MR and the remote branch stay.",
+        "Its session ends; the tree goes when it is clean and pushed, else the keep card asks. The PR and the remote branch stay.",
       ],
       run: "Close",
       hold: `workspace: closes the coding tree ${t.branch} of ${t.repoId}`,

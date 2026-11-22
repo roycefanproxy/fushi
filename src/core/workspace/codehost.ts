@@ -52,7 +52,7 @@ export class CodeHost {
     ctx: { sessionId: string; signal: AbortSignal },
   ): Promise<HostAnswer<DraftMr>> {
     const spec = this.tool("change_open_draft");
-    if (!spec) return { ok: false, kind: "no_tool", reason: "no MR tool is installed" };
+    if (!spec) return { ok: false, kind: "no_tool", reason: "no PR tool is installed" };
     const out = await this.#run(spec, a, ctx);
     if (!out.ok) return out;
     const o = out.value;
@@ -64,9 +64,9 @@ export class CodeHost {
         kind: "refused",
         reason:
           o.draft !== true
-            ? "the answer isn't a draft MR"
+            ? "the answer isn't a draft PR"
             : !url
-              ? "the answer has no MR URL"
+              ? "the answer has no PR URL"
               : "the answer has no tip",
         ...(url ? { url } : {}),
       };
@@ -87,7 +87,7 @@ export class CodeHost {
     ctx: { sessionId: string; signal: AbortSignal },
   ): Promise<HostAnswer<MrStatus>> {
     const spec = this.tool("change_status");
-    if (!spec) return { ok: false, kind: "no_tool", reason: "no MR status tool is installed" };
+    if (!spec) return { ok: false, kind: "no_tool", reason: "no PR status tool is installed" };
     const out = await this.#run(spec, a, ctx);
     if (!out.ok) return out;
     const o = out.value;

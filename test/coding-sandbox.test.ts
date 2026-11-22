@@ -421,7 +421,7 @@ describe("coding (e, f): closed MRs, dirty worktrees, abandon, idle, stop, kill,
     await w.coding.tick();
     await until(() => worktreesIn(w.db, ["kept"]).length === 1);
     assert.equal(closeReasonOf(w.db, sid), "closed");
-    assert.match(w.owner.texts().join("\n"), /MR 1 was closed without merging/);
+    assert.match(w.owner.texts().join("\n"), /PR 1 was closed without merging/);
     const card = w.owner.cards().at(-1);
     assert.match(card?.title ?? "", /^Remove the worktree of /);
     assert.match(card?.reasons.join(";") ?? "", /1 file changed and not committed/);
@@ -442,7 +442,7 @@ describe("coding (e, f): closed MRs, dirty worktrees, abandon, idle, stop, kill,
     const two = await session(w, 1);
     assert.match(
       await w.coding.command([], OWNER),
-      /^Coding sessions:\n1\. one · mono · fushi\/one-[0-9a-f]{4} · no MR · idle 0 min\n2\. two/,
+      /^Coding sessions:\n1\. one · mono · fushi\/one-[0-9a-f]{4} · no PR · idle 0 min\n2\. two/,
     );
     assert.match(await w.coding.command(["1"], OWNER), /scope: one/);
     // Stop: the worktree and the row stay.

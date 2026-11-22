@@ -618,6 +618,11 @@ describe("the Replay runner and the virtual clock", () => {
 
 // ---- The Replay: the real pipeline on a temporary registry ----
 
+// The DM asks at 18:11, a minute before the capture's window ends (18:12), so its "last 1h" call is covered
+// however long the session takes to make it: the replay's clock runs at real speed from the ask, and a
+// window's end is in whole seconds. Asked at 18:12:00, the call was covered only within the replay's first
+// second, and under CI load the run's coverage came out 1/3. The room's alert (18:10) needs the window to
+// end within the 2-minute hindsight slack (18:12), so the capture can't simply end later.
 const CASE = `id: C07
 title: checkout errors in region R after a consumer deploy
 source: capture
@@ -641,7 +646,7 @@ variants:
       - { message: 2, episode: same_as_1 }
   dm:
     messages:
-      - { at: "2026-10-02T18:12:00+08:00", chat: dm, from: owner, text: "checkout R errors? deploy?" }
+      - { at: "2026-10-02T18:11:00+08:00", chat: dm, from: owner, text: "checkout R errors? deploy?" }
     expect: [{ message: 1, episode: new, profile: owner, dial: relaxed }]
 recordings: capture/C07/
 `;
@@ -855,7 +860,8 @@ describe("the Replay: one variant through the real pipeline, offline", { concurr
       "ToolSearch",
     ]);
     const input = JSON.stringify(r.contexts[0]?.inputs[0]);
-    assert.match(input, /The time now is 2026-10-02T18:12:00\+08:00/);
+    // The case's time, as the replay's clock has it when the session starts: it runs at real speed.
+    assert.match(input, /The time now is 2026-10-02T18:11:\d{2}\+08:00/);
     assert.equal(r.checks.policy.pass, true);
     assert.match(r.checks.policy.notes[0] ?? "", /^Bash: declared for owner sessions, off in replay/);
     assert.deepEqual(r.checks.routing, { passed: 1, total: 1, failures: [] });

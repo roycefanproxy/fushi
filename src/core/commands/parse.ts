@@ -190,7 +190,7 @@ export const COMMANDS: readonly CommandHelp[] = [
     usage: "/fushi send <group> (as a reply to one of FUSHI's messages) · send it to <group>",
     detail:
       "Sends that message of FUSHI's to the group exactly as written, with invisible characters and link queries removed. For a conversation that read outside content, which can't post itself. Only here in our DM.",
-    example: "/fushi send oncall",
+    example: "/fushi send payments-team",
     where: "dm",
   },
   {
@@ -225,7 +225,7 @@ export const COMMANDS: readonly CommandHelp[] = [
     usage: "/fushi name <chat> <short-name>",
     detail:
       "Sets or changes a group's short name: lowercase letters, digits and hyphens, starting with a letter. Restricted knowledge docs name the groups that may read them by it.",
-    example: "/fushi name 2 sec-gateway-incident",
+    example: "/fushi name 2 checkout-incident",
     where: "dm",
   },
   {
@@ -287,7 +287,7 @@ export const COMMANDS: readonly CommandHelp[] = [
     group: "Coding",
     usage: "/fushi coding [<n>] · close <n> · keep <n> [days] · mr <n> <url> · done <n>",
     detail:
-      "Coding sessions started from approved briefs, numbered: repo, branch, MR, how long idle. `<n>` shows one's brief and worktree; `close` ends it (its worktree removed if clean and pushed; the MR and the remote branch stay); `keep` holds off the idle card; `mr` records an MR you opened yourself (only without an MR tool); `done` closes it as finished.",
+      "Coding sessions started from approved briefs, numbered: repo, branch, PR, how long idle. `<n>` shows one's brief and worktree; `close` ends it (its worktree removed if clean and pushed; the PR and the remote branch stay); `keep` holds off the idle card; `mr` records a PR you opened yourself (only without a PR tool); `done` closes it as finished.",
     example: "/fushi coding",
     where: "dm",
   },
@@ -297,7 +297,7 @@ export const COMMANDS: readonly CommandHelp[] = [
     usage: "/fushi repos · fetch <id>",
     detail:
       "Each registered repo and FUSHI's own clone of it: its state, size, when it was last fetched, its default branch's tip and the coding trees on it; a clone kept after its repo left repos.yaml shows as not registered. `fetch <id>` fetches it now, or tries a failed first clone again.",
-    example: "/fushi repos fetch mono",
+    example: "/fushi repos fetch app",
     where: "dm",
   },
   {

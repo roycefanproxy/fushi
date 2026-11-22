@@ -87,7 +87,7 @@ The pack loader's own comment calls a pack "data, never code" (`src/core/packs/l
 | **Agent runtime** | The agent SDK: process, streaming, hooks, mapping the session sandbox, side models | `src/runtimes/claude` | Internal and unversioned for this release; the leaks into core are listed (§3.4), with what a future port needs |
 | **Platform** | Service manager, OS sandbox for FUSHI's own runners, image tools, notifier, path aliases, doctor | Scattered (§3.3) | New `src/platform/`, in two steps around a Linux spike (§4.3) |
 | **Packs** | Tools and manifests, passthrough, skills, knowledge, alert-source policy | `packs/*`, `~/.fushi/packs/*` | `schemaVersion` plus today's fields (§4.4) |
-| **Install config** | Owner, persona, chats, repos, host classifications, upgrade source | `~/.fushi/personas/<p>/*.yaml` | `schemaVersion` in `config.yaml` and `acl.yaml` (PR 14); `companyHosts` → `privateHosts` with an alias (PR 13); `adapter:` key (PR 1) |
+| **Install config** | Owner, persona, chats, repos, host classifications, upgrade source | `~/.fushi/personas/<p>/*.yaml` | `schemaVersion` in `config.yaml` and `acl.yaml` (PR 14); `companyHosts` → `internalHosts` with an alias (PR 13, as PR A); `adapter:` key (PR 1) |
 
 The M1 ports (pager, entitlement sources, the desktop client, the code reviewer, Keychain, pack sync and variants) are sketched in §4.5, each with the M1 PR that adds it.
 
@@ -306,7 +306,10 @@ A pack can only add checks. It never adds prompt text.
     - One new config key, `research.internalNetwork` (default `true`): `false` says the machine has no internal network, so research may be offered with `company.domains` empty; `fushi doctor` says so. The default still fails closed.
     - Region is not core: the region-as-compliance rows (home region, restricted regions) left `design.html`; a residency label the pack sets is M1 (G5).
 - **Known policy in core, unchanged: the incident-room user-level grant** (`src/core/acl/userlevel.ts`). While a chat is the room of an open or mitigated incident topic, user-level data is allowed there with no owner action. It fails safe: never while the group has members from outside your organisation (`allowExternalMembers`, or the membership last seen). The linker's note about it (`#userLevelNote`) is a DM to the owner, never a message in the room. Who may see user-level data during an incident is one organisation's data-access policy, so it moves to M1's entitlement sources (G13, the "incident grant"); no config key in between.
-- Not done: the help examples (CS9), "MR" in generic text (CS7), the hostname allowlist guard (the word guard already exists as `tools/vocab-scan.ts`).
+- **Then, in a maintenance PR:**
+  - CS9: the help examples (`fushi help`, `/fushi help`) are neutral. The protocol reference's examples (`j-oncall`, `oncall-handover`) stay: `oncall` is a kept concept.
+  - CS7: "PR" in the owner's lines, cards and command help, and in the coding tools' answers. Kept: the model-facing prompt and tool descriptions (they say "merge request"; a change there re-runs the evals), the `draft_mr` tool, `/fushi coding mr`, the `mr_*` columns, the `mr.*` audit kinds, the anchor kind `mr`.
+  - The hostname guard, `test/public-hosts.test.ts`: no tracked file names a host outside its allowlist (reserved names, example.com/.org/.net, the public services FUSHI talks to or cites). It needs no secret, so it runs in CI's test shards; the word guard stays `tools/vocab-scan.ts`.
 
 **Renamed in PR 13**
 
@@ -1086,7 +1089,7 @@ Marks:
   - new `test/profile-registry.test.ts`: a profile's tools never exceed its declaration.
 
 **PR 13: public names and wording.** **B**: renamed keys with aliases; copy. **Landed as PR A (#8) and PR B**; what each did, and the owner's changes to this plan, are in §3.5's status list.
-- `sessions.companyHosts` → `sessions.privateHosts` (old key read, rewritten by `fushi config migrate`; CS1, CS2).
+- `sessions.companyHosts` → `sessions.internalHosts`, not `privateHosts` (old key read, rewritten by `fushi config migrate`; CS1, CS2; see §3.5's status list).
 - `UPSTREAM` in `src/core/upgrade/upstream.ts`, used by `src/core/upgrade/github.ts`, `src/core/config/schema.ts`, `docs/runbook.md`, `docs/m0/walkthroughs/upgrade.md`, `test/config.test.ts`, `tools/deploy-live.sh` and `tools/github-release.ts` (CS8).
 - Wording: CS3-CS5, CS7, CS9-CS12, CS17, CS18, CS23, and "this machine".
 - Fixtures: CS31 and CS32.

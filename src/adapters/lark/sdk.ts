@@ -102,6 +102,12 @@ export function realLarkSdk(creds: LarkCredentials, log: LarkLog): LarkSdk {
     domain,
     logger,
     loggerLevel: lark.LoggerLevel.warn,
+    // The SDK's own default client (its interceptors answer with the body, as HttpInstance says), with a
+    // timeout.
+    httpInstance: withRequestTimeout(
+      lark.defaultHttpInstance as unknown as lark.HttpInstance,
+      LARK_REQUEST_TIMEOUT_MS,
+    ),
   });
   return {
     client,
@@ -145,6 +151,31 @@ export function baseUrl(domain: lark.Domain | string): string {
   if (domain === lark.Domain.Feishu) return "https://open.feishu.cn";
   if (domain === lark.Domain.Lark) return "https://open.larksuite.com";
   return String(domain);
+}
+
+/**
+ * Each REST call's timeout: for the connection, then for silence on the socket (data still arriving, an
+ * image download say, isn't cut). The SDK's own HTTP client sets none, so a call made while the network
+ * was gone (just after a wake) waited for the OS to give up, `read ETIMEDOUT`, holding whatever waited on it.
+ */
+export const LARK_REQUEST_TIMEOUT_MS = 30_000;
+
+/** `http` with `timeoutMs` on every request that doesn't set its own. */
+export function withRequestTimeout(http: lark.HttpInstance, timeoutMs: number): lark.HttpInstance {
+  const opts = <D>(o?: lark.HttpRequestOptions<D>): lark.HttpRequestOptions<D> => ({
+    timeout: timeoutMs,
+    ...o,
+  });
+  return {
+    request: (o) => http.request(opts(o)),
+    get: (url, o) => http.get(url, opts(o)),
+    delete: (url, o) => http.delete(url, opts(o)),
+    head: (url, o) => http.head(url, opts(o)),
+    options: (url, o) => http.options(url, opts(o)),
+    post: (url, data, o) => http.post(url, data, opts(o)),
+    put: (url, data, o) => http.put(url, data, opts(o)),
+    patch: (url, data, o) => http.patch(url, data, opts(o)),
+  };
 }
 
 /** How long the reachability check waits for an answer. */

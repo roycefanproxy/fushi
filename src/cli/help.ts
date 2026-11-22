@@ -140,12 +140,12 @@ export const GROUPS: readonly GroupHelp[] = [
       {
         usage: "fushi memory show [persona|repo:<id>] <fact> [--json]",
         does: "one fact's text",
-        example: "fushi memory show oncall-handover",
+        example: "fushi memory show release-checklist",
       },
       {
         usage: "fushi memory forget [persona|repo:<id>] <fact> [--yes]",
         does: "forgets a fact (asks first); the registry keeps the diff",
-        example: "fushi memory forget oncall-handover",
+        example: "fushi memory forget release-checklist",
         options: [["--yes", "don't ask"]],
       },
     ],
@@ -155,12 +155,16 @@ export const GROUPS: readonly GroupHelp[] = [
     title: "Jobs",
     commands: [
       { usage: "fushi jobs [list] [--json]", does: "timed jobs and follow-ups", example: "fushi jobs" },
-      { usage: "fushi jobs pause <id>", does: "pauses a job", example: "fushi jobs pause j-oncall" },
-      { usage: "fushi jobs resume <id>", does: "resumes it from now", example: "fushi jobs resume j-oncall" },
+      { usage: "fushi jobs pause <id>", does: "pauses a job", example: "fushi jobs pause j-weekly-report" },
+      {
+        usage: "fushi jobs resume <id>",
+        does: "resumes it from now",
+        example: "fushi jobs resume j-weekly-report",
+      },
       {
         usage: "fushi jobs delete <id> [--yes]",
         does: "deletes a job (asks first)",
-        example: "fushi jobs delete j-oncall",
+        example: "fushi jobs delete j-weekly-report",
         options: [["--yes", "don't ask"]],
       },
     ],
@@ -178,7 +182,7 @@ export const GROUPS: readonly GroupHelp[] = [
       {
         usage: "fushi repos fetch <id>",
         does: "fetches that repo's clone now, or tries a failed first clone again",
-        example: "fushi repos fetch mono",
+        example: "fushi repos fetch app",
       },
       {
         usage: "fushi releases fetch [--json]",

@@ -4,13 +4,19 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import * as lark from "@larksuiteoapi/node-sdk";
 import fc from "fast-check";
-import { ACK_EMOJI, FORWARD_READ_TIMEOUT_MS, LarkAdapter } from "../src/adapters/lark/adapter.ts";
+import {
+  ACK_EMOJI,
+  FORWARD_READ_TIMEOUT_MS,
+  LarkAdapter,
+  TOP_NOTICE_RETRY_MS,
+} from "../src/adapters/lark/adapter.ts";
 import { POST_MAX_BYTES, postContent, renderCard, stripMentions } from "../src/adapters/lark/cards.ts";
 import { JOINER } from "../src/adapters/lark/escape.ts";
 import { LarkIdError, toInternal, toPlatform } from "../src/adapters/lark/ids.ts";
 import { type HistoryItem, parseCardValue } from "../src/adapters/lark/normalise.ts";
-import { baseUrl, formatSdkLog, reachable } from "../src/adapters/lark/sdk.ts";
+import { baseUrl, formatSdkLog, reachable, withRequestTimeout } from "../src/adapters/lark/sdk.ts";
 import { contentText } from "../src/core/adapter/content.ts";
 import {
   AdapterError,
@@ -723,6 +729,48 @@ describe("Lark connection and reconnect", () => {
       assert.equal(baseUrl("https://open.example.test"), "https://open.example.test");
     });
 
+    it("every REST call has a timeout: one to a server that never answers fails at it, not at the OS's", {
+      skip: NO_LOOPBACK,
+    }, async () => {
+      // The options each call gets: the timeout, unless the call sets its own.
+      const seen: unknown[] = [];
+      const record = async (...a: unknown[]) => void seen.push(a.at(-1));
+      const fake = withRequestTimeout(
+        {
+          request: record,
+          get: record,
+          delete: record,
+          head: record,
+          options: record,
+          post: record,
+          put: record,
+          patch: record,
+        } as unknown as lark.HttpInstance,
+        1234,
+      );
+      await fake.request({ url: "/a", method: "POST" });
+      await fake.get("/b");
+      await fake.post("/c", {}, { timeout: 99 });
+      assert.deepEqual(seen, [
+        { timeout: 1234, url: "/a", method: "POST" },
+        { timeout: 1234 },
+        { timeout: 99 },
+      ]);
+      // The SDK's own client, against a server that takes the request and never answers.
+      const server = createServer(() => {});
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+      const { port } = server.address() as { port: number };
+      try {
+        const http = withRequestTimeout(lark.defaultHttpInstance as unknown as lark.HttpInstance, 300);
+        const t0 = performance.now();
+        await assert.rejects(http.request({ url: `http://127.0.0.1:${port}/`, method: "POST" }), /timeout/);
+        assert.ok(performance.now() - t0 < 5_000);
+      } finally {
+        server.closeAllConnections();
+        await new Promise<void>((r) => server.close(() => r()));
+      }
+    });
+
     it("callbacks of a replaced client change nothing, and stop ends the watch", async () => {
       const { adapter, platform, clock } = await started({ watch: true });
       const old = platform.conn;
@@ -1089,6 +1137,37 @@ describe("Lark sending", () => {
     await assert.rejects(adapter.setTopNotice(sent.chatId, "lark:om_not_ours"), SendRefused);
     platform.refuseTopNotice = true;
     await assert.rejects(adapter.setTopNotice(sent.chatId, sent.messageId), /top notice: Lark code 232999/);
+  });
+
+  it("tries a top notice that failed on the network once more, TOP_NOTICE_RETRY_MS later; a refusal at once", async () => {
+    const { platform, adapter, clock, logs } = await started();
+    const sent = await adapter.send({ kind: "dm", personId: "lark:on_owner" }, { form: "text", text: "hi" });
+    const puts = () => platform.calls.filter((c) => c.api === "chatTopNotice.putTopNotice").length;
+    // The network is back by the retry (just after a wake, say): placed, and nothing logged.
+    platform.failing.add("chatTopNotice.putTopNotice");
+    let done = false;
+    const first = adapter.setTopNotice(sent.chatId, sent.messageId).then(() => (done = true));
+    await clock.advance(TOP_NOTICE_RETRY_MS - 1);
+    assert.deepEqual([puts(), done], [1, false]);
+    platform.failing.delete("chatTopNotice.putTopNotice");
+    await clock.advance(1);
+    await first;
+    assert.equal(puts(), 2);
+    assert.equal(platform.topNotices.get(toPlatform(sent.chatId)), toPlatform(sent.messageId));
+    assert.deepEqual(logs, []);
+    // Still down at the retry: it throws the network error (the caller pins instead), after two puts.
+    platform.failing.add("chatTopNotice.putTopNotice");
+    const second = adapter.setTopNotice(sent.chatId, sent.messageId);
+    const failed = assert.rejects(second, /top notice: connect ETIMEDOUT/);
+    await clock.advance(TOP_NOTICE_RETRY_MS);
+    await failed;
+    assert.equal(puts(), 4);
+    platform.failing.delete("chatTopNotice.putTopNotice");
+    // A refusal won't get better: one put, no wait.
+    platform.refuseTopNotice = true;
+    await assert.rejects(adapter.setTopNotice(sent.chatId, sent.messageId), /Lark code 232999/);
+    assert.equal(puts(), 5);
+    assert.deepEqual(clock.pending, []);
   });
 
   it("reacts for ack and react on a message in the target chat only", async () => {

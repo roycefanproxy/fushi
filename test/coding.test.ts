@@ -204,7 +204,7 @@ describe("coding (b): an approved brief becomes a coding session and a draft MR;
     assert.equal(opened.isError, false);
     assert.match(
       opened.text,
-      /Draft MR opened: https:\/\/code\.example\/pay\/checkout\/-\/merge_requests\/1301/,
+      /Draft PR opened: https:\/\/code\.example\/pay\/checkout\/-\/merge_requests\/1301/,
     );
     assert.deepEqual(w.hostRuns[0], {
       tool: "mr_open",
@@ -217,19 +217,19 @@ describe("coding (b): an approved brief becomes a coding session and a draft MR;
       },
     });
     const dmLine = w.owner.sent.find(
-      (x) => x.message.form === "text" && x.message.text.startsWith("Draft MR opened"),
+      (x) => x.message.form === "text" && x.message.text.startsWith("Draft PR opened"),
     );
     assert.equal(dmLine?.replyTo, header.messageId, "in the coding episode");
     const entries = () =>
       readEntries(w.db, "T3", { groupSafe: false, limit: 30 }).map((e) => `${e.class}:${e.text}`);
     assert.ok(
-      entries().includes("group_safe:Fix MR opened: https://code.example/pay/checkout/-/merge_requests/1301"),
+      entries().includes("group_safe:Fix PR opened: https://code.example/pay/checkout/-/merge_requests/1301"),
     );
     q.emit(success());
     // The session card shows the base commit and the MR.
     assert.deepEqual(w.coding.cardLines(sid), [
       `Base commit: ${w.head}`,
-      "MR: https://code.example/pay/checkout/-/merge_requests/1301 (opened)",
+      "PR: https://code.example/pay/checkout/-/merge_requests/1301 (opened)",
     ]);
     // The MR watch: every 10 minutes, state fields only.
     w.answers.change_status = () =>
@@ -260,9 +260,9 @@ describe("coding (b): an approved brief becomes a coding session and a draft MR;
       "the remote branch stays",
     );
     assert.ok(
-      entries().includes("group_safe:Fix MR merged: https://code.example/pay/checkout/-/merge_requests/1301"),
+      entries().includes("group_safe:Fix PR merged: https://code.example/pay/checkout/-/merge_requests/1301"),
     );
-    assert.match(w.owner.texts().join("\n"), /MR 1301 merged\. I closed this coding session/);
+    assert.match(w.owner.texts().join("\n"), /PR 1301 merged\. I closed this coding session/);
     assert.ok(!existsSync(join(w.paths.sessionsDir, sid)), "scratch deleted at the close");
     assertCheckoutUntouched(w);
   });
@@ -322,12 +322,12 @@ describe("coding (b): an approved brief becomes a coding session and a draft MR;
     const { row, q } = await session(w);
     const r = await q.tool("draft_mr", { title: "fix", description: "d" });
     assert.equal(r.isError, true);
-    assert.match(r.text, /No MR tool is installed/);
+    assert.match(r.text, /No PR tool is installed/);
     assert.match(
       w.owner.texts().at(-1) ?? "",
-      /open the draft MR yourself and send me its link with `\/fushi coding mr 1 <url>`/,
+      /open the draft PR yourself and send me its link with `\/fushi coding mr 1 <url>`/,
     );
-    assert.match(await w.coding.command(["mr", "1", "https://code.example/mr/7"], OWNER), /Recorded the MR/);
+    assert.match(await w.coding.command(["mr", "1", "https://code.example/mr/7"], OWNER), /Recorded the PR/);
     assert.equal(worktreesIn(w.db, ["active"])[0]?.mrUrl, "https://code.example/mr/7");
     // With the pack: a non-draft answer, then an MR without the branch's tip.
     const v = await world();
@@ -338,7 +338,7 @@ describe("coding (b): an approved brief becomes a coding session and a draft MR;
     assert.equal((await s.q.tool("draft_mr", { title: "fix", description: "d" })).isError, true);
     assert.match(
       v.owner.texts().at(-1) ?? "",
-      /The MR tool's answer isn't a draft MR .*check https:\/\/code\.example\/mr\/8/,
+      /The PR tool's answer isn't a draft PR .*check https:\/\/code\.example\/mr\/8/,
     );
     v.answers.change_open_draft = () =>
       JSON.stringify({ url: "https://code.example/mr/9", draft: true, sha: "b".repeat(40) });
