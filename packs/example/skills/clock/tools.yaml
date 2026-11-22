@@ -1,0 +1,29 @@
+# The tools beside the clock skill. Each command is an argv array the manifest runner runs, never through a
+# shell. No tool declares `hosts`, so the runner's sandbox gives it no network.
+tools:
+  - name: example_clock
+    description: >-
+      The current date and time on this machine, as ISO 8601 text with its UTC offset
+      (2026-11-22T09:30:00+0000). Give zone utc for UTC; the default is the machine's own zone.
+    args:
+      zone:
+        type: enum
+        values: [local, utc]
+        optional: true
+        default: local
+        description: local (this machine's zone) or utc.
+    command:
+      - date
+      # An {if:} guard keeps its element only for the listed values: `-u` only for zone utc.
+      - "{if:zone=utc}-u"
+      - "+%Y-%m-%dT%H:%M:%S%z"
+    timeoutMs: 5000
+    cap:
+      bytes: 256
+      lines: 2
+    # A clock reading is nobody's data: aggregate keeps the session clean.
+    dataClass: aggregate
+    profiles: [owner, group]
+    hosts: []
+    # The answer changes every second, so evals answer it from a case's own recording, never a live one.
+    replay: fixture

@@ -25,10 +25,18 @@ export function checkInternalId(value: string, adapters: readonly string[]): IdC
   return { ok: true, adapter: m[1] };
 }
 
+/** Internal-ID schemas' definitions, which their `.describe()` and `.optional()` copies share. */
+const ID_DEFS = new WeakSet<object>();
+
 /** A zod schema for an internal ID with one of `adapters` as its prefix. */
 export function internalId(adapters: readonly string[]) {
-  return z.string().superRefine((value, ctx) => {
+  const s = z.string().superRefine((value, ctx) => {
     const r = checkInternalId(value, adapters);
     if (!r.ok) ctx.addIssue({ code: "custom", message: r.reason });
   });
+  ID_DEFS.add(s._zod.def);
+  return s;
 }
+
+/** Whether a schema is an internal ID's (tools/gen-config-ref.ts names the type in the config reference). */
+export const isInternalId = (s: { _zod: { def: object } }): boolean => ID_DEFS.has(s._zod.def);

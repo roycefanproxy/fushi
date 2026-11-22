@@ -1,0 +1,7 @@
+# A minimal pack to copy (docs/guides/pack-authoring.md): one typed tool beside one skill, one knowledge doc
+# and an empty policy. Not bundled: copy it to ~/.fushi/packs/example and add `example` to `packs:` in
+# config.yaml to load it.
+schemaVersion: 1
+name: example
+version: 0.1.0
+description: An example pack to copy, with a clock tool, its skill and one knowledge doc.

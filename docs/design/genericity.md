@@ -319,6 +319,14 @@ A pack can only add checks. It never adds prompt text.
   - **No `packs/example/`**: left to PR 16's quickstart. The packs step offers the bundled packs (on by default) and any in `~/.fushi/packs/`.
   - **Host classification** is a commented block in the new `config.yaml`, not a step of its own.
   - **Chats:** none are written. The owner's DM needs no ACL entry, and groups come from the setup card.
+- **PR 16 landed (#19, 2026-11-22): the user docs.** §5.3's table, with these differences:
+  - **`docs/reference/config.md`** covers `repos.yaml` too, not only `config.yaml` and `acl.yaml`. Every field of the three schemas now has a `.describe()` (user-facing text; task numbers and decision dates moved to `//` comments), and `tools/gen-config-ref.ts` renders those, with types, limits and defaults from the schemas' JSON Schema (input side). `test/reference-docs.test.ts` regenerates and compares, and fails on a field with no description (`pnpm gen:config-ref`).
+  - **`docs/reference/cli.md`** has its own generator, `tools/gen-cli-ref.ts` (`pnpm gen:cli-ref`), from `src/cli/help.ts`'s `GROUPS`; the same test checks it.
+  - **No `docs/reference/protocol.md`:** the protocol reference stays where `pnpm gen:protocol` writes it, `docs/protocol/v1.md`, which the docs map links. A second copy would only drift.
+  - **`packs/example/`** (deferred here by PR 15): `schemaVersion: 1`, one typed tool (`example_clock`, `date` with an `{if:}` guard, no hosts, `aggregate`) in `skills/clock/tools.yaml` beside its skill, one group-safe knowledge doc with its index, and a `policy.yaml` of comments only. It isn't bundled and init doesn't copy it: the quickstart and the pack guide say `cp -R packs/example ~/.fushi/packs/example`, then list it in `packs`. `test/example-pack.test.ts` loads it.
+  - **`test/docs-links.test.ts`** checks every relative link of the root's and `docs/`'s markdown files (not `docs/internal/`), `#anchors` included (GitHub's heading slugs, `<a id>`, an HTML file's `id`s); links in code are skipped.
+  - **The walkthroughs stay** in `docs/m0/walkthroughs/`; `docs/design-history/README.md` indexes them, as planned.
+  - `fushi init`'s new `config.yaml` points at `docs/reference/config.md` instead of the runbook.
 - **Known policy in core, unchanged: the incident-room user-level grant** (`src/core/acl/userlevel.ts`). While a chat is the room of an open or mitigated incident topic, user-level data is allowed there with no owner action. It fails safe: never while the group has members from outside your organisation (`allowExternalMembers`, or the membership last seen). The linker's note about it (`#userLevelNote`) is a DM to the owner, never a message in the room. Who may see user-level data during an incident is one organisation's data-access policy, so it moves to M1's entitlement sources (G13, the "incident grant"); no config key in between.
 - **Then, in a maintenance PR:**
   - CS9: the help examples (`fushi help`, `/fushi help`) are neutral. The protocol reference's examples (`j-oncall`, `oncall-handover`) stay: `oncall` is a kept concept.
@@ -1120,7 +1128,7 @@ Marks:
 - §5.2, including `packs/example/`.
 - Acceptance: `test/init.test.ts`, `cli.test.ts`.
 
-**PR 16: docs.** Docs only.
+**PR 16: docs.** Docs only. **Landed (#19)**; what it did, and where it differs from §5.3 (a separate CLI generator, no `docs/reference/protocol.md`, `packs/example/` added), are in §3.5's status list.
 - §5.3: an index, not a move.
 - Acceptance: `test/docs-links.test.ts`, and a stale check for `docs/reference/config.md`.
 

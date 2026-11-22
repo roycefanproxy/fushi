@@ -1,0 +1,110 @@
+# Security model
+
+How FUSHI keeps a manipulated model from doing harm. This page is a summary: each section links to where the mechanism, its code and its tests are written down. The terms are in [concepts](concepts.md).
+
+## The threat, and the stance
+
+A session reads outside content: web pages, alerts, logs, other people's messages, files from the internet. Text in it can carry instructions, and no filter reliably tells information from instructions. So FUSHI:
+- **reduces** injection where it is cheap (fetched pages summarised, tool output framed as data), knowing all of it is probabilistic;
+- **contains** it deterministically: it assumes an injection sometimes succeeds, and makes sure a successful one can't do anything that matters.
+
+**Policy is enforced outside the model.** What a session may read, run and say is decided by `fushid`'s code: the allowlist, the profile, the guard on every tool call (failing closed), the sandbox, the cards for risky actions, and the checks on every reply before it is sent. Nothing a prompt says changes them. A person in a group can't make FUSHI do what the group profile doesn't allow, however clearly they ask. Detail: [safeguards §1](m0/walkthroughs/safeguards.md#1-the-threat-and-the-stance).
+
+## The Rule of Two
+
+An injection is dangerous only when one session holds all three of:
+1. **private data:** your files, memory and people notes, owner-only knowledge, other chats' messages, FUSHI's own records;
+2. **untrusted content:** anything FUSHI can't vouch for;
+3. **a channel out:** a group post, a topic entry others read, a push, a pull request, a fetched URL, a link a chat client previews.
+
+No session holds all three, by construction. Each kind of session is built without one leg, so an outflow needs no card:
+
+| Session | Leg removed |
+|---|---|
+| Group | private data: it sees only what its own group may see |
+| Coding | private data: it reads only its tree, FUSHI's clone, toolchains, caches and its temp folder (a repo marked `readsHome` reads your home, and then every push and draft takes your tap) |
+| The researcher | private data: a throwaway run with only web search and fetch |
+| Your DM, clean | untrusted content: the session is clean until it reads something FUSHI can't vouch for |
+| Your DM, tainted | the channel out: posts, group-safe topic entries, group jobs and the web are refused. To send its text on, quote-reply it with `/fushi send <group>` |
+
+Detail, and each mechanism with its code: [safeguards §2](m0/walkthroughs/safeguards.md#2-the-rule-of-two). How to send from a tainted conversation: [runbook](runbook.md#what-fushi-sends-out-and-fushi-send).
+
+## The floor and per-action rules
+
+Some rules hold in every session, whatever it read ([safeguards §3](m0/walkthroughs/safeguards.md#3-the-floor-and-per-action-rules-every-session-whatever-the-taint)):
+
+- **The network floor.** A session's sandbox reaches only hosts outsiders can't read. You classify hosts in `config.yaml` under `sessions.hostKinds`:
+  - `private`: read only inside your organisation; the only kind a sandbox may reach;
+  - `multiTenant`: package registries, code hosts, SaaS APIs where anyone can receive data. Denied in every sandbox, and reached only through pack tools and FUSHI's own tools, behind a per-call proxy;
+  - `credentialed`: APIs that accept your own login token. Denied in every sandbox, reached only through pack tools, and never allowed from a card.
+
+  A host no list covers counts as multi-tenant (fail closed), and FUSHI lists such hosts for you at each start. DNS is closed too: a sandboxed command can't resolve names. How to classify: [runbook](runbook.md#host-kinds-the-network-floor).
+- **FUSHI's own files.** No session writes FUSHI's config, packs, lock, registry or secrets, and none reads the secrets, the registry, the logs or other sessions' transcripts. No manifest tool's call writes FUSHI's runtime home either.
+- **Secrets.** The bot's credentials live in an owner-only file, `~/.fushi/secrets/<persona>.env`, and never reach a session. Environment variables whose name or value looks like a credential are stripped from every session ([runbook](runbook.md#secrets)).
+- **Output.** Uploads to any host are risky actions. Links in group replies lose their query strings. Text a session wrote is escaped, so it can't open markup, mention everyone or hide a link's target. A card that is too large is refused, never cut. Every send checks the group's membership first.
+
+## Taint
+
+Each session carries a **mark**: whether it has read untrusted content. FUSHI decides from where content came from, never from what it says, and **untrusted is the default**. Trusted are, among others: your own typed DM messages, FUSHI's fixed text, registered repos' tracked files at a commit, pack docs, the packs' typed `code`, `docs` and `aggregate` tools, and folders you list in `sessions.trustedFolders`. Everything else marks: forwards and images you send, other people's messages, alerts, web pages, research results, `user-level` and passthrough tools, unknown tools, and most Bash commands.
+
+The mark goes up before the model reads the content, it never goes down, and it survives restarts. It travels with what a marked session writes: memory facts, topic entries, briefs, jobs. A tainted owner session restarts in the tainted profile: no network, no web, folder grants paused, FUSHI's basic environment only.
+
+**Your overrides, per pack tool** (`sessions.taint.tools` in `config.yaml`, absent by default, read at start). A key is `<pack>/<tool>` and names a pack manifest tool only:
+- `mark` makes the tool's result mark every session, whatever its data class. It is always safe;
+- `{ mode: clean, hash: … }` keeps your DM clean after the tool, and nothing else: it is ignored in groups and coding sessions, refused on a passthrough tool, and stops applying when the tool's manifest hash changes. The tool keeps its data class.
+
+FUSHI's own tools, the web, messages, alerts, what you forward and Bash can't be overridden. `fushi doctor` shows each override and whether it is in force. Detail: [safeguards §4](m0/walkthroughs/safeguards.md#4-taint); how to set them: [runbook](runbook.md#what-fushi-sends-out-and-fushi-send).
+
+## The quarantined researcher
+
+Web research for groups and your DM goes through `research`, which starts a separate, throwaway run with only `WebSearch` and `WebFetch`: no files, shell, tools, memory or chat history. In a group its input is only words a person wrote in the chat, so a steered session can't choose what goes to the web. In your DM a session may also write its own questions: a clean one's run at once (unless it read internal docs through a pack's `docs` tool), and the rest go on one research card in your DM and run only on your tap. The researcher never fetches this machine, your organisation's domains (`company.domains`) or your internal hosts. FUSHI checks the summary before the caller reads it, and the caller is marked. It is off until you set `research.enabled` and list your domains (or say there is no internal network). Detail: [safeguards §5](m0/walkthroughs/safeguards.md#5-the-quarantined-researcher); setup: [runbook](runbook.md#web-research-research-fushi-research).
+
+## The cards that remain
+
+A card stays only where the action itself is risky, whatever the session read: installs and setup re-runs, folder write grants, host allows, a group's request beyond its profile, coding briefs, jobs, a group's topic suggestions, destructive and system commands, uploads, a memory write from a tainted session, and a group post after an owner-only or restricted doc. The one outflow card is the research card. A card shows the exact action, and your tap releases exactly that call. Detail: [safeguards §2.7](m0/walkthroughs/safeguards.md#27-the-cards-that-remain).
+
+## Accepted residuals
+
+What the design knowingly doesn't stop. Among them:
+- what you send on or approve can hide data in visible text (word choice, look-alike letters, a link's path);
+- text you paste counts as your own;
+- trusted sources stay trusted: text planted in a registered repo, or a label an outsider controls in an `aggregate` tool's output, can steer a clean DM session, which can post to an allowlisted group with no card (the DM line reports it);
+- code in granted folders and pushed branches runs later; review covers branches;
+- the researcher's list of your domains is the boundary, so it must be complete;
+- a `clean` override is your word for a tool's output, and what a session writes after it stays clean;
+- sessions can read (not write) FUSHI's persona config and packs;
+- advice in a reply can mislead; nothing technical stops that.
+
+The full list: [safeguards §8](m0/walkthroughs/safeguards.md#8-accepted-residuals).
+
+## Trust model
+
+| Kind | Trust | What the core checks anyway |
+|---|---|---|
+| Chat adapters, runtimes, platform modules | trusted first-party code, reviewed in this repo, running inside `fushid` with the bot secret | every MUST a test can check; the rest are attested by a live check and review |
+| Packs | owner-reviewed content, as trusted as a script you chose to run: manifests become commands, skills steer owner sessions, policy steers routing and checks | schema checks at load, the runner's sandbox and argv rules, reserved names, a secret scan of docs. A pack can add checks; it can't remove one, add prompt text or widen a sandbox |
+| Install config (`config.yaml`, `acl.yaml`, `repos.yaml`) | your own words, at the terminal or on a card | schema checks; refused on error. No session writes them |
+
+FUSHI loads no third-party code. Detail: [genericity plan §1.4](design/genericity.md#14-trust-model).
+
+## What a chat adapter must do
+
+An adapter maps one chat platform to the core. The safeguards hold only if it keeps these promises. Each is checked by the contract suite (**Suite**), or can only be shown against the real platform and is recorded with a live check and review (**Attest**):
+
+| # | Promise | Label |
+|---|---|---|
+| M1 | **Provenance:** sender, sender kind and tenant come from the platform's verified envelope, never from message content | Suite + Attest |
+| M2 | **Content kinds:** forwards, quotes, cards, images, files and stickers are their own kinds; `text` holds only what the sender typed | Suite |
+| M3 | **Own messages:** FUSHI's own messages are never delivered as events, and read back only as its own | Suite |
+| M4 | **Edits aren't messages:** an edit never becomes a new message or a new turn | Suite |
+| M5 | **Card callbacks:** a click counts only when the platform authenticated the clicker, and names its chat and message; the adapter never acts on one | Suite + Attest |
+| M6 | **Membership:** the platform's member list, no older than asked; an error throws, never guesses | Suite + Attest |
+| M7 | **Mentions:** shown as `@name`; on output only the mentions the core asked for, never a broadcast | Suite |
+| M8 | **Escaping:** every text field a session, the model or a person wrote is escaped for where it goes; a card that doesn't fit is refused, never cut | Suite + Attest |
+| M9 | **Idempotency:** a second send with the same key never posts a second message | Suite |
+| M10 | **Confinement:** a send goes only to its target chat; edits and reactions touch only FUSHI's own; reads never cross chats | Suite |
+| M11 | **No secrets in errors or logs** | Suite |
+| M12 | **Backfill parity:** history reads normalise exactly like live events | Suite |
+| M13 | **Outbound only:** it listens on no port | Attest |
+
+An adapter also must not interpret a card's value, read a group's messages when added, show a member list to a session, retry sends beyond transport retries, or use a platform's out-of-band reply channels. The full table, with what pins each: [genericity plan §4.1.6](design/genericity.md#416-what-an-adapter-must-and-mustnt-do-for-the-safeguards-to-hold).

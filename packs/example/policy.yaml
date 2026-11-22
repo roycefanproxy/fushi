@@ -1,0 +1,6 @@
+# The pack's policy (docs/guides/pack-authoring.md, "Policy"): ID patterns for routing, person-identifying
+# patterns for the reply checks, and alert sources' card shapes. Empty here; for example:
+#
+# id_patterns:
+#   - name: ticket
+#     regex: 'TCK-[0-9]{4,8}'

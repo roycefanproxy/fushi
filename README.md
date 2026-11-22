@@ -18,18 +18,20 @@ Multi-user features (tiers, colleague DMs, other platforms) are designed but not
 
 ## Docs
 
-- Design, the source of truth: [`docs/design/design.html`](docs/design/design.html), with a markdown copy in [`docs/design/design.md`](docs/design/design.md).
-- Genericity design (core plus extension points): [`docs/design/genericity.md`](docs/design/genericity.md).
-- Running it: [`docs/runbook.md`](docs/runbook.md) covers install, secrets, stopping, releases, upgrades and restores.
-- Journeys and decisions per feature: [`docs/m0/walkthroughs/`](docs/m0/walkthroughs/).
-- Console protocol reference: [`docs/protocol/v1.md`](docs/protocol/v1.md), generated from [`protocol/v1.ts`](protocol/v1.ts).
+- **Start here:** the [quickstart](docs/quickstart.md), from nothing to a first reply with `fushi init`.
+- Ideas and safety: [concepts](docs/concepts.md) and the [security model](docs/security-model.md).
+- Running it: the [runbook](docs/runbook.md) covers install, secrets, stopping, releases, upgrades and restores.
+- Reference: [config](docs/reference/config.md) (`config.yaml`, `acl.yaml`, `repos.yaml`, generated from the schemas), the [`fushi` command](docs/reference/cli.md) and the [console protocol](docs/protocol/v1.md) (generated from [`protocol/v1.ts`](protocol/v1.ts)).
+- Extending it: [writing a pack](docs/guides/pack-authoring.md), with [`packs/example`](packs/example/) to copy.
+- Design, the source of truth: [`docs/design/design.html`](docs/design/design.html), with a markdown copy in [`docs/design/design.md`](docs/design/design.md). The genericity plan (core plus extension points): [`docs/design/genericity.md`](docs/design/genericity.md). Journeys and decisions per feature: the [design history](docs/design-history/README.md), an index of [`docs/m0/walkthroughs/`](docs/m0/walkthroughs/).
 - Background: [`docs/explainers/agent-harness-crash-course.html`](docs/explainers/agent-harness-crash-course.html).
+- Every page: [`docs/README.md`](docs/README.md).
 
 ## Requirements
 
-- **macOS:** the LaunchAgent, Keychain secrets and the Seatbelt sandbox are macOS features. The test suite also runs on Linux; macOS-only tests are tagged `[mac]`.
+- **macOS:** the LaunchAgent and the Seatbelt sandbox are macOS features. Secrets live in an owner-only file, `~/.fushi/secrets/<persona>.env` (folder 0700, file 0600), set with `fushi secret set <NAME>`. The test suite also runs on Linux; macOS-only tests are tagged `[mac]`.
 - **Node 26 LTS** (`.node-version`) and **pnpm** (version in `package.json` → `packageManager`).
-- **A Lark app** for the bot, and **Claude access** for the Agent SDK.
+- **git**, **a Lark app** for the bot, and **Claude access** for the Agent SDK (Claude Code, logged in to FUSHI's own folder). The [quickstart](docs/quickstart.md) walks through each.
 
 ## Build and test
 

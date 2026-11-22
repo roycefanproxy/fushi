@@ -23,6 +23,8 @@
     "lint": "biome check .",
     "format": "biome format --write .",
     "gen:protocol": "node tools/gen-protocol.ts",
+    "gen:config-ref": "node tools/gen-config-ref.ts",
+    "gen:cli-ref": "node tools/gen-cli-ref.ts",
     "vocab:check": "pnpm test:files test/public-vocab.test.ts"
   },
   "dependencies": {

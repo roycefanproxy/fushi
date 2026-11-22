@@ -27,44 +27,56 @@ export type GroupKind = z.infer<typeof GroupKind>;
  */
 export function aclSchema(adapters: readonly string[]) {
   const iid = internalId(adapters);
+  // Field descriptions (`.describe`) are user docs: tools/gen-config-ref.ts renders them into
+  // docs/reference/config.md, and a test fails when that file is stale or a field has none.
   const common = {
-    id: iid,
-    /** The group's kind, the context dial's default for it: `team` (light) or `oncall` (serious). */
-    kind: GroupKind.default("team"),
-    allowExternalMembers: z.boolean().default(false),
-    /**
-     * The chat's short name (T14): lowercase letters, digits and hyphens, unique across chats. A restricted
-     * knowledge doc names its audience by these; made from the group's name on Allow, set with `/fushi name`.
-     */
+    id: iid.describe("The group's internal ID, `<adapter>:<chat id>`."),
+    kind: GroupKind.default("team").describe(
+      "The group's kind, the default of its context dial: `team` (lighter) or `oncall` (more serious).",
+    ),
+    allowExternalMembers: z
+      .boolean()
+      .default(false)
+      .describe(
+        "Whether FUSHI may serve the group while it has members from outside your organisation (another tenant). Off: such a group isn't served. Restricted knowledge and user-level data stay out of it either way.",
+      ),
+    // T14: a restricted knowledge doc names its audience by these handles.
     handle: z
       .string()
       .regex(CHAT_HANDLE, "a short name: lowercase letters, digits and hyphens, starting with a letter")
-      .optional(),
-    /**
-     * User-level data in this chat (skills and packs, owner decision 2026-11-14): `allowed` lets replies here
-     * carry identifiers (IDs such as user, account and record IDs, raw log lines) and gives the chat's
-     * group session the packs' `user-level` group tools. Phone numbers, emails and secrets are still
-     * blocked. Off unless the owner turns it on (`/fushi userlevel <chat> on`, or the setup card); never in
-     * effect while the group has members from outside your organisation.
-     */
-    userLevel: z.literal("allowed").optional(),
+      .optional()
+      .describe(
+        "The chat's short name: lowercase letters, digits and hyphens, unique across chats. A restricted knowledge doc names its audience by these. Made from the group's name when you allow it; `/fushi name` changes it.",
+      ),
+    // Skills and packs, owner decision 2026-11-14.
+    userLevel: z
+      .literal("allowed")
+      .optional()
+      .describe(
+        "`allowed` lets replies in this chat carry identifiers (user, account and record IDs, raw log lines) and gives its group session the packs' `user-level` tools that list `group`. Phone numbers, emails and secrets are still blocked. Off unless you turn it on (`/fushi userlevel <chat> on`, or the setup card), and never in effect while the group has members from outside your organisation.",
+      ),
   };
   /** A chat FUSHI answers in: when mentioned (`mention`), or every message (`active`). */
   const answered = z
     .object({
       ...common,
-      mode: z.enum(["mention", "active"]),
-      /** Whom FUSHI answers in this chat: everyone in it, or named people. */
-      answer: z.union([z.literal("everyone"), z.array(iid).min(1)], {
-        error: "who FUSHI answers here: `everyone` or a list of people",
-      }),
+      mode: z
+        .enum(["mention", "active"])
+        .describe(
+          "`mention`: FUSHI answers when mentioned. `active`: FUSHI reads every message there, and an alert source's message starts triage. `post_only`: only you are heard (your mention summons FUSHI, and `/fushi stop`); FUSHI posts there only when you tell it to, and `answer` is refused.",
+        ),
+      answer: z
+        .union([z.literal("everyone"), z.array(iid).min(1)], {
+          error: "who FUSHI answers here: `everyone` or a list of people",
+        })
+        .describe(
+          "Whom FUSHI answers in this chat: `everyone`, or a list of people's internal IDs. Not for a `post_only` chat.",
+        ),
     })
     .strict();
-  /**
-   * `post_only`: only the verified owner is heard here (an @mention to summon FUSHI, handled with the group
-   * profile, and `/fushi stop`); everything else is dropped. FUSHI posts only on the owner's explicit
-   * instruction, never from an automatic path. `answer` is refused: the owner is the only one heard.
-   */
+  // `post_only`: only the verified owner is heard here (an @mention to summon FUSHI, handled with the group
+  // profile, and `/fushi stop`); everything else is dropped. FUSHI posts only on the owner's explicit
+  // instruction, never from an automatic path. `answer` is refused: the owner is the only one heard.
   const postOnly = z
     .object({
       ...common,
@@ -78,21 +90,50 @@ export function aclSchema(adapters: readonly string[]) {
   /** A bot whose messages are read as data only, in the chats named here or in every allowlisted group. */
   const alertSource = z
     .object({
-      id: iid,
-      chats: z.union([z.literal("all"), z.array(iid).min(1)]),
+      id: iid.describe("The bot's internal ID, `<adapter>:<bot id>`. Never the owner."),
+      chats: z
+        .union([z.literal("all"), z.array(iid).min(1)])
+        .describe("`all` allowlisted groups, or a list of chat IDs, each one in `chats`."),
     })
     .strict();
   return z
     .object({
-      /**
-       * The file's shape (src/core/config/version.ts `ACL_FILE`): 1, today's; absent reads as 1. A newer one
-       * is refused before this schema runs. ACL v2 (colleague DMs and tiers) will be `schemaVersion: 2`.
-       */
-      schemaVersion: z.literal(1).optional(),
-      owner: z.object({ id: iid, tenantId: iid }).strict(),
-      chats: z.array(chat).default([]),
-      alertSources: z.array(alertSource).default([]),
-      cannedReplyForSameTenant: z.boolean().default(false),
+      // src/core/config/version.ts `ACL_FILE`; ACL v2 (colleague DMs and tiers) will be `schemaVersion: 2`.
+      schemaVersion: z
+        .literal(1)
+        .optional()
+        .describe(
+          "The file's format: `1`. Absent reads as 1 (`fushi config migrate` writes it). A newer one is refused, naming the version it needs.",
+        ),
+      owner: z
+        .object({
+          id: iid.describe(
+            "Your internal ID, `<adapter>:<user id>`: the one person FUSHI takes orders from.",
+          ),
+          tenantId: iid.describe(
+            "Your organisation's tenant, `<adapter>:<tenant id>`: people and groups of another tenant are outsiders.",
+          ),
+        })
+        .strict()
+        .describe("You, the owner. `fushi init` finds both IDs from one direct message to the bot."),
+      chats: z
+        .array(chat)
+        .default([])
+        .describe(
+          "The groups FUSHI serves (the allowlist). Your DM with the bot is always served and needs no entry. Adding FUSHI to a group sends you a setup card; allowing the group there writes its entry.",
+        ),
+      alertSources: z
+        .array(alertSource)
+        .default([])
+        .describe(
+          "Bots whose messages FUSHI reads as data only (alerts), never as instructions: in the chats named, or every allowlisted group.",
+        ),
+      cannedReplyForSameTenant: z
+        .boolean()
+        .default(false)
+        .describe(
+          "Whether a person of your organisation whom FUSHI doesn't serve (someone else's DM to the bot, or a group message from someone not in `answer`) is due a short fixed reply. This release only records it with the drop in the audit log; it sends no reply.",
+        ),
     })
     .strict()
     .superRefine((acl, ctx) => {
@@ -188,35 +229,29 @@ const INTERNAL_HOSTS_MAX = 200;
 
 export const PersonaConfig = z
   .object({
-    /**
-     * The file's shape (src/core/config/version.ts `CONFIG_FILE`): 1, today's; absent reads as 1 (`fushi config
-     * migrate` writes it). A newer one is refused before this schema runs, naming the version it needs.
-     */
-    schemaVersion: z.literal(1).optional(),
-    /**
-     * The chat adapter this persona runs on: a name in fushid's module map (src/daemon/modules.ts). Absent,
-     * the map's default. Read at start; the registry records it at the first start, and a later start with
-     * another is refused (internal IDs in the registry, the ACL and topics would no longer resolve).
-     */
+    // src/core/config/version.ts `CONFIG_FILE`.
+    schemaVersion: z
+      .literal(1)
+      .optional()
+      .describe(
+        "The file's format: `1`. Absent reads as 1 (`fushi config migrate` writes it). A newer one is refused, naming the version it needs.",
+      ),
+    // A name in fushid's module map (src/daemon/modules.ts); the registry records it at the first start.
     adapter: z
       .string()
       .regex(/^[a-z][a-z0-9]{0,31}$/, "an adapter name: lowercase letters and digits")
-      .optional(),
-    /**
-     * The packs this persona loads at start (T14), in load order: bundled ones (`git`, `knowledge`) from
-     * the install, every other from `~/.fushi/packs/<name>/`. Nothing loads because it sits in a folder.
-     */
+      .optional()
+      .describe(
+        "The chat adapter this persona runs on: one of this build's adapters (`fushi init` lists them). Absent: the build's default. Read at start. The first start records it, and a later start with another adapter is refused: the IDs already stored would no longer resolve.",
+      ),
     packs: z
       .array(z.string().regex(/^[a-z][a-z0-9-]{0,63}$/, "a pack name: lowercase letters, digits and dashes"))
       .max(20)
       .refine((p) => new Set(p).size === p.length, "pack names must be unique")
-      .default(["git", "knowledge"]),
-    /**
-     * Skill and tool-script sources (skills and packs): where each comes from. fushid fetches a source into
-     * its own mirror and writes pinned, immutable snapshots under `~/.fushi/sources/<id>@<commit>/`; the
-     * persona's `lock.yaml` says which commit each source is pinned to and which skills each session kind
-     * gets. A source is a git URL or a local repo path (read through git, never its working tree).
-     */
+      .default(["git", "knowledge"])
+      .describe(
+        "The packs loaded at start, in this order: the bundled ones (`git`, `knowledge`) from the install, any other from `~/.fushi/packs/<name>/`. A pack in that folder loads only when listed here. A change is picked up live.",
+      ),
     skills: z
       .object({
         sources: z
@@ -224,63 +259,78 @@ export const PersonaConfig = z
             z.string().regex(SOURCE_ID, "a source id: lowercase letters, digits, - and _"),
             z
               .object({
-                /** A git URL, or a local repo (absolute or `~/`): only its commits are read. */
-                git: z.string().min(1).max(500),
-                /** The branch the daily check follows. */
+                git: z
+                  .string()
+                  .min(1)
+                  .max(500)
+                  .describe(
+                    "A git URL, or a local repo (absolute or `~/`). Only its commits are read, never its working tree.",
+                  ),
                 ref: z
                   .string()
                   .regex(/^[A-Za-z0-9._/-]{1,200}$/, "a branch name")
                   .refine((r) => !r.includes("..") && !r.startsWith("-"), "a branch name")
-                  .default("main"),
+                  .default("main")
+                  .describe("The branch the update check follows."),
               })
               .strict(),
           )
-          .default({}),
-        /** Hours between update checks (one a day by default). */
+          .default({})
+          .describe(
+            "Skill and tool-script sources, by ID (lowercase letters, digits, `-` and `_`). FUSHI fetches each into its own mirror and keeps pinned, read-only snapshots in `~/.fushi/sources/<id>@<commit>/`. The persona's `lock.yaml`, which only fushid writes on your decision, says which commit each source is pinned to and which skills each kind of session gets. A pack's tool runs a source's script as `{source:<id>}/<path>`.",
+          ),
         checkEveryHours: z
           .number()
           .positive()
           .max(24 * 14)
-          .default(24),
+          .default(24)
+          .describe(
+            "Hours between update checks of each source. A source whose branch moved past its pin gets you a card to pin the new commit.",
+          ),
       })
       .strict()
-      .prefault({}),
-    /**
-     * Internal tools whose access refreshes unattended but needs a full login by a person now and then
-     * (T13): how long one login lasts, and how to log in again. The owner records each login with
-     * `/fushi login <id>` (or `fushi logins record <id>`); fushid reminds the owner 3 days and 1 day before
-     * it runs out, and at expiry. The real entries are deployment specifics: they stay in the persona folder.
-     */
+      .prefault({})
+      .describe("Skills from git sources, pinned per commit."),
+    // T13. The real entries are deployment specifics: they stay in the persona folder.
     logins: z
       .array(
         z
           .object({
-            id: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/, "lowercase letters, digits, - and _"),
-            label: z.string().min(1).max(80),
-            refreshDays: z.number().positive().max(400),
-            how: z.string().min(1).max(300),
+            id: z
+              .string()
+              .regex(/^[a-z0-9][a-z0-9_-]{0,63}$/, "lowercase letters, digits, - and _")
+              .describe("The login's ID: lowercase letters, digits, `-` and `_`, unique."),
+            label: z.string().min(1).max(80).describe("Its name in reminders."),
+            refreshDays: z.number().positive().max(400).describe("How many days one login lasts."),
+            how: z.string().min(1).max(300).describe("How to log in again, as the reminder says it."),
           })
           .strict(),
       )
       .max(50)
       .default([])
-      .refine((l) => new Set(l.map((x) => x.id)).size === l.length, "login ids must be unique"),
+      .refine((l) => new Set(l.map((x) => x.id)).size === l.length, "login ids must be unique")
+      .describe(
+        "Tools whose access renews by itself but needs a full login by you now and then. Record each login with `/fushi login <id>` (or `fushi logins record <id>`); FUSHI reminds you 3 days and 1 day before it runs out, and when it does.",
+      ),
     backfill: z
       .object({
-        /** Read at most this far back, whatever the chat's cursor says. */
-        lookBackHours: z.number().positive().max(168).default(24),
-        /** Read at most the newest this many messages per chat. */
-        maxMessagesPerChat: z.int().min(1).max(1000).default(200),
+        lookBackHours: z
+          .number()
+          .positive()
+          .max(168)
+          .default(24)
+          .describe("Read at most this many hours back, whatever was read last."),
+        maxMessagesPerChat: z
+          .int()
+          .min(1)
+          .max(1000)
+          .default(200)
+          .describe("Read at most the newest this many messages per chat."),
       })
       .strict()
-      .prefault({}),
-    /**
-     * Alert sources (T5, the ACL's `alertSources`) where the platform doesn't push other bots' messages
-     * (`capabilities.botMessagesPushed: false`): every served group with an alert source listed for it is polled, its history read every
-     * `pollSeconds` (owner decision: 60; at least 10) for the bots' messages since the last poll. Read
-     * live; 0 turns the poll off (alert sources are then heard only by the history read at start and after
-     * a drop).
-     */
+      .prefault({})
+      .describe("The history read at start: messages sent while fushid was down."),
+    // T5: where the platform doesn't push other bots' messages (`capabilities.botMessagesPushed: false`).
     alerts: z
       .object({
         pollSeconds: z
@@ -288,79 +338,63 @@ export const PersonaConfig = z
           .min(0)
           .max(3600)
           .refine((n) => n === 0 || n >= 10, "0 (off) or at least 10 seconds")
-          .default(60),
+          .default(60)
+          .describe(
+            "Seconds between polls, at least 10; `0` turns polling off (alert sources are then heard only by the history read at start and after a drop). Read live.",
+          ),
       })
       .strict()
-      .prefault({}),
-    /** Agent SDK sessions (T7). */
+      .prefault({})
+      .describe(
+        "On a platform that doesn't deliver other bots' messages, each served group with an alert source is polled: its history is read for the bots' messages since the last poll.",
+      ),
     sessions: z
       .object({
-        /**
-         * Internal hosts, the organisation's own: the sandbox's network allowlist for owner and coding
-         * sessions and the risk classifier's "inside your organisation" test (src/core/network/hosts.ts):
-         * `example.com` matches itself and its subdomains, `*.example.com` its subdomains only, an IPv4
-         * address only itself. fushid adds to it when the owner taps "Allow for sessions" on a blocked-host
-         * card (never the model). The deprecated `companyHosts` below is merged in at load.
-         */
-        internalHosts: hostPatternList(INTERNAL_HOSTS_MAX),
-        /**
-         * Deprecated (the old name of `internalHosts`): still accepted, so a config written for it loads (and
-         * a rollback to a release that knew only this name still loads a file that keeps it), and merged into
-         * `internalHosts` at load; fushid's start log and `fushi doctor` say to rename it. The blocked-host
-         * card's "Allow for sessions" adds to this key while the file has it, never a second key beside it.
-         * Read `internalHosts`, never this.
-         */
-        companyHosts: hostPatternArray(INTERNAL_HOSTS_MAX).optional(),
-        /**
-         * Public documentation hosts a session's `WebFetch` may read without the owner's tap, besides the
-         * internal hosts. Same patterns; empty by default.
-         */
-        publicDocHosts: hostPatternList(50),
-        /**
-         * Documentation hosts a coding session may reach (T12, Q6), besides the internal hosts: its `WebFetch`
-         * and its process's network allowlist. Owner-maintained; fushid reads it again when config.yaml
-         * changes. Content fetched from them marks the session. Same patterns; empty by default.
-         */
-        docHosts: hostPatternList(100),
-        /**
-         * The network floor (safeguards §3): which hosts outsiders can't read. A session's sandbox reaches
-         * only `internalHosts`, `docHosts` and repo `hosts` entries a `private` pattern covers (the same
-         * pattern, or a wider one). `multiTenant` hosts (package registries, code hosts, SaaS APIs where any
-         * tenant can receive data) are denied in every sandbox, and reached only through pack tools and
-         * fushid's own tools. `credentialed` hosts (an internal API that accepts the owner's own login token,
-         * which a CLI keeps in the home an owner session can read) are the same: denied in every sandbox,
-         * reached only through manifest tools' per-call proxy, and never allowed from a host card. An entry
-         * no kind covers counts as multi-tenant (fail closed); fushid lists those at start for the owner to
-         * classify. Same patterns; all empty by default. A `private` entry a `credentialed` pattern covers is
-         * dropped at load: credentialed wins.
-         */
+        // src/core/network/hosts.ts patterns; "Allow for sessions" on a blocked-host card adds to it (never
+        // the model). The deprecated `companyHosts` below is merged in at load.
+        internalHosts: hostPatternList(INTERNAL_HOSTS_MAX).describe(
+          'Your organisation\'s own hosts: the network allowlist of owner and coding sessions (each one only if a `hostKinds.private` pattern covers it) and the risk check\'s "inside your organisation" test. `example.com` matches itself and its subdomains, `*.example.com` its subdomains only, an IPv4 address only itself. Tapping "Allow for sessions" on a blocked-host card adds to it.',
+        ),
+        // Read `internalHosts`, never this. "Allow for sessions" adds to this key while the file has it.
+        companyHosts: hostPatternArray(INTERNAL_HOSTS_MAX)
+          .optional()
+          .describe(
+            "Deprecated: the old name of `internalHosts`, still read and merged into it. `fushi config migrate` renames it.",
+          ),
+        publicDocHosts: hostPatternList(50).describe(
+          "Public documentation hosts a session's `WebFetch` may read without your tap, besides the internal hosts.",
+        ),
+        // T12, Q6. fushid reads it again when config.yaml changes.
+        docHosts: hostPatternList(100).describe(
+          "Documentation hosts a coding session may reach (its `WebFetch` and its network allowlist), besides the internal hosts. What it fetches from them marks the session. Read live.",
+        ),
+        // Safeguards §3. A `private` entry a `credentialed` pattern covers is dropped at load.
         hostKinds: z
           .object({
-            private: hostPatternList(200),
-            multiTenant: hostPatternList(200),
-            credentialed: hostPatternList(200),
+            private: hostPatternList(200).describe(
+              "Hosts only your organisation can read. An `internalHosts`, `docHosts` or repo `hosts` entry reaches a sandbox only when one of these covers it (the same pattern or a wider one).",
+            ),
+            multiTenant: hostPatternList(200).describe(
+              "Hosts where anyone can receive data: package registries, code hosts, SaaS APIs. Denied in every sandbox, even under a wider `private` pattern; reached only through pack tools and fushid's own tools.",
+            ),
+            credentialed: hostPatternList(200).describe(
+              "Hosts that accept your own login token, which a CLI keeps in your home. Denied in every sandbox and reached only through pack tools; a host card for one offers only Deny. Wins over `private`.",
+            ),
           })
           .strict()
           .transform((k) => ({ ...k, private: k.private.filter((h) => !coveredBy(h, k.credentialed)) }))
-          .prefault({}),
-        /**
-         * Folders the owner trusts (safeguards §4): a session that reads files in them stays clean, so
-         * "summarise my notes and post them" needs no `/fushi send`. Anything that can write such a folder
-         * becomes trusted, so no session writes in one (its sandbox denies it, and no grant is offered
-         * there). Up to 20 absolute or `~/` paths; empty by default. Never the home itself, a folder where
-         * other content lands (`~/Downloads`, `~/Desktop`, the temp folders), `~/Library`, `~/.ssh`,
-         * `~/.claude`, or FUSHI's runtime home (checked at load).
-         */
-        trustedFolders: z.array(trustedFolder).max(20).default([]),
-        /**
-         * The owner's taint per pack tool (safeguards §4, owner decision 2026-11-21), read at start. Each key
-         * is `<pack>/<tool>`, a pack manifest tool only (FUSHI's and Claude's own tools, the web, messages,
-         * alerts, carried marks, Bash: never). `mark`: the tool's result marks the session in every profile,
-         * whatever its data class. `{ mode: clean, hash }`: its result keeps an owner session clean while
-         * the tool's manifest hash (as loaded; `fushi doctor` shows it) is `hash`; ignored in groups and
-         * coding sessions, on a passthrough tool and on another hash (the tool marks by its class again).
-         * Absent by default; an older release refuses the key.
-         */
+          .prefault({})
+          .describe(
+            "The network floor: which hosts outsiders can't read. A host no list covers counts as multi-tenant; fushid lists those at start for you to classify.",
+          ),
+        trustedFolders: z
+          .array(trustedFolder)
+          .max(20)
+          .default([])
+          .describe(
+            'Folders you trust: a session that reads files in them stays clean, so "summarise my notes and post them" needs no `/fushi send`. No session writes in one. Up to 20 absolute or `~/` paths; never the home itself, `~/Downloads`, `~/Desktop`, the temp folders, `~/Library`, `~/.ssh`, `~/.claude` or FUSHI\'s home. Read at start.',
+          ),
+        // Safeguards §4, owner decision 2026-11-21. An older release refuses the key.
         taint: z
           .object({
             tools: z
@@ -372,318 +406,460 @@ export const PersonaConfig = z
                   z.literal("mark"),
                   z
                     .object({
-                      mode: z.literal("clean"),
-                      hash: z.string().regex(/^[0-9a-f]{16}$/, "the tool's manifest hash: 16 hex digits"),
+                      mode: z.literal("clean").describe("`clean`."),
+                      hash: z
+                        .string()
+                        .regex(/^[0-9a-f]{16}$/, "the tool's manifest hash: 16 hex digits")
+                        .describe(
+                          "The tool's manifest hash as you reviewed it, 16 hex digits (`fushi doctor` prints it).",
+                        ),
                     })
                     .strict(),
                 ]),
               )
               .refine((t) => Object.keys(t).length <= 100, "at most 100 tools")
-              .default({}),
+              .default({})
+              .describe(
+                "Keyed `<pack>/<tool>`, pack manifest tools only (never FUSHI's or Claude's own tools, the web, messages, alerts or Bash). `mark`: the tool's result marks the session in every profile, whatever its data class. `{ mode: clean, hash: <16 hex digits> }`: its result keeps an owner session clean while the tool's manifest hash is `hash` (`fushi doctor` shows it); ignored in group and coding sessions, on a passthrough tool and on another hash. At most 100.",
+              ),
           })
           .strict()
-          .optional(),
-        /**
-         * What a session's environment takes from the owner's (safeguards §3, owner decision 2026-11-20).
-         * Variables whose name looks like a credential (src/core/process/envshape.ts: a token, secret,
-         * password, API or private key, cookie, JWT, `AUTH` as a word, a trailing `_KEY`, …) are stripped
-         * from owner and coding sessions. `pass` lists exact names the owner wants passed anyway; empty by
-         * default. FUSHI's own and the chat platform's bot credentials (`FUSHI_SECRET_*`, and each adapter
-         * module's secret names and patterns) are never passed, listed or not. A tainted owner session gets fushid's basics only.
-         */
+          .optional()
+          .describe("Your taint overrides per pack tool. Absent by default; read at start."),
+        // Safeguards §3, owner decision 2026-11-20; the name rule is src/core/process/envshape.ts.
         env: z
           .object({
             pass: z
               .array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/, "an exact variable name"))
               .max(50)
-              .default([]),
+              .default([])
+              .describe(
+                "Exact names of variables passed anyway, although their name looks like a credential (`NPM_TOKEN`). FUSHI's own and the chat app's credentials are never passed.",
+              ),
           })
           .strict()
-          .prefault({}),
-        /** Running turns at once, of which coding turns (T12 Q1: 4), and warm Claude Code processes. */
-        maxRunningTurns: z.int().min(1).max(32).default(6),
-        maxCodingTurns: z.int().min(0).max(8).default(4),
-        /** Open coding sessions at once (T12 Q1); a further approved brief waits and starts when one closes. */
-        maxCodingSessions: z.int().min(1).max(32).default(6),
-        maxWarmProcesses: z.int().min(1).max(32).default(8),
-        /** A warm process with no turn is closed after this many minutes; the next turn resumes it. */
-        warmMinutes: z.int().min(1).max(240).default(30),
-        /**
-         * Background work (subagents, background Bash, other tasks the CLI runs past a turn's result) keeps
-         * its turn open; past this many minutes the asker is told once that FUSHI is still working on it in
-         * the background. After that the turn's own time limit applies once more.
-         */
-        backgroundLimitMinutes: z.int().min(1).max(240).default(15),
-        /** A style entry's size cap, in characters. */
-        styleEntryMaxChars: z.int().min(20).max(1000).default(300),
-        /**
-         * Follow-ups (docs/m0/walkthroughs/followups.md): a message for a running turn joins it at its next
-         * tool call, per profile (job runs never); read at each message. Off: it waits for the next turn.
-         */
+          .prefault({})
+          .describe(
+            "What a session's environment takes from yours. Variables whose name looks like a credential (a token, secret, password, API or private key, cookie, `AUTH` as a word, a trailing `_KEY`, …) are stripped from owner and coding sessions. A session that read outside content gets FUSHI's basics only.",
+          ),
+        // T12 Q1.
+        maxRunningTurns: z.int().min(1).max(32).default(6).describe("Turns running at once, all sessions."),
+        maxCodingTurns: z
+          .int()
+          .min(0)
+          .max(8)
+          .default(4)
+          .describe("Of those, coding sessions' turns at once."),
+        maxCodingSessions: z
+          .int()
+          .min(1)
+          .max(32)
+          .default(6)
+          .describe("Open coding sessions at once; a further approved brief waits until one closes."),
+        maxWarmProcesses: z
+          .int()
+          .min(1)
+          .max(32)
+          .default(8)
+          .describe("Claude Code processes kept warm between turns."),
+        warmMinutes: z
+          .int()
+          .min(1)
+          .max(240)
+          .default(30)
+          .describe("A warm process with no turn closes after this many minutes; the next turn resumes it."),
+        backgroundLimitMinutes: z
+          .int()
+          .min(1)
+          .max(240)
+          .default(15)
+          .describe(
+            "Background work (subagents, background commands) keeps its turn open. Past this many minutes the asker is told once that FUSHI is still working on it; then the turn's own time limit applies again.",
+          ),
+        styleEntryMaxChars: z
+          .int()
+          .min(20)
+          .max(1000)
+          .default(300)
+          .describe("The most characters one style entry holds."),
+        // docs/m0/walkthroughs/followups.md; job runs never take follow-ups.
         followUps: z
           .object({
-            owner: z.boolean().default(true),
-            group: z.boolean().default(true),
-            coding: z.boolean().default(true),
+            owner: z.boolean().default(true).describe("In your DM's sessions."),
+            group: z.boolean().default(true).describe("In group sessions."),
+            coding: z.boolean().default(true).describe("In coding sessions."),
           })
           .strict()
-          .prefault({}),
-        /** Follow-ups one turn may take (Q3): the owner's DM and coding sessions, and groups. */
+          .prefault({})
+          .describe(
+            "Whether a message for a running turn joins it at its next tool call, per kind of session. Off: it waits for the next turn. Read at each message.",
+          ),
         followUpCap: z
           .object({
-            dm: z.int().min(1).max(10).default(5),
-            group: z.int().min(1).max(10).default(3),
+            dm: z.int().min(1).max(10).default(5).describe("Your DM's and coding sessions' turns."),
+            group: z.int().min(1).max(10).default(3).describe("Group sessions' turns."),
           })
           .strict()
-          .prefault({}),
-        /**
-         * Wall-clock limit of one Bash command, in seconds, per profile (T10; group sessions have no Bash),
-         * background commands included: the session's Claude Code limit (`BASH_DEFAULT_TIMEOUT_MS`,
-         * `BASH_MAX_TIMEOUT_MS`) and the guard, which caps every Bash call's `timeout` at it. The defaults
-         * (owner 120, coding 600) await the owner's decision.
-         */
+          .prefault({})
+          .describe("The most follow-ups one turn takes."),
+        // T10; the session's Claude Code limit (`BASH_DEFAULT_TIMEOUT_MS`, `BASH_MAX_TIMEOUT_MS`) and the guard.
         bashTimeoutSeconds: z
           .object({
-            owner: z.int().min(5).max(3600).default(120),
-            coding: z.int().min(5).max(3600).default(600),
+            owner: z.int().min(5).max(3600).default(120).describe("Owner sessions."),
+            coding: z.int().min(5).max(3600).default(600).describe("Coding sessions."),
           })
           .strict()
-          .prefault({}),
+          .prefault({})
+          .describe(
+            "The longest one shell command may run, in seconds, background commands included. Group sessions run no shell commands.",
+          ),
       })
       .strict()
-      .prefault({}),
-    /**
-     * Coding sessions (T12, walkthrough docs/m0/walkthroughs/coding.md): the disk floor on the worktrees'
-     * volume (Q3: new coding work pauses below `diskPauseGiB` free and resumes at `diskResumeGiB`), the idle
-     * cleanup (Q2) and the MR watch (Q10).
-     */
+      .prefault({})
+      .describe("Sessions: their network, trust, environment and limits."),
+    // T12, walkthrough docs/m0/walkthroughs/coding.md: Q3 (disk), Q2 (idle cleanup), Q10 (the MR watch).
     coding: z
       .object({
-        diskPauseGiB: z.number().positive().max(10_000).default(20),
-        diskResumeGiB: z.number().positive().max(10_000).default(30),
-        idleCardDays: z.number().positive().max(365).default(7),
-        idleCloseDays: z.number().positive().max(365).default(3),
-        mrCheckMinutes: z.int().min(1).max(1440).default(10),
+        diskPauseGiB: z
+          .number()
+          .positive()
+          .max(10_000)
+          .default(20)
+          .describe("New coding work pauses while the coding trees' disk has less than this many GiB free."),
+        diskResumeGiB: z
+          .number()
+          .positive()
+          .max(10_000)
+          .default(30)
+          .describe("It resumes at this many GiB free; above `diskPauseGiB`."),
+        idleCardDays: z
+          .number()
+          .positive()
+          .max(365)
+          .default(7)
+          .describe("A coding session idle this many days gets you a card asking whether to close it."),
+        idleCloseDays: z
+          .number()
+          .positive()
+          .max(365)
+          .default(3)
+          .describe("Unanswered this many more days, the idle session is closed."),
+        mrCheckMinutes: z
+          .int()
+          .min(1)
+          .max(1440)
+          .default(10)
+          .describe("Minutes between checks of open draft changes' state."),
       })
       .strict()
       .refine((c) => c.diskResumeGiB > c.diskPauseGiB, "diskResumeGiB must be above diskPauseGiB")
-      .prefault({}),
-    /** Routing inside a chat (T6): what the small model may pick from. */
+      .prefault({})
+      .describe("Coding sessions: the disk floor, idle cleanup and the draft change watch."),
+    // T6.
     routing: z
       .object({
-        /** Open episodes of the chat offered as candidates, most recent first. */
-        maxOpenEpisodes: z.int().min(1).max(100).default(20),
-        /** Long-running topics of the chat offered as candidates. */
-        maxTopics: z.int().min(0).max(100).default(20),
-        /** An episode with no activity for this many days closes (reopened by a reply chain or exact ID). */
-        episodeIdleDays: z.number().positive().max(90).default(7),
-        /**
-         * A person's episode with their activity this recent is their active one: certain in groups when it
-         * is the only one; in the owner's DM it only goes first among the model's candidates (Q3).
-         */
+        maxOpenEpisodes: z
+          .int()
+          .min(1)
+          .max(100)
+          .default(20)
+          .describe("Open episodes of the chat offered as candidates, the most recent first."),
+        maxTopics: z
+          .int()
+          .min(0)
+          .max(100)
+          .default(20)
+          .describe("Long-running topics of the chat offered as candidates."),
+        episodeIdleDays: z
+          .number()
+          .positive()
+          .max(90)
+          .default(7)
+          .describe(
+            "An episode with no activity for this many days closes; a reply to it or its exact ID reopens it.",
+          ),
+        // Q3.
         activeWindowMinutes: z
           .number()
           .positive()
           .max(24 * 60)
-          .default(15),
-        /**
-         * How long an ask waits for its answer in the owner's DM and in groups; then its held message goes
-         * to the default the question stated (a new episode) and is answered there.
-         */
-        askWindowDmMinutes: z.number().positive().max(60).default(2),
-        askWindowGroupMinutes: z.number().positive().max(60).default(5),
-        /** Earlier single window: when set, it overrides both of the above. */
+          .default(15)
+          .describe(
+            "A person's episode with their activity this recent is their active one: in a group, certain when it is the only one; in your DM, only the first candidate.",
+          ),
+        askWindowDmMinutes: z
+          .number()
+          .positive()
+          .max(60)
+          .default(2)
+          .describe(
+            'How long a "which one do you mean?" question waits for your answer in your DM; then the message goes to a new episode and is answered there.',
+          ),
+        askWindowGroupMinutes: z.number().positive().max(60).default(5).describe("The same wait in groups."),
         askWindowMinutes: z
           .number()
           .positive()
           .max(24 * 60)
-          .optional(),
-        /**
-         * The chat window: a chat episode (the default for a conversation: unlabelled, never a candidate)
-         * closes after this many idle minutes, and someone coming back to it after this long while other
-         * labelled work is open in the chat promotes it to a labelled episode.
-         */
+          .optional()
+          .describe("Older single window: when set, it overrides both of the above."),
         chatWindowMinutes: z
           .number()
           .positive()
           .max(24 * 60)
-          .default(30),
-        /** The small model's hard timeout; past it (or on an error) the message is chat, never a question. */
-        modelTimeoutMs: z.int().min(500).max(60_000).default(8_000),
-        /** New alert episodes per chat per hour; more are only recorded (an alert storm). */
-        alertEpisodesPerHour: z.int().min(1).max(100).default(5),
+          .default(30)
+          .describe(
+            "A plain conversation (an unlabelled chat episode) closes after this many idle minutes. Someone coming back to it after this long, while other work is open in the chat, makes it a labelled episode.",
+          ),
+        modelTimeoutMs: z
+          .int()
+          .min(500)
+          .max(60_000)
+          .default(8_000)
+          .describe(
+            "The routing model's time limit, in milliseconds; past it, or on an error, the message is plain conversation, never a question.",
+          ),
+        alertEpisodesPerHour: z
+          .int()
+          .min(1)
+          .max(100)
+          .default(5)
+          .describe("New alert episodes per chat per hour; more are only recorded (an alert storm)."),
       })
       .strict()
-      .prefault({}),
-    /**
-     * Topics (T11, walkthrough docs/m0/walkthroughs/topics.md): how many fushid makes from shared keys, how
-     * many suggestion cards the model may cause, and the lifecycle's day counts. Nothing is ever deleted
-     * automatically.
-     */
+      .prefault({})
+      .describe(
+        "Routing a message inside a chat to an episode (a thread of work): what the small routing model may pick from, and how long things stay open.",
+      ),
+    // T11, walkthrough docs/m0/walkthroughs/topics.md.
     topics: z
       .object({
-        /** Topics made from keys shared by two groups, per hour; more are only told to the owner. */
-        autoPerHour: z.int().min(0).max(50).default(3),
-        /** Suggestion cards (a new topic, a link) the model may cause per day, each kind. */
-        suggestPerDay: z.int().min(0).max(50).default(3),
-        /** A resolved or done topic with no activity this many days after it ended is archived. */
-        archiveAfterDays: z.number().positive().max(3650).default(14),
-        /** An open topic quiet this many days gets one nudge card per quiet stretch; never closed by itself. */
-        nudgeAfterDays: z.number().positive().max(3650).default(30),
+        autoPerHour: z
+          .int()
+          .min(0)
+          .max(50)
+          .default(3)
+          .describe("Topics FUSHI makes per hour from keys two groups share; more are only told to you."),
+        suggestPerDay: z
+          .int()
+          .min(0)
+          .max(50)
+          .default(3)
+          .describe("Suggestion cards (a new topic, a link) sessions may cause per day, each kind."),
+        archiveAfterDays: z
+          .number()
+          .positive()
+          .max(3650)
+          .default(14)
+          .describe("A resolved or done topic is archived after this many quiet days."),
+        nudgeAfterDays: z
+          .number()
+          .positive()
+          .max(3650)
+          .default(30)
+          .describe(
+            "An open topic quiet this long gets one nudge card per quiet stretch; it never closes by itself.",
+          ),
       })
       .strict()
-      .prefault({}),
-    /**
-     * FUSHI's voice (T18): `on` false gives plain replies with only the ✅/👀 reactions (`/fushi voice
-     * off`); `stickers` false sends no stickers (`/fushi stickers off`). fushid writes both from the owner's
-     * command and keeps them in memory; the session header and the reply path read them.
-     */
+      .prefault({})
+      .describe(
+        "Topics: long-running work across chats (incidents, projects). Nothing is deleted automatically.",
+      ),
+    // T18: fushid writes both from the owner's command and keeps them in memory.
     voice: z
       .object({
-        on: z.boolean().default(true),
-        stickers: z.boolean().default(true),
+        on: z
+          .boolean()
+          .default(true)
+          .describe("Off (`/fushi voice off`): plain replies, with only the ✅ and 👀 reactions."),
+        stickers: z.boolean().default(true).describe("Off (`/fushi stickers off`): no stickers."),
       })
       .strict()
-      .prefault({}),
-    /** The reply path (T9): composition limits, the reply checks and the outbox. */
+      .prefault({})
+      .describe("FUSHI's voice. The commands write these; you rarely edit them."),
+    // T9.
     replies: z
       .object({
-        /** The overlap check: this many consecutive reply lines matching what the session read block it. */
-        overlapLines: z.int().min(2).max(20).default(3),
-        /** Lines shorter than this (trimmed) neither count nor break a run. */
-        overlapMinChars: z.int().min(4).max(80).default(8),
-        /** At least this long between two of a session's messages in one chat. */
-        minGapMs: z.int().min(0).max(10_000).default(1_500),
-        /**
-         * Long work only: a stretch of a turn (up to its next reply) that did real work (not FUSHI's
-         * bookkeeping) and is still running this long after the triggering message arrived (or, after a
-         * reply, after that reply) gets a progress card in the owner's DM (activity and a Stop button,
-         * never in a group); a normal reply gets only the ack reaction, then the answer.
-         */
-        progressAfterMs: z.int().min(0).max(60_000).default(20_000),
-        /** A blocked reply goes back to its session this many times; then a fallback note. */
-        maxRewrites: z.int().min(0).max(5).default(2),
-        /** Waiting sends younger than this are sent after a restart; older ones are dropped. */
+        overlapLines: z
+          .int()
+          .min(2)
+          .max(20)
+          .default(3)
+          .describe(
+            "The overlap check: this many reply lines in a row that match what the session read block the reply.",
+          ),
+        overlapMinChars: z
+          .int()
+          .min(4)
+          .max(80)
+          .default(8)
+          .describe("Lines shorter than this, trimmed, neither count nor break a run."),
+        minGapMs: z
+          .int()
+          .min(0)
+          .max(10_000)
+          .default(1_500)
+          .describe("At least this many milliseconds between two of a session's messages in one chat."),
+        progressAfterMs: z
+          .int()
+          .min(0)
+          .max(60_000)
+          .default(20_000)
+          .describe(
+            "Long work still running this many milliseconds after the message (or the last reply) gets a progress card in your DM, with its activity and a Stop button. Never in a group.",
+          ),
+        maxRewrites: z
+          .int()
+          .min(0)
+          .max(5)
+          .default(2)
+          .describe(
+            "A blocked reply goes back to its session this many times; then a fallback note is sent.",
+          ),
         resendWithinMinutes: z
           .number()
           .positive()
           .max(24 * 60)
-          .default(60),
-        /** Person-identifying patterns beyond the built-in ones (packs' policy patterns load here). */
+          .default(60)
+          .describe("Unsent replies younger than this are sent after a restart; older ones are dropped."),
         identifierPatterns: z
           .array(
             z
               .object({
-                name: z.string().min(1).max(80),
-                /** A JavaScript regex source, matched with the `u` flag. */
-                regex: z.string().min(1).max(500).refine(validRegex, "not a valid regex"),
+                name: z.string().min(1).max(80).describe("The pattern's name, in the check's reason."),
+                regex: z
+                  .string()
+                  .min(1)
+                  .max(500)
+                  .refine(validRegex, "not a valid regex")
+                  .describe("A JavaScript regex, matched with the `u` flag."),
               })
               .strict(),
           )
           .max(50)
-          .default([]),
+          .default([])
+          .describe(
+            "Person-identifying patterns the reply checks block, besides the built-in ones and the packs' `person_patterns`.",
+          ),
       })
       .strict()
-      .prefault({}),
-    /**
-     * What sessions start with (T16, walkthrough launchagent.md Q6, Q7): fushid captures the owner's
-     * login-shell environment and filters secrets out (src/core/process/shellenv.ts). All read live.
-     */
+      .prefault({})
+      .describe("The reply path: the checks every reply passes before it is sent, and the outbox."),
+    // T16, walkthrough launchagent.md Q6, Q7; src/core/process/shellenv.ts.
     process: z
       .object({
-        /** The shell to capture from: `fish`, `zsh`, `bash` or an absolute path; default `$SHELL`. */
         shell: z
           .string()
           .regex(/^(?:fish|zsh|bash|\/[^\0\s]+)$/, "fish, zsh, bash or an absolute path")
-          .optional(),
-        /** Sessions' PATH, in order (`~/` expanded); unset: the shell's PATH. */
-        path: z.array(z.string().min(1).max(500)).max(50).optional(),
+          .optional()
+          .describe(
+            "The shell to capture from: `fish`, `zsh`, `bash` or an absolute path. Default: `$SHELL`.",
+          ),
+        path: z
+          .array(z.string().min(1).max(500))
+          .max(50)
+          .optional()
+          .describe("Sessions' `PATH`, in order (`~/` expanded). Unset: the shell's."),
         env: z
           .object({
-            /** Names (or `*` globs) kept even when they look secret, and added to coding sessions'. */
-            include: envNameList(),
-            /** Names (or `*` globs) no session gets. */
-            exclude: envNameList(),
+            include: envNameList().describe(
+              "Names (or `*` globs) kept even when their value looks secret, and added to coding sessions'. A name that looks like a credential needs `sessions.env.pass` instead.",
+            ),
+            exclude: envNameList().describe("Names (or `*` globs) no session gets."),
           })
           .strict()
-          .prefault({}),
+          .prefault({})
+          .describe("Which of your variables sessions get."),
       })
       .strict()
-      .prefault({}),
-    /**
-     * The eval suite (T17): `record` false (`/fushi evals off`) stops the live Recorder and the save
-     * cards; files already under `~/.fushi/evals/` stay. Read live.
-     */
+      .prefault({})
+      .describe(
+        "What sessions start with: fushid captures your login shell's environment and filters secrets out. `fushi env` shows the result. Read live.",
+      ),
+    // T17.
     evals: z
       .object({
-        record: z.boolean().default(true),
+        record: z
+          .boolean()
+          .default(true)
+          .describe(
+            "Off (`/fushi evals off`): no live recording and no save cards. Files already in `~/.fushi/evals/` stay.",
+          ),
       })
       .strict()
-      .prefault({}),
-    /**
-     * Upgrades (upgrade walkthrough §3 default 9): FUSHI's GitHub repo, `owner/name` (default: the
-     * upstream, src/core/upgrade/upstream.ts), whose release tags `/fushi upgrade` installs, read through
-     * GitHub's REST API (a private repo needs the read-only `FUSHI_GITHUB_TOKEN` secret). Read live. `repo`
-     * (the old clone-based source) is still accepted but unused: `/fushi upgrade` says so in one line.
-     */
+      .prefault({})
+      .describe("The eval suite's recorder. Read live."),
+    // Upgrade walkthrough §3 default 9; the upstream is src/core/upgrade/upstream.ts.
     upgrade: z
       .object({
-        github: z.string().regex(GITHUB_REPO, "a GitHub repo, owner/name").default(UPSTREAM),
-        /** Unused since releases come from GitHub; kept so an older config still loads. */
-        repo: z.string().max(200).optional(),
+        github: z
+          .string()
+          .regex(GITHUB_REPO, "a GitHub repo, owner/name")
+          .default(UPSTREAM)
+          .describe(
+            "FUSHI's GitHub repo, `owner/name`, whose release tags `/fushi upgrade` installs, read through GitHub's REST API. A private repo needs the read-only `FUSHI_GITHUB_TOKEN` secret.",
+          ),
+        repo: z
+          .string()
+          .max(200)
+          .optional()
+          .describe("Unused: the old clone-based source, still accepted so an older config loads."),
       })
       .strict()
-      .prefault({}),
-    /**
-     * Your organisation's own registrable domains (`example-corp.test`), the one list of organisation-owned names: each
-     * covers the domain, its apex and every subdomain. The researcher never fetches them (safeguards §5, and
-     * it isn't offered while the list is empty); the network floor's start note names a listed host under
-     * them that no `sessions.hostKinds` entry classifies (§3: it still counts as multi-tenant). What a
-     * session's sandbox reaches stays `sessions.internalHosts`, `docHosts` and the floor. Empty by default.
-     * Read at start.
-     */
+      .prefault({})
+      .describe("Where releases come from. Read live."),
+    // Safeguards §3 and §5.
     company: z
       .object({
-        domains: z.array(registrableDomain).max(50).default([]),
+        domains: z
+          .array(registrableDomain)
+          .max(50)
+          .default([])
+          .describe(
+            "Your organisation's own registrable domains (`example.com`), each covering every subdomain. The researcher never fetches them, and isn't offered while the list is empty (see `research.internalNetwork`). At start FUSHI names a host under them that no `sessions.hostKinds` list classifies. What a sandbox reaches is still `sessions.internalHosts` and the floor. Read at start.",
+          ),
       })
       .strict()
-      .prefault({}),
-    /**
-     * The quarantined researcher (safeguards §5): web research for group sessions and owner sessions,
-     * from people's own words. Its `WebFetch` runs on this machine, inside your organisation's network, so
-     * it is offered only once `enabled` is true and `company.domains` names your organisation's own domains
-     * (refused, besides `sessions.internalHosts` and the floor's private and credentialed hosts), or
-     * `internalNetwork` says there is no such network. Off by default. Read at start.
-     */
+      .prefault({})
+      .describe("Your organisation."),
+    // Safeguards §5.
     research: z
       .object({
-        enabled: z.boolean().default(false),
-        /**
-         * Whether this machine is on an internal network whose names a fetch could reach (an intranet, a
-         * VPN). True by default, which fails closed: no research until `company.domains` lists your
-         * organisation's own domains. Set it false only for an install with no internal network at all;
-         * research is then offered with `company.domains` empty (any domains listed are still refused), and
-         * `fushi doctor` says so.
-         */
-        internalNetwork: z.boolean().default(true),
-        /**
-         * Deprecated (v0.3.2's name for `company.domains`): still accepted, so a config written for it loads
-         * (and a rollback to a release that knew only this name still loads the new one's config), and
-         * merged into `company.domains` at load; fushid tells the owner once to move it. Read
-         * `company.domains`, never this.
-         */
-        companyDomains: z.array(registrableDomain).max(50).optional(),
+        enabled: z.boolean().default(false).describe("Turns the researcher on."),
+        internalNetwork: z
+          .boolean()
+          .default(true)
+          .describe(
+            "Whether this machine is on an internal network a fetch could reach (an intranet, a VPN). True by default, which fails closed: no research until `company.domains` lists your domains. Set it false only for an install with no internal network at all; research is then offered with `company.domains` empty, and `fushi doctor` says so.",
+          ),
+        // Read `company.domains`, never this.
+        companyDomains: z
+          .array(registrableDomain)
+          .max(50)
+          .optional()
+          .describe(
+            "Deprecated: the old name of `company.domains`, still read and merged into it. `fushi config migrate` moves it.",
+          ),
       })
       .strict()
-      .prefault({}),
-    /** fushid's own log files (T16 Q4): copied to `.1` and emptied past `maxMiB`, `keep` copies. Live. */
+      .prefault({})
+      .describe(
+        "The quarantined researcher: web research from people's own words, for group and owner sessions. Its fetches run on this machine, so it is offered only once `enabled` is true and `company.domains` lists your domains (never fetched), or `internalNetwork` is false. Off by default. Read at start.",
+      ),
+    // T16 Q4.
     logs: z
       .object({
-        maxMiB: z.number().min(1).max(1024).default(10),
-        keep: z.int().min(1).max(50).default(5),
+        maxMiB: z
+          .number()
+          .min(1)
+          .max(1024)
+          .default(10)
+          .describe("A log past this many MiB is copied to `.1` and emptied."),
+        keep: z.int().min(1).max(50).default(5).describe("Copies kept."),
       })
       .strict()
-      .prefault({}),
+      .prefault({})
+      .describe("fushid's own log files, in `~/.fushi/logs/`. Read live."),
   })
   .strict()
   // Old names join the new ones, each list's entries after the new list's, every entry once: the deprecated
@@ -761,19 +937,27 @@ export const SetupStep = z
   .object({
     name: z
       .string()
-      .regex(/^[a-z0-9][a-z0-9._-]{0,39}$/, "a step name: lowercase letters, digits, . _ - (up to 40)"),
-    /** The argv, run in the tree; never through a shell. */
-    command: z.array(z.string().min(1).max(500)).min(1).max(50),
-    kind: z.enum(["install", "build"]),
-    /**
-     * Hosts an `install` step may reach (`internalHosts` patterns), through the host proxy only, whatever
-     * their kind: a package registry is multi-tenant, out of every session's sandbox (safeguards §3), so
-     * setup steps are how coding sessions get dependencies.
-     */
-    hosts: hostPatternList(16),
-    timeoutMinutes: z.int().min(1).max(60).default(15),
-    /** Dependency install scripts for an `install` step: `off` by default. */
-    scripts: z.enum(["on", "off"]).default("off"),
+      .regex(/^[a-z0-9][a-z0-9._-]{0,39}$/, "a step name: lowercase letters, digits, . _ - (up to 40)")
+      .describe("The step's name: lowercase letters, digits, `.`, `_` and `-`, unique in the repo."),
+    command: z
+      .array(z.string().min(1).max(500))
+      .min(1)
+      .max(50)
+      .describe("The command, as a list of arguments, run in the new tree; never through a shell."),
+    kind: z
+      .enum(["install", "build"])
+      .describe(
+        "`install` fetches dependencies through the host proxy (its `hosts` only); `build` runs the repo's own code with no network at all.",
+      ),
+    // A package registry is multi-tenant, out of every session's sandbox (safeguards §3).
+    hosts: hostPatternList(16).describe(
+      "Hosts an `install` step may reach, whatever their kind, through the host proxy only: setup steps are how coding sessions get dependencies from registries. None for a `build` step.",
+    ),
+    timeoutMinutes: z.int().min(1).max(60).default(15).describe("The step's time limit, in minutes."),
+    scripts: z
+      .enum(["on", "off"])
+      .default("off")
+      .describe("Dependency install scripts in an `install` step; set only here, at the terminal."),
   })
   .strict()
   .superRefine((st, ctx) => {
@@ -806,32 +990,31 @@ export const REPO_PATH = z
 
 export const RepoEntry = z
   .object({
-    id: z.string().regex(REPO_ID, "repo id: lowercase letters, digits, . _ -"),
-    /**
-     * The repo's display name (2026-11-18, walkthrough workspace.md): what chat calls it; the id stays the
-     * key everywhere and never changes. Defaults to the id.
-     */
-    name: oneLine(60).optional(),
-    /** What the repo is for, in one line: the only thing besides its id and name a group session sees. */
-    purpose: oneLine(200).optional(),
-    /**
-     * Whether group sessions' code tools may read this repo (default yes, as before). An entry FUSHI writes
-     * (a clone or an import from the owner's DM) starts owner-only: `groupRead: false`.
-     */
-    groupRead: z.boolean().default(true),
-    /**
-     * For a `remote` that is a local folder FUSHI imported: its device and inode (`<dev>:<ino>`) when the
-     * owner approved it. Checked at every registry load: a folder swapped since drops the entry.
-     */
+    id: z
+      .string()
+      .regex(REPO_ID, "repo id: lowercase letters, digits, . _ -")
+      .describe(
+        "The repo's ID: lowercase letters, digits, `.`, `_` and `-`. The key everywhere (tools' `repo` argument, folders); it never changes.",
+      ),
+    // 2026-11-18, walkthrough workspace.md.
+    name: oneLine(60).optional().describe("Its display name, what chat calls it. Defaults to the ID."),
+    purpose: oneLine(200)
+      .optional()
+      .describe("What the repo is for, in one line: all a group session sees of it besides its ID and name."),
+    groupRead: z
+      .boolean()
+      .default(true)
+      .describe(
+        "Whether group sessions' code tools may read it. An entry FUSHI writes (a clone or an import from your DM, or `fushi init`) starts owner-only, `false`.",
+      ),
     remoteInode: z
       .string()
       .regex(/^\d+:\d+$/, "<device>:<inode>")
-      .optional(),
-    /**
-     * Where FUSHI's own clone (`~/.fushi/repos/<id>`) comes from (walkthrough repo-clones.md §2.1):
-     * `git@host:path`, `ssh://…`, `https://…` without a user or password, or an absolute (or `~/`) local
-     * repo path. Required for coding; one id per remote.
-     */
+      .optional()
+      .describe(
+        "Written by FUSHI for a local folder it imported: the folder's `<device>:<inode>` when you approved it. A folder swapped since drops the entry.",
+      ),
+    // Walkthrough repo-clones.md §2.1.
     remote: z
       .string()
       .min(1)
@@ -840,31 +1023,42 @@ export const RepoEntry = z
         const why = remoteProblem(url);
         if (why) ctx.addIssue({ code: "custom", message: why });
       })
-      .optional(),
-    /**
-     * The owner's own checkout folder (absolute, or `~/`): never written; the one-time seed of the first
-     * clone (Q2), the owner's Claude Code memory folder (`readOwnerMemory`), a write-deny in coding sessions.
-     */
-    checkout: z.string().min(1).optional(),
-    /**
-     * The identity this repo's coding commits carry, written into each coding tree's own git config (the
-     * session can't change it). Unset: git's global identity (fushid never runs git in the owner's checkout,
-     * so it can't use that checkout's own setting).
-     */
+      .optional()
+      .describe(
+        "Where FUSHI's own clone, `~/.fushi/repos/<id>`, comes from: `git@host:path`, `ssh://…`, `https://…` without a user or password, or an absolute (or `~/`) local repo path. Required for coding; one ID per remote.",
+      ),
+    checkout: z
+      .string()
+      .min(1)
+      .optional()
+      .describe(
+        "Your own checkout folder (absolute or `~/`). Never written: it seeds the first clone once, and coding sessions may not write it.",
+      ),
     commitAs: z
       .object({
-        name: z.string().trim().min(1).max(200).optional(),
-        email: z.email().max(200),
+        name: z.string().trim().min(1).max(200).optional().describe("The commits' author name."),
+        email: z.email().max(200).describe("The commits' author email."),
       })
       .strict()
-      .optional(),
-    /**
-     * Legacy (T12): where the owner's `.git` is. Without `remote`, reads use it as before (`read` only, never
-     * fetched); with `remote`, reads use it only until FUSHI's clone is ready.
-     */
-    gitDir: z.string().min(1).optional(),
-    defaultBranch: z.string().min(1).max(200),
-    /** Branch names or `*` globs fetched into the clone (default every branch; the default branch always). */
+      .optional()
+      .describe(
+        "The identity this repo's coding commits carry, written into each coding tree's own git config (the session can't change it). Unset: git's global identity.",
+      ),
+    // Legacy (T12).
+    gitDir: z
+      .string()
+      .min(1)
+      .optional()
+      .describe(
+        "Legacy: where your `.git` is. Without `remote`, reads use it (read only, never fetched); with `remote`, only until FUSHI's clone is ready.",
+      ),
+    defaultBranch: z
+      .string()
+      .min(1)
+      .max(200)
+      .describe(
+        "The default branch: the code tools read its last fetched tip, and coding sessions start from it.",
+      ),
     follow: z
       .array(
         z
@@ -875,30 +1069,42 @@ export const RepoEntry = z
           .refine((b) => !b.split("/").some((x) => x === "" || x === "." || x === ".."), "no empty, . or .."),
       )
       .max(50)
-      .optional(),
-    /**
-     * Legacy (T12): where a legacy entry's worktrees went, e.g. `<repo>/.worktrees`. Ignored with `remote`:
-     * coding trees are always `~/.fushi/worktrees/<id>/`.
-     */
-    worktreeDir: z.string().min(1).optional(),
-    /** Defaults to the persona's ID plus `/`, e.g. `fushi/`. */
-    branchPrefix: z.string().regex(BRANCH_PREFIX, "branch prefix: like fushi/").optional(),
-    /** Read code only, or coding sessions too. */
-    allow: z.enum(["read", "code"]),
-    /**
-     * Retired (safeguards §2.3, 2026-11-19): coding sessions read only their own places, so never the
-     * owner's own Claude Code memory. Still loads, and is ignored (the start log says so).
-     */
-    readOwnerMemory: z.boolean().default(false),
-    /**
-     * Its coding sessions read the owner's home, as before safeguards §2.3: only for a toolchain the
-     * restriction can't serve. Every `push_branch` and `draft_mr` of theirs then needs the owner's card.
-     */
-    readsHome: z.boolean().optional(),
-    /**
-     * The worktree folder's name (T12): `{prefix}` (the branch prefix without its slash) and `{subject}`
-     * only; `{prefix}-{subject}` by default (`fushi-<subject>`). The result must stay inside `worktreeDir`.
-     */
+      .optional()
+      .describe(
+        "Branch names or `*` globs fetched into the clone. Default: every branch; the default branch always.",
+      ),
+    // Legacy (T12).
+    worktreeDir: z
+      .string()
+      .min(1)
+      .optional()
+      .describe(
+        "Legacy: where a legacy entry's coding trees went. Ignored with `remote`: coding trees are always in `~/.fushi/worktrees/<id>/`.",
+      ),
+    branchPrefix: z
+      .string()
+      .regex(BRANCH_PREFIX, "branch prefix: like fushi/")
+      .optional()
+      .describe(
+        "The prefix of coding sessions' branches, ending in `/`. Default: the persona's ID and `/`, `fushi/`.",
+      ),
+    allow: z
+      .enum(["read", "code"])
+      .describe("`read`: the code tools only. `code`: coding sessions too (never for a local remote)."),
+    // Retired: safeguards §2.3, 2026-11-19.
+    readOwnerMemory: z
+      .boolean()
+      .default(false)
+      .describe(
+        "Retired: coding sessions no longer read your own Claude Code memory. Still loads, and is ignored.",
+      ),
+    readsHome: z
+      .boolean()
+      .optional()
+      .describe(
+        "Its coding sessions read your home, for a toolchain `readable` can't serve. Every push and draft change of theirs then needs your tap.",
+      ),
+    // T12.
     worktreeName: z
       .string()
       .min(1)
@@ -909,42 +1115,39 @@ export const RepoEntry = z
         (t) => t.replaceAll("{prefix}", "").replaceAll("{subject}", "").search(/[{}]/) < 0,
         "only {prefix} and {subject}",
       )
-      .optional(),
-    /**
-     * Up to 10 absolute or `~/` paths this repo's build writes outside the worktree (toolchain caches),
-     * added to its coding sessions' sandbox writes (T12 G7). Never the home, the runtime home, `~/.ssh`,
-     * `~/.claude`, LaunchAgents or another repo (checked at load).
-     */
-    writable: z.array(z.string().min(1).max(500)).max(10).default([]),
-    /**
-     * Up to 10 absolute or `~/` paths in the owner's home this repo's coding sessions may read besides their
-     * own places (safeguards §2.3): a toolchain installed there (`~/.nvm`, `~/go/pkg/mod`). Never the home,
-     * `~/.ssh`, `~/.claude`, all of `~/Library`, the runtime home, another repo, or a folder holding a
-     * secret file (checked at load).
-     */
-    readable: z.array(z.string().min(1).max(500)).max(10).optional(),
-    /**
-     * Extra hosts this repo's coding sessions may reach, `internalHosts` patterns: their sandbox takes only
-     * those `sessions.hostKinds.private` covers (safeguards §3); a package mirror others can publish to is
-     * multi-tenant, for the setup steps' `hosts` instead.
-     */
-    hosts: hostPatternList(32),
-    /**
-     * The repo's own skills folder, relative to the repo root (e.g. `skills`). A coding session gets a
-     * snapshot of it at its base commit, read from git objects, filtered by the lock's `coding/<repo>` list.
-     */
+      .optional()
+      .describe(
+        "The coding tree folder's name, from `{prefix}` (the branch prefix without its slash) and `{subject}`. Default: `{prefix}-{subject}`.",
+      ),
+    // T12 G7.
+    writable: z
+      .array(z.string().min(1).max(500))
+      .max(10)
+      .default([])
+      .describe(
+        "Up to 10 absolute or `~/` folders this repo's build writes outside its tree (toolchain caches), added to its coding sessions' sandbox. Never the home, FUSHI's home, `~/.ssh`, `~/.claude`, LaunchAgents or another repo.",
+      ),
+    // Safeguards §2.3.
+    readable: z
+      .array(z.string().min(1).max(500))
+      .max(10)
+      .optional()
+      .describe(
+        "Up to 10 absolute or `~/` folders in your home this repo's coding sessions may read besides their own places: a toolchain installed there (`~/.nvm`, `~/go/pkg/mod`). Never the home, `~/.ssh`, `~/.claude`, all of `~/Library`, FUSHI's home, another repo, or a folder holding a secret file.",
+      ),
+    // Safeguards §3.
+    hosts: hostPatternList(32).describe(
+      "Extra hosts this repo's coding sessions may reach; their sandbox takes only those a `sessions.hostKinds.private` pattern covers. A package mirror others can publish to is multi-tenant: give it to a setup step's `hosts` instead.",
+    ),
     skillsDir: z
       .string()
       .regex(/^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/, "a relative folder path")
       .refine((p) => !p.split("/").some((x) => x === ".." || x === "."), "no . or .. segments")
-      .optional(),
-    /**
-     * The repo's service index (knowledge walkthrough §2.8): the tracked files matching `files` (a glob,
-     * repo-relative, YAML or JSON) at the repo's read commit, and the field path in each (`items[].id`)
-     * that holds the service names. fushid maps each name to the folder holding its file, and rebuilds the
-     * map when the commit moves. Sessions get a hint when a message or a tool call names one, and
-     * `service_lookup`.
-     */
+      .optional()
+      .describe(
+        "The repo's own skills folder, relative to its root (`skills`). A coding session gets a snapshot of it at its base commit, filtered by the lock's `coding/<repo>` list.",
+      ),
+    // Knowledge walkthrough §2.8.
     services: z
       .object({
         files: z
@@ -952,25 +1155,37 @@ export const RepoEntry = z
           .min(1)
           .max(200)
           .regex(/^[A-Za-z0-9._*?/{},-]+$/, "a glob of repo-relative paths")
-          .refine((p) => !p.startsWith("/") && !p.split("/").some((x) => x === ".."), "relative, no .."),
-        name: z.string().min(1).max(200).regex(FIELD_PATH, "a field path like items[].id"),
+          .refine((p) => !p.startsWith("/") && !p.split("/").some((x) => x === ".."), "relative, no ..")
+          .describe("A glob of tracked YAML or JSON files (`services/**/service.yaml`)."),
+        name: z
+          .string()
+          .min(1)
+          .max(200)
+          .regex(FIELD_PATH, "a field path like items[].id")
+          .describe("The field path in each file that holds the service names (`items[].id`)."),
       })
       .strict()
-      .optional(),
-    /**
-     * The repo's entry docs (knowledge walkthrough §2.8): tracked files served as knowledge docs
-     * (`repo/<id>/<path>`), read at the repo's read commit. Owner-only unless an item says
-     * `class: group-safe`.
-     */
+      .optional()
+      .describe(
+        "The repo's service index, read at the commit FUSHI reads code at: each service name maps to the folder holding its file. Sessions get a hint when a message or a tool call names one, and the `service_lookup` tool.",
+      ),
+    // Knowledge walkthrough §2.8.
     knowledge: z
       .array(
         z.union([
           REPO_PATH,
           z
             .object({
-              path: REPO_PATH,
-              class: z.enum(["group-safe", "owner-only"]).default("owner-only"),
-              title: oneLine(120).optional(),
+              path: REPO_PATH.describe("The tracked file."),
+              class: z
+                .enum(["group-safe", "owner-only"])
+                .default("owner-only")
+                .describe(
+                  "Who may read it: `owner-only` (your DM), or `group-safe` (every allowlisted group too).",
+                ),
+              title: oneLine(120)
+                .optional()
+                .describe("Its title; default its front matter's, else its first heading."),
             })
             .strict(),
         ]),
@@ -980,16 +1195,18 @@ export const RepoEntry = z
         (l) => new Set(l.map((x) => (typeof x === "string" ? x : x.path))).size === l.length,
         "knowledge paths must be unique",
       )
-      .optional(),
-    /**
-     * Steps fushid runs in a new coding tree before its session starts (at most 5, in order); never
-     * re-run automatically. Needs `remote` (clone-layout trees only).
-     */
+      .optional()
+      .describe(
+        "Up to 20 tracked files served as knowledge docs, `repo/<id>/<path>`, read at the commit FUSHI reads code at. Each is a path, or `{path, class, title}`. Owner-only unless an item says `class: group-safe`.",
+      ),
     setup: z
       .array(SetupStep)
       .max(5)
       .refine((l) => new Set(l.map((x) => x.name)).size === l.length, "setup step names must be unique")
-      .optional(),
+      .optional()
+      .describe(
+        "Up to 5 steps fushid runs, in order, in a new coding tree before its session starts, under a write-limited sandbox of their own; never re-run automatically. Needs `remote`.",
+      ),
   })
   .strict()
   .superRefine((r, ctx) => {
@@ -1048,16 +1265,20 @@ export function isLocalRemote(remote: string | undefined): boolean {
 /** The scheduled fetch of FUSHI's repo clones (repo-clones.md §2.1, Defaults 6). */
 export const FetchConfig = z
   .object({
-    /** Minutes between a clone's scheduled fetches. */
-    everyMinutes: z.int().min(15).max(1440).default(60),
+    everyMinutes: z
+      .int()
+      .min(15)
+      .max(1440)
+      .default(60)
+      .describe("Minutes between a clone's scheduled fetches."),
   })
   .strict();
 export type FetchConfig = z.infer<typeof FetchConfig>;
 
 export const RepoRegistry = z
   .object({
-    fetch: FetchConfig.prefault({}),
-    repos: z.array(RepoEntry).default([]),
+    fetch: FetchConfig.prefault({}).describe("The scheduled fetch of FUSHI's repo clones."),
+    repos: z.array(RepoEntry).default([]).describe("The repos FUSHI reads, and codes in."),
   })
   .strict()
   .superRefine((reg, ctx) => {

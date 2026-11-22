@@ -9,6 +9,9 @@ All FUSHI notes, docs and design live in this repo. Do not store FUSHI decisions
 | `docs/design/design.html` | The design. **Source of truth.** Also published as a private artifact (the owner has its link) |
 | `docs/design/design.md` | Markdown copy, regenerated from the HTML. Never edit it by hand |
 | `docs/design/_plan-header.md`, `_plan-acl-admin.md` | Extra blocks merged into `design.md` |
+| `docs/README.md` | The docs map. User docs: `quickstart.md`, `concepts.md`, `security-model.md`, `guides/pack-authoring.md` |
+| `docs/reference/` | Generated references: `config.md` (`tools/gen-config-ref.ts`, from the config schemas' `.describe()`) and `cli.md` (`tools/gen-cli-ref.ts`, from `src/cli/help.ts`) |
+| `docs/design-history/README.md` | An index of the walkthroughs (they stay in `docs/m0/walkthroughs/`) |
 | `docs/explainers/` | Background pages (agent harness crash course) |
 | `docs/notes/` | Working notes and research |
 | `docs/internal/` | **Gitignored.** Deployment specifics for one installation: the organisation's platforms and CLIs, regions and compliance rules, the Lark app review, which in-house skills map to which tool manifests. Never move this content into tracked files |
@@ -23,6 +26,7 @@ All FUSHI notes, docs and design live in this repo. Do not store FUSHI decisions
 | `src/cli/` | `fushi` command |
 | `packs/git/` | Generic git pack (tool manifests only) |
 | `packs/knowledge/` | Generic knowledge pack: the one thin knowledge skill (docs come in other packs) |
+| `packs/example/` | A minimal example pack to copy (not bundled): one typed tool beside one skill, one knowledge doc, an empty policy |
 | `test/` | `node:test` tests, including fast-check property tests |
 
 ## Commands
@@ -40,6 +44,7 @@ Node 26 LTS, pinned in `.node-version` / `.nvmrc` and `engines` (engine-strict).
 | Build | `pnpm build` (outputs to `dist/`) |
 | Goldens | `pnpm golden:update` (rewrites `test/golden/`: `UPDATE_GOLDEN=1` over `test/golden-*.test.ts`) |
 | Protocol reference | `pnpm gen:protocol` (regenerates `docs/protocol/v1.md` and `protocol/v1.schema.json`; a test fails when they are stale) |
+| Config and CLI references | `pnpm gen:config-ref` (`docs/reference/config.md`), `pnpm gen:cli-ref` (`docs/reference/cli.md`); `test/reference-docs.test.ts` fails when either is stale, or a config field has no `.describe()` |
 | Public-vocabulary guard | `pnpm vocab:check` (local only: scans the tree and this branch's commit messages for the terms in an untracked list, `FUSHI_PRIVATE_VOCAB_FILE` or `~/.config/fushi/private-vocab.txt`; skips without it) |
 
 Before pushing, run `pnpm typecheck`, `pnpm lint` and only the test files covering what you changed (`pnpm test:files test/<file>.test.ts …`, never a bare `node --test`: the tests make temp folders and leave them, and only the wrapper's fresh `$TMPDIR` takes them away), plus `pnpm test:mac` only if you touched code that `[mac]` tests cover. The full suite runs once, in the PR's CI: don't run `pnpm test` locally "to be safe", only to reproduce a CI failure.
@@ -60,6 +65,10 @@ Stub modules carry a one-line comment naming their task in `docs/m0/tasks.md`; u
 2. Render it headless at 1280px and 390px, light and dark, and look at every diagram and changed section before publishing.
 3. Republish to the existing artifact URL (never a new URL).
 4. Regenerate `docs/design/design.md`: `_plan-header.md`, then the converter output with `_plan-acl-admin.md` inserted before "### What enforces it [M0]".
+
+## Changing the config files' schemas
+
+Every field of `config.yaml`, `acl.yaml` and `repos.yaml` (`src/core/config/schema.ts`) gets a `.describe(...)`: user-facing text, generic, no task numbers (keep those in a `//` comment). Then run `pnpm gen:config-ref`; the regenerated `docs/reference/config.md` belongs to the same change. Docs links are checked by `test/docs-links.test.ts`.
 
 ## Changing the console protocol
 

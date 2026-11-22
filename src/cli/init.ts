@@ -167,7 +167,7 @@ interface Planned {
 }
 
 const CONFIG_HEAD = `# FUSHI persona config, written by \`fushi init\`. fushid reads it live. Every key not set here has a default;
-# docs/runbook.md says what each does.
+# docs/reference/config.md says what each does.
 `;
 
 function newConfig(adapter: string, packs: readonly string[]): string {
