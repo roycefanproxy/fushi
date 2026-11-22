@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // The `fushi` command (T15): the owner's terminal for fushid, built only on the console protocol. Every
 // subcommand goes through the socket but `fushi config migrate`, which rewrites the persona's config files
-// itself (fushid reads them live); doctor's permission checks and the config files' `schemaVersion` are the
-// only files it looks at. Exit codes: 0 done (a no-op included), 1 refused or failed, 2 usage, 3 fushid not
+// itself (fushid reads them live), and `fushi init`, which sets a persona up before fushid runs (its files,
+// its secrets, then `fushi install`); doctor's permission checks and the config files' `schemaVersion` are
+// the only files the rest look at. Exit codes: 0 done (a no-op included), 1 refused or failed, 2 usage, 3 fushid not
 // reachable (walkthrough docs/m0/walkthroughs/fushi-command.md §2.4).
 import { homedir } from "node:os";
 import pkg from "../../package.json" with { type: "json" };
@@ -47,6 +48,7 @@ import { Ctx, type Env, NOT_UNDERSTOOD, unreachableLine } from "./context.ts";
 import { printDoctor, runDoctor } from "./doctor.ts";
 import { Exit } from "./format.ts";
 import { COMMANDS, closest, GROUPS, groupHelp, overview } from "./help.ts";
+import { init } from "./init.ts";
 import { install, restart, shutdown, uninstall } from "./install.ts";
 import { terminalIo } from "./io.ts";
 import { realSystem } from "./launchd.ts";
@@ -177,6 +179,8 @@ async function dispatch(argv: readonly string[], ctx: Ctx): Promise<number> {
       }
       return configMigrate(ctx.env, flagsOnly(args, ["--dry-run"], usage));
     }
+    case "init":
+      return init(ctx, flagsOnly(rest, ["--yes"], usageOf("init", 0), ["--step", "--from"]));
     case "install":
       return install(ctx, flagsOnly(rest, ["--yes", "--take-over"], usageOf("process", 0)));
     case "uninstall":
@@ -206,8 +210,13 @@ async function dispatch(argv: readonly string[], ctx: Ctx): Promise<number> {
 }
 
 /** Options only: any positional argument is a usage error. */
-function flagsOnly(rest: readonly string[], flags: readonly string[], usage: string): Args {
-  const a = parseArgs(rest, { flags, usage });
+function flagsOnly(
+  rest: readonly string[],
+  flags: readonly string[],
+  usage: string,
+  values: readonly string[] = [],
+): Args {
+  const a = parseArgs(rest, { flags, values, usage });
   if (a.pos.length > 0) throw new Exit(2, `usage: ${usage}`);
   return a;
 }

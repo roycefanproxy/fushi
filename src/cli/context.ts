@@ -11,6 +11,7 @@ import type {
 } from "../../protocol/v1.ts";
 import { BadResponse, Client, type ClientOptions, Lost, RequestFailed, Unreachable } from "./client.ts";
 import { type ChatIndex, Exit, tilde } from "./format.ts";
+import type { InitDeps } from "./initdeps.ts";
 import type { Io } from "./io.ts";
 import type { Runtime, System } from "./launchd.ts";
 
@@ -33,6 +34,8 @@ export interface Env {
   /** T16: the machine (`launchctl`, the home folder) and the runtime home, for install and restart. */
   system?: System;
   runtime?: Runtime;
+  /** Tests: `fushi init`'s module map, machine, install and timeouts. */
+  init?: Partial<InitDeps>;
 }
 
 export const WAIT_MS = 30_000;

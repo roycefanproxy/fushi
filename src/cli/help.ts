@@ -18,6 +18,25 @@ export interface GroupHelp {
 
 export const GROUPS: readonly GroupHelp[] = [
   {
+    name: "init",
+    title: "Setup",
+    commands: [
+      {
+        usage: "fushi init [--step <name>] [--from <answers.yaml>] [--yes]",
+        does: "sets a persona up: checks this machine, the chat app and its secrets, finds you from one DM, writes config.yaml and acl.yaml, then fushi install",
+        example: "fushi init",
+        options: [
+          [
+            "--step <name>",
+            "re-run one step: preflight, persona, adapter, owner, chats, repos, packs, review or install",
+          ],
+          ["--from <file>", "answers instead of questions (never a credential: those are typed hidden)"],
+          ["--yes", "ask nothing: answers from --from and the defaults; existing files are kept"],
+        ],
+      },
+    ],
+  },
+  {
     name: "status",
     title: "Status",
     commands: [
@@ -342,6 +361,7 @@ export const GROUPS: readonly GroupHelp[] = [
 
 /** Every top-level command, with the group whose help covers it. */
 export const COMMANDS: Record<string, string> = {
+  init: "init",
   status: "status",
   doctor: "status",
   stats: "status",
@@ -374,7 +394,7 @@ export function overview(): string[] {
     lines.push(`  e.g. ${g.commands[0]?.example ?? ""}`, "");
   }
   lines.push(
-    "fushi help <group> shows a group's options: status, stop, sessions, approvals, memory, jobs, secret, config, process.",
+    "fushi help <group> shows a group's options: init, status, stop, sessions, approvals, memory, jobs, secret, config, process.",
   );
   return lines;
 }

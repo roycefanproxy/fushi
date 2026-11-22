@@ -16,11 +16,34 @@ How the owner runs `fushid` on the Mac: setup, secrets, stopping, shutdown, depl
 
 ## Setup (first install)
 
-1. From a dev checkout at the commit to run: `tools/deploy-live.sh <commit>`. It makes the slot, installs its dependencies offline, checks the config and points `current` at it.
-2. `node ~/.fushi/app/current/src/cli/main.ts install`. It moves an old `~/fushi` to `~/.fushi` once, stopping a `fushid` run by hand first when you pass `--take-over` (otherwise stop it with Ctrl+C). It never overwrites anything. Then it shows the plist, asks, writes and loads it, and writes the shim. If `~/.local/bin` isn't on your PATH it prints the line for your shell, e.g. `fish_add_path ~/.local/bin`.
-3. After the move from `~/fushi`, idle sessions start fresh (their transcripts are keyed by folder). The registry, memory and topics are unchanged. Edit any config file the installer lists as still naming `~/fushi/`.
-4. The first start is limited until the bot's secret is set: `fushi secret set LARK_APP_SECRET` (and `LARK_APP_ID`), typed with echo off. The adapter connects without a restart. For FUSHI to send images (`send_image`), the Lark app also needs the permission **`im:resource`** (upload images); without it the first image's refusal says so.
-5. Check with `fushi status` and `fushi doctor`.
+1. **`fushi init`**, from a checkout of FUSHI at a release tag, its dependencies installed (`pnpm install --frozen-lockfile`): `node src/cli/main.ts init`. It asks its way through nine steps. Each one can be run again on its own with `--step <name>`:
+   - `preflight`: Node 26, macOS, a sandbox that really runs (a real `sandbox-exec` call), git, pnpm, Claude Code and its login in FUSHI's own folder, ffmpeg and resvg (both optional), free disk. A FAIL stops init before anything is written. The login is a warning: run `CLAUDE_CONFIG_DIR=~/.fushi/claude claude`, then `/login`; FUSHI can't answer until then.
+   - `persona`: the runtime home (`~/.fushi`; `FUSHI_HOME` moves it) and the persona, `fushi` (this release runs one). For each config file that's already there, it asks whether to keep it as it is; Enter keeps it.
+   - `adapter`: the chat app. For Lark: a custom app with the bot capability, the long connection for events (init lists the events), the permissions it names, and a published version. It asks for the app ID, then the app secret, typed with echo off. It checks both with one read-only call (the bot's own info, which sends nothing), then stores them in `~/.fushi/secrets/<persona>.env`.
+   - `owner`: who you are. Init connects as the bot and prints a one-time code. Send the code to the bot in a direct message: the sender the platform verifies becomes the owner in `acl.yaml`. A DM without the code is ignored. Or type your ID and your organisation's tenant ID, both as `lark:<id>`.
+   - `chats`: none. Your DM with the bot needs no entry. Add FUSHI to a group, and the setup card it sends you allows it.
+   - `repos`: optional, repos FUSHI may read. They go in `repos.yaml` read only and owner-only, as the DM's clone card adds them.
+   - `packs`: the bundled `git` and `knowledge` by default, or any pack in `~/.fushi/packs/<name>/`.
+   - `review`: shows `config.yaml` and `acl.yaml` (and `repos.yaml` if you added a repo): a new file in full, a changed one as a diff. On a yes it writes them, each existing one copied first to `<file>.pre-init-<UTC time>.bak` beside it. Then it checks them as `fushid --check` reads them. Both files carry `schemaVersion: 1`. It refuses while an upgrade is on trial, like `fushi config migrate`.
+   - `install`: `fushi install`, step 3 below. It's the only step that writes outside `~/.fushi`. Until a release is deployed it says so, and stops there.
+2. `tools/deploy-live.sh <tag>` from the same checkout. It makes the slot, installs its dependencies offline, checks the config init wrote and points `current` at it.
+3. `node ~/.fushi/app/current/src/cli/main.ts init --step install` (the same as `… install`). It moves an old `~/fushi` to `~/.fushi` once, stopping a `fushid` run by hand first when you pass `--take-over` (otherwise stop it with Ctrl+C). It never overwrites anything. Then it shows the plist, asks, writes and loads it, and writes the shim. If `~/.local/bin` isn't on your PATH it prints the line for your shell, e.g. `fish_add_path ~/.local/bin`.
+4. After the move from `~/fushi`, idle sessions start fresh (their transcripts are keyed by folder). The registry, memory and topics are unchanged. Edit any config file the installer lists as still naming `~/fushi/`.
+5. For FUSHI to send images (`send_image`), the Lark app also needs the permission **`im:resource`** (upload images); without it the first image's refusal says so. Rotate a secret later with `fushi secret set <NAME>`.
+6. Check with `fushi status` and `fushi doctor`.
+
+`fushi init` is idempotent. Run it again and it finds the files and offers to keep each one; `--yes` keeps them all. A file whose new text is the same as the old one isn't written, so the same answers change nothing and leave no backup. To change one thing, re-run its step: `fushi init --step owner` asks again, shows the diff and writes `acl.yaml` with a backup.
+
+Unattended, `fushi init --yes --from answers.yaml` takes its answers from a file and asks nothing. The app secret is the one value it reads from stdin (one line), and a credential in the file is refused:
+
+```yaml
+adapter: lark
+values: { LARK_APP_ID: cli_0123456789abcdef }   # settings that aren't credentials
+owner: lookup            # or { id: "lark:<your id>", tenantId: "lark:<tenant>" }
+repos: [{ id: app, remote: "git@example.com:team/app.git", defaultBranch: main }]
+packs: [git, knowledge]
+install: false           # leave the install step for later
+```
 
 `fushi install` is idempotent: run again, it changes nothing. `fushi uninstall` unloads the agent and removes the plist and the shim; `~/.fushi` stays.
 

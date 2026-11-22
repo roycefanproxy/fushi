@@ -3,6 +3,7 @@
 import type { AdapterModule, AdapterStore, ConnectionLink, EventSink } from "../../core/adapter/contract.ts";
 import type { Secrets } from "../../core/secrets/file.ts";
 import { LarkAdapter } from "./adapter.ts";
+import { larkInit } from "./init.ts";
 import { LARK_APP_ID, type LarkLog, type LarkSdk, realLarkSdk } from "./sdk.ts";
 
 export {
@@ -58,10 +59,12 @@ export function createLarkAdapter(c: CreateLarkAdapter): LarkAdapter {
 
 /** The Lark adapter as a module of fushid's static module map (src/daemon/modules.ts); tests may pass an SDK. */
 export function larkAdapterModule(o: { sdk?: LarkSdk } = {}): AdapterModule {
+  const sdk = o.sdk;
   return {
     name: LARK_PREFIX,
     requiredSecrets: LARK_REQUIRED_SECRETS,
     secretEnvPatterns: LARK_SECRET_ENV,
+    init: larkInit(sdk ? { sdk: () => sdk } : {}),
     create: (c) =>
       createLarkAdapter({
         secrets: c.secrets,

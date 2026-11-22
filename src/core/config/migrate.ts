@@ -89,6 +89,15 @@ const addSchemaVersion: Step = (text) => {
 };
 
 /**
+ * `text` with `schemaVersion: 1` added as migrate adds it (its own line before the first key), or as it was
+ * when it has one; `fushi init` uses it for a file it keeps but edits. Throws on a file that isn't a YAML
+ * mapping.
+ */
+export function withSchemaVersion(text: string): string {
+  return addSchemaVersion(text)?.text ?? text;
+}
+
+/**
  * `<parent>.<old>` → `<parent>.<now>`, both lists of strings read together by the loader (the new one's
  * entries first, each once). With only the old key, its key is renamed in the text, so its value, comments
  * and place stay exactly. With both, the old one's entries the new one lacks are added to it, in order and

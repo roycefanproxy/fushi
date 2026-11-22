@@ -142,10 +142,11 @@ Then one line: version, persona, `startedAt`, sessions (active, stopped), approv
 
 ### 2.1 Commands
 
-The help lists these groups in this order.
+The help lists these groups in this order. Setup (`fushi init`, genericity plan §5.2) comes first.
 
 | Group | Command | Methods | Key | Asks first | DM equivalent (owner commands §2.1) |
 |---|---|---|---|---|---|
+| Setup | `fushi init [--step <name>] [--from <answers.yaml>] [--yes]` | none: the persona's files and secrets on disk, written before fushid runs, then `fushi install` ([runbook](../../runbook.md#setup-first-install)) | — | each file, and the install | — |
 | Status | `fushi status [--json]` | `daemon.status` | no | — | the controls card |
 | | `fushi doctor` | local checks, `daemon.status` | no | — | — |
 | | `fushi --version` | none | — | — | — |

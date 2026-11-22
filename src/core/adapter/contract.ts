@@ -943,6 +943,50 @@ export interface AdapterModule {
   readonly secretEnvPatterns: readonly RegExp[];
   /** The adapter, not started; throws (without a secret value) when a secret is malformed. */
   create(o: AdapterCreateOptions): ChatAdapter;
+  /**
+   * What `fushi init` needs to set this adapter up (genericity §5.2). Optional: without it, init asks for each
+   * of `requiredSecrets` by name, hidden, and verifies nothing before storing them.
+   */
+  readonly init?: AdapterInit;
+}
+
+/** One value `fushi init` stores in the secrets file for an adapter. */
+export interface AdapterSetting {
+  /** Its name in the secrets file. */
+  name: string;
+  /** The question, e.g. "App secret". */
+  label: string;
+  /**
+   * A credential: typed with echo off and never printed, not even as the current value. Not hidden: an
+   * identifier shown as typed (it still lives in the owner-only secrets file, beside the credential).
+   */
+  hidden: boolean;
+  /** Absent from the file is fine (the adapter has a default); an empty answer leaves it out. */
+  optional?: boolean;
+  /** What an empty answer means, for an optional one, e.g. "the SDK's default". */
+  emptyMeans?: string;
+  /** Why the value can't be used, or undefined; never quotes the value. */
+  check?(value: string): string | undefined;
+}
+
+/** The result of an adapter's read-only credentials check. */
+export type CredentialCheck = { ok: true; bot?: string } | { ok: false; reason: string };
+
+/** An adapter module's part of `fushi init`: how to make the app, what it stores, how to check it. */
+export interface AdapterInit {
+  /** The platform's name as the owner knows it. */
+  readonly title: string;
+  /** Making the app on the platform, one line per step. */
+  guide(): string[];
+  /** The app permissions FUSHI uses, and why. */
+  scopes(): Array<{ name: string; why: string }>;
+  /** Every value stored in the secrets file, in the order asked; covers every one of `requiredSecrets`. */
+  settings(): readonly AdapterSetting[];
+  /**
+   * One read-only call with these values: nothing sent, nothing changed on the platform. The bot's name when
+   * the platform gives one; a failure's reason never holds a secret value.
+   */
+  verify?(values: ReadonlyMap<string, string>, o: { timeoutMs: number }): Promise<CredentialCheck>;
 }
 
 /** A send the adapter won't make (wrong chat, unknown sticker, not FUSHI's message). Nothing was sent. */
