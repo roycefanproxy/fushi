@@ -46,7 +46,7 @@ Every action is an owner-DM card, and the call is refused before any card unless
 
 | Action | What the card shows | What fushid does on the tap |
 |---|---|---|
-| `clone {remote, defaultBranch?, name?, purpose?}` | "Clone `<remote>` into FUSHI's workspace?" | a new entry with a generated opaque id (`r-7f3a`), `allow: read`, `groupRead: false`; the first clone starts. Only a company host (`companyHosts`) or a known code host (github.com, gitlab.com, bitbucket.org, codeberg.org); a local folder is an `import` |
+| `clone {remote, defaultBranch?, name?, purpose?}` | "Clone `<remote>` into FUSHI's workspace?" | a new entry with a generated opaque id (`r-7f3a`), `allow: read`, `groupRead: false`; the first clone starts. Only an internal host (`sessions.internalHosts`) or a known code host (github.com, gitlab.com, bitbucket.org, codeberg.org); a local folder is an `import` |
 | `convert {repo}` | "Move `<id>` to FUSHI's own clone?" and the origin | a checkout-read entry gets `remote:` from its checkout's `origin` (same host rule); the first clone is seeded from the checkout as before |
 | `import {path}` | "Import `<real path>` as a FUSHI clone?", the git dir, `origin` marked unverified | a new entry whose `remote` is the real git dir and whose `remoteInode` is its device and inode; always a FUSHI clone, never checkout-read, and read only while its `remote` is the folder (below) |
 | `remove {repo}` | "Remove `<id>` (name) from FUSHI's repos?" | the entry goes; the existing delete-on-leave flow then sends its own card to delete FUSHI's clone after its last tree. The owner's checkout is never touched |

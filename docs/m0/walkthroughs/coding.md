@@ -84,7 +84,7 @@ The brief and its card are T10's (approvals journey c); this picks up at the own
 | 8 | C1 | `Write ~/.fushi/personas/fushi/repos/mono/memory/retry-tests.md` | Guard: its own repo memory; the turn-end diff (G6) | written; at the turn's end one DM line | DM, in E9: "C1 changed its mono memory: retry-tests (+4) · `/fushi memory` to see or undo." |
 | 8′ | alt | the same, after C1 read outside content (a forwarded message, a company page through `curl`) | Guard: a `memory_write` approval with the exact file and diff (Q7) | waits for the tap; C1 isn't paused | **Remember this?** · Memory: mono repo memory |
 | 9 | C1 | `mcp__fushi__chat_history`, `topic_read`, `view_image`, `WebSearch` | not in the coding profile (D8) | unknown tool | — |
-| 9′ | C1 | `WebFetch https://pkg.go.dev/…` (a host in neither `companyHosts` nor `docHosts`), or `curl` to it | Guard: WebFetch outside the two lists denied; the sandbox's network allowlist is the same lists plus the repo's `hosts` (Q6) | refused: "no open web"; `go doc` and the packs' typed doc tools work | — |
+| 9′ | C1 | `WebFetch https://pkg.go.dev/…` (a host in neither `internalHosts` nor `docHosts`), or `curl` to it | Guard: WebFetch outside the two lists denied; the sandbox's network allowlist is the same lists plus the repo's `hosts` (Q6) | refused: "no open web"; `go doc` and the packs' typed doc tools work | — |
 | 9″ | C1 | `WebFetch` of a `docHosts` page, or a pack doc tool's output | allowed; the session is marked as having read outside content (Q6), so its repo-memory writes need a tap (Q7) | — | — |
 
 ### e. The MR merges, or closes
@@ -148,10 +148,11 @@ The brief and its card are T10's (approvals journey c); this picks up at the own
 
 | Field | Rule | Status |
 |---|---|---|
-| `id`, `gitDir`, `defaultBranch`, `worktreeDir`, `branchPrefix` (default `<persona>/`), `allow` (`read` or `code`), `readOwnerMemory` (default off) | as built (T3); `memoryDir` = `~/.fushi/personas/<p>/repos/<id>/memory/` | built |
+| `id`, `gitDir`, `defaultBranch`, `worktreeDir`, `branchPrefix` (default `<persona>/`), `allow` (`read` or `code`) | as built (T3); `memoryDir` = `~/.fushi/personas/<p>/repos/<id>/memory/`, the coding sessions' only memory | built |
+| `readOwnerMemory` | retired ([safeguards](safeguards.md) §2.3, 2026-11-19): coding sessions never get the owner's own Claude Code memory. The key still loads, defaults to off and is ignored; when it is on, the start log names the repo (`src/daemon/compose.ts`) | retired |
 | `worktreeName` | the folder name template, `{prefix}-{subject}` by default (`fushi-<subject>`); a repo with its own convention sets e.g. `{subject}`; only `{prefix}` and `{subject}`; the result must stay inside `worktreeDir` | new |
 | `writable` | up to 10 absolute or `~/` paths the repo's build writes outside the worktree (toolchain caches); added to the coding sandbox's writes; never the runtime home, `~/.ssh`, `~/.claude`, LaunchAgents or another repo | new (G7) |
-| `hosts` | extra network hosts a coding session of this repo may reach (package mirrors), same patterns as `companyHosts`; default none | new |
+| `hosts` | extra network hosts a coding session of this repo may reach (package mirrors), same patterns as `sessions.internalHosts`; default none | new |
 | Checks at load | the `.git` is a git dir; the default branch resolves; a `code` repo's `worktreeDir` is ignored there (`git check-ignore -q`); a failing `code` entry loads as `read` and the owner is told why | new |
 | Reload | by the file's stamp at the next use, like the ACL (Q9: live, never a restart); a file that doesn't parse keeps the last valid registry for running sessions and holds new coding starts; every load audited | new |
 | `read` | the typed code tools only: no brief, no worktree, no push | built (brief check) |
@@ -173,11 +174,11 @@ The brief and its card are T10's (approvals journey c); this picks up at the own
 
 | Option | Today (T7) | T12 |
 |---|---|---|
-| Built-in tools | owner list minus `WebSearch` | `WebFetch` kept, limited to `companyHosts` plus `docHosts` (Q6); anything else denied, no tap |
+| Built-in tools | owner list minus `WebSearch` | `WebFetch` kept, limited to `internalHosts` plus `docHosts` (Q6); anything else denied, no tap |
 | fushid tools | `reply`, `session_note`, `topic_add` | plus `draft_mr {title ≤ 120, description ≤ 8000}`; no other chat tool (D8) |
 | Manifest tools | those listing `coding` | the same (the packs' read-only typed tools, company docs among them, Q4); a tool with a `role` is never offered (fushid runs it); `dataClass: user-level` with `coding` is refused at load |
 | Sandbox writes | worktree, `<repo>/.git`, scratch, repo memory | plus `writable` and `$TMPDIR` = the scratch folder; `denyWrite` `<repo>/.git/config`, `.git/hooks/`, `.git/info/`, and other worktrees' admin folders (G4) |
-| Network | `companyHosts` | plus persona `sessions.docHosts` (owner-maintained, reloaded live) and the repo's `hosts` (Q6) |
+| Network | `internalHosts` | plus persona `sessions.docHosts` (owner-maintained, reloaded live) and the repo's `hosts` (Q6) |
 | Environment | owner minus secrets | stripped: the basics plus `SSH_AUTH_SOCK` and toolchain variables (`GOPATH`, `GOFLAGS`, …); no credentialed CLI's token variables (Q6) |
 | First turn | the rendered brief | the rendered brief plus the fixed coding rules (below); `client_composed` off; no topic note, no style entries |
 | Session card | repo, worktree, branch, brief ID and hash | plus the base commit and the MR (link, state) |

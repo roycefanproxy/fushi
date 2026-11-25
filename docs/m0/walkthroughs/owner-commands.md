@@ -136,7 +136,7 @@ Unanswered, they're skipped at 09:15 tomorrow.
 | 3 | `/fushi memory forget oncall-handover` | `memory.forget`, audited with its diff | "Forgotten: oncall-handover ("Handover is at 10:00 …"). Ask me to undo it if that was wrong." |
 | 4 | `/fushi jobs`, `/fushi jobs show\|pause\|resume\|delete\|run\|edit <n\|id>`, `/fushi login [<id>]` | T13's scheduler (`Scheduler.commands()`), the same calls as `jobs.*` and `logins.*` | the numbered list and the scheduler's own lines ([scheduler](scheduler.md) journeys h, j) |
 | 5 | `/fushi saved 30` (or as a reply, that message's topic) | audit `owner.saved {minutes, topicId}` for T19 | "Logged 30 min saved on T3 payments-retry." |
-| 6 | `/fushi voice off` / `on` | persona config `voice.on`, written like `sessions.companyHosts` (validated, atomic, comments kept); the session header and reply path read it | "Voice off: plain replies, only ✅/👀 reactions." |
+| 6 | `/fushi voice off` / `on` | persona config `voice.on`, written like `sessions.internalHosts` (validated, atomic, comments kept); the session header and reply path read it | "Voice off: plain replies, only ✅/👀 reactions." |
 | 7 | `/fushi stickers off` / `on` | persona config `voice.stickers` | "Stickers off." |
 | 8 | `/fushi sticker` as a reply to a sticker in the DM | the sticker label card (built separately) | its label and explanation card |
 
@@ -309,7 +309,7 @@ For the next docs pass on `docs/design/design.html` and `docs/m0/tasks.md` (not 
 6. **§6 Adding FUSHI to a group, §16, T18:** "the same click can mark one or more bot members as alert sources" can't work on Lark (its member list omits bots: a count only). Alert sources are added with `/fushi alert-source`, which offers the bots seen posting in that group (in its audit log, and in each served group's last 50 messages: Lark never pushes other bots' messages, so the history is where they show).
 7. **§6 Inbound checks (ACL changes), §16:** `/fushi mode … mention|active` gains `post_only` (sessions §9 item 22); add `/fushi ignore <chat>`; define `<chat>` (a number from `/fushi groups`, a quoted name, or the ID) and the `/fushi allow` and `/fushi alert-source` forms (§2.1).
 8. **§6, §16:** `/fushi groups` and first-setup cards need the adapter to list the groups it is in (`listGroups`); the contract has no such call.
-9. **§16 voice and stickers:** "Edit the persona config at the terminal" needs persona config keys (`voice.on`, `voice.stickers`); the commands write them like `sessions.companyHosts`.
+9. **§16 voice and stickers:** "Edit the persona config at the terminal" needs persona config keys (`voice.on`, `voice.stickers`); the commands write them like `sessions.internalHosts`.
 10. **§14 Kill switch, "Still goes out":** add fushid's ✅ ack on the owner's own command.
 11. **§4 Talking privately / §10 chat history:** the owner's `/fushi` commands and fushid's answers to them are left out of `chat_history` and quote chains, so they never reach a model.
 12. **§16 `/fushi jobs`:** `edit` answers with how to change a job in words (T13), and `/fushi login [<id>]` records a tool login.
