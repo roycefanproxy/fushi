@@ -314,8 +314,8 @@ section.parta > h2 { font-size: 32px; }
 <tr><td><strong>Topic</strong></td><td>A shared, append-only log about one subject that several chats' sessions read and add to: an <em>incident</em> (open, mitigated, resolved) or a <em>project</em> (open, done). Created only by <code>fushid</code>: from a linking key two allowlisted chats share, or on the owner's request or tap; the model may only suggest one. It has no audience of its own; each entry is <em>group-safe</em> or <em>owner-only</em>. Unlike an episode it spans chats; unlike knowledge it is a live record of one subject, not curated docs.</td></tr>
 <tr><td><strong>Profile</strong></td><td>What a session is created with: working directory, tools, sandbox and memory. Set by the chat (owner, group, and from M1 colleague DM), or for a coding session by the approved coding brief that started it. Fixed for the session's life.</td></tr>
 <tr><td><strong>Group profile</strong></td><td>The one fixed profile every group session gets in M0: typed tools only, no shell or file tools, no user-level tools; replies are conclusions, aggregates and links.</td></tr>
-<tr><td><strong>Runtime home</strong></td><td><code>~/.fushi/</code> (<code>FUSHI_HOME</code> overrides): the registry, audit log, repo registry, secrets, the console socket folder <code>run/</code>, FUSHI's own Claude Code config <code>claude/</code>, installed packs, the live code in <code>app/</code>, logs, backups and persona folders with their memory. Never committed and never inside a repo.</td></tr>
-<tr><td><strong>Repo registry</strong></td><td><code>~/.fushi/repos.yaml</code>: the repos FUSHI may work on, with each repo's <code>.git</code>, default branch, worktree folder, branch prefix, allowed use (<code>read</code> code only, or <code>code</code> for coding sessions too), extra writable folders and hosts. A repo is registered read-only first; reloaded live when it changes.</td></tr>
+<tr><td><strong>Runtime home</strong></td><td><code>~/.fushi/</code> (<code>FUSHI_HOME</code> overrides): the registry, audit log, repo registry, secrets, the console socket folder <code>run/</code>, FUSHI's own Claude Code config <code>claude/</code>, installed packs, the live code in <code>app/</code>, logs, backups, FUSHI's repo clones <code>repos/</code>, the coding sessions' worktrees <code>worktrees/</code> and persona folders with their memory. Never committed and never inside a repo.</td></tr>
+<tr><td><strong>Repo registry</strong></td><td><code>~/.fushi/repos.yaml</code>: the repos FUSHI may work on, with each repo's remote (FUSHI's own clone of it is fetched from there), the owner's checkout if any, default branch, branch prefix, allowed use (<code>read</code> code only, or <code>code</code> for coding sessions too), extra writable folders and hosts. A repo is registered read-only first; reloaded live when it changes.</td></tr>
 <tr><td><strong>Tier</strong> <span class="st m1">M1</span></td><td>Who is asking, once per-person permissions exist: T0 Owner, T1 Team, T2 Internal guest, T3 External. In M0 there is only the owner and the allowlist.</td></tr>
 <tr><td><strong>Audience group</strong> <span class="st m1">M1</span></td><td>How much code may leave in a reply: team, partners (QA and PM on the team's product area) or colleagues.</td></tr>
 <tr><td><strong>Data label</strong> <span class="st m1">M1</span></td><td>The most sensitive data class a session has seen: <em>aggregate</em> or <em>user-level</em>, with the data's residency label (an opaque string the pack sets) recorded alongside. It only goes up and limits where the session can reply. M0 needs no session labels, because group sessions can't fetch user-level data.</td></tr>
@@ -366,7 +366,7 @@ section.parta > h2 { font-size: 32px; }
 <p>Each persona runs its own <code>fushid</code>. It is the only process with the bot secret, and every message in or out passes through its policy code. The Claude Agent SDK hosts the sessions inside a TypeScript <code>fushid</code>, running on the owner's own Claude subscription, and before the trial it moves behind an agent-runtime port so the core imports no agent SDK (<a href="#stack">Stack</a>). The owner works through the owner channels: the Lark DM and the <code>fushi</code> command in M0, and the desktop app from M1. Inside <code>fushid</code>, the generic core is kept apart from everything specific to one chat platform, company or host (<a href="#layers">Four layers</a>).</p>
 <figure>
 <div class="dia wide">
-<svg viewBox="0 0 1040 500" role="img" aria-label="Lark events and owner requests from the fushi command enter fushid's adapters and pass the identity and allowlist decision. The router sends each message to the session for its chat and episode, and the chat decides the profile: owner sessions for the owner channels, plus coding sessions that fushid starts from approved briefs; group sessions with the fixed group profile; colleague DM sessions arrive in M1. Tool calls pass the guard, which holds a risky call until the owner approves and then releases exactly that call inside the session's own sandbox, and typed tools go to the manifest runner, which runs what pack manifests declare: they query internal data and read code at a commit from the monorepo's shared .git; a coding session works in its own worktree. Replies return through the outbox and the reply checks (overlap check, membership check, DM-to-group checks) before reaching Lark or the console.">
+<svg viewBox="0 0 1040 500" role="img" aria-label="Lark events and owner requests from the fushi command enter fushid's adapters and pass the identity and allowlist decision. The router sends each message to the session for its chat and episode, and the chat decides the profile: owner sessions for the owner channels, plus coding sessions that fushid starts from approved briefs; group sessions with the fixed group profile; colleague DM sessions arrive in M1. Tool calls pass the guard, which holds a risky call until the owner approves and then releases exactly that call inside the session's own sandbox, and typed tools go to the manifest runner, which runs what pack manifests declare: they query internal data and read code at a commit from FUSHI's own clone of each registered repo, which fushid fetches; a coding session works in its own worktree made from that clone. Replies return through the outbox and the reply checks (overlap check, membership check, DM-to-group checks) before reaching Lark or the console.">
   <defs>
     <marker id="b1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="mk"/></marker>
     <marker id="b1h" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="mk-h"/></marker>
@@ -423,7 +423,7 @@ section.parta > h2 { font-size: 32px; }
   <text x="685" y="186" text-anchor="middle" class="tm">M1</text>
   <text x="685" y="214" text-anchor="middle" class="tm">one per episode · subagents keep its profile</text>
   <!-- guard -->
-  <rect x="605" y="246" width="160" height="56" rx="8" class="bx-hard"/>
+  <rect x="590" y="246" width="190" height="56" rx="8" class="bx-hard"/>
   <text x="685" y="270" text-anchor="middle" class="th">guard · runner</text>
   <text x="685" y="286" text-anchor="middle" class="tm">holds risky calls · typed tools</text>
   <!-- outbound row -->
@@ -440,10 +440,10 @@ section.parta > h2 { font-size: 32px; }
   <rect x="605" y="420" width="160" height="34" rx="6" class="bx"/><text x="685" y="441" text-anchor="middle" class="t">registry · topic logs</text>
   <!-- right column -->
   <rect x="850" y="40" width="180" height="110" rx="8" class="bx"/>
-  <text x="940" y="62" text-anchor="middle" class="tb">owner's monorepo</text>
-  <text x="940" y="78" text-anchor="middle" class="tc">one shared .git</text>
+  <text x="940" y="62" text-anchor="middle" class="tb">FUSHI's repo clones</text>
+  <text x="940" y="78" text-anchor="middle" class="tc">~/.fushi/repos/&lt;id&gt;</text>
   <line x1="866" y1="90" x2="1014" y2="90" class="ar-m"/>
-  <text x="940" y="108" text-anchor="middle" class="tm">coding: .worktrees/fushi-…</text>
+  <text x="940" y="108" text-anchor="middle" class="tm">coding: a worktree each</text>
   <text x="940" y="126" text-anchor="middle" class="tm">code tools: grep · show</text>
   <text x="940" y="141" text-anchor="middle" class="tm">at the deployed commit</text>
   <rect x="850" y="246" width="180" height="64" rx="8" class="bx"/>
@@ -471,11 +471,11 @@ section.parta > h2 { font-size: 32px; }
   <text x="694" y="236" class="tm">tool call</text>
   <line x1="782" y1="62" x2="846" y2="104" class="ar" marker-end="url(#b1)"/>
   <text x="818" y="66" text-anchor="middle" class="tm">worktree</text>
-  <path d="M765 258 L808 258 L808 136 L846 136" class="ar" marker-end="url(#b1)"/>
+  <path d="M780 258 L808 258 L808 136 L846 136" class="ar" marker-end="url(#b1)"/>
   <text x="816" y="200" class="tm">read</text>
   <text x="816" y="214" class="tm">code</text>
-  <line x1="765" y1="286" x2="846" y2="286" class="ar" marker-end="url(#b1)"/>
-  <text x="826" y="278" text-anchor="middle" class="tm">query</text>
+  <line x1="780" y1="286" x2="846" y2="286" class="ar" marker-end="url(#b1)"/>
+  <text x="813" y="278" text-anchor="middle" class="tm">query</text>
   <!-- outbound -->
   <path d="M685 302 L685 348 L566 348" class="ar" marker-end="url(#b1)"/>
   <text x="693" y="330" class="tm">reply · push</text>
@@ -1305,7 +1305,7 @@ section.parta > h2 { font-size: 32px; }
 </table></div>
 <ul>
   <li><strong>Hard floor</strong>, not overridable from chat even by the owner and even with a tap: changing FUSHI itself, meaning its ACL, config and sandbox settings, its packs, skills, tool manifests and knowledge library, its audit log and registry, its memory and people-note files (other than through <code>fushid</code>'s own tools and a coding session's own repo memory), its secrets, its Claude Code config <code>~/.fushi/claude</code>, the repo registry, the install's bundled packs, its live code, LaunchAgent and <code>fushi</code> shim, and its console socket. Changing a pack is a step at the terminal. All of it is still possible at the terminal.</li>
-  <li><strong>Outside content</strong> is anything FUSHI can't vouch for (<a href="#glossary">Glossary</a>): other people's messages, alerts, logs, web pages, and by default every source FUSHI doesn't list as trusted. The mark is the session's and only goes up. Once it is up, an owner session's outflows are refused and it restarts as the tainted owner; a memory write needs the owner's confirmation (<a href="#memory">Memory</a>). A separate privileged-read mark gates group posts after an owner-only or restricted knowledge doc (<a href="#knowledge">Knowledge</a>). No session holds private data, untrusted input and an outward action at once without a person in the loop.</li>
+  <li><strong>Outside content</strong> is anything FUSHI can't vouch for (<a href="#glossary">Glossary</a>): other people's messages, alerts, logs, web pages, and by default every source FUSHI doesn't list as trusted. The mark is the session's and only goes up. Once it is up, an owner session's outflows are refused and it restarts as the tainted owner; a memory write needs the owner's confirmation (<a href="#memory">Memory</a>). A separate privileged-read mark gates group posts after an owner-only or restricted knowledge doc (<a href="#knowledge">Knowledge</a>). The mark is the untrusted-input leg of the <a href="#glossary">Rule of Two</a>: no session holds private data, untrusted input and an outward action at once without a person in the loop.</li>
   <li><strong>How it is enforced:</strong> file paths deterministically, by the sandbox and permission rules plus the classifier on every write and edit path. Shell commands are matched by pattern, which is best effort, because a shell can hide a command (a script, a variable holding the program name, a symlink, data in a GET query string). The real guarantees are the sandbox's path and network rules and protected branches on the code host.</li>
   <li><strong>Requests beyond the group profile</strong> become an approval naming who asked, why, and the exact action (the group session's <code>ask_owner</code>); the group session only says it asked the owner. On approval <code>fushid</code> runs the named owner-only manifest tool with its recorded input in the manifest runner's own sandbox, sends the result to the owner's DM only, and quote-replies the asker with one fixed group-safe line (done, declined, or no answer in 24 hours). A free-text request runs nothing.</li>
   <li><strong>Shell commands have a time limit:</strong> 2 minutes in owner sessions and 10 in coding sessions by default (<code>sessions.bashTimeoutSeconds</code>), background commands included; the guard caps every call's own timeout at it.</li>
@@ -1405,18 +1405,18 @@ section.parta > h2 { font-size: 32px; }
   <text x="410" y="246" text-anchor="middle" class="th">decision in code</text>
   <text x="410" y="266" text-anchor="middle" class="tm">by audience group</text>
   <text x="410" y="282" text-anchor="middle" class="tm">overlap block still wins</text>
-  <rect x="570" y="214" width="440" height="92" rx="8" class="bx"/>
+  <rect x="560" y="214" width="460" height="92" rx="8" class="bx"/>
   <text x="790" y="236" text-anchor="middle" class="tb">outcome by audience group</text>
-  <text x="590" y="260" class="th">team · partners: snippet</text>
-  <text x="590" y="282" class="tm">colleagues: prose · links · pseudo-code</text>
-  <text x="800" y="260" class="tm">mixed group: snippet by DM</text>
-  <text x="800" y="282" class="tm">any audience: redact secrets</text>
-  <text x="800" y="297" class="tm">and excess code</text>
+  <text x="580" y="260" class="th">team · partners: snippet</text>
+  <text x="580" y="282" class="tm">colleagues: prose · links · pseudo-code</text>
+  <text x="826" y="260" class="tm">mixed group: snippet by DM</text>
+  <text x="826" y="282" class="tm">any audience: redact secrets</text>
+  <text x="826" y="297" class="tm">and excess code</text>
   <line x1="250" y1="260" x2="296" y2="260" class="ar" marker-end="url(#b7)"/>
   <text x="273" y="252" text-anchor="middle" class="tm">verdict</text>
-  <line x1="520" y1="260" x2="566" y2="260" class="ar-h" marker-end="url(#b7h)"/>
-  <line x1="230" y1="130" x2="230" y2="216" class="ar-m" marker-end="url(#b7m)"/>
-  <text x="238" y="176" class="tm">flagged</text>
+  <line x1="520" y1="260" x2="556" y2="260" class="ar-h" marker-end="url(#b7h)"/>
+  <line x1="240" y1="130" x2="240" y2="216" class="ar-m" marker-end="url(#b7m)"/>
+  <text x="248" y="176" class="tm">flagged</text>
 </svg>
 </div>
 <figcaption>Green is code and holds even if the model is fooled. In M0 the check is all there is: anything that looks like quoted code is sent back to be rewritten. In M1 an AI reviewer (amber) judges what matching can't see (paraphrased code, detailed pseudo-code, secrets in snippets), and the audience group decides who may get a snippet; the overlap block for audiences without snippet rights can't be overruled.</figcaption>
@@ -1585,7 +1585,7 @@ section.parta > h2 { font-size: 32px; }
 <tr><th>Profile</th><th>Used for</th><th>Working directory</th><th>Tools and identity</th><th>Stage</th></tr>
 <tr><td>Owner</td><td>The owner channels: questions, debugging, oncall triage, tech-solution drafts with a writing skill</td><td>Persona directory</td><td>Full tools, the owner's reviewed skill set, <code>fushid</code>'s tools (<code>reply</code>, <code>post_to_group</code>, <code>chat_history</code>, <code>view_image</code>, the memory, people-note, sticker, topic, knowledge and <code>brief</code> tools), the owner's OS user with the filtered login-shell environment</td><td><span class="st m0">M0</span></td></tr>
 <tr><td>Group</td><td>An allowlisted group's episodes</td><td>An empty per-session folder (no file tools)</td><td>Typed tools and typed code tools only, plus <code>fushid</code>'s <code>reply</code>, <code>chat_history</code>, <code>view_image</code>, <code>who_is</code>, the knowledge and topic tools, <code>ask_owner</code> and <code>brief</code>; no shell, no file tools, no user-level tools; no skill files; no memory except the <code>style</code> entries in its prompt</td><td><span class="st m0">M0</span></td></tr>
-<tr><td>Coding</td><td>A fix or a reproduction from an approved <a href="#handoff">brief</a></td><td>Its own worktree, <code>&lt;repo&gt;/.worktrees/fushi-&lt;subject&gt;</code> by default</td><td>Write tools, repo <code>CLAUDE.md</code>, skills and hooks, owner tier; FUSHI's memory for that repo; <code>fushid</code>'s <code>reply</code>, <code>session_note</code>, <code>topic_add</code> and <code>draft_mr</code>, and the packs' read-only typed tools that list <code>coding</code>. No open web, no chat history, topic reads or images. Draft MR only, never merge or deploy. Its only input is the brief, so no outside content reaches it</td><td><span class="st m0">M0</span></td></tr>
+<tr><td>Coding</td><td>A fix or a reproduction from an approved <a href="#handoff">brief</a></td><td>Its own worktree, a per-session clone at <code>~/.fushi/worktrees/&lt;repo&gt;/fushi-&lt;subject&gt;</code> by default</td><td>Write tools (the owner's built-ins but <code>WebSearch</code>), owner tier. No settings from the repo (<code>settingSources: []</code>): none of its hooks, settings, commands or agents, and Claude Code reads no <code>CLAUDE.md</code>; <code>fushid</code> adds the base commit's root <code>CLAUDE.md</code> or <code>AGENTS.md</code> to the system prompt, framed so it never widens what the session may do. Skills chosen for the repo in the persona's skills lock (<code>lock.yaml</code>): the repo's own skills at the base commit and pinned sources' skills. FUSHI's memory for that repo; <code>fushid</code>'s <code>reply</code>, <code>session_note</code>, <code>topic_add</code>, <code>push_branch</code>, <code>draft_mr</code>, <code>request_setup</code>, <code>workspace</code> and <code>workspace_fetch</code>, and the packs' read-only typed tools that list <code>coding</code>. No open web, no chat history, topic reads or images. Draft MR only, never merge or deploy. Its only input is the brief, so no outside content reaches it</td><td><span class="st m0">M0</span></td></tr>
 <tr><td>Colleague DM</td><td>A teammate's, partner's or colleague's DM, at their tier</td><td>none (no file tools)</td><td>Typed tools and typed code tools only</td><td><span class="st m1">M1</span></td></tr>
 </table></div>
 <ul>
@@ -1715,27 +1715,31 @@ section.parta > h2 { font-size: 32px; }
 </ul>
 
 <h3 id="code-source">Where code lives</h3>
-<p>One code source per repo, shared by all personas. Persona isolation covers memory, identity, sessions and credentials, not code. On the Mac (M0 and M1) the code source is the owner's monorepo itself (in the first deployment, about 1 GiB of packed git data and tens of thousands of files), so there is no extra clone.</p>
+<p>One code source per repo, shared by all personas. Persona isolation covers memory, identity, sessions and credentials, not code. The code source is FUSHI's own clone of each registered repo: a bare repo at <code>~/.fushi/repos/&lt;id&gt;</code> (in the first deployment, about 1 GiB of packed git data and tens of thousands of files) that only <code>fushid</code> writes. It fetches the clone from the repo's remote every hour, before every coding start, and when a read needs a commit the clone lacks. The owner's checkout is never written: when the registry names it, it only seeds the first clone once, with its copy of <code>origin</code>'s branches.</p>
 <figure>
 <div class="dia wide">
-<svg viewBox="0 0 1000 384" role="img" aria-label="The owner's monorepo has a single .git, shared by three users: the owner's own checkout, FUSHI coding sessions working in their own worktrees under .worktrees/fushi-subject on fushi/ branches, and fushid's typed code tools. The tools run git grep, git show and git log at the deployed commit, which a deployed-version lookup supplies, and return capped results to group sessions, which never get files or a shell.">
+<svg viewBox="0 0 1000 384" role="img" aria-label="FUSHI's own clone of a registered repo, a bare repo under ~/.fushi/repos/ shared by all personas, which only fushid writes and fetches from the code host, feeds two users. FUSHI coding sessions each work in their own tree under ~/.fushi/worktrees/, made with git clone --shared: it borrows the clone's objects and commits into its own .git, and fushid pushes its fushi/ branch to the code host and opens the draft MR. fushid's typed code tools run git grep, git show and git log in the clone at the deployed commit, which a deployed-version lookup supplies, and return capped results to group sessions, which never get files or a shell. The owner's checkout is never written; it only seeds the first clone once.">
   <defs>
     <marker id="a10" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="mk"/></marker>
     <marker id="a10h" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="mk-h"/></marker>
+    <marker id="a10m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="mk-m"/></marker>
   </defs>
   <rect x="30" y="40" width="250" height="72" rx="8" class="bx"/>
   <text x="155" y="66" text-anchor="middle" class="tb">your checkout</text>
   <text x="155" y="84" text-anchor="middle" class="tm">your branches · uncommitted edits</text>
-  <text x="155" y="100" text-anchor="middle" class="tm">never touched by FUSHI</text>
+  <text x="155" y="100" text-anchor="middle" class="tm">never written by FUSHI</text>
+  <rect x="400" y="24" width="200" height="56" rx="8" class="bx"/>
+  <text x="500" y="48" text-anchor="middle" class="tb">code host</text>
+  <text x="500" y="66" text-anchor="middle" class="tm">the repo's remote</text>
   <rect x="380" y="128" width="240" height="92" rx="10" class="bx"/>
-  <text x="500" y="154" text-anchor="middle" class="tb">monorepo .git</text>
-  <text x="500" y="172" text-anchor="middle" class="tm">objects · refs · one per repo</text>
-  <text x="500" y="190" text-anchor="middle" class="tc">the owner's monorepo</text>
+  <text x="500" y="154" text-anchor="middle" class="tb">FUSHI's clone</text>
+  <text x="500" y="172" text-anchor="middle" class="tm">bare · origin's branches only</text>
+  <text x="500" y="190" text-anchor="middle" class="tc">~/.fushi/repos/&lt;id&gt;</text>
   <text x="500" y="207" text-anchor="middle" class="tc">shared by all personas</text>
   <rect x="720" y="40" width="250" height="72" rx="8" class="bx-model"/>
-  <text x="845" y="64" text-anchor="middle" class="tc">.worktrees/fushi-&lt;subject&gt;</text>
+  <text x="845" y="64" text-anchor="middle" class="tc">~/.fushi/worktrees/&lt;id&gt;/…</text>
   <text x="845" y="83" text-anchor="middle" class="tb">coding sessions</text>
-  <text x="845" y="100" text-anchor="middle" class="tm">owner tier · write · draft MR</text>
+  <text x="845" y="100" text-anchor="middle" class="tm">own tree and .git · owner tier</text>
   <text x="720" y="132" class="td">rewrites outside fushi/… need a tap</text>
   <rect x="30" y="262" width="250" height="60" rx="8" class="bx-hard"/>
   <text x="155" y="286" text-anchor="middle" class="th">deployed_version</text>
@@ -1749,20 +1753,24 @@ section.parta > h2 { font-size: 32px; }
   <text x="845" y="294" text-anchor="middle" class="tb">group sessions</text>
   <text x="845" y="312" text-anchor="middle" class="tm">results only · no files · no shell</text>
   <text x="845" y="328" text-anchor="middle" class="tm">colleague DMs too, from M1</text>
-  <path d="M280 90 L330 90 L330 160 L376 160" class="ar" marker-end="url(#a10)"/>
-  <text x="338" y="124" class="tm">uses</text>
+  <path d="M280 90 L330 90 L330 160 L376 160" class="ar-m" marker-end="url(#a10m)"/>
+  <text x="338" y="118" class="tm">seeds once</text>
+  <line x1="500" y1="80" x2="500" y2="124" class="ar" marker-end="url(#a10)"/>
+  <text x="508" y="107" class="tm">fetch</text>
   <path d="M624 160 L670 160 L670 90 L716 90" class="ar" marker-end="url(#a10)"/>
-  <text x="664" y="116" text-anchor="end" class="tm">worktree add</text>
+  <text x="664" y="116" text-anchor="end" class="tc">clone --shared</text>
+  <line x1="720" y1="56" x2="604" y2="56" class="ar" marker-end="url(#a10)"/>
+  <text x="660" y="48" text-anchor="middle" class="tm">push · draft MR</text>
   <line x1="500" y1="220" x2="500" y2="252" class="ar-h" marker-end="url(#a10h)"/>
   <text x="508" y="241" class="tm">read-only</text>
   <line x1="280" y1="292" x2="376" y2="292" class="ar-h" marker-end="url(#a10h)"/>
   <text x="328" y="284" text-anchor="middle" class="tm">commit</text>
   <line x1="620" y1="305" x2="716" y2="305" class="ar-h" marker-end="url(#a10h)"/>
   <text x="668" y="297" text-anchor="middle" class="tm">capped results</text>
-  <text x="30" y="376" class="tc">devbox / always-on (later): one fushid-owned clone per repo takes the place of your checkout's .git; same tools and worktrees</text>
+  <text x="30" y="376" class="tc">a tree borrows the clone's objects and commits into its own .git; only fushid writes the clone: fetch · gc · keep refs</text>
 </svg>
 </div>
-<figcaption>Three things share one <code>.git</code>: your checkout, which FUSHI never touches; coding sessions, each in its own worktree; and <code>fushid</code>'s typed code tools, which read any commit straight from git objects for group sessions. Git refuses to check out one branch in two worktrees, which gives a branch lock for free.</figcaption>
+<figcaption>FUSHI's own clone is the one code source per repo, and only <code>fushid</code> writes it. Coding sessions each work in their own tree, a <code>git clone --shared</code> of it that commits into its own <code>.git</code>; <code>fushid</code> pushes the session's branch and opens the draft MR. <code>fushid</code>'s typed code tools read any commit straight from the clone's objects for group sessions. Your checkout is never written and coding sessions can't read it; it only seeds the first clone once, with its copy of <code>origin</code>.</figcaption>
 <div class="legend"><span><i class="sw h"></i>enforced in code</span><span><i class="sw m"></i>model zone</span></div>
 </figure>
 <div class="tbl"><table>
@@ -1774,21 +1782,20 @@ section.parta > h2 { font-size: 32px; }
 </table></div>
 <p>The code tools come from the generic git pack's manifest (<code>packs/git/tools.yaml</code>). They take a registered repo id and a full commit hash, never a branch name, and are read-only by construction with output caps. Group sessions never get a shell or checked-out files.</p>
 <div class="tbl"><table>
-<tr><th>Cost of sharing the owner's repo</th><th>Guard rail</th></tr>
-<tr><td>One set of refs: FUSHI's branches show up in your <code>git branch</code></td><td>Prefix <code>fushi/…</code></td></tr>
-<tr><td>Occasional "unable to lock ref" when you and FUSHI fetch, gc or update refs at once</td><td>Retry; harmless</td></tr>
-<tr><td>Your prune, gc or branch deletes can break a FUSHI worktree; a FUSHI mistake lands in your repo</td><td>FUSHI changes refs only under its prefix; force-push, delete or history rewrite outside it needs the owner's tap, and protected branches on the code host are the guarantee; <code>fushid</code> cleans only worktrees it created; <span class="st later">Later</span> a <code>reference-transaction</code> hook rejects FUSHI-originated ref changes outside the prefix</td></tr>
+<tr><th>What the clone costs</th><th>Guard rail</th></tr>
+<tr><td>Disk: a second copy of each repo's history</td><td>A first clone starts only with room to spare (the disk guard's resume mark plus its estimate), seeded from the owner's checkout when the registry names one; one ID per remote</td></tr>
+<tr><td>Reads see what was last fetched, never the owner's unpushed work</td><td>A commit never changes, so a present one reads at once; a missing one waits up to 20 seconds on a fetch, <code>code_head</code> fetches when its answer would be over 10 minutes old, and a coding start fetches first. When a fetch fails, the answer gives the clone's age</td></tr>
+<tr><td>Every group's code reads depend on one shared clone</td><td>No session writes it (it is on every profile's floor); coding trees commit into their own <code>.git</code>; <code>fushid</code> runs its gc and keeps each open tree's base with a keep ref</td></tr>
 </table></div>
 <ul>
   <li><strong>When files on disk are needed</strong> (generated code, a language server, running tests): a small cache of sparse per-commit checkouts, oldest removed first, for reading. Running tests to reproduce is owner-only, in a coding session's worktree.</li>
-  <li><span class="st later">Later</span> <strong>Devbox or always-on:</strong> one <code>fushid</code>-owned clone per repo, shared by all personas, with worktrees made from it. Switch earlier if lock contention or branch clutter gets annoying, or to keep FUSHI's mistakes out of your repo.</li>
 </ul>
 
 <h3 id="workspace">Workspace &amp; repos <span class="st m0">M0</span></h3>
 <p>FUSHI keeps two places apart: its code repo, which holds its source and docs, and its <strong>runtime home</strong> <code>~/.fushi/</code>, which holds everything it runs on and is never committed.</p>
 <figure>
 <div class="dia wide">
-<svg viewBox="0 0 1120 452" role="img" aria-label="Left, the runtime home ~/.fushi/, never committed: the registry and audit log, the repo registry repos.yaml, FUSHI's own Claude Code config claude/, the live code in app/ and its logs, the secrets folder read only by fushid, the run folder with the console socket, which every session's sandbox denies, a size-capped sparse checkout cache, installed packs with skills, manifests and knowledge, the persona memory folder written through remember, one FUSHI repo memory folder per registered repo, and per-session scratch folders deleted on close. Middle, fushid with the manifest runner, the worktree lifecycle, the disk guard, memory writes and the console socket. Right, the owner's registered monorepo: one .git with FUSHI's refs only under fushi/, the owner's own checkout which FUSHI never touches, and a coding session's worktree under .worktrees, whose memory fushid points at that repo's FUSHI memory folder. Below it, the owner's own repo memory, which FUSHI never writes and a coding session reads only if the owner allows it. fushid reads code at a commit straight from .git and returns capped results to group sessions, which get no files and no memory.">
+<svg viewBox="0 0 1120 452" role="img" aria-label="Left, the runtime home ~/.fushi/, never committed: the registry and audit log, the repo registry repos.yaml, FUSHI's own Claude Code config claude/, the live code in app/ and its logs, the secrets folder read only by fushid, the run folder with the console socket, which every session's sandbox denies, a size-capped sparse checkout cache, installed packs with skills, manifests and knowledge, the persona memory folder written through remember, one FUSHI repo memory folder per registered repo, and per-session scratch folders deleted on close. Middle, fushid with the manifest runner, the clones and worktrees, the disk guard, memory writes and the console socket. Right, the owner's own checkout, never written by FUSHI, which only seeds the first clone once; then, also in the runtime home, each registered repo's FUSHI clone under repos/, fetched by fushid, and a coding session's own tree under worktrees/, whose memory fushid points at that repo's FUSHI memory folder. Below, the owner's own repo memory, which FUSHI never reads or writes. fushid reads code at a commit straight from the clone and returns capped results to group sessions, which get no files and no memory.">
   <defs>
     <marker id="ws" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="mk"/></marker>
     <marker id="wsh" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="mk-h"/></marker>
@@ -1810,31 +1817,30 @@ section.parta > h2 { font-size: 32px; }
   <rect x="420" y="104" width="200" height="150" rx="8" class="bx-hard"/>
   <text x="520" y="130" text-anchor="middle" class="tb">fushid</text>
   <text x="520" y="152" text-anchor="middle" class="th">manifest runner</text>
-  <text x="520" y="174" text-anchor="middle" class="tm">worktree lifecycle</text>
+  <text x="520" y="174" text-anchor="middle" class="tm">clones · fetch · worktrees</text>
   <text x="520" y="192" text-anchor="middle" class="tm">disk guard · coding cap</text>
   <text x="520" y="210" text-anchor="middle" class="tm">remember · memory diffs</text>
   <text x="520" y="228" text-anchor="middle" class="tm">console socket</text>
   <rect x="480" y="290" width="170" height="52" rx="8" class="bx-model"/>
   <text x="565" y="312" text-anchor="middle" class="tb">group sessions</text>
   <text x="565" y="330" text-anchor="middle" class="tm">results only · no files</text>
-  <!-- monorepo -->
-  <rect x="800" y="34" width="300" height="270" rx="10" class="bx-f"/>
-  <text x="816" y="56" class="tc">owner's monorepo · registered</text>
-  <rect x="816" y="62" width="268" height="48" rx="6" class="bx"/>
-  <text x="950" y="82" text-anchor="middle" class="tb">your checkout</text>
-  <text x="950" y="99" text-anchor="middle" class="tm">branch · staged · stashes: untouched</text>
-  <rect x="816" y="124" width="268" height="52" rx="6" class="bx"/>
-  <text x="950" y="146" text-anchor="middle" class="tb">.git</text>
-  <text x="950" y="164" text-anchor="middle" class="tm">objects · refs, FUSHI's only under fushi/…</text>
-  <rect x="816" y="190" width="268" height="66" rx="6" class="bx-model"/>
-  <text x="950" y="211" text-anchor="middle" class="tb">coding session</text>
-  <text x="950" y="229" text-anchor="middle" class="tc">.worktrees/fushi-&lt;slug&gt;-&lt;hash4&gt;</text>
-  <text x="950" y="245" text-anchor="middle" class="tc">branch fushi/&lt;slug&gt;-&lt;hash4&gt;</text>
-  <text x="934" y="286" text-anchor="middle" class="tm">server, later: a fushid-owned clone instead</text>
+  <!-- owner's checkout, FUSHI's clone and trees -->
+  <rect x="816" y="30" width="268" height="54" rx="6" class="bx"/>
+  <text x="950" y="52" text-anchor="middle" class="tb">your checkout</text>
+  <text x="950" y="70" text-anchor="middle" class="tm">branch · staged · stashes: never written</text>
+  <rect x="800" y="112" width="300" height="190" rx="10" class="bx-f"/>
+  <text x="816" y="132" class="tc">in ~/.fushi/ · per registered repo</text>
+  <rect x="816" y="142" width="268" height="54" rx="6" class="bx"/>
+  <text x="950" y="164" text-anchor="middle" class="tb">FUSHI's clone</text>
+  <text x="950" y="182" text-anchor="middle" class="tc">repos/&lt;id&gt; · bare · origin only</text>
+  <rect x="816" y="214" width="268" height="72" rx="6" class="bx-model"/>
+  <text x="950" y="236" text-anchor="middle" class="tb">coding session</text>
+  <text x="950" y="255" text-anchor="middle" class="tc">worktrees/&lt;id&gt;/fushi-&lt;slug&gt;-&lt;hash4&gt;</text>
+  <text x="950" y="272" text-anchor="middle" class="tc">branch fushi/&lt;slug&gt;-&lt;hash4&gt;</text>
   <rect x="816" y="330" width="268" height="74" rx="6" class="bx"/>
   <text x="950" y="352" text-anchor="middle" class="tb">owner's own repo memory</text>
   <text x="950" y="370" text-anchor="middle" class="tc">~/.claude/projects/&lt;repo&gt;/memory/</text>
-  <text x="950" y="390" text-anchor="middle" class="td">FUSHI never writes · sandbox denies</text>
+  <text x="950" y="390" text-anchor="middle" class="td">FUSHI never reads or writes it</text>
   <!-- left arrows -->
   <line x1="314" y1="126" x2="414" y2="126" class="ar" marker-end="url(#ws)"/>
   <text x="367" y="119" text-anchor="middle" class="tm">which repos, live</text>
@@ -1847,46 +1853,45 @@ section.parta > h2 { font-size: 32px; }
   <path d="M450 254 L450 326 L320 326" class="ar-h" marker-end="url(#wsh)"/>
   <text x="384" y="319" text-anchor="middle" class="tm">remember</text>
   <!-- right arrows -->
-  <line x1="620" y1="150" x2="810" y2="150" class="ar-h" marker-end="url(#wsh)"/>
-  <text x="712" y="142" text-anchor="middle" class="tm">reads at a commit</text>
-  <line x1="620" y1="215" x2="810" y2="215" class="ar-h" marker-end="url(#wsh)"/>
-  <text x="712" y="207" text-anchor="middle" class="tm">own worktrees: add · remove</text>
-  <path d="M816 240 L760 240 L760 366 L320 366" class="ar" marker-end="url(#ws)"/>
+  <line x1="1060" y1="84" x2="1060" y2="138" class="ar-m" marker-end="url(#wsm)"/>
+  <text x="1052" y="104" text-anchor="end" class="tm">seeds the first clone, once</text>
+  <line x1="620" y1="168" x2="810" y2="168" class="ar-h" marker-end="url(#wsh)"/>
+  <text x="712" y="160" text-anchor="middle" class="tm">fetches · reads at a commit</text>
+  <line x1="620" y1="240" x2="810" y2="240" class="ar-h" marker-end="url(#wsh)"/>
+  <text x="712" y="232" text-anchor="middle" class="tm">own worktrees: add · remove</text>
+  <path d="M816 276 L760 276 L760 366 L320 366" class="ar" marker-end="url(#ws)"/>
   <text x="560" y="384" text-anchor="middle" class="tm">its repo memory, set by fushid per session</text>
-  <line x1="1068" y1="256" x2="1068" y2="326" class="ar-m" marker-end="url(#wsm)"/>
-  <text x="1060" y="320" text-anchor="end" class="tm">reads, if allowed</text>
   <!-- down to group sessions -->
   <line x1="565" y1="254" x2="565" y2="286" class="ar-h" marker-end="url(#wsh)"/>
   <text x="573" y="275" class="tm">capped results</text>
 </svg>
 </div>
-<figcaption>The runtime home holds FUSHI's state and never goes into a repo. In the monorepo, <code>fushid</code> reads code at a commit straight from <code>.git</code> for group sessions, and creates and removes only its own worktrees for coding sessions. Secrets are read once by <code>fushid</code> and never reach a session; <code>run/</code>, which holds the console socket, is denied to every session's sandbox. A coding session's memory goes to its repo's FUSHI memory folder in the runtime home, never to the owner's own memory.</figcaption>
+<figcaption>The runtime home holds FUSHI's state and never goes into a repo. It also holds FUSHI's own clone of each registered repo, from which <code>fushid</code> reads code at a commit for group sessions, and the coding sessions' worktrees, which <code>fushid</code> alone creates and removes. The owner's checkout is never written: it only seeds the first clone once. Secrets are read once by <code>fushid</code> and never reach a session; <code>run/</code>, which holds the console socket, is denied to every session's sandbox. A coding session's memory goes to its repo's FUSHI memory folder in the runtime home, never to the owner's own memory.</figcaption>
 <div class="legend"><span><i class="sw h"></i>enforced in code</span><span><i class="sw m"></i>model zone</span></div>
 </figure>
 <div class="tbl"><table>
 <tr><th>Repo registry entry</th><th>Example</th></tr>
-<tr><td>Where the <code>.git</code> is</td><td>The owner's checkout on the Mac; <span class="st later">Later</span> a <code>fushid</code>-owned clone on a server</td></tr>
+<tr><td>Where the <code>.git</code> is</td><td>FUSHI's own clone, <code>~/.fushi/repos/&lt;id&gt;</code>, fetched from the repo's <code>remote</code> (its code-host URL, required for coding). An optional <code>checkout</code> names the owner's own checkout, which seeds the first clone once and is never written. A legacy entry with only <code>gitDir</code> reads the owner's <code>.git</code> in place, read-only and never fetched</td></tr>
 <tr><td>Default branch</td><td><code>master</code></td></tr>
-<tr><td>Worktree folder and name</td><td><code>&lt;repo&gt;/.worktrees/</code>, which git must ignore there; names <code>fushi-&lt;subject&gt;</code> by default (<code>worktreeName</code>)</td></tr>
+<tr><td>Worktree folder and name</td><td><code>~/.fushi/worktrees/&lt;id&gt;/</code>; names <code>fushi-&lt;subject&gt;</code> by default (<code>worktreeName</code>)</td></tr>
 <tr><td>Branch prefix</td><td>The persona's ID: <code>fushi/…</code></td></tr>
-<tr><td>Allowed use</td><td><code>read</code> (code tools only), or <code>code</code> (coding sessions too). Registered <code>read</code> first; a <code>code</code> entry that fails its checks (not a git dir, unknown default branch, worktree folder not ignored) loads as <code>read</code> and the owner is told why</td></tr>
+<tr><td>Allowed use</td><td><code>read</code> (code tools only), or <code>code</code> (coding sessions too). Registered <code>read</code> first; a <code>code</code> entry loads as <code>read</code>, and the owner is told why, until it has a code-host <code>remote</code> and a ready clone in which its default branch resolves</td></tr>
 <tr><td>Extra writable folders, hosts</td><td>Up to 10 folders the build writes outside the worktree (toolchain caches; never the runtime home, <code>~/.ssh</code> or <code>~/.claude</code>), and the hosts its coding sessions may reach (package mirrors)</td></tr>
 <tr><td>FUSHI's repo memory</td><td><code>~/.fushi/personas/&lt;persona&gt;/repos/&lt;repo-id&gt;/memory/</code></td></tr>
 <tr><td>Read the owner's repo memory</td><td>Retired: coding sessions never get the owner's own Claude Code memory (<a href="#memory">Memory</a>). The old switch, <code>readOwnerMemory</code>, still loads and is ignored, with a line in the start log</td></tr>
 </table></div>
 <ul>
   <li><strong>Only registered repos.</strong> Group sessions can't touch an unregistered repo: the typed code tools take a registered repo. Owner sessions can read anything, but coding worktrees are created only in registered repos that allow coding. The registry file is on the floor, edited at the terminal, and reloaded live when it changes: nothing waits for a restart.</li>
-  <li><strong>Reading code needs no checkout.</strong> The git pack's manifests read the <code>.git</code> at the deployed commit. <code>fushid</code> fetches on demand (for example, the deployed commit) and on a schedule; a fetch only adds objects. When real files are needed, the sparse checkout cache in the runtime home is size-capped, and the least recently used copies go first.</li>
+  <li><strong>Reading code needs no checkout.</strong> The git pack's manifests read FUSHI's clone at the deployed commit. <code>fushid</code> fetches on demand (for example, the deployed commit) and on a schedule; a fetch only adds objects. When real files are needed, the sparse checkout cache in the runtime home is size-capped, and the least recently used copies go first.</li>
 </ul>
 <ol>
-  <li><strong>Create:</strong> when a coding session starts, from the full hash of the brief's base (the deployed commit, or the default branch's tip after one fetch), with git hooks off, at <code>&lt;repo&gt;/.worktrees/&lt;persona&gt;-&lt;subject&gt;</code> on branch <code>&lt;persona&gt;/&lt;subject&gt;</code>, where the subject is a short slug plus four hash characters (in M0, <code>fushi-…</code> and <code>fushi/…</code>). <code>fushid</code> never runs git in the owner's checkout. Git refuses to check out one branch in two worktrees.</li>
+  <li><strong>Create:</strong> when a coding session starts, after a fetch of FUSHI's clone, from the full hash of the brief's base (the deployed commit, or the default branch's fetched tip), with git hooks off: a <code>git clone --shared</code> of the clone at <code>~/.fushi/worktrees/&lt;repo&gt;/&lt;persona&gt;-&lt;subject&gt;</code> on branch <code>&lt;persona&gt;/&lt;subject&gt;</code>, where the subject is a short slug plus four hash characters (in M0, <code>fushi-…</code> and <code>fushi/…</code>), and <code>-2</code>, <code>-3</code>, … when a recorded worktree, a folder or a remote branch already has the name. The tree borrows the clone's objects and commits into its own <code>.git</code>, whose config <code>fushid</code> writes. <code>fushid</code> never runs git in the owner's checkout.</li>
   <li><strong>Use:</strong> the worktree is the session's working folder, and the repo's own agent guide applies, including its rules for scoped builds. Its memory is the repo's FUSHI memory, not a memory for the worktree's path (<a href="#memory">Memory</a>).</li>
   <li><strong>Clean up:</strong> after its MR merges or closes (the topic records it and the coding session closes), after the owner closes it, or after the idle card goes unanswered; only when the worktree is clean and its work is in the MR, else the owner decides. <code>fushid</code> removes only worktrees and local branches it recorded as its own, never a remote branch or an MR. The owner's checkout (current branch, staged changes, stashes) is never touched.</li>
 </ol>
 <ul>
   <li><strong>Scratch space:</strong> each session gets a temporary folder, <code>~/.fushi/personas/&lt;p&gt;/sessions/&lt;id&gt;/tmp</code>, for drafts, exports and downloads (a coding session's <code>$TMPDIR</code>). It is deleted when the session closes and is never inside a repo. Group sessions have no file tools, so they get none.</li>
-  <li><strong>Machine protection:</strong> new coding work pauses below 20 GiB free on the worktrees' volume and resumes at 30 GiB (<code>coding.diskPauseGiB</code>, <code>coding.diskResumeGiB</code>), and the owner is told. At most 4 coding turns run at once and 6 coding sessions are open; a further approved brief waits and starts when one closes.</li>
-  <li><span class="st later">Later</span> <strong>On a server,</strong> the repo registry points at <code>fushid</code>-owned clones and worktrees come from those.</li>
+  <li><strong>Machine protection:</strong> new coding work, fetches and first clones pause below 20 GiB free on the clones' or worktrees' volume and resume at 30 GiB (<code>coding.diskPauseGiB</code>, <code>coding.diskResumeGiB</code>), and the owner is told. At most 4 coding turns run at once and 6 coding sessions are open; a further approved brief waits and starts when one closes.</li>
 </ul>
 </section>
 
@@ -1942,7 +1947,7 @@ section.parta > h2 { font-size: 32px; }
 <tr><td><code>profiles</code></td><td>Which sessions see the tool: <code>owner</code>, <code>group</code>, <code>coding</code>. A user-level tool can never list <code>group</code> or <code>coding</code></td><td><code>[owner, group]</code></td></tr>
 <tr><td><code>risky</code></td><td>Default false; true means the owner taps each call</td><td><code>false</code></td></tr>
 <tr><td><code>hosts</code></td><td>The host patterns the command may reach; default none</td><td><code>["*.metrics.example.com"]</code></td></tr>
-<tr><td><code>role</code> (optional)</td><td>A code-host role the core knows: <code>mr_open_draft</code> or <code>mr_status</code>, with fixed argument names and one JSON object as output; at most one tool per role. A role tool is run by <code>fushid</code>, never offered to a session</td><td>The code-host pack's draft-MR tool</td></tr>
+<tr><td><code>role</code> (optional)</td><td>A code-host role the core knows: <code>change_open_draft</code> or <code>change_status</code> (the old names, <code>mr_open_draft</code> and <code>mr_status</code>, still load as them), with fixed argument names and one JSON object as output; at most one tool per role. A role tool is run by <code>fushid</code>, never offered to a session</td><td>The code-host pack's draft-MR tool</td></tr>
 <tr><td><code>replay</code></td><td><code>live</code> or <code>fixture</code>: how the eval suite runs the tool</td><td><code>fixture</code></td></tr>
 <tr><td><code>selectLines</code> (optional)</td><td>Two int arguments naming a line range kept from the output</td><td>Used by <code>code_read</code></td></tr>
 </table></div>
@@ -2022,7 +2027,7 @@ section.parta > h2 { font-size: 32px; }
 <h3>Read the deployed version, not master</h3>
 <ul>
   <li><strong>Deployed-version lookup:</strong> a typed tool from the in-house pack maps service ID, region and time to the deployment record's build and its git commit.</li>
-  <li><strong>Typed code tools read any commit</strong> straight from the shared <code>.git</code>, read-only, so sessions read the code at the deployed commit with no checkout.</li>
+  <li><strong>Typed code tools read any commit</strong> straight from FUSHI's clone of the repo, read-only, so sessions read the code at the deployed commit with no checkout.</li>
   <li><strong>Every finding cites its commit:</strong> "at <code>a1b2c3</code>, <code>handler.go:212</code> returns <code>ErrQuotaExceeded</code> when …".</li>
   <li><strong>Unknown version:</strong> the agent says so and labels the conclusion as based on master.</li>
 </ul>
@@ -2512,7 +2517,7 @@ section.parta > h2 { font-size: 32px; }
 <p><span class="st m0">M0</span> runs one persona, <code>fushi</code>, and only keeps the persona ID in every path (<code>~/.fushi/personas/fushi/</code>, worktree and branch names) so a second one needs no migration. Everything else in this section comes when a second persona has a real reason to exist.</p>
 <figure>
 <div class="dia wide">
-<svg viewBox="0 0 940 420" role="img" aria-label="Later: two personas run as separate fushid processes, each with its own Lark app, memory, registry, audit and many sessions, one per episode. They share only the knowledge library, read-only to both and filtered to each persona's subscribed collections, and a local request queue through fushid that carries one structured request and exactly one response, checked against the receiver's ACL and a hop limit of 2. Their coding sessions use worktrees of the same monorepo, whose single .git is shared by all personas; git itself refuses to check out one branch in two worktrees.">
+<svg viewBox="0 0 940 420" role="img" aria-label="Later: two personas run as separate fushid processes, each with its own Lark app, memory, registry, audit and many sessions, one per episode. They share only the knowledge library, read-only to both and filtered to each persona's subscribed collections, and a local request queue through fushid that carries one structured request and exactly one response, checked against the receiver's ACL and a hop limit of 2. Their coding sessions each work in their own tree made from FUSHI's one clone of the repo, which all personas share; each persona's branches carry its own prefix, and fushid gives every tree a branch name nothing else holds.">
   <defs>
     <marker id="a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="mk"/></marker>
     <marker id="a6m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="mk-m"/></marker>
@@ -2556,23 +2561,23 @@ section.parta > h2 { font-size: 32px; }
   <text x="470" y="226" text-anchor="middle" class="t">request queue (fushid, local)</text>
   <text x="470" y="256" text-anchor="middle" class="tm">1 request → 1 response · ACL · hop limit 2</text>
   <rect x="160" y="300" width="620" height="110" rx="10" class="bx"/>
-  <rect x="180" y="316" width="190" height="40" rx="6" class="bx-model"/><text x="275" y="341" text-anchor="middle" class="tc">.worktrees/fushi-…</text>
-  <rect x="390" y="316" width="160" height="40" rx="6" class="bx-hard"/><text x="470" y="334" text-anchor="middle" class="th">branch lock</text><text x="470" y="349" text-anchor="middle" class="tm">git: 1 branch, 1 worktree</text>
-  <rect x="570" y="316" width="190" height="40" rx="6" class="bx-model"/><text x="665" y="341" text-anchor="middle" class="tc">.worktrees/&lt;name&gt;-…</text>
-  <text x="180" y="394" class="tb">monorepo · one .git shared by all personas</text>
+  <rect x="180" y="316" width="190" height="40" rx="6" class="bx-model"/><text x="275" y="341" text-anchor="middle" class="tc">worktrees/&lt;id&gt;/fushi-…</text>
+  <rect x="390" y="316" width="160" height="40" rx="6" class="bx"/><text x="470" y="333" text-anchor="middle" class="tb">FUSHI's clone</text><text x="470" y="349" text-anchor="middle" class="tc">repos/&lt;id&gt;</text>
+  <rect x="570" y="316" width="190" height="40" rx="6" class="bx-model"/><text x="665" y="341" text-anchor="middle" class="tc">worktrees/&lt;id&gt;/&lt;name&gt;-…</text>
+  <text x="180" y="394" class="tb">one repo, shared by all personas · branches under each persona's prefix</text>
   <line x1="275" y1="266" x2="275" y2="312" class="ar" marker-end="url(#a6)"/>
   <line x1="665" y1="266" x2="665" y2="312" class="ar" marker-end="url(#a6)"/>
   <text x="283" y="292" class="tm">coding sessions</text>
   <text x="673" y="292" class="tm">coding sessions</text>
 </svg>
 </div>
-<figcaption>Later design. Isolation comes from separate OS processes, not code discipline, and covers memory, identity, sessions and credentials, not code. The shared pieces are the knowledge library (each persona reads only the collections it subscribes to), a local request queue that carries one structured request and one response (never memory, never chat), and one code source per repo, where git itself refuses to check out one branch in two worktrees.</figcaption>
+<figcaption>Later design. Isolation comes from separate OS processes, not code discipline, and covers memory, identity, sessions and credentials, not code. The shared pieces are the knowledge library (each persona reads only the collections it subscribes to), a local request queue that carries one structured request and one response (never memory, never chat), and one code source per repo, FUSHI's own clone, from which each coding session gets its own tree, on a branch under its persona's prefix that nothing else holds.</figcaption>
 </figure>
 <div class="tbl"><table>
 <tr><th>Aspect</th><th>Rule</th><th>Stage</th></tr>
 <tr><td>Paths</td><td>The persona ID is part of every path, worktree and branch name</td><td><span class="st m0">M0</span></td></tr>
 <tr><td>People</td><td>Internal IDs; the Lark adapter maps them from Lark's <code>union_id</code>, which is stable across one developer's apps, so personas share one list of people</td><td><span class="st m0">M0</span></td></tr>
-<tr><td>Code</td><td>One code source per repo, shared by all personas; worktrees at <code>.worktrees/&lt;persona&gt;-&lt;subject&gt;</code>; no per-persona clones</td><td><span class="st m0">M0</span></td></tr>
+<tr><td>Code</td><td>One code source per repo, FUSHI's clone at <code>~/.fushi/repos/&lt;id&gt;</code>, shared by all personas; worktrees at <code>~/.fushi/worktrees/&lt;id&gt;/&lt;persona&gt;-&lt;subject&gt;</code>; no per-persona clones</td><td><span class="st m0">M0</span></td></tr>
 <tr><td>Knowledge</td><td>Packs installed once per installation; each persona reads only the packs its config lists, and later subscribes to collections; reads filtered by class and audience, so sharing never widens access; persona guidance and memory stay per persona</td><td><span class="st later">Later</span></td></tr>
 <tr><td>Process</td><td><code>fushid --persona &lt;name&gt;</code>, one launchd job each; loads only its own bot secret; independent restarts</td><td><span class="st later">Later</span></td></tr>
 <tr><td>Group ownership</td><td>At most one persona is <code>active</code> per group (checked at startup); an @mention decides who answers; other personas' bot messages are dropped</td><td><span class="st later">Later</span></td></tr>
@@ -2649,11 +2654,11 @@ section.parta > h2 { font-size: 32px; }
   <div class="stage" role="listitem"><div class="dot">M0</div><h4>Useful in DM and groups</h4><ul>
     <li><code>fushid</code>: Lark adapter, allowlist ACL, session per chat, routing with chat by default <span class="st m0">built</span></li><li>Owner, group and coding profiles; fixed group profile; <code>post_only</code> groups <span class="st m0">built</span></li><li>Agent-runtime boundary: the core imports no agent SDK; the Claude Agent SDK runs behind a runtime port whose tool hook blocks every call and fails closed (checked against the Codex and Cursor SDKs first) <span class="st later">next</span></li><li>Manifest runner in its own sandbox; generic <code>git</code> and <code>knowledge</code> packs; packs loaded at start with their policy <span class="st m0">built</span>; an in-house pack with a few manifests (metrics, log patterns, deployed version), with the skills redesign <span class="st later">next</span></li><li>Overlap check, membership check before each send, DM→group checks, outbox <span class="st m0">built</span></li><li>The guard and risk classifier; approval cards decided in the owner's DM or the console; network allowlists with one-tap host approval; audit log, scheduler, one sqlite registry <span class="st m0">built</span></li><li>Topics with kinds, relations and a lifecycle; session card <span class="st m0">built</span></li><li>Coding sessions from approved briefs in monorepo worktrees → draft MR <span class="st m0">built</span></li><li>Persona memory with forget, undo and tidy; FUSHI's repo memory; people notes; all audited with diffs <span class="st m0">built</span></li><li>Owner DM commands; stopping one session, a chat or all of FUSHI; persisted kill switch; clean shutdown <span class="st m0">built</span></li><li>Alert-source list in the ACL <span class="st m0">built</span></li><li>Message composition and forms on the reply path; progress cards for long work; voice seed, style memories, context dial <span class="st m0">built</span></li><li>Reading chat content: quote chains, chat history, forwarded histories, cards, images (attached or opened on demand), stickers (key frames, described once, real people labelled by the owner), names from group member lists <span class="st m0">built</span></li><li>Reconnect within seconds after sleep; missed messages judged by age <span class="st m0">built</span></li><li>Persona folder; owner-only secrets file; limited start without it <span class="st m0">built</span></li><li>Repo registry, worktree lifecycle, scratch folders, disk guard <span class="st m0">built</span></li><li>Knowledge library with an index and one knowledge skill; classes, audiences and privileged-read marks <span class="st m0">built</span></li><li>Jobs at any frequency with a cost line, follow-ups, login reminders <span class="st m0">built</span></li><li><code>fushi</code> command on the console protocol <span class="st m0">built</span></li><li>LaunchAgent, deploy script with rollback, log rotation, the owner's shell environment; runbook <span class="st m0">built</span></li><li>Usage metrics, reaction ratings, weekly report <span class="st later">next</span></li><li>~20 replayed incidents graded for correctness, violations, routing and tone <span class="st later">next</span></li></ul></div>
   <div class="stage" role="listitem"><div class="dot">M1</div><h4>Per-person permissions</h4><ul>
-    <li>Tiers, audience groups, partners, colleague DMs</li><li>Entitlement sources, incident grants, oncall user-level lookups by DM</li><li>Full data labels and sink control</li><li>AI code reviewer, partner snippets</li><li>Teammates link chats; their private DM sessions</li><li><code>fushi packs sync</code> (skills, manifests, knowledge), hash checks, guidance-only variants</li><li>Learning from a resolved incident: knowledge-doc and memory drafts the owner accepts</li><li>Teammate job requests</li><li>Paging behind the oncall schedule and an owner card</li><li>Electron desktop app; self-signed <code>fushid</code>; Keychain as the secret store</li><li>Internal threat model</li><li>Video and voice messages: key frames picked by motion, local speech-to-text</li></ul></div>
+    <li>Tiers, audience groups, partners, colleague DMs</li><li>Entitlement sources, incident grants, oncall user-level lookups by DM</li><li>Full data labels and sink control</li><li>AI code reviewer, partner snippets</li><li>Teammates link chats; their private DM sessions</li><li><code>fushi packs sync</code> (skills, manifests, knowledge), hash checks, guidance-only variants</li><li>Learning from a resolved incident: knowledge-doc and memory drafts the owner accepts</li><li>Teammate job requests</li><li>Paging behind the oncall schedule and an owner card</li><li>Electron desktop app; self-signed <code>fushid</code>; Keychain as the secret store</li><li>Internal threat model</li><li>Video and voice messages: key frames picked by motion, local speech-to-text</li><li>FUSHI's own clone of each registered repo, with coding worktrees made from it <span class="st m0">built</span></li></ul></div>
   <div class="stage" role="listitem"><div class="dot">Ext</div><h4>External</h4><ul>
     <li>Starts after M1 proves useful</li><li>Second chat adapter (likely Slack) and adapter contract tests</li><li>Second agent runtime (Codex or Cursor) and runtime contract tests</li><li>Setup flow: persona, chat platform, owner-only ACL, secret, self-check</li><li>Safe defaults verified: owner only until others are added; outbound and local socket only; no telemetry; approval for every outward action</li><li>Build from tagged source: signed git tags, committed lockfile, pinned install, dependency audit in CI, few dependencies</li><li>Optional <code>make sign</code> for local Keychain isolation; <code>fushi doctor</code> self-check</li><li>Build instructions for macOS and Linux</li><li>Public threat model, vulnerability reporting</li><li>Reviewed, pinned plugins (fixed version and hash), no marketplace</li><li>Versioned config and protocol, with migrations</li><li>Docs: setup, security model, writing an adapter or a pack</li><li>Release only after a security review</li></ul></div>
   <div class="stage pre" role="listitem"><div class="dot">L</div><h4>Later, if needed</h4><ul>
-    <li><code>elevate</code>, second factor</li><li>Separate OS user, model proxy, secret broker</li><li>Watches on incoming chat messages</li><li>Multi-persona processes, structured requests between personas, knowledge subscriptions</li><li>Branch-prefix hook; devbox clone</li><li>Quotas, aggregation limits, minimum group sizes</li><li>Phone app, remote devices</li><li>Promoting action types to autonomous; cost caps</li></ul></div>
+    <li><code>elevate</code>, second factor</li><li>Separate OS user, model proxy, secret broker</li><li>Watches on incoming chat messages</li><li>Multi-persona processes, structured requests between personas, knowledge subscriptions</li><li>Quotas, aggregation limits, minimum group sizes</li><li>Phone app, remote devices</li><li>Promoting action types to autonomous; cost caps</li></ul></div>
 </div>
 <p>M0's success checks and its "Not in M0" list are in <a href="#m0">Part A</a>. Also tracked: response latency and acknowledgement; Lark bot approval, rate and message-size limits. The External stage is for other people and platforms; it starts only after M1 has proved FUSHI useful to its owner.</p>
 </section>
@@ -2858,6 +2863,7 @@ section.parta > h2 { font-size: 32px; }
 <tr><td>Skills and packs redesigned separately: skills from pinned sources selected per session kind; packs hold tools, policy and knowledge</td><td><span class="pill u">user</span></td><td>in progress</td></tr>
 <tr><td>After M0, a structural cleanup with no change in behaviour: split the files that grew too large, fold live-fix special cases into named rules</td><td><span class="pill u">user</span></td><td>settled (owner, 2026-11-15)</td></tr>
 <tr><td>Design catch-up after T10–T18: Part B updated from the walkthroughs and the build; open questions answered while building closed</td><td><span class="pill a">agent</span></td><td>done (2026-11-15)</td></tr>
+<tr><td>FUSHI's own clone of each registered repo: a bare repo under <code>~/.fushi/repos/</code>, fetched only by <code>fushid</code>; code reads and coding worktrees (per-session clones under <code>~/.fushi/worktrees/&lt;id&gt;/</code>) come from it; the owner's checkout is never written and only seeds the first clone once; a repo removed from the registry keeps its clone until the owner's tap. Replaces the shared <code>.git</code> of the owner's checkout and the Later devbox clone</td><td><span class="pill u">user</span></td><td>settled (owner, 2026-11-16); built</td></tr>
 </table></div>
 </section>
 

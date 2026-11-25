@@ -99,8 +99,8 @@ Rules:
 - **Its repo's code isn't counted as private data here.** A push or an MR returns code to the remote it came from (§8).
 
 **Channel out, with no card where the reads are restricted:**
-- `push_branch`: fushid pushes the session's own `fushi/` branch from its tree to the registered remote, one ref, outside the sandbox (`tools.ts:109-113`). The session can't push itself.
-- `draft_mr`: the code-host pack's `mr_open_draft` (`tools.ts:104-108`).
+- `push_branch`: fushid pushes the session's own `fushi/` branch from its tree to the registered remote, one ref, outside the sandbox (`tools.ts:126-131`). The session can't push itself.
+- `draft_mr`: the code-host pack's `change_open_draft` role tool; a pack that still says `mr_open_draft`, the role's old name, loads as it (`TOOL_ROLES`, `OLD_TOOL_ROLES` in `src/core/manifests/schema.ts`; `tools.ts:121-125`).
 
 Its other ways out don't reach outsiders. Its `reply`s go to the owner's DM, and its `topic_add` entries are owner-only (`linker.ts:894`); both carry its mark (§4). `WebFetch` reaches only the internal hosts (`sessions.internalHosts`), the doc hosts (`sessions.docHosts`) and the repo's `hosts` (the guard's `webHosts`, from `sessionHosts` in `src/core/sessions/manager-env.ts`). Its sandbox reaches only the private ones among them, the network floor (§3, `sandboxNetwork` in `options.ts`). Uploads and destructive git commands are risky actions with cards (§2.7).
 
