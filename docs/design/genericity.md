@@ -1,6 +1,6 @@
 # FUSHI as a generic project: extension points, contracts and migration
 
-Status: **decided** (2026-11-20) after an independent review; PR 0 in progress. Appendix B lists what changed in revision 2 and which review points were changed or rejected.
+Status: **decided** (2026-11-20) after an independent review; PR 0 done (#1). Appendix B lists what changed in revision 2 and which review points were changed or rejected.
 
 Written against `main` at `85a0904`; every `file:line` points there. "To build" marks something that doesn't exist yet. The doc names no company and no internal host: the private pack is "a company pack".
 
@@ -944,9 +944,9 @@ Marks:
 
 | # | PR title | B? | Gate | Proof of no behaviour change |
 |---|---|---|---|---|
-| 0 | test: golden files for sandbox profiles and runtime options (**in progress**) | no | **gate** | It is the proof for the rest |
-| 1 | refactor: chat adapters from a static module map | no | **gate** | Goldens unchanged; full suite; `compose-second-adapter.test.ts`; `no-lark-in-core.test.ts` |
-| 2 | refactor: adapters say what fits, read history exactly, and add to core's detectors | no | — | Goldens; `replies`, `post-only`, `commands`, `chatlog` tests unchanged; new contract cases pass on Lark and the fakes |
+| 0 | test: golden files for sandbox profiles and runtime options (**done**, in the import, #1) | no | **gate** | It is the proof for the rest |
+| 1 | refactor: chat adapters from a static module map (**done**, in the import, #1) | no | **gate** | Goldens unchanged; full suite; `compose-second-adapter.test.ts`; `no-lark-in-core.test.ts` |
+| 2 | refactor: adapters say what fits, read history exactly, and add to core's detectors (**done**, #6) | no | — | Goldens; `replies`, `post-only`, `commands`, `chatlog` tests unchanged; new contract cases pass on Lark and the fakes |
 | 3 | feat: Slack adapter | **B** (new, opt-in) | — | — |
 | 4 | refactor: adapter contract facets and authoring guide | no | — | Goldens; the contract suite on Lark, Slack and the fakes |
 | 5 | spike: Linux sandbox probes | no (no product code) | — | — |
@@ -956,17 +956,17 @@ Marks:
 | 9 | refactor: platform sandbox and path aliases | no | — | Goldens (macOS profiles byte-identical); `[sandbox]` suite on both OSes |
 | 10 | feat: Linux platform: systemd, notifications, images | **B** (Linux only) | — | — |
 | 11 | feat: pack schema version (**done**, with 14) | **B** (a one-time notice for packs without it) | **gate** | — |
-| 12 | refactor: profile registry | no | **gate** | Goldens: Claude options for each profile byte-identical; full suite |
-| 13 | refactor: public names and wording | **B** (renamed keys with aliases; copy) | — | — |
+| 12 | refactor: profile registry (**done**, in the import, #1) | no | **gate** | Goldens: Claude options for each profile byte-identical; full suite |
+| 13 | refactor: public names and wording (**done**, #8 and #9) | **B** (renamed keys with aliases; copy) | — | — |
 | 14 | feat: schema version for config and ACL (**done**, with 11) | **B** (accepts the field; `fushi config migrate`) | **gate** | — |
-| 15 | feat: fushi init | **B** (new command) | — | — |
-| 16 | docs: index, quickstart, concepts, security model, references, pack guide | no (docs only) | — | — |
+| 15 | feat: fushi init (**done**, #18) | **B** (new command) | — | — |
+| 16 | docs: index, quickstart, concepts, security model, references, pack guide (**done**, #19) | no (docs only) | — | — |
 
 **Gate PRs (0, 1, 11, 12, 14)** depend on nothing in phases B or C (Slack, Linux). If M1 starts first, merge them first, in the order 0, 1, 12, 11, 14. Each still branches from `main`.
 
 ### 6.1 Phase A: pin, then the adapter seam
 
-**PR 0: golden files** (**in progress**, built in parallel by another agent; scope unchanged here).
+**PR 0: golden files** (**done**, in the import, #1).
 - Goldens taken from `main`:
   - `seatbeltProfile` and `setupProfile` output;
   - the Claude options for each profile over a fixed input matrix.
@@ -1186,7 +1186,7 @@ Marks:
 
 | PR | New | Moved | Changed (main ones) |
 |---|---|---|---|
-| 0 | `test/golden/**`, CI rule (in progress) | — | as PR 0 defines |
+| 0 | `test/golden/**`, CI rule (done, #1) | — | as PR 0 defines |
 | 1 | `src/daemon/modules.ts`, 3 tests | `src/daemon/adapter-check.ts` → `src/adapters/lark/check.ts` | `src/core/config/ids.ts`, `src/daemon/{compose,config,main,evals}.ts`, `src/core/process/shellenv.ts`, `src/adapters/lark/index.ts`, `src/core/registry/state.ts`, `src/cli/{commands,help}.ts` |
 | 2 | 1 test | — | `src/core/adapter/{contract,chatlog}.ts`, `src/core/replychecks/{checks,fields,links}.ts`, `src/core/commands/{index,parse}.ts`, `src/adapters/{lark,fake,replay}/*`, comments in 10 files |
 | 3 | `src/adapters/slack/*`, `test/support/slack-platform.ts`, 5 tests | — | `src/daemon/modules.ts` |
@@ -1207,7 +1207,7 @@ Marks:
 ## Appendix B: revision 2 notes
 
 **Adopted from the review** (each cited claim was checked at its line on `85a0904`):
-- **PR 0 goldens as the proof for every refactor**, in progress elsewhere with its scope unchanged; the S23 gap folded into it.
+- **PR 0 goldens as the proof for every refactor**, built in parallel and in the import (#1) with its scope unchanged; the S23 gap folded into it.
 - **No loader, registry or version constants.** No `platform: auto`, no `FUSHI_TEST`; a static module map that tests pass their own of. The clash with the signed `fushid` plan is noted in §1.3.
 - **The adapter changes shrunk:**
   - `fits` and an exact `readHistory` replace `PlatformLimits`, `MarkupDialect` and `historyTimeResolutionMs`;
