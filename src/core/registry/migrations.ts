@@ -1824,6 +1824,12 @@ const v28 = `
 ALTER TABLE sessions ADD COLUMN private_read TEXT;
 `;
 
+// Safeguards §4 step 4 (h1): the process groups a session's commands made, as JSON, so a start after a
+// crash ends what they left (src/core/process/tree.ts \`RunProcesses\`).
+const v29 = `
+ALTER TABLE sessions ADD COLUMN cli_groups TEXT;
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, sql: v1 },
   { version: 2, sql: v2 },
@@ -1864,4 +1870,5 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 26, sql: v26, kind: "expand", name: "the registry records its chat adapter" },
   { version: 27, sql: v27, kind: "expand", name: "research card tokens" },
   { version: 28, sql: v28, kind: "expand", name: "sessions keep their private reads" },
+  { version: 29, sql: v29, kind: "expand", name: "sessions record their commands' process groups" },
 ];

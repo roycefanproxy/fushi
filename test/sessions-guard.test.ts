@@ -11,7 +11,7 @@ import { APPROVAL_TTL_MS } from "../src/core/approvals/index.ts";
 import type { ResolvedRepo } from "../src/core/config/schema.ts";
 import { getSession } from "../src/core/registry/index.ts";
 import { expandPaths, fileToolRules, realPathOf } from "../src/core/sessions/fspaths.ts";
-import { FLOOR_REASON, Guard } from "../src/core/sessions/index.ts";
+import { FLOOR_REASON, Guard, NO_PROCESS } from "../src/core/sessions/index.ts";
 import { claudeToolHooks, GUARD_TIMEOUT_S } from "../src/runtimes/claude/index.ts";
 import { settle } from "./support/clock.ts";
 import { init, success, until } from "./support/fake-sdk.ts";
@@ -21,6 +21,7 @@ import {
   DM,
   dm,
   evs,
+  finish,
   grp,
   type Harness,
   harness,
@@ -176,15 +177,17 @@ describe("sessions: profiles", () => {
       assert.ok(settings.permissions.deny.includes(t), t);
     assert.equal((o.systemPrompt as { type: string }).type, "custom");
     // Allowlisted environment: basics only, never the owner's other variables or a secret; FUSHI's own
-    // config folder and session-state events (their `idle` ends a turn).
+    // config folder, session-state events (their `idle` ends a turn) and the run's tag.
     assert.deepEqual(Object.keys(o.env ?? {}).sort(), [
       "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS",
       "CLAUDE_CODE_TMPDIR",
       "CLAUDE_CONFIG_DIR",
+      "FUSHI_RUN",
       "HOME",
       "PATH",
     ]);
     assert.equal(o.env?.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS, "1");
+    assert.match(o.env?.FUSHI_RUN ?? "", /^[0-9a-f]{16}\.[0-9a-f]{32}$/);
     // The CLI's temp folder (its Bash `$TMPDIR`) lives in the session's own scratch, not a shared /tmp one.
     assert.match(o.env?.CLAUDE_CODE_TMPDIR ?? "", /sessions\/s\d+\/tmp$/);
     // Every turn goes in as client-composed text with the sender's words marked as data.
@@ -490,8 +493,12 @@ describe("sessions: the Bash time limit per profile (T10)", () => {
     const small = await q.pre("Bash", { command: "ls", timeout: 5_000 }, "b9");
     const ran = small.updatedInput as { command: string; timeout: number };
     assert.equal(ran.timeout, 5_000, "a shorter timeout is left alone");
-    // Every command runs with the session's own $TMPDIR set first (guard.ts `withTmpdir`).
-    assert.match(ran.command, /^export TMPDIR='[^']*\/shell-tmp\/s\d+'\nls$/);
+    // Every command runs with the session's own $TMPDIR set first (guard.ts `withTmpdir`), then waits at
+    // its gate until its process group is recorded (src/core/process/tree.ts `RunProcesses`).
+    assert.match(
+      ran.command,
+      /^export TMPDIR='[^']*\/shell-tmp\/s\d+'\n: fushi-gate [0-9a-f]{16}; kill -STOP \$\$\nls$/,
+    );
     const { q: group } = await started(h, "g1", grp("p99?"));
     assert.equal(group.options.env?.BASH_MAX_TIMEOUT_MS, undefined, "group sessions have no Bash");
   });
@@ -506,6 +513,79 @@ describe("sessions: the Bash time limit per profile (T10)", () => {
 });
 
 describe("sessions: the PreToolUse guard (Q1 = A)", () => {
+  it("a Bash call with no process to record its command's group is refused, never run ungated", async () => {
+    const h = harness();
+    const { q, sid } = await started(h, "e1", dm("hi"));
+    await finish(h, q, sid);
+    h.hub.transaction((emit) => h.mgr.stop(sid, "console", emit));
+    const late = await q.pre("Bash", { command: "ls" }, "tu-late");
+    assert.equal(late.permissionDecision, "deny");
+    assert.equal(late.permissionDecisionReason, NO_PROCESS);
+  });
+
+  it("owner decision 10: a command approved because it outlives the session runs with no gate and without the run's tag; nothing else is exempt", async () => {
+    const h = harness();
+    const { q, sid } = await started(h, "e1", dm("start the dev server"));
+    const pending = () => h.approvals.list({ status: "pending" }, undefined, 10).map((x) => x.item);
+    // A sibling before it: gated as usual.
+    const before = await q.pre("Bash", { command: "ls" }, "tu0");
+    assert.match(
+      (before.updatedInput as { command: string }).command,
+      /\n: fushi-gate [0-9a-f]{16}; kill -STOP \$\$\nls$/,
+    );
+    const input = { command: "nohup ./serve.sh > /dev/null 2>&1 &" };
+    const decision = q.pre("Bash", input, "tu1");
+    await until(() => pending().length === 1);
+    const [a] = pending();
+    assert.match(a?.reason ?? "", /^outside-run: nohup starts a process that outlives the session$/);
+    h.approvals.decide(a?.approvalId as string, a?.actionHash as string, "approve", "chat", OWNER);
+    const d = await decision;
+    assert.equal(d.permissionDecision, "allow");
+    const run = (d.updatedInput as { command: string }).command;
+    // Its $TMPDIR, then the run's tag taken out and the approved line, then exactly the approved command.
+    assert.match(
+      run,
+      /^export TMPDIR='[^']*\/shell-tmp\/s\d+'\nunset FUSHI_RUN; : fushi-approved [0-9a-f]{32}; kill -STOP \$\$\nnohup \.\/serve\.sh > \/dev\/null 2>&1 &$/,
+    );
+    assert.doesNotMatch(run, /fushi-gate/);
+    assert.equal(
+      (await q.canUse("Bash", d.updatedInput as Record<string, unknown>, "tu1")).behavior,
+      "allow",
+    );
+    await q.hook("PostToolUse", {
+      tool_name: "Bash",
+      tool_input: { command: run },
+      tool_use_id: "tu1",
+      tool_response: "",
+    });
+    // A nohup isn't known-local, so it marked the session: the next call restarts the process into the
+    // tainted owner. There, a sibling is gated, an approved risky call that doesn't outlive the session is
+    // gated too, and the same nohup needs its own card again: the tap covered that one call.
+    assert.equal(getSession(h.db, sid)?.outsideContent, true);
+    assert.equal((await q.pre("Bash", { command: "pwd" }, "tu2")).permissionDecision, "deny");
+    const q2 = await restarted(h, q, sid);
+    const after = await q2.pre("Bash", { command: "pwd" }, "tu3");
+    assert.match(
+      (after.updatedInput as { command: string }).command,
+      /\n: fushi-gate [0-9a-f]{16}; kill -STOP \$\$\npwd$/,
+    );
+    const rm = q2.pre("Bash", { command: "rm -rf ~/old-build" }, "tu4");
+    await until(() => pending().length === 1);
+    const [b] = pending();
+    assert.doesNotMatch(b?.reason ?? "", /outside-run/);
+    h.approvals.decide(b?.approvalId as string, b?.actionHash as string, "approve", "chat", OWNER);
+    assert.match(
+      ((await rm).updatedInput as { command: string }).command,
+      /\n: fushi-gate [0-9a-f]{16}; kill -STOP \$\$\nrm -rf/,
+    );
+    const again = q2.pre("Bash", input, "tu5");
+    await until(() => pending().length === 1);
+    const [c] = pending();
+    h.approvals.decide(c?.approvalId as string, c?.actionHash as string, "deny", "chat", OWNER);
+    assert.equal((await again).permissionDecision, "deny");
+    assert.ok(getSession(h.db, sid));
+  });
+
   it("a risky call waits for an approval bound to its exact input; on approval that same call continues", async () => {
     const h = harness();
     const { q, sid } = await started(h, "e1", dm("clean up ~/old-build"));
@@ -524,11 +604,14 @@ describe("sessions: the PreToolUse guard (Q1 = A)", () => {
     h.approvals.decide(a?.approvalId as string, a?.actionHash as string, "approve", "chat", OWNER);
     const d = await decision;
     assert.equal(d.permissionDecision, "allow");
-    // The recorded input, with the Bash time limit the guard capped it at (owner default 120 s), and the
-    // session's own $TMPDIR set first.
+    // The recorded input, with the Bash time limit the guard capped it at (owner default 120 s), the
+    // session's own $TMPDIR set first and the gate line after it.
     const run = d.updatedInput as { command: string; timeout: number };
     assert.equal(run.timeout, 120_000);
-    assert.match(run.command, /^export TMPDIR='[^']*\/shell-tmp\/s\d+'\nrm -rf ~\/old-build$/);
+    assert.match(
+      run.command,
+      /^export TMPDIR='[^']*\/shell-tmp\/s\d+'\n: fushi-gate [0-9a-f]{16}; kill -STOP \$\$\nrm -rf ~\/old-build$/,
+    );
     assert.equal(getSession(h.db, sid)?.turn, "thinking");
     // The backstop allows exactly that input for that call (as sent, or as it runs), nothing else.
     assert.equal((await q.canUse("Bash", input, "tu1")).behavior, "allow");

@@ -576,6 +576,7 @@
     "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS": "1",
     "CLAUDE_CODE_TMPDIR": "<home>/fushi/personas/fushi/sessions/<session>/tmp",
     "CLAUDE_CONFIG_DIR": "<home>/fushi/claude",
+    "FUSHI_RUN": "<scope>.<random>",
     "GIT_CONFIG_GLOBAL": "/dev/null",
     "HOME": "<home>",
     "PATH": "<PATH>",

@@ -56,6 +56,7 @@ import type { ApprovalOutcome, Approvals, PublishShown } from "../approvals/stor
 import type { AuditLog } from "../audit/index.ts";
 import { isLoopbackHost } from "../network/hosts.ts";
 import { bashResultText, blockedHosts } from "../network/violations.ts";
+import { withoutGate } from "../process/tree.ts";
 import {
   classify,
   hostAllowed,
@@ -170,6 +171,17 @@ export interface GuardOptions {
   ): PublishHold | undefined | Promise<PublishHold | undefined>;
   /** An approved call was released with its recorded input (the post path checks it was approved). */
   approvedCall?(tool: string, input: Record<string, unknown>, approvalId: string): void;
+  /**
+   * The gate line for a Bash call as it is allowed (src/core/process/tree.ts `RunProcesses.gate`): it runs
+   * first, so the command's shell waits until its process group is recorded. Undefined: no gate.
+   */
+  gate?(toolUseId: string): string | undefined;
+  /**
+   * The line for a Bash call the owner approved because it starts a process that outlives the session
+   * (`RiskVerdict.outlives`, src/core/process/tree.ts `RunProcesses.approve`), in place of the gate line:
+   * the sweep leaves what it starts alone (owner decision 10). Undefined: the gate line, as for any call.
+   */
+  approved?(toolUseId: string): string | undefined;
   /** For tests: classify replacement. */
   classify?: (call: { tool: string; input: unknown }, ctx: RiskContext) => RiskVerdict;
 }
@@ -240,6 +252,9 @@ const allow = (input: Record<string, unknown>, reason: string, replace = false):
   reason,
 });
 
+/** A Bash call while the session's process is being replaced: nothing would record its command's group. */
+export const NO_PROCESS = "This session's process is being replaced; run the command again in a moment.";
+
 /** What a failing guard answers: the call is blocked. */
 export const GUARD_FAILED = "The guard failed; the call is blocked.";
 
@@ -250,16 +265,17 @@ const tmpdirLine = (tmpdir: string): string => `export TMPDIR=${shellQuote(tmpdi
  * A Bash command as it runs: it starts by setting the session's own `$TMPDIR`
  * (src/core/sessions/profiles.ts `bashTmpdir`), because the CLI's sandbox gives every Bash call one
  * shared `/tmp/claude-<uid>` whatever its environment says. The risk check judged the command with
- * `$TMPDIR` as that folder, so what runs matches what was judged.
+ * `$TMPDIR` as that folder, so what runs matches what was judged. Then the gate line, when the session has
+ * one (`GuardOptions.gate`): the shell stops until fushid has recorded its process group.
  */
 export function withTmpdir(command: string, tmpdir: string): string {
   return `${tmpdirLine(tmpdir)}${command}`;
 }
 
-/** The command as the model wrote it: without the line `withTmpdir` added. */
+/** The command as the model wrote it: without the lines `withTmpdir` and the gate added. */
 export function withoutTmpdir(command: string, tmpdir: string | undefined): string {
   const line = tmpdir === undefined ? undefined : tmpdirLine(tmpdir);
-  return line !== undefined && command.startsWith(line) ? command.slice(line.length) : command;
+  return withoutGate(line !== undefined && command.startsWith(line) ? command.slice(line.length) : command);
 }
 
 /** The agent type `Agent` starts when its call names none. */
@@ -543,7 +559,7 @@ export class Guard implements ToolHooks {
       riskReasons: verdict.reasons,
       outsideContent: s.outside(),
     });
-    return this.#hold(approval, decided, toolUseId, tool, sent, signal, again0);
+    return this.#hold(approval, decided, toolUseId, tool, sent, signal, again0, verdict.outlives === true);
   }
 
   /**
@@ -594,6 +610,7 @@ export class Guard implements ToolHooks {
     sent: Record<string, unknown>,
     signal: AbortSignal,
     again: () => Promise<ToolAllow | ToolDeny | ToolWait>,
+    outlives = false,
   ): ToolWait {
     this.#o.waiting(approval.approvalId);
     const outcome = (async (): Promise<ToolAllow | ToolDeny> => {
@@ -631,7 +648,9 @@ export class Guard implements ToolHooks {
       const recordedInput = (recorded.input ?? {}) as Record<string, unknown>;
       this.#released.set(toolUseId, approval.approvalId);
       this.#o.approvedCall?.(tool, recordedInput, approval.approvalId);
-      const run = this.#runInput(tool, recordedInput);
+      // Approved to outlive the session (decision 10): exactly this command runs exempt from the sweep.
+      const run = this.#runInput(toolUseId, tool, recordedInput, outlives);
+      if (run === undefined) return deny(NO_PROCESS);
       this.#passed.set(toolUseId, {
         hash: actionHash({ tool, input: run }),
         alt: actionHash({ tool, input: sent }),
@@ -772,11 +791,26 @@ export class Guard implements ToolHooks {
     return capped === t ? sent : { ...sent, timeout: capped };
   }
 
-  /** What runs for a Bash call: `input` with the session's own `$TMPDIR` set first (`withTmpdir`). */
-  #runInput(tool: string, input: Record<string, unknown>): Record<string, unknown> {
+  /**
+   * What runs for a Bash call: `input` with the session's own `$TMPDIR` set first (`withTmpdir`), then the
+   * gate line (`GuardOptions.gate`); for a call the owner approved because it outlives the session
+   * (`outlives`), the approved line instead (`GuardOptions.approved`).
+   */
+  #runInput(
+    toolUseId: string,
+    tool: string,
+    input: Record<string, unknown>,
+    outlives = false,
+  ): Record<string, unknown> | undefined {
+    if (tool !== "Bash" || typeof input.command !== "string") return input;
     const tmpdir = this.#o.risk().tmpdir;
-    if (tool !== "Bash" || tmpdir === undefined || typeof input.command !== "string") return input;
-    return { ...input, command: withTmpdir(input.command, tmpdir) };
+    const gates = outlives ? this.#o.approved : this.#o.gate;
+    const gate = gates?.call(this.#o, toolUseId);
+    // A session with a gate and no process to record its command's group: it can't run (fail closed).
+    if (gates !== undefined && gate === undefined) return undefined;
+    if (tmpdir === undefined && gate === undefined) return input;
+    const gated = `${gate ?? ""}${input.command}`;
+    return { ...input, command: tmpdir === undefined ? gated : withTmpdir(gated, tmpdir) };
   }
 
   /** Allows the call; `sent` is the model's input when the guard changed it (then `input` runs instead). */
@@ -786,8 +820,9 @@ export class Guard implements ToolHooks {
     input: Record<string, unknown>,
     why: string,
     sent?: Record<string, unknown>,
-  ): ToolAllow {
-    const run = this.#runInput(tool, input);
+  ): ToolAllow | ToolDeny {
+    const run = this.#runInput(toolUseId, tool, input);
+    if (run === undefined) return deny(NO_PROCESS);
     const model = sent ?? input;
     this.#passed.set(toolUseId, {
       hash: actionHash({ tool, input: run }),

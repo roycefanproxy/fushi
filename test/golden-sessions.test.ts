@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { HostAccess } from "../src/core/network/access.ts";
+import { RUN_VAR } from "../src/core/process/tree.ts";
 import { decideHostRequest, getSession, insertHostRequest } from "../src/core/registry/index.ts";
 import type { SessionManagerOptions } from "../src/core/sessions/manager.ts";
 import { researchHooks, researchOptions } from "../src/runtimes/claude/research-model.ts";
@@ -127,13 +128,17 @@ function promptShape(p: Options["systemPrompt"], n: Normaliser): unknown {
   return { ...custom, prompt: parts.map((t) => textShape(t, n)) };
 }
 
-/** The env: every key; values normalised, PATH and secret values masked. */
+/** A run's tag as the golden shows it: random, so its shape only (src/core/process/tree.ts `newRunTag`). */
+const runTag = (v: string) => (/^[0-9a-f]{16}\.[0-9a-f]{32}$/.test(v) ? "<scope>.<random>" : v);
+
+/** The env: every key; values normalised, PATH, secret values and the run's tag masked. */
 const envShape = (env: Record<string, string | undefined> | undefined, n: Normaliser) =>
   Object.fromEntries(
     Object.keys(env ?? {})
       .sort()
       .map((k) => {
         const v = env?.[k] ?? "";
+        if (k === RUN_VAR) return [k, runTag(v)];
         return [k, k === "PATH" ? "<PATH>" : SECRETS.has(v) ? "<secret>" : n.text(v)];
       }),
   );

@@ -625,6 +625,10 @@ export function guardFor(
   };
   const grants = o.writeGrants;
   return {
+    // Safeguards §4 step 4 (h1): each Bash command waits at its gate until its process group is recorded.
+    gate: (toolUseId) => live().run?.gate(toolUseId),
+    // Owner decision 10: a command the owner approved to outlive the session isn't gated or tagged.
+    approved: (toolUseId) => live().run?.approve(toolUseId),
     session: {
       sessionId: row.sessionId,
       chatId: row.chatId,

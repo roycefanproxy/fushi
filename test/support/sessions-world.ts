@@ -179,6 +179,11 @@ export function harness(
     onMisrouted?: SessionManagerOptions["onMisrouted"];
     /** Any other manager option (the upgrade's hold and resume hooks). */
     extra?: Partial<SessionManagerOptions>;
+    /**
+     * Real kills, as fushid's (no test `killGroup`): a start's `reconcileAtStart` checks and ends what the
+     * registry's leftover processes are. Only for a `[mac]` test whose processes are its own.
+     */
+    realKills?: true;
   } = {},
 ): Harness {
   const home = o.home ?? join(mkdtempSync(join(tmpdir(), "fushi-sess-")), "home");
@@ -233,10 +238,14 @@ export function harness(
       OWNER_THING: "x",
       LARK_APP_SECRET: SECRET,
     },
-    killGroup: (pgid) => {
-      killed.push(pgid);
-      return true;
-    },
+    ...(o.realKills
+      ? {}
+      : {
+          killGroup: (pgid: number) => {
+            killed.push(pgid);
+            return true;
+          },
+        }),
     newId: () => `s${++seq}`,
     interruptGraceMs: 5000,
     log: (m) => logs.push(m),

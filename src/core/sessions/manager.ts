@@ -23,7 +23,23 @@ import {
 } from "../../../protocol/v1.ts";
 import { compareLoaded, type SkillSet } from "../packs/skillsets.ts";
 import { killProcessGroup } from "../process/spawn.ts";
-import { killListed, killTree, notThatCli, processInfo, signal, sweep, under } from "../process/tree.ts";
+import {
+  bootTimeMs,
+  CRASH_WINDOW_MS,
+  endStragglers,
+  killListed,
+  killTree,
+  newRunTag,
+  notThatCli,
+  processInfo,
+  type RecordedGroup,
+  RunProcesses,
+  runScope,
+  signal,
+  sparingApproved,
+  sweep,
+  under,
+} from "../process/tree.ts";
 import { DeltaCoalescer } from "../protocol/delta.ts";
 import type { Emit } from "../protocol/hub.ts";
 import { capText, type Keyed } from "../protocol/page.ts";
@@ -59,6 +75,7 @@ import {
   type SessionListFilter,
   type SessionProfile,
   type SessionRow,
+  sessionsWithGroups,
   sessionsWithQueued,
   takeFollowup,
   updateSession,
@@ -212,7 +229,19 @@ export class SessionManager implements SessionsForRouter {
   readonly #clock: Clock;
   readonly #rt: AgentRuntime;
   readonly #home: string;
+  /** This persona's part of every run tag (src/core/process/tree.ts `runScope`). */
+  readonly #scope: string;
   readonly #live = new Map<string, Live>();
+  /** Sweeps of what sessions' processes left whose SIGKILL pass is still due (`#track`). */
+  readonly #sweeps = new Set<Promise<unknown>>();
+  /** Runs whose whole sweep finished: nothing of theirs is left to sweep again. */
+  readonly #swept = new WeakSet<RunProcesses>();
+  /** What the last fushid's sessions left recorded, by session, until a start's sweep finishes. */
+  readonly #leftovers = new Map<string, RecordedGroup[]>();
+  /** A sweep couldn't list everything since the last one that could: the owner was told. */
+  #sweepTrouble = false;
+  /** The run tags this fushid gave its processes: the start's sweep of the last fushid's never takes them. */
+  readonly #issued = new Set<string>();
   readonly #deltas: DeltaCoalescer;
   readonly #reads: SessionReads;
   readonly #replies: ReplyPath;
@@ -246,6 +275,7 @@ export class SessionManager implements SessionsForRouter {
     this.#clock = { now: this.#now, setTimer: this.#setTimer, clearTimer: this.#clearTimer };
     this.#rt = options.runtime;
     this.#home = options.home ?? homedir();
+    this.#scope = runScope(options.paths.home, options.paths.persona);
     this.#reads = new SessionReads({
       db: options.db,
       minChars: () => options.persona.replies.overlapMinChars,
@@ -665,6 +695,13 @@ export class SessionManager implements SessionsForRouter {
       toolsKilled += this.#toolsRunning(live);
       this.#o.hub.afterCommit(() => this.#interrupt(live, `FUSHI was stopped (${by})`, false, "all"));
     }
+    // What every session's commands left outside its process tree (h1), idle sessions' too: the warm
+    // processes themselves stay (../process/tree.ts `RunProcesses.sweep`, sparing the CLI).
+    this.#o.hub.afterCommit(() =>
+      sweep(() => {
+        for (const live of this.#live.values()) if (live.run) this.#switchSweep(live, live.run);
+      }),
+    );
     this.#o.hub.afterCommit(() => this.#clearAcks({ kind: "all" }, "FUSHI stopped"));
     return { turnsInterrupted, toolsKilled };
   }
@@ -742,6 +779,19 @@ export class SessionManager implements SessionsForRouter {
         });
         emit("session.updated", { session: summaryOf(after) });
       }
+      // What the last fushid's sessions left outside their trees (h1): the process groups their commands
+      // made, still recorded (a sweep never finished), and anything carrying this persona's run tags. A
+      // record from before this machine's last boot is no process's now. Never with a test's own
+      // `killGroup`.
+      if (this.#o.killGroup === undefined) {
+        const boot = bootTimeMs();
+        for (const r of sessionsWithGroups(this.#o.db)) {
+          const kept = r.cliGroups.filter((g) => boot === undefined || (g.seen ?? g.at) >= boot);
+          if (kept.length > 0) this.#leftovers.set(r.sessionId, kept);
+          else updateSession(this.#o.db, r.sessionId, { cliGroups: null });
+        }
+        this.#sweepLeftovers();
+      }
     });
     this.#o.approvals.denyLeftovers();
   }
@@ -759,7 +809,8 @@ export class SessionManager implements SessionsForRouter {
     });
     const left = deadline.getTime() - this.#now().getTime();
     await Promise.race([
-      Promise.all(waits),
+      // The sweeps' SIGKILL passes too: what the commands left is gone before fushid exits.
+      Promise.all([...waits, ...this.#sweeps]),
       new Promise<void>((r) => this.#setTimer(() => r(), Math.max(0, left))),
     ]);
     this.#o.hub.transaction((emit) => {
@@ -1102,7 +1153,7 @@ export class SessionManager implements SessionsForRouter {
     const child = live.child;
     await this.#stopTasksWait(live, TASK_STOP_WAIT_MS);
     if (live.agent !== agent) return false;
-    if (child) killTree(child, this.#o.log);
+    if (child) killTree(child, this.#o.log, live.run?.approvedGroups() ?? []);
     this.#close(live, true);
     return true;
   }
@@ -1238,6 +1289,17 @@ export class SessionManager implements SessionsForRouter {
     live.openedHosts = openedKey(net);
     live.openedOutside = mark.outside;
     delete live.narrowDue;
+    // Safeguards §4 step 4: this process's run (../process/tree.ts): its tag in the environment everything
+    // it starts inherits, the process groups its commands make (each recorded at its gate, before the
+    // command runs), and the sweep that ends what they leave when the process ends.
+    const run = new RunProcesses(newRunTag(this.#scope), {
+      onGroups: () => this.#keepGroups(live),
+      log: (m) => this.#o.log?.(`session ${row.sessionId}: ${m}`),
+      ...(this.#o.sweepReads ? { reads: this.#o.sweepReads } : {}),
+      ...(this.#o.processClock ? { now: this.#o.processClock } : {}),
+    });
+    live.run = run;
+    this.#issued.add(run.tag);
     const agent = this.#rt.start({
       sessionId: row.sessionId,
       profile: row.profile,
@@ -1268,6 +1330,7 @@ export class SessionManager implements SessionsForRouter {
         ...(this.#o.persona.process.env.include.length > 0
           ? { include: this.#o.persona.process.env.include }
           : {}),
+        run: run.tag,
       },
       ...(resume ? { resume } : {}),
       // The network floor (safeguards §3): the sandbox reaches the session's private hosts only.
@@ -1285,6 +1348,7 @@ export class SessionManager implements SessionsForRouter {
       onSpawn: (child) => {
         live.child = child;
         if (child.pid !== undefined) {
+          run.attach(child.pid);
           updateSession(this.#o.db, row.sessionId, {
             cliPgid: child.pid,
             cliStartedAt: this.#now().toISOString(),
@@ -1395,6 +1459,7 @@ export class SessionManager implements SessionsForRouter {
         return wrapped;
       },
       afterTool: async (ran) => {
+        live.run?.done(ran.id);
         const r = await live.guard.afterTool(ran);
         if (ran.agentType === undefined) await this.#hookPause(live);
         const hints = this.#toolHints(live, ran);
@@ -1881,6 +1946,11 @@ export class SessionManager implements SessionsForRouter {
     delete live.input;
     delete live.child;
     live.tasks.clear();
+    // The process ended on its own (it exited or crashed): what its commands left goes with it (h1).
+    const run = live.run;
+    delete live.run;
+    run?.end();
+    if (run) this.#endRun(live, run);
     try {
       updateSession(this.#o.db, live.sessionId, { cliPgid: null });
     } catch {}
@@ -2403,7 +2473,15 @@ export class SessionManager implements SessionsForRouter {
     // descendants, and killed with it: none outlives its session (../process/tree.ts).
     // Paused while it is listed, so it starts nothing new meanwhile; a soft close resumes it to finish.
     const paused = signal(child?.pid, "SIGSTOP");
-    const found = under(child?.pid, this.#o.log);
+    // An approved command that outlives the session (decision 10), still running under it, stays.
+    const approved = live.run?.approvedGroups() ?? [];
+    const found = sparingApproved(under(child?.pid, this.#o.log), approved, this.#o.log);
+    // What its commands left outside the tree goes too (h1): what carries the run's tag, and the groups
+    // recorded at each command's gate, with those just listed (../process/tree.ts `RunProcesses`).
+    const run = live.run;
+    delete live.run;
+    run?.record(found.groups);
+    run?.end();
     delete live.agent;
     delete live.proc;
     live.input?.close();
@@ -2412,19 +2490,23 @@ export class SessionManager implements SessionsForRouter {
       agent?.close();
       child?.kill("SIGKILL");
       killListed(found);
+      if (run) this.#endRun(live, run);
     } else {
-      // A soft close lets the CLI finish its transcript: its commands' own groups go now, the CLI's group
-      // after the grace, with whatever it started since (listed again then).
+      // A soft close lets the CLI finish its transcript: its commands' own groups go now, and what they
+      // left, the CLI's group after the grace, with whatever it started since (listed again then).
       killListed({ groups: found.groups, pids: [] });
+      if (run) this.#endRun(live, run, true);
       if (paused) signal(child?.pid, "SIGCONT");
       agent?.close();
       if (child)
         this.#setTimer(() => {
-          if (child.exitCode !== null || child.signalCode !== null) return;
-          signal(child.pid, "SIGSTOP");
-          const late = under(child.pid, this.#o.log);
-          child.kill("SIGKILL");
-          killListed(late);
+          if (child.exitCode === null && child.signalCode === null) {
+            signal(child.pid, "SIGSTOP");
+            const late = sparingApproved(under(child.pid, this.#o.log), approved, this.#o.log);
+            child.kill("SIGKILL");
+            killListed(late);
+          }
+          if (run) this.#endRun(live, run);
         }, this.#o.interruptGraceMs ?? INTERRUPT_GRACE_MS);
     }
     delete live.child;
@@ -2440,6 +2522,133 @@ export class SessionManager implements SessionsForRouter {
         if (row.status === "active") emit("session.updated", { session: summaryOf(after) });
       });
     } catch {}
+  }
+
+  /**
+   * Ends what a closed process's run left (../process/tree.ts `RunProcesses.sweep`): `spareCli` while its
+   * CLI finishes its transcript (a soft close; the whole sweep follows at its grace). Its groups stay on the
+   * session's row until a whole sweep that could list everything has ended them, for a start after a crash;
+   * one that couldn't is tried again (`#sweepAgain`). A run whose CLI never started left nothing.
+   */
+  #endRun(live: Live, run: RunProcesses, spareCli = false, attempt = 0): void {
+    if (this.#swept.has(run) || (run.cli === undefined && run.groups.length === 0)) return;
+    live.ending ??= new Set();
+    live.ending.add(run);
+    this.#keepGroups(live);
+    this.#track(
+      run.sweep({ spareCli }).done.then((r) => {
+        if (!r.complete) {
+          this.#sweepAgain(`session ${live.sessionId}: the sweep`, attempt, () =>
+            this.#endRun(live, run, spareCli, attempt + 1),
+          );
+          return;
+        }
+        this.#sweptOk();
+        if (spareCli) return;
+        this.#swept.add(run);
+        live.ending?.delete(run);
+        this.#keepGroups(live);
+      }),
+    );
+  }
+
+  /** The kill switch's sweep of a live session's run: the CLI and its group spared, its process kept warm. */
+  #switchSweep(live: Live, run: RunProcesses, attempt = 0): void {
+    if (run.cli === undefined && run.groups.length === 0) return;
+    this.#track(
+      run.sweep({ spareCli: true }).done.then((r) => {
+        if (r.complete) this.#sweptOk();
+        else if (live.run === run)
+          this.#sweepAgain(`session ${live.sessionId}: the kill switch's sweep`, attempt, () =>
+            this.#switchSweep(live, run, attempt + 1),
+          );
+      }),
+    );
+  }
+
+  /** fushid's start: what the last fushid's sessions left (`#leftovers`), and this persona's tags. */
+  #sweepLeftovers(attempt = 0): void {
+    const groups = [...this.#leftovers.values()].flat();
+    // Its SIGKILL pass lists again: by then this fushid's own sessions may run, with tags of its own.
+    // A leaderless group nobody saw alive within the crash window may have emptied while fushid was down.
+    const swept = endStragglers(
+      {
+        tagged: (t) => t.startsWith(`${this.#scope}.`) && !this.#issued.has(t),
+        groups: () => groups,
+        crashWindowMs: CRASH_WINDOW_MS,
+      },
+      this.#o.log,
+      undefined,
+      this.#o.sweepReads,
+    );
+    this.#track(
+      swept.done.then((r) => {
+        const { groups: g, pids } = r.ended;
+        if (g.length + pids.length > 0)
+          this.#o.log?.(
+            `ended what the last fushid's sessions left: groups ${g.join(", ") || "none"}; processes ${pids.join(", ") || "none"}`,
+          );
+        if (!r.complete) {
+          this.#sweepAgain("the sweep of what the last fushid's sessions left", attempt, () =>
+            this.#sweepLeftovers(attempt + 1),
+          );
+          return;
+        }
+        this.#sweptOk();
+        const sessions = [...this.#leftovers.keys()];
+        this.#leftovers.clear();
+        for (const sid of sessions) {
+          const live = this.#live.get(sid);
+          if (live) this.#keepGroups(live);
+          else
+            try {
+              updateSession(this.#o.db, sid, { cliGroups: null });
+            } catch {}
+        }
+      }),
+    );
+  }
+
+  /**
+   * A sweep that couldn't list everything (fail closed): what it was for stays recorded, the owner hears it
+   * once until a sweep works again, and it is tried again after 2 s, 10 s, 1 min, then every 5 min.
+   */
+  #sweepAgain(what: string, attempt: number, again: () => void): void {
+    const ms = [2_000, 10_000, 60_000][attempt] ?? 300_000;
+    this.#o.log?.(`${what} couldn't list every process, so something may still run: again in ${ms / 1000} s`);
+    if (!this.#sweepTrouble) {
+      this.#sweepTrouble = true;
+      this.#o.ownerLine?.(
+        "I couldn't list this Mac's processes (`ps` failed or took too long), so something a session started may still be running. I'll keep trying.",
+      );
+    }
+    const t = setTimeout(again, ms);
+    t.unref?.();
+  }
+
+  #sweptOk(): void {
+    if (!this.#sweepTrouble) return;
+    this.#sweepTrouble = false;
+    this.#o.log?.("process listings work again: the sweeps finished");
+  }
+
+  /** The groups not yet swept (the session's runs', and what the last fushid left), on its row. */
+  #keepGroups(live: Live): void {
+    const groups = [
+      ...(this.#leftovers.get(live.sessionId) ?? []),
+      ...[...(live.ending ?? []), ...(live.run ? [live.run] : [])].flatMap((r) => r.groups),
+    ];
+    try {
+      updateSession(this.#o.db, live.sessionId, { cliGroups: groups.length > 0 ? groups : null });
+    } catch (err) {
+      this.#o.log?.(`session ${live.sessionId}: its process groups weren't kept: ${(err as Error).message}`);
+    }
+  }
+
+  /** A sweep whose SIGKILL pass is still due: a shutdown waits for it. */
+  #track(done: Promise<unknown>): void {
+    this.#sweeps.add(done);
+    void done.finally(() => this.#sweeps.delete(done));
   }
 
   /** T12 G6, Q7: the turn's repo-memory changes; the owner's line for an unmarked session's, if any. */

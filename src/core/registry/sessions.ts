@@ -44,6 +44,11 @@ export interface SessionRow {
   cliPgid: number | undefined;
   /** When its CLI's process started (the orphan check at start compares it to the process now there). */
   cliStartedAt: string | undefined;
+  /**
+   * The process groups its commands made, with when each was seen (ms), until its process's sweep ended
+   * them: a start after a crash ends what is left in them (src/core/process/tree.ts `RunProcesses`).
+   */
+  cliGroups: Array<{ pgid: number; at: number; seen?: number }>;
   model: string | undefined;
   cwd: string | undefined;
   dial: Dial | undefined;
@@ -78,6 +83,7 @@ interface Row {
   stopped_by: string | null;
   cli_pgid: number | null;
   cli_started_at: string | null;
+  cli_groups: string | null;
   model: string | null;
   cwd: string | null;
   dial: Dial | null;
@@ -86,6 +92,29 @@ interface Row {
 }
 
 const u = <T>(v: T | null): T | undefined => v ?? undefined;
+
+/** The recorded process groups from their column: whatever isn't a positive pgid with a time is left out. */
+function groupsOf(text: string | null): Array<{ pgid: number; at: number; seen?: number }> {
+  if (!text) return [];
+  try {
+    const v = JSON.parse(text) as unknown;
+    if (!Array.isArray(v)) return [];
+    return v.flatMap((g) =>
+      g && Number.isInteger(g.pgid) && g.pgid > 1 && Number.isFinite(g.at)
+        ? [{ pgid: g.pgid, at: g.at, ...(Number.isFinite(g.seen) ? { seen: g.seen } : {}) }]
+        : [],
+    );
+  } catch {
+    return [];
+  }
+}
+
+/** Sessions whose commands' process groups are still recorded (a sweep never finished: a crash). */
+export function sessionsWithGroups(db: Db): SessionRow[] {
+  return (db.prepare("SELECT * FROM sessions WHERE cli_groups IS NOT NULL").all() as unknown as Row[]).map(
+    fromRow,
+  );
+}
 
 const fromRow = (r: Row): SessionRow => ({
   sessionId: r.session_id,
@@ -113,6 +142,7 @@ const fromRow = (r: Row): SessionRow => ({
   stoppedBy: u(r.stopped_by),
   cliPgid: u(r.cli_pgid),
   cliStartedAt: u(r.cli_started_at),
+  cliGroups: groupsOf(r.cli_groups),
   model: u(r.model),
   cwd: u(r.cwd),
   dial: u(r.dial),
@@ -211,6 +241,7 @@ export interface SessionPatch {
   stoppedBy?: string | null;
   cliPgid?: number | null;
   cliStartedAt?: string | null;
+  cliGroups?: ReadonlyArray<{ pgid: number; at: number; seen?: number }> | null;
   closedAt?: string;
   lastActivityAt?: string;
 }
@@ -230,6 +261,7 @@ const COLUMNS: Record<keyof SessionPatch, string> = {
   stoppedBy: "stopped_by",
   cliPgid: "cli_pgid",
   cliStartedAt: "cli_started_at",
+  cliGroups: "cli_groups",
   closedAt: "closed_at",
   lastActivityAt: "last_activity_at",
 };

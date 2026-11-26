@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { approvedLine, gateLine, gateToken } from "../src/core/process/tree.ts";
 import { withoutTmpdir, withTmpdir } from "../src/core/sessions/guard.ts";
 import { bashTmpdir } from "../src/core/sessions/profiles.ts";
 
@@ -24,5 +25,22 @@ describe("a session's shell $TMPDIR", () => {
     assert.equal(withoutTmpdir(run, "/a b/it's"), "cd x && echo $TMPDIR");
     assert.equal(withoutTmpdir("ls", "/a b/it's"), "ls");
     assert.equal(withoutTmpdir(run, undefined), run);
+  });
+  it("is followed by the gate line, which display takes off too, and only fushid's own", () => {
+    // The shell stops itself until fushid records its process group (src/core/process/tree.ts).
+    const token = gateToken("toolu_01ABC");
+    assert.match(token, /^[0-9a-f]{16}$/);
+    assert.equal(gateLine(token), `: fushi-gate ${token}; kill -STOP $$\n`);
+    const run = withTmpdir(`${gateLine(token)}ls -la`, "/t/s1");
+    assert.equal(run, `export TMPDIR='/t/s1'\n: fushi-gate ${token}; kill -STOP $$\nls -la`);
+    assert.equal(withoutTmpdir(run, "/t/s1"), "ls -la");
+    assert.equal(withoutTmpdir(`${gateLine(token)}ls`, undefined), "ls");
+    // An approved outlive-the-session command's line (owner decision 10) comes off the same way.
+    const approved = approvedLine("a".repeat(32));
+    assert.equal(approved, `unset FUSHI_RUN; : fushi-approved ${"a".repeat(32)}; kill -STOP $$\n`);
+    assert.equal(withoutTmpdir(withTmpdir(`${approved}nohup ./w &`, "/t/s1"), "/t/s1"), "nohup ./w &");
+    // A gate line the model wrote itself, later in its command, is its own text: left as written.
+    const own = `ls\n${gateLine(token)}`;
+    assert.equal(withoutTmpdir(withTmpdir(own, "/t/s1"), "/t/s1"), own);
   });
 });

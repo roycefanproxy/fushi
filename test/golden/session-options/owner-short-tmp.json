@@ -507,6 +507,7 @@
     "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS": "1",
     "CLAUDE_CODE_TMPDIR": "<shell-tmp>/<session>",
     "CLAUDE_CONFIG_DIR": "<home>/fushi/claude",
+    "FUSHI_RUN": "<scope>.<random>",
     "HOME": "<home>",
     "PATH": "<PATH>",
     "SSH_AUTH_SOCK": "/tmp/agent.sock"

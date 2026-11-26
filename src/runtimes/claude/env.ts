@@ -5,8 +5,9 @@
 // `CLAUDE_CONFIG_DIR`, so its login, settings and transcripts never mix with the owner's `~/.claude`,
 // session-state events (`CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS`, whose `idle` ends a turn), the Bash time
 // limit (`BASH_DEFAULT_TIMEOUT_MS` and `BASH_MAX_TIMEOUT_MS`, persona `sessions.bashTimeoutSeconds.<profile>`;
-// the guard caps each call's `timeout` too), and never gets `CLAUDE_CODE_RESUME_INTERRUPTED_TURN`, which
-// would redo an interrupted turn on resume.
+// the guard caps each call's `timeout` too), its run's tag (`FUSHI_RUN`, src/core/process/tree.ts: every
+// process the CLI starts inherits it, and fushid sweeps by it), and never gets
+// `CLAUDE_CODE_RESUME_INTERRUPTED_TURN`, which would redo an interrupted turn on resume.
 //
 // The process is started by `claudeCodeSpawner`, the Agent SDK's `spawnClaudeCodeProcess`, through the
 // shared spawn helper: own process group, argv only. The SDK hands it an environment built from
@@ -21,6 +22,7 @@ import {
   spawnStreaming,
   streamingEnv,
 } from "../../core/process/spawn.ts";
+import { RUN_VAR } from "../../core/process/tree.ts";
 import type { SessionProfile } from "../../core/registry/index.ts";
 import type { Secrets } from "../../core/secrets/file.ts";
 import { type ProfileMark, profileDef } from "../../core/sessions/profile-registry.ts";
@@ -108,6 +110,8 @@ export interface SessionEnvOptions {
   bashTimeoutMs?: number;
   /** The session's `$TMPDIR` (a coding session's scratch folder, T12 G7). */
   tmpdir?: string;
+  /** The run's tag, set as `FUSHI_RUN` (src/core/process/tree.ts `RUN_VAR`). */
+  run?: string;
   /**
    * The root of the CLI's own temp folder (`CLAUDE_CODE_TMPDIR`): the session's scratch. The CLI's Bash
    * sets `$TMPDIR` to `<root>/claude-<uid>` whatever the process was given, so without this every session
@@ -128,7 +132,7 @@ export interface SessionEnvOptions {
   devToolDirs?: readonly string[];
 }
 
-/** What every session's Claude Code process is set: its config folder and the Bash time limit. */
+/** What every session's Claude Code process is set: its config folder, the Bash time limit, its run's tag. */
 function ownVariables(o: SessionEnvOptions): Record<string, string> {
   // `session_state_changed`: its `idle` is the CLI's own word that a turn is over, background work and
   // the continuation it wakes included (the session manager ends a turn on it).
@@ -141,6 +145,7 @@ function ownVariables(o: SessionEnvOptions): Record<string, string> {
     set.BASH_MAX_TIMEOUT_MS = String(o.bashTimeoutMs);
   }
   if (o.tmpdir !== undefined) set.TMPDIR = o.tmpdir;
+  if (o.run !== undefined) set[RUN_VAR] = o.run;
   if (o.cliTmpRoot !== undefined) set.CLAUDE_CODE_TMPDIR = o.cliTmpRoot;
   if (o.configHome !== undefined) {
     set.GIT_CONFIG_GLOBAL = "/dev/null";

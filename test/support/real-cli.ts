@@ -87,9 +87,13 @@ export function sandboxedBash(o: {
 /**
  * The scripted stand-in for the Messages API on a localhost port: each main-loop request gets the next of
  * `calls` as a tool call (then "done"), and each call's result, as the CLI reported it, is kept by its
- * tool-use ID (`toolu_<n>`).
+ * tool-use ID (`toolu_<n>`). `before(n)`: awaited before the reply that is call `n` (or "done", at
+ * `calls.length`), so a test can hold the turn open there.
  */
-export async function scriptedApi(calls: readonly ScriptedCall[]): Promise<{
+export async function scriptedApi(
+  calls: readonly ScriptedCall[],
+  o2: { before?: (next: number) => Promise<void> | undefined } = {},
+): Promise<{
   outputs: Map<string, string>;
   server: ReturnType<typeof createServer>;
   port: number;
@@ -121,11 +125,19 @@ export async function scriptedApi(calls: readonly ScriptedCall[]): Promise<{
             outputs.set(b.tool_use_id, textOf(b.content));
       // Only the main loop (it offers tools) runs the script; any side request (WebFetch's summary of a
       // page) gets a plain answer.
-      if (!r.tools?.length || next >= o.calls.length) reply(res, r.model, { text: "done" });
-      else {
-        const i = next++;
-        reply(res, r.model, { id: `toolu_${i}`, call: o.calls[i] as ScriptedCall });
+      if (!r.tools?.length) {
+        reply(res, r.model, { text: "done" });
+        return;
       }
+      const i = next < o.calls.length ? next++ : o.calls.length;
+      void (async () => {
+        await o2.before?.(i);
+        // The CLI may be gone by then (a stop, a kill): nothing to answer.
+        res.on("error", () => {});
+        if (res.destroyed || res.writableEnded) return;
+        if (i >= o.calls.length) reply(res, r.model, { text: "done" });
+        else reply(res, r.model, { id: `toolu_${i}`, call: o.calls[i] as ScriptedCall });
+      })();
     });
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));

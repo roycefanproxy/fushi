@@ -94,6 +94,7 @@ export function claudeRuntime(o: { sdk?: ClaudeSdk } = {}): ClaudeRuntime {
         claudeConfigDir: spec.paths.claudeConfigDir,
         ...(spec.env.bashTimeoutMs !== undefined ? { bashTimeoutMs: spec.env.bashTimeoutMs } : {}),
         ...(spec.env.tmpdir !== undefined ? { tmpdir: spec.env.tmpdir } : {}),
+        ...(spec.env.run !== undefined ? { run: spec.env.run } : {}),
         // Safeguards §2.3 and §3 (no shared /tmp): an owner or restricted coding session's CLI keeps its
         // per-command files in the session's own short shell $TMPDIR. With a long one the CLI falls back to the
         // shared /tmp/claude-<uid>, and makes it writable to the session's commands (profiles.ts `codingCliTmp`).

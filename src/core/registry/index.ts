@@ -328,6 +328,7 @@ export {
   type SessionProfile,
   type SessionRow,
   sessionMarkNow,
+  sessionsWithGroups,
   type TranscriptRow,
   updateSession,
 } from "./sessions.ts";

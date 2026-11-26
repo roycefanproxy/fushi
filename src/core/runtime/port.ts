@@ -217,6 +217,11 @@ export interface RuntimeSessionSpec {
     include?: readonly string[];
     bashTimeoutMs?: number;
     tmpdir?: string;
+    /**
+     * The run's tag (src/core/process/tree.ts `RUN_VAR`): set in the process's environment, so everything it
+     * starts carries it, and fushid's sweep finds what outlived the process by it.
+     */
+    run?: string;
   };
   /** The hosts the session's sandbox may reach: the network floor's private ones (safeguards §3). */
   internalHosts: readonly string[];

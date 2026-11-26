@@ -265,7 +265,7 @@ The result goes to `Sessions.deliver(episodeId, composed)`; `continue` from the 
 | `chat_messages (message_id PK, chat_id, episode_id?, sender, from_fushi, sent_at, thread_id, parent_id, root_id, text ≤ 4 KiB)`, 7-day retention | rule 3 for FUSHI's and people's messages; quoted text for the session (the event carries only `parentId`) |
 | `route_asks (ask_id, chat_id, asker, held dedup IDs, candidates, ask_message_id, expires_at, status)` | step 4 across a restart |
 | `routing_decisions (dedup_id, chat_id, episode_id, method, candidates, model_ms, at)` | audit, T17 routing grades, T19 corrections |
-| `sessions` + `stopped_at`, `stopped_by`, `cli_pgid`, `cli_started_at`, `model` | per-session stop; orphan cleanup |
+| `sessions` + `stopped_at`, `stopped_by`, `cli_pgid`, `cli_started_at`, `cli_groups`, `model` | per-session stop; orphan cleanup (`cli_groups`: the process groups its commands made, until its sweep ended them; safeguards §7 step 4) |
 | `transcript (entry_id, session_id, seq, role, text ≤ 16 KiB, truncated, at)` | `sessions.show` beyond the 10,000-event window, written with each `session.message` |
 | `session_reads (session_id, line_hash)`, capped 50,000 per session | T9's overlap check survives a resume |
 

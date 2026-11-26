@@ -104,6 +104,11 @@ export interface RiskVerdict {
    * verb: the guard's write scope reads them (an owner session's grant cards, the never-writable places).
    */
   writes: WriteTarget[];
+  /**
+   * The call starts a process that outlives the session (`setsid`, `nohup`, `disown`: `outside-run`). Once
+   * the owner approves it, it runs exempt from the session's sweep (safeguards §10, decision 10).
+   */
+  outlives?: true;
 }
 
 /** A path a call deletes, overwrites, creates or edits. */
@@ -116,6 +121,7 @@ class Verdict {
   readonly reasons = new Set<string>();
   readonly writes: WriteTarget[] = [];
   floor = false;
+  outlives = false;
   /** The sandbox is the file boundary: `files` reasons are dropped. */
   readonly #sandboxFiles: boolean;
   constructor(sandboxFiles = false) {
@@ -138,6 +144,7 @@ class Verdict {
       floor: this.floor,
       reasons: [...this.reasons],
       writes: this.writes,
+      ...(this.outlives ? { outlives: true as const } : {}),
     };
   }
 }
@@ -537,6 +544,7 @@ class BashClassifier {
       else if (BACKGROUND.has(t)) {
         // Safeguards §3: a process that outlives the session (and its kill) runs outside its control.
         v.risky(`outside-run: ${t} starts a process that outlives the session`);
+        v.outlives = true;
         words = t === "setsid" ? skipOptions(words.slice(1), new Set()) : words.slice(1);
       } else if (WRAPPERS.has(t)) words = words.slice(1);
       else if (t === "sudo" || t === "doas") {

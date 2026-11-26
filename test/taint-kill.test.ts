@@ -10,15 +10,37 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { resolvePaths } from "../src/core/config/load.ts";
-import { type StreamingChild, spawnProcess } from "../src/core/process/spawn.ts";
+import { type StreamingChild, spawnProcess, spawnStreaming } from "../src/core/process/spawn.ts";
 import {
+  approvedLine,
+  bootTimeMs,
+  CRASH_WINDOW_MS,
   descendants,
+  endStragglers,
+  type GateProbe,
+  type GateRow,
+  gateLine,
+  gateToken,
   killTree,
+  type MemberRow,
+  memberTable,
+  newRunTag,
   notThatCli,
+  parseEtime,
+  parseGateTable,
+  parseMemberTable,
   parseProcessTable,
   processInfo,
+  RUN_VAR,
+  RunProcesses,
+  readTags,
+  runScope,
+  sparingApproved,
+  stragglers,
+  sweep,
+  TagScan,
 } from "../src/core/process/tree.ts";
-import { getSession } from "../src/core/registry/index.ts";
+import { getSession, updateSession } from "../src/core/registry/index.ts";
 import { bashTmpdir } from "../src/core/sessions/profiles.ts";
 import { claudeCodeSpawner } from "../src/runtimes/claude/env.ts";
 import { claudeRuntime } from "../src/runtimes/claude/index.ts";
@@ -26,7 +48,7 @@ import { sessionOptions } from "../src/runtimes/claude/options.ts";
 import { LARK_NEVER } from "./support/modules.ts";
 import { realCli, type ScriptedCall, scriptedApi } from "./support/real-cli.ts";
 import { NO_REAL_SANDBOX } from "./support/sandbox.ts";
-import { dm, harness } from "./support/sessions-world.ts";
+import { dm, harness, started } from "./support/sessions-world.ts";
 
 const alive = (pid: number): boolean => {
   try {
@@ -268,5 +290,657 @@ describe("a CLI the last fushid left: checked before anything under it is killed
   it("reads one process with ps", () => {
     const me = processInfo(process.pid);
     assert.ok(me && me.startMs <= Date.now() && /node/.test(me.command), JSON.stringify(me));
+  });
+});
+
+// ---- What a command left outside the tree (h1): the run's tag, its recorded groups, the sweep ----
+
+const SCOPE = runScope("/home/o/.fushi", "fushi");
+const TAG = `${SCOPE}.${"a".repeat(32)}`;
+const OTHER_PERSONA = `${runScope("/home/o/.fushi", "work")}.${"b".repeat(32)}`;
+const OTHER_HOME = `${runScope("/tmp/t/.fushi", "fushi")}.${"c".repeat(32)}`;
+
+/** A `ps -o pid=,command=` line. */
+const psLine = (pid: number, rest: string) => `${String(pid).padStart(6)} ${rest}`;
+
+/** A detached child of this test: it leads its own group, so its pgid is its pid. */
+const child = (argv: string[], set: Record<string, string> = {}) =>
+  spawnStreaming(argv, { env: { kind: "allowlist" }, secrets: new Map(), set });
+
+describe("a session's run: its tag", () => {
+  it("a run's tag: the persona's scope (one per FUSHI home and persona) and 128 random bits", () => {
+    assert.match(SCOPE, /^[0-9a-f]{16}$/);
+    assert.equal(runScope("/home/o/.fushi/", "fushi"), SCOPE, "the same home, however it is spelled");
+    assert.notEqual(runScope("/home/o/.fushi", "work"), SCOPE, "another persona");
+    assert.notEqual(runScope("/tmp/t/.fushi", "fushi"), SCOPE, "another home");
+    const a = newRunTag(SCOPE);
+    assert.match(a, new RegExp(`^${SCOPE}\\.[0-9a-f]{32}$`));
+    assert.notEqual(newRunTag(SCOPE), a);
+    assert.throws(() => newRunTag("not a scope"), /not a run scope/);
+  });
+
+  it("reads `ps -E`'s environment part only, streamed: a command line's mention, or no whole word, is never a tag; any chunking reads the same", () => {
+    const lines: Array<[number, string, string]> = [
+      // A node loop the session started: its environment shows the tag.
+      [101, "node -e setInterval(()=>{},1000)", ` PATH=/usr/bin ${RUN_VAR}=${TAG} HOME=/home/o`],
+      // The owner's own grep for it: the tag is in its command line, its environment has none.
+      [102, `grep ${RUN_VAR}=${TAG} /tmp/log`, " PATH=/usr/bin HOME=/home/o"],
+      // A shell loop (a platform binary on macOS 26): `ps -E` shows no environment at all.
+      [103, "sh -c while :; do sleep 1; done", ""],
+      // An argument with a newline is one line (`ps` writes \012), never a row of its own.
+      [104, `node x\\012  999 ${RUN_VAR}=${TAG}`, " HOME=/home/o"],
+      // Only a whole `NAME=value` word counts.
+      [105, "node y", ` X${RUN_VAR}=${TAG} ${RUN_VAR}=${TAG}x`],
+      // Another persona's process: its tag reads, and the selection never takes it (below).
+      [106, "node z", ` ${RUN_VAR}=${OTHER_PERSONA}`],
+      // A command line of 2 MB: read in pieces, its tag found all the same.
+      [108, `node ${"q".repeat(2_000_000)}`, ` ${RUN_VAR}=${TAG}`],
+    ];
+    const plain = `${lines.map(([pid, c]) => psLine(pid, c)).join("\n")}\n${psLine(107, "sh")}\n`;
+    // 107 exec'd between the two listings: its command lines differ, so its environment can't be told apart.
+    const withEnv = `${lines.map(([pid, c, env]) => psLine(pid, c + env)).join("\n")}\n${psLine(107, `node w ${RUN_VAR}=${TAG}`)}\n`;
+    const read = (size: number) => {
+      const scan = new TagScan();
+      for (let i = 0; i < plain.length; i += size) scan.plain(plain.slice(i, i + size));
+      for (let i = 0; i < withEnv.length; i += size) scan.withEnv(withEnv.slice(i, i + size));
+      return Object.fromEntries([...scan.tags].sort(([a], [b]) => a - b));
+    };
+    const expected = { 101: [TAG], 106: [OTHER_PERSONA], 108: [TAG] };
+    assert.deepEqual(read(1 << 20), expected);
+    for (const size of [1, 7, 61, 4096]) assert.deepEqual(read(size), expected, `chunks of ${size}`);
+  });
+
+  it("[mac] the real `ps -E`: a node process's tag is found; a command line's, another persona's or another home's never match", {
+    skip: process.platform !== "darwin" && "macOS's ps -E",
+  }, async () => {
+    const mine = newRunTag(runScope(tmpdir(), `sweep-${process.pid}`));
+    const otherPersona = newRunTag(runScope(tmpdir(), `other-${process.pid}`));
+    const otherHome = newRunTag(runScope(join(tmpdir(), "elsewhere"), `sweep-${process.pid}`));
+    const loop = "setInterval(() => {}, 1000)";
+    const kids = {
+      tagged: child([process.execPath, "-e", loop], { [RUN_VAR]: mine }),
+      platform: child(["/bin/sleep", "300"], { [RUN_VAR]: mine }),
+      mentioned: child([process.execPath, "-e", loop, `${RUN_VAR}=${mine}`]),
+      otherPersona: child([process.execPath, "-e", loop], { [RUN_VAR]: otherPersona }),
+      otherHome: child([process.execPath, "-e", loop], { [RUN_VAR]: otherHome }),
+    };
+    try {
+      await until(() => Object.values(kids).every((k) => k.pid !== undefined && alive(k.pid)), 5_000);
+      await new Promise((r) => setTimeout(r, 300));
+      const tags = (await readTags()) as Map<number, string[]>;
+      assert.ok(tags, "the listing worked");
+      const of = (k: StreamingChild) => tags.get(k.pid as number) ?? [];
+      assert.deepEqual(of(kids.tagged), [mine]);
+      assert.deepEqual(of(kids.mentioned), [], "a command line's mention is never a tag");
+      assert.deepEqual(of(kids.otherPersona), [otherPersona]);
+      assert.deepEqual(of(kids.otherHome), [otherHome]);
+      // Whether `ps -E` shows a platform binary's environment depends on the macOS version: 26 hides it,
+      // older ones show it. Hidden, its recorded group finds it; shown, its tag does, and it is ended too.
+      const shown = of(kids.platform).length === 1;
+      assert.deepEqual(of(kids.platform), shown ? [mine] : []);
+      const r = await endStragglers({ tagged: (t) => t === mine }, undefined, 100).done;
+      assert.equal(r.complete, true);
+      assert.deepEqual(
+        [...r.ended.pids].sort(),
+        [kids.tagged.pid, ...(shown ? [kids.platform.pid] : [])].sort(),
+      );
+      await until(() => !alive(kids.tagged.pid as number), 5_000);
+      if (shown) await until(() => !alive(kids.platform.pid as number), 5_000);
+      else assert.ok(alive(kids.platform.pid as number), "no tag shown, no recorded group: left alone");
+      for (const k of [kids.mentioned, kids.otherPersona, kids.otherHome]) assert.ok(alive(k.pid as number));
+    } finally {
+      for (const k of Object.values(kids)) k.kill("SIGKILL");
+    }
+  });
+});
+
+describe("a session's run: the sweep", () => {
+  const now = 10_000_000_000;
+  const row = (pid: number, pgid: number, startMs = now - 60_000, ppid = 1): MemberRow => ({
+    pid,
+    ppid,
+    pgid,
+    startMs,
+  });
+
+  it("reads the bounded table: pids, groups and ages only", () => {
+    const rows = parseMemberTable(
+      ["  100     1   100      01:00", "  200   100   200 1-00:00:05", "x"].join("\n"),
+      now,
+    );
+    assert.deepEqual(rows, [
+      { pid: 100, ppid: 1, pgid: 100, startMs: now - 60_000 },
+      { pid: 200, ppid: 100, pgid: 200, startMs: now - 86_405_000 },
+    ]);
+    assert.equal(parseEtime("1-02:03:04"), ((26 * 60 + 3) * 60 + 4) * 1000);
+    assert.equal(parseEtime("05:06"), 306_000);
+    assert.equal(parseEtime("x"), undefined);
+    // The real one works here, whatever the platform's `ps` (the gate's and the sweep's flags alike).
+    const me = memberTable()?.find((r) => r.pid === process.pid);
+    assert.ok(me && me.startMs <= Date.now(), JSON.stringify(me));
+  });
+
+  it("ends the run's tagged processes and their groups, and its recorded groups; never another persona's, fushid's, an approved shell's or a reused pid's", () => {
+    const members = [
+      row(100, 100), // fushid
+      row(200, 200, now - 60_000, 100), // the run's CLI
+      row(300, 300), // a node loop its command left
+      row(301, 300), // its child, an env -i'd one: no tag, same group
+      row(400, 400), // another persona's
+      row(450, 450), // another FUSHI home's (a test's)
+      row(500, 500), // the owner's own
+      row(601, 600), // a recorded group whose leader (600) is gone: a platform binary the shell left
+      row(700, 700, now + 30_000), // a recorded group whose leader's pid was reused since
+      row(800, 100), // something tagged in fushid's own group: never
+      row(901, 900), // an approved shell's group (decision 10)
+      row(1001, 1000), // a leaderless relay: its record a day old, every member young, seen alive just now
+      row(1101, 1100), // a leaderless group last seen alive two hours ago (fushid was down since)
+    ];
+    const tags = new Map<number, string[]>([
+      [200, [TAG]],
+      [300, [TAG]],
+      [400, [OTHER_PERSONA]],
+      [450, [OTHER_HOME]],
+      [800, [TAG]],
+      [901, [TAG]],
+    ]);
+    const day = now - 24 * 60 * 60_000;
+    const groups = () => [
+      { pgid: 600, at: now - 10_000 },
+      { pgid: 700, at: now - 10_000 },
+      { pgid: 900, at: now - 10_000 },
+      { pgid: 950, at: now - 10_000 }, // empty now
+      { pgid: 100, at: now }, // fushid's own: never
+      { pgid: 1000, at: day, seen: now - 30_000 },
+      { pgid: 1100, at: day, seen: now - 2 * 60 * 60_000 },
+    ];
+    const spec = { tagged: (t: string) => t === TAG, groups, spareGroups: () => [900] };
+    const run = stragglers(members, tags, spec, 100, now);
+    assert.deepEqual(run.pids.sort(), [200, 300]);
+    // Within a live run a leaderless group is always ended, however old its record (a look drops one it sees
+    // empty, so its pgid has been that group's all along): the relay, and the one last seen long ago.
+    assert.deepEqual(
+      run.groups.sort((a, b) => a - b),
+      [200, 300, 600, 1000, 1100],
+    );
+    // The kill switch keeps the warm process: its CLI and the CLI's group.
+    const ks = stragglers(members, tags, { ...spec, spare: { pid: 200, pgid: 200 } }, 100, now);
+    assert.deepEqual(ks.pids, [300]);
+    assert.deepEqual(
+      ks.groups.sort((a, b) => a - b),
+      [300, 600, 1000, 1100],
+    );
+    // fushid's start: anything with this persona's scope, never another persona's or another home's; a
+    // leaderless group only if it was seen alive within the crash window.
+    const start = stragglers(
+      members,
+      tags,
+      { tagged: (t) => t.startsWith(`${SCOPE}.`), groups, crashWindowMs: CRASH_WINDOW_MS },
+      100,
+      now,
+    );
+    assert.deepEqual(
+      start.pids.sort((a, b) => a - b),
+      [200, 300, 901],
+    );
+    assert.ok(start.groups.includes(1000), "the relay, seen 30 s before the start");
+    assert.ok(!start.groups.includes(1100), "not seen since before the crash window");
+  });
+
+  it("fails closed: a tag listing that fails leaves the recorded groups ended and the sweep incomplete", async () => {
+    const loop = child(["/bin/sh", "-c", "while :; do sleep 1; done"]);
+    try {
+      await until(() => loop.pid !== undefined && alive(loop.pid), 5_000);
+      const pgid = loop.pid as number;
+      const r = await endStragglers(
+        { tagged: () => true, groups: () => [{ pgid, at: Date.now() }] },
+        undefined,
+        100,
+        { members: memberTable, tags: async () => undefined },
+      ).done;
+      assert.equal(r.complete, false, "the caller keeps its records and tries again");
+      assert.deepEqual(r.ended.groups, [pgid]);
+      await until(() => !alive(pgid), 5_000);
+      // And the bounded table failing too: nothing signalled, still incomplete, never "nothing left".
+      const none = await endStragglers(
+        { tagged: () => true, groups: () => [{ pgid: 4_000_000, at: 0 }] },
+        undefined,
+        100,
+        {
+          members: () => undefined,
+          tags: async () => new Map(),
+        },
+      ).done;
+      assert.deepEqual(none, { ended: { pids: [], groups: [] }, complete: false });
+    } finally {
+      loop.kill("SIGKILL");
+    }
+  });
+
+  it("[mac] a machine full of long command lines (the filler attack): the recorded group and the tagged loop still die", {
+    skip: process.platform !== "darwin" && "macOS's ps -E",
+  }, async () => {
+    // Each filler's arguments are ~1 MB (ARG_MAX): 75 of them (75 MB of listing) made the buffered `ps`
+    // (64 MB) fail with ENOBUFS, and the sweep end nothing. Read as a stream, they cost time only.
+    const tag = newRunTag(runScope(tmpdir(), `filler-${process.pid}`));
+    const big = "a".repeat(1_000_000);
+    const fillers = Array.from({ length: 75 }, () => child(["/bin/sh", "-c", "sleep 60; :", "x", big]));
+    const recorded = child(["/bin/sh", "-c", "while :; do sleep 1; done"]);
+    const tagged = child([process.execPath, "-e", "setInterval(() => {}, 1000)"], { [RUN_VAR]: tag });
+    try {
+      await until(
+        () => [...fillers, recorded, tagged].every((k) => k.pid !== undefined && alive(k.pid)),
+        10_000,
+      );
+      await new Promise((r) => setTimeout(r, 500));
+      const r = await endStragglers(
+        { tagged: (t) => t === tag, groups: () => [{ pgid: recorded.pid as number, at: Date.now() }] },
+        undefined,
+        100,
+      ).done;
+      assert.equal(r.complete, true);
+      await until(() => !alive(recorded.pid as number) && !alive(tagged.pid as number), 5_000);
+      assert.ok(
+        fillers.every((f) => alive(f.pid as number)),
+        "nothing else was touched",
+      );
+    } finally {
+      for (const k of [...fillers, recorded, tagged]) k.kill("SIGKILL");
+    }
+  });
+
+  it("a record from before this machine's last boot is no process's: the boot time reads", () => {
+    const boot = bootTimeMs();
+    assert.ok(
+      boot !== undefined && boot < Date.now() && boot > Date.now() - 10 * 365 * 86_400_000,
+      String(boot),
+    );
+  });
+});
+
+describe("a session's run: the gate records each command's group before it runs", () => {
+  /** A probe over a table the test sets, with the shells' command lines. */
+  function probe(rows: () => GateRow[], lines: Map<number, string>) {
+    const looks: number[] = [];
+    const resumed: number[] = [];
+    const p: GateProbe = {
+      resume: (pid) => resumed.push(pid),
+      table: async () => {
+        looks.push(Date.now());
+        return rows();
+      },
+      commands: async (pids) =>
+        new Map(pids.flatMap((pid) => (lines.has(pid) ? [[pid, lines.get(pid) as string]] : []))),
+    };
+    return { p, looks, resumed };
+  }
+
+  it("a stopped shell at its gate line: the groups under the CLI recorded, then every stopped leader under it resumed", async () => {
+    const token = gateToken("toolu_1");
+    const rows: GateRow[] = parseGateTable(
+      [
+        "100 1 100 Ss",
+        "200 100 200 S",
+        "300 200 300 Ts",
+        "301 300 300 S",
+        "400 200 400 S",
+        "500 1 500 T",
+      ].join("\n"),
+    );
+    const { p, resumed } = probe(() => rows, new Map([[300, `zsh -c eval '${gateLine(token)}ls'`]]));
+    const seen: number[][] = [];
+    const run = new RunProcesses(TAG, { probe: p, onGroups: (g) => seen.push(g.map((x) => x.pgid).sort()) });
+    run.attach(200);
+    assert.equal(run.gate("toolu_1"), gateLine(token));
+    await until(() => seen.length > 0, 2_000);
+    // Every group under the CLI but its own; never 500, a stopped process outside the tree, nor 301.
+    assert.deepEqual(seen, [[300, 400]]);
+    assert.deepEqual(resumed, [300]);
+    assert.equal(run.waiting("toolu_1"), false, "its shell was seen");
+    run.end();
+  });
+
+  it("looks on after a call ends (a background call ends before its shell stops), within deadlines, backing off", async () => {
+    let clock = 1_000_000;
+    const { p, looks } = probe(() => parseGateTable("200 100 200 S"), new Map());
+    const run = new RunProcesses(TAG, { probe: p, now: () => clock });
+    run.gate("toolu_2");
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(looks.length, 0, "no CLI yet: nothing to look under");
+    run.attach(200);
+    await until(() => looks.length >= 3, 2_000);
+    const gaps = looks.slice(1).map((t, i) => t - (looks[i] as number));
+    assert.ok((gaps.at(-1) ?? 0) >= (gaps[0] ?? 0), `backs off: ${gaps}`);
+    run.done("toolu_2");
+    assert.equal(run.waiting("toolu_2"), true, "still looked for after its call ended");
+    clock += 31_000;
+    await until(() => !run.waiting("toolu_2"), 2_000);
+    const n = looks.length;
+    await new Promise((r) => setTimeout(r, 500));
+    assert.ok(looks.length <= n + 1, "no more looks once it expired");
+    // A call allowed and never run: dropped at its deadline.
+    run.gate("toolu_3");
+    clock += 16 * 60_000;
+    await until(() => !run.waiting("toolu_3"), 2_000);
+    run.end();
+    assert.equal(run.gate("toolu_4"), gateLine(gateToken("toolu_4")), "a closing process's call still waits");
+    assert.equal(run.waiting("toolu_4"), false);
+  });
+
+  it("drops a recorded group as soon as a look sees it gone", async () => {
+    let rows = parseGateTable(["200 100 200 S", "300 200 300 Ts", "301 1 600 S"].join("\n"));
+    const seen: number[][] = [];
+    const { p } = probe(() => rows, new Map([[300, `x '${gateLine(gateToken("a"))}'`]]));
+    const run = new RunProcesses(TAG, { probe: p, onGroups: (g) => seen.push(g.map((x) => x.pgid)) });
+    run.attach(200);
+    run.record([600]);
+    run.gate("a");
+    await until(() => run.groups.some((g) => g.pgid === 300), 2_000);
+    rows = parseGateTable(["200 100 200 S", "300 200 300 S", "310 200 310 Ts"].join("\n"));
+    run.gate("b");
+    await until(() => !run.groups.some((g) => g.pgid === 600), 2_000);
+    assert.deepEqual(run.groups.map((g) => g.pgid).sort(), [300, 310]);
+    run.end();
+  });
+
+  it("records a close's listing too, once per group, never the CLI's own", () => {
+    const seen: number[] = [];
+    const run = new RunProcesses(TAG, { onGroups: (g) => seen.push(g.length) });
+    run.attach(200);
+    run.record([300, 400, 200, 1, 0], 5);
+    run.record([300], 9);
+    assert.deepEqual(run.groups, [
+      { pgid: 300, at: 5, seen: 5 },
+      { pgid: 400, at: 5, seen: 5 },
+    ]);
+    assert.deepEqual(seen, [2]);
+  });
+
+  it("the real gate (this platform's `ps`): a shell stopped at its gate line is recorded and resumed, also when its call ended first", async () => {
+    // The CLI is this test process; the shell its detached child. On Linux this checks procps lists them.
+    const run = new RunProcesses(TAG);
+    run.attach(process.pid);
+    const line = run.gate("toolu_bg").trimEnd();
+    // Like a `run_in_background` call: its PostToolUse comes as it starts, before its shell stops.
+    run.done("toolu_bg");
+    const sh = child(["/bin/sh", "-c", `sleep 0.3; ${line}; exit 0`]);
+    try {
+      await until(() => sh.exitCode !== null, 10_000);
+      assert.equal(sh.exitCode, 0, "resumed, it ran to the end");
+      assert.ok(run.groups.some((g) => g.pgid === sh.pid));
+      assert.equal(run.waiting("toolu_bg"), false);
+    } finally {
+      run.end();
+      sh.kill("SIGKILL");
+    }
+  });
+});
+
+describe("owner decision 10: a command approved to outlive the session is left alone", () => {
+  it("its line takes the tag out and stops its shell once; a fresh token per call", () => {
+    const run = new RunProcesses(TAG);
+    const line = run.approve("toolu_9");
+    const token = /: fushi-approved ([0-9a-f]{32}); kill -STOP \$\$\n$/.exec(line)?.[1] as string;
+    assert.equal(line, approvedLine(token));
+    assert.match(line, new RegExp(`^unset ${RUN_VAR}; `));
+    assert.notEqual(run.approve("toolu_10"), line);
+    assert.equal(run.waiting("toolu_9"), true);
+    run.end();
+  });
+
+  it("the approved shell is the CLI's own child, stopped at its line with no gate line; seen once, its group is never recorded; no text claims it", async () => {
+    // 300: the approved shell. 400: a gated shell whose command embeds the approved line. 510: a stopped
+    // grandchild with the approved line. Then 600: a second claim of the token, after the first was seen.
+    let table = parseGateTable(
+      [
+        "200 100 200 S",
+        "300 200 300 Ts",
+        "301 300 300 S",
+        "400 200 400 Ts",
+        "500 200 500 S",
+        "510 500 510 Ts",
+      ].join("\n"),
+    );
+    const lines = new Map<number, string>();
+    const resumed: number[] = [];
+    const run = new RunProcesses(TAG, {
+      probe: {
+        table: async () => table,
+        commands: async (pids) => new Map(pids.map((pid) => [pid, lines.get(pid) ?? "x"])),
+        resume: (pid) => resumed.push(pid),
+      },
+    });
+    const approved = run.approve("toolu_a");
+    const gate = run.gate("toolu_g");
+    lines.set(300, `zsh -c eval '${approved}nohup ./w &'`);
+    lines.set(400, `zsh -c eval '${gate}echo "${approved}"'`);
+    lines.set(510, `sh -c '${approved}'`);
+    run.attach(200);
+    await until(() => run.approvedGroups().length > 0, 2_000);
+    assert.deepEqual(run.approvedGroups(), [300]);
+    assert.deepEqual(run.groups.map((g) => g.pgid).sort(), [400, 500, 510]);
+    assert.deepEqual(resumed.sort(), [300, 400, 510], "every stopped leader under the CLI resumed");
+    table = parseGateTable(["200 100 200 S", "300 200 300 S", "600 200 600 Ts"].join("\n"));
+    lines.set(600, `zsh -c eval '${approved}x'`);
+    run.gate("toolu_h");
+    await until(() => run.groups.some((g) => g.pgid === 600), 2_000);
+    assert.deepEqual(run.approvedGroups(), [300], "the token was taken when the approved shell was seen");
+    run.end();
+  });
+
+  it("a close's listing leaves an approved shell's group out, its members with it", async () => {
+    const a = child(["/bin/sh", "-c", "sleep 300 & wait"]);
+    const b = child(["/bin/sh", "-c", "sleep 300"]);
+    try {
+      await until(() => [a, b].every((k) => k.pid !== undefined && alive(k.pid)), 5_000);
+      await new Promise((r) => setTimeout(r, 200));
+      const ap = a.pid as number;
+      const bp = b.pid as number;
+      const found = { groups: [ap, bp], pids: [ap, bp] };
+      assert.deepEqual(sparingApproved(found, [ap]), { groups: [bp], pids: [bp] });
+      assert.deepEqual(sparingApproved(found, []), found, "no approved shell: nothing kept");
+    } finally {
+      a.kill("SIGKILL");
+      b.kill("SIGKILL");
+    }
+  });
+});
+
+describe("fushid's start: what the last fushid's sessions left recorded", () => {
+  /** A session row of a fake world, and what a crashed fushid left recorded on it. */
+  async function leftover(groups: (now: number) => Array<{ pgid: number; at: number }>) {
+    const h = harness();
+    const { sid } = await started(h, "e1", dm("hi"));
+    updateSession(h.db, sid, { cliGroups: groups(Date.now()) });
+    return { h, sid };
+  }
+
+  it("fails closed: a sweep that can't list every process keeps the records, tells the owner once, and a later one clears them", async () => {
+    const loop = child(["/bin/sh", "-c", "while :; do sleep 1; done"]);
+    try {
+      await until(() => loop.pid !== undefined && alive(loop.pid), 5_000);
+      const pgid = loop.pid as number;
+      const { h, sid } = await leftover((now) => [{ pgid, at: now }]);
+      const lines: string[] = [];
+      const failing = harness({
+        db: h.db,
+        home: h.home,
+        realKills: true,
+        extra: {
+          sweepReads: { members: memberTable, tags: async () => undefined },
+          ownerLine: (t) => lines.push(t),
+        },
+      });
+      failing.mgr.reconcileAtStart();
+      // The recorded group still dies (the bounded table worked); the tags didn't read, so it isn't done.
+      await until(() => !alive(pgid), 5_000);
+      await until(() => lines.length > 0, 5_000);
+      assert.match(lines[0] as string, /couldn't list this Mac's processes/);
+      assert.deepEqual(
+        getSession(h.db, sid)?.cliGroups.map((g) => g.pgid),
+        [pgid],
+        "kept for the next try",
+      );
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(lines.length, 1, "told once");
+      const working = harness({ db: h.db, home: h.home, realKills: true });
+      working.mgr.reconcileAtStart();
+      await until(() => getSession(h.db, sid)?.cliGroups.length === 0, 5_000);
+    } finally {
+      loop.kill("SIGKILL");
+    }
+  });
+
+  it("a record from before this machine's last boot is dropped, never swept", async () => {
+    const other = child(["/bin/sh", "-c", "while :; do sleep 1; done"]);
+    try {
+      await until(() => other.pid !== undefined && alive(other.pid), 5_000);
+      const boot = bootTimeMs() as number;
+      const { h, sid } = await leftover(() => [{ pgid: other.pid as number, at: boot - 1_000 }]);
+      const next = harness({ db: h.db, home: h.home, realKills: true });
+      next.mgr.reconcileAtStart();
+      assert.deepEqual(getSession(h.db, sid)?.cliGroups, []);
+      await new Promise((r) => setTimeout(r, 800));
+      assert.ok(alive(other.pid as number), "someone else's group, with that pgid now");
+    } finally {
+      other.kill("SIGKILL");
+    }
+  });
+});
+
+describe("a relay, and when a recorded group was last seen alive", () => {
+  const H2 = 2 * 60 * 60_000;
+  /** Each generation starts the next in the same group, then exits: every member is young, its leader gone. */
+  const relay = () => child(["/bin/sh", "-c", "r() { ( sleep 0.5; r ) & }; r; sleep 0.3"]);
+  const inGroup = (pgid: number) => (memberTable() ?? []).filter((r) => r.pgid === pgid);
+
+  it("within a live run a relay whose record is two hours old dies: a leaderless group is never skipped there", async () => {
+    const r = relay();
+    const pgid = r.pid as number;
+    try {
+      await until(() => r.exitCode !== null, 5_000);
+      await new Promise((ok) => setTimeout(ok, 800));
+      assert.ok(inGroup(pgid).length > 0, "the relay runs on, its leader gone");
+      const now = Date.now();
+      // At start, seen two hours ago: skipped (it may have emptied while fushid was down).
+      const stale = stragglers(memberTable() ?? [], new Map(), {
+        tagged: () => false,
+        groups: () => [{ pgid, at: now - H2, seen: now - H2 }],
+        crashWindowMs: CRASH_WINDOW_MS,
+      });
+      assert.deepEqual(stale.groups, []);
+      // At start, seen just before the crash: ended.
+      const fresh = stragglers(memberTable() ?? [], new Map(), {
+        tagged: () => false,
+        groups: () => [{ pgid, at: now - H2, seen: now - 10_000 }],
+        crashWindowMs: CRASH_WINDOW_MS,
+      });
+      assert.deepEqual(fresh.groups, [pgid]);
+      const done = await endStragglers(
+        { tagged: () => false, groups: () => [{ pgid, at: now - H2 }] },
+        undefined,
+        200,
+      ).done;
+      assert.deepEqual(done.ended.groups, [pgid]);
+      await until(() => inGroup(pgid).length === 0, 5_000);
+    } finally {
+      try {
+        process.kill(-pgid, "SIGKILL");
+      } catch {}
+    }
+  });
+
+  it("the recorded groups get SIGKILL at the grace, whatever the tag listing takes", async () => {
+    const stubborn = child(["/bin/sh", "-c", "trap '' TERM; while :; do sleep 1; done"]);
+    const pgid = stubborn.pid as number;
+    try {
+      await until(() => alive(pgid), 5_000);
+      await new Promise((ok) => setTimeout(ok, 200));
+      const t0 = Date.now();
+      let tagsDone = false;
+      const swept = endStragglers(
+        { tagged: () => true, groups: () => [{ pgid, at: Date.now() }] },
+        undefined,
+        200,
+        {
+          members: memberTable,
+          tags: async () => {
+            await new Promise((ok) => setTimeout(ok, 3_000));
+            tagsDone = true;
+            return new Map();
+          },
+        },
+      );
+      await until(() => inGroup(pgid).length === 0, 5_000);
+      assert.ok(
+        Date.now() - t0 < 2_000 && !tagsDone,
+        `killed after ${Date.now() - t0} ms, before the tags came`,
+      );
+      assert.equal((await swept.done).complete, true);
+    } finally {
+      try {
+        process.kill(-pgid, "SIGKILL");
+      } catch {}
+    }
+  });
+
+  it("the watch: groups seen alive are kept with when, those seen gone are dropped, an approved shell's too, and the row hears every change", async () => {
+    let clock = 1_000_000;
+    let rows = parseGateTable(["200 100 200 S", "301 1 300 S", "401 1 400 S"].join("\n"));
+    const kept: Array<Array<{ pgid: number; seen?: number | undefined }>> = [];
+    const lines = new Map<number, string>();
+    const run = new RunProcesses(TAG, {
+      now: () => clock,
+      watchMs: 20,
+      onGroups: (g) => kept.push(g.map(({ pgid, seen }) => ({ pgid, seen }))),
+      probe: {
+        table: async () => rows,
+        commands: async (pids) => new Map(pids.map((pid) => [pid, lines.get(pid) ?? "x"])),
+        resume: () => {},
+      },
+    });
+    run.attach(200);
+    run.record([300, 400]);
+    clock += 31_000;
+    await until(() => kept.some((g) => g.some((x) => x.seen === clock)), 2_000);
+    // 400 is gone: dropped, and the row told.
+    rows = parseGateTable(["200 100 200 S", "301 1 300 S"].join("\n"));
+    await until(() => run.groups.length === 1, 2_000);
+    assert.deepEqual(
+      kept.at(-1)?.map((g) => g.pgid),
+      [300],
+    );
+    // An approved shell (the CLI's child at its line) whose group was recorded first: off the row at once.
+    const line = run.approve("toolu_a");
+    rows = parseGateTable(["200 100 200 S", "301 1 300 S", "500 200 500 Ts"].join("\n"));
+    run.record([500]);
+    lines.set(500, `zsh -c eval '${line}nohup ./w &'`);
+    await until(() => run.approvedGroups().includes(500), 2_000);
+    assert.ok(!run.groups.some((g) => g.pgid === 500));
+    assert.ok(!(kept.at(-1) ?? []).some((g) => g.pgid === 500), "the row no longer has it");
+    // The approved shell's group emptied: dropped too, so a later shell with that pid is never spared.
+    rows = parseGateTable(["200 100 200 S", "301 1 300 S"].join("\n"));
+    await until(() => run.approvedGroups().length === 0, 2_000);
+    // A reused pgid: 300 seen empty, dropped; the pgid back as someone else's group is never the run's.
+    rows = parseGateTable(["200 100 200 S"].join("\n"));
+    await until(() => run.groups.length === 0, 2_000);
+    rows = parseGateTable(["200 100 200 S", "300 1 300 S", "301 300 300 S"].join("\n"));
+    await new Promise((ok) => setTimeout(ok, 100));
+    assert.deepEqual(run.groups, []);
+    const back = parseMemberTable(
+      ["  300     1   300      00:05", "  301   300   300      00:05"].join("\n"),
+    );
+    assert.deepEqual(
+      stragglers(back, new Map(), { tagged: () => false, groups: () => run.groups }).groups,
+      [],
+    );
+    run.end();
+  });
+
+  it("a sweep shares one listing of each kind for every session it closes", async () => {
+    const swept = sweep(() =>
+      [1, 2, 3].map(() => endStragglers({ tagged: () => false, groups: () => [] }, undefined, 10)),
+    );
+    for (const s of swept) assert.equal((await s.done).complete, true);
   });
 });

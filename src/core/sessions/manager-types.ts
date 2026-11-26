@@ -22,6 +22,7 @@ import type { ToolSpec } from "../manifests/schema.ts";
 import type { SkillSet } from "../packs/skillsets.ts";
 import type { PeopleAccess } from "../people/index.ts";
 import type { StreamingChild } from "../process/spawn.ts";
+import type { RunProcesses, SweepReads } from "../process/tree.ts";
 import type { Emit, EventHub } from "../protocol/hub.ts";
 import type { AckScope, Db, SessionProfile } from "../registry/index.ts";
 import type { IdentifierPattern } from "../replychecks/checks.ts";
@@ -259,6 +260,10 @@ export interface SessionManagerOptions {
   clearTimer?: (handle: unknown) => void;
   /** SIGKILLs a process group left by the last fushid (tests replace it). */
   killGroup?: (pgid: number) => boolean;
+  /** What the sweeps read of the process table (src/core/process/tree.ts `SweepReads`; tests pass their own). */
+  sweepReads?: SweepReads;
+  /** The clock the runs' records keep (ms; tests back-date them). */
+  processClock?: () => number;
   newId?: () => string;
   /** `/fushi voice off` (T18): plain replies only. */
   voiceOff?: () => boolean;
@@ -586,6 +591,13 @@ export interface LiveTask {
 export interface Live {
   sessionId: string;
   profile: SessionProfile;
+  /**
+   * The current process's run (src/core/process/tree.ts `RunProcesses`): its tag, the process groups its
+   * commands made, the gate that records them.
+   */
+  run?: RunProcesses;
+  /** Runs of closed processes whose sweep hasn't ended: their groups stay on the session's row until then. */
+  ending?: Set<RunProcesses>;
   /** A job run's session (T13): its budget replaces the profile's turn limit; it takes no approvals. */
   job?: JobRunSpec;
   server: FushiServer;
