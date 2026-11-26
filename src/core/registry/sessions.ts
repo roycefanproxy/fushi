@@ -46,9 +46,10 @@ export interface SessionRow {
   cliStartedAt: string | undefined;
   /**
    * The process groups its commands made, with when each was seen (ms), until its process's sweep ended
-   * them: a start after a crash ends what is left in them (src/core/process/tree.ts `RunProcesses`).
+   * them: a start after a crash ends what is left in them (src/core/process/tree.ts `RunProcesses`), or
+   * asks the owner about them (`asked`, the leftover card).
    */
-  cliGroups: Array<{ pgid: number; at: number; seen?: number }>;
+  cliGroups: Array<{ pgid: number; at: number; seen?: number; asked?: number }>;
   model: string | undefined;
   cwd: string | undefined;
   dial: Dial | undefined;
@@ -94,14 +95,21 @@ interface Row {
 const u = <T>(v: T | null): T | undefined => v ?? undefined;
 
 /** The recorded process groups from their column: whatever isn't a positive pgid with a time is left out. */
-function groupsOf(text: string | null): Array<{ pgid: number; at: number; seen?: number }> {
+function groupsOf(text: string | null): Array<{ pgid: number; at: number; seen?: number; asked?: number }> {
   if (!text) return [];
   try {
     const v = JSON.parse(text) as unknown;
     if (!Array.isArray(v)) return [];
     return v.flatMap((g) =>
       g && Number.isInteger(g.pgid) && g.pgid > 1 && Number.isFinite(g.at)
-        ? [{ pgid: g.pgid, at: g.at, ...(Number.isFinite(g.seen) ? { seen: g.seen } : {}) }]
+        ? [
+            {
+              pgid: g.pgid,
+              at: g.at,
+              ...(Number.isFinite(g.seen) ? { seen: g.seen } : {}),
+              ...(Number.isFinite(g.asked) ? { asked: g.asked } : {}),
+            },
+          ]
         : [],
     );
   } catch {
@@ -241,7 +249,7 @@ export interface SessionPatch {
   stoppedBy?: string | null;
   cliPgid?: number | null;
   cliStartedAt?: string | null;
-  cliGroups?: ReadonlyArray<{ pgid: number; at: number; seen?: number }> | null;
+  cliGroups?: ReadonlyArray<{ pgid: number; at: number; seen?: number; asked?: number }> | null;
   closedAt?: string;
   lastActivityAt?: string;
 }

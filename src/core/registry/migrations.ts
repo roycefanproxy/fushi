@@ -1830,6 +1830,40 @@ const v29 = `
 ALTER TABLE sessions ADD COLUMN cli_groups TEXT;
 `;
 
+// Migration 30 (safeguards §7 step 4): the leftover card (src/core/sessions/leftovers.ts), the process
+// groups the last fushid's sessions may have left, listed for the owner at fushid's start when they can't be
+// judged. `card_tokens` rebuilt to allow purpose `leftovers`. The card lives in fushid's memory; the groups
+// stay on their sessions' rows (`cli_groups`, with when the owner was first asked). Additive: a CHECK list
+// that only grows.
+const v30 = `
+CREATE TABLE card_tokens_v30 (
+  nonce        TEXT PRIMARY KEY CHECK (length(nonce) = 32),
+  purpose      TEXT NOT NULL
+                 CHECK (purpose IN ('approval', 'stop', 'setup', 'check', 'controls', 'host', 'sticker', 'topic', 'coding', 'skills', 'metrics', 'evals', 'repos', 'upgrade', 'grant', 'knowledge', 'research', 'leftovers')),
+  ref_id       TEXT NOT NULL,
+  hash         TEXT NOT NULL CHECK (length(hash) = 64),
+  choices      TEXT NOT NULL CHECK (json_valid(choices) AND json_type(choices) = 'array'),
+  chat_id      TEXT NOT NULL,
+  message_id   TEXT,
+  created_at   TEXT NOT NULL,
+  expires_at   TEXT NOT NULL,
+  used_at      TEXT,
+  used_by      TEXT,
+  used_choice  TEXT,
+  CHECK ((used_at IS NULL) = (used_by IS NULL) AND (used_at IS NULL) = (used_choice IS NULL))
+) STRICT;
+INSERT INTO card_tokens_v30 SELECT nonce, purpose, ref_id, hash, choices, chat_id, message_id, created_at,
+  expires_at, used_at, used_by, used_choice FROM card_tokens;
+DROP TABLE card_tokens;
+ALTER TABLE card_tokens_v30 RENAME TO card_tokens;
+CREATE INDEX card_tokens_ref ON card_tokens (purpose, ref_id);
+CREATE TRIGGER card_tokens_fixed BEFORE UPDATE OF nonce, purpose, ref_id, hash, choices, chat_id ON card_tokens
+  BEGIN SELECT RAISE(ABORT, 'a card token is fixed once issued'); END;
+CREATE TRIGGER card_tokens_used_once BEFORE UPDATE OF used_at ON card_tokens
+  WHEN OLD.used_at IS NOT NULL
+  BEGIN SELECT RAISE(ABORT, 'a card token is used once'); END;
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, sql: v1 },
   { version: 2, sql: v2 },
@@ -1871,4 +1905,5 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 27, sql: v27, kind: "expand", name: "research card tokens" },
   { version: 28, sql: v28, kind: "expand", name: "sessions keep their private reads" },
   { version: 29, sql: v29, kind: "expand", name: "sessions record their commands' process groups" },
+  { version: 30, sql: v30, kind: "expand", name: "leftover card tokens" },
 ];

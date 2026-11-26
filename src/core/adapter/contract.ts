@@ -297,6 +297,10 @@ export interface ReactionEvent extends EventBase {
 /** `grant`: the owner's answer to an owner session asking to write in a folder outside its own places. */
 /** `knowledge`: the owner's answer to a repo-read knowledge doc's change notice (Keep, Make owner-only). */
 /** `research`: the owner's answer to a tainted owner session's research card (Run all, No; safeguards §5). */
+/**
+ * `leftovers`: the owner's answer to the card listing process groups the last fushid's sessions may have
+ * left (End, Leave them; safeguards §7 step 4).
+ */
 export type CardPurpose =
   | "approval"
   | "stop"
@@ -314,7 +318,8 @@ export type CardPurpose =
   | "upgrade"
   | "grant"
   | "knowledge"
-  | "research";
+  | "research"
+  | "leftovers";
 
 /**
  * What a card button carries back. Only `fushid` makes cards with buttons; the core checks every value

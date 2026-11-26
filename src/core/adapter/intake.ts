@@ -214,6 +214,13 @@ export interface IntakeOptions {
   knowledge?: { click(i: { noticeId: string; choice: string; by: string }): void };
   /** A tainted owner session's research card (safeguards §5): Run all or No. */
   research?: { click(i: { cardId: string; choice: string; by: string }): void };
+  /**
+   * The card listing process groups the last fushid's sessions may have left (safeguards §7 step 4): End
+   * one, or Leave them. The clicked message too: a card from before a restart is edited as out of date.
+   */
+  leftovers?: {
+    click(i: { cardId: string; choice: string; by: string; chatId: string; messageId: string }): void;
+  };
   /** T12: the coding cards (cleanup of a dirty worktree, an idle session, a failed start). */
   coding?: { click(i: { cardId: string; choice: string; by: string }): void };
   /** T19: the weekly usage report's offer card and its time-saved question. */
@@ -790,6 +797,16 @@ export class Intake {
       if (this.#o.research)
         this.#o.research.click({ cardId: t.refId, choice: event.value.choice, by: event.actorId });
       else this.#log("research cards not wired: research card click ignored");
+    } else if (t.purpose === "leftovers") {
+      if (this.#o.leftovers)
+        this.#o.leftovers.click({
+          cardId: t.refId,
+          choice: event.value.choice,
+          by: event.actorId,
+          chatId: event.chatId,
+          messageId: event.messageId,
+        });
+      else this.#log("leftover cards not wired: leftover card click ignored");
     } else if (t.purpose === "coding") {
       if (this.#o.coding)
         this.#o.coding.click({ cardId: t.refId, choice: event.value.choice, by: event.actorId });

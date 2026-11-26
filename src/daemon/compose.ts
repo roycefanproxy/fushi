@@ -129,6 +129,7 @@ import {
   sessionPlace,
   sessionStopHooks,
 } from "../core/sessions/index.ts";
+import { LeftoverCards } from "../core/sessions/leftovers.ts";
 import { trustedFolders } from "../core/sessions/manager-env.ts";
 import { offers } from "../core/sessions/profile-registry.ts";
 import { FUSHI_TOOLS } from "../core/sessions/profiles.ts";
@@ -904,6 +905,8 @@ export function compose(o: ComposeOptions): Fushid {
     },
     // Safeguards §5: a tainted owner session's research card: Run all or No (owner-only, token checked).
     ...(s.researchCards ? { research: { click: (i) => void s.researchCards?.click(i) } } : {}),
+    // Safeguards §7 step 4: the leftover card: End a group, or Leave them (owner-only, token checked).
+    leftovers: { click: (i) => void s.leftovers.click(i) },
     startedAt: o.startedAt,
     liveWindowMs,
     ownerDmKnown: () => void card.ensure(),
@@ -966,6 +969,8 @@ export function compose(o: ComposeOptions): Fushid {
             void card.ensure();
             // Approval cards owed while the adapter was down, and card edits that failed (T10).
             void s.desk.connected();
+            // The leftover card the start's sweep owes the owner (safeguards §7 step 4).
+            void s.leftovers.connected();
             // The allowlisted groups' member names, for naming senders without the directory.
             void adapter.warmMemberNames?.(acl().chats.map((c) => c.id));
             // Groups FUSHI is in that nothing records: their setup cards (first setup, T18).
@@ -1792,8 +1797,23 @@ function sessionsAndRouting(
         log,
       })
     : undefined;
+  // Safeguards §7 step 4: at start, the process groups the last fushid's sessions left that its sweep can't
+  // judge (leaderless, unwatched too long) go on one card in the owner's DM: End one, or Leave them.
+  const leftovers = new LeftoverCards({
+    ...(b.now ? { now: b.now } : {}),
+    db,
+    audit,
+    owner: ownerDm,
+    out: ownerNotices,
+    ownerId: () => acl().owner.id,
+    connected: () => live.current()?.connection().connected === true,
+    redact,
+    drop: (pgid) => sessions.leftoverDecided(pgid),
+    log,
+  });
   const sessions = new SessionManager({
     ...(b.now ? { now: b.now } : {}),
+    leftovers,
     ...(b.shell ? { sessionEnv: (profile, mark) => b.shell?.forSession(profile, mark) } : {}),
     // T20: sessions run on the module map's runtime (the Claude Agent SDK), behind the runtime port.
     runtime: b.modules.runtime.sessions(),
@@ -2135,6 +2155,7 @@ function sessionsAndRouting(
     runManifestTool,
     researcher,
     researchCards,
+    leftovers,
     // `daemon.status`'s `research`: only where the runtime can research at all.
     research: researchModel
       ? researchReady.offered

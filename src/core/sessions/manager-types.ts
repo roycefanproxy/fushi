@@ -38,6 +38,7 @@ import type { StickerUpdates } from "../stickers/update.ts";
 import type { TopicLinker } from "../topics/linker.ts";
 import type { Workspace } from "../workspace/workspace.ts";
 import type { Guard } from "./guard.ts";
+import type { LeftoverGroup } from "./leftovers.ts";
 import type { PersonaMemory } from "./memory.ts";
 import type { ProfileMark } from "./profile-registry.ts";
 import type { CodingPlace } from "./profiles.ts";
@@ -262,6 +263,12 @@ export interface SessionManagerOptions {
   killGroup?: (pgid: number) => boolean;
   /** What the sweeps read of the process table (src/core/process/tree.ts `SweepReads`; tests pass their own). */
   sweepReads?: SweepReads;
+  /**
+   * The leftover card (./leftovers.ts): at fushid's start, the recorded groups its sweep couldn't judge, for
+   * the owner to end or leave; it calls `leftoverDecided` as each is done with. Without it they are left
+   * running and their records dropped, as before the card.
+   */
+  leftovers?: { offer(groups: readonly LeftoverGroup[]): unknown };
   /** The clock the runs' records keep (ms; tests back-date them). */
   processClock?: () => number;
   newId?: () => string;

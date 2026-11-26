@@ -161,7 +161,8 @@ export interface StoredCardToken {
     | "upgrade"
     | "grant"
     | "knowledge"
-    | "research";
+    | "research"
+    | "leftovers";
   refId: string;
   hash: string;
   choices: string[];

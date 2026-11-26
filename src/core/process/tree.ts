@@ -33,14 +33,27 @@ export function parseProcessTable(text: string): ProcessRow[] {
 
 /** `ps` gets this long, so a close or a shutdown never hangs on it. */
 const PS_TIMEOUT_MS = 2_000;
-/** The snapshot one sweep shares (`sweep`): set only while it runs, taken at its first close that needs it. */
-let shared:
-  | {
-      rows?: ProcessRow[];
-      members?: MemberRow[] | undefined;
-      tags?: Promise<Map<number, string[]> | undefined>;
-    }
-  | undefined;
+
+/** One tag listing (`readTags`) and the bounded table read right after it, for the tagged processes' pass. */
+interface TagListing {
+  tags: Map<number, string[]>;
+  members: MemberRow[];
+}
+
+/**
+ * The listings one sweep shares (`sweep`), each taken at its first close that needs it. Set only while the
+ * sweep runs; each close keeps it (`endStragglers`), since its later passes run after the sweep returned.
+ */
+interface Share {
+  /** The tree walks' table (`processTable`). */
+  rows?: ProcessRow[];
+  /** The recorded groups' first pass. */
+  members?: { rows: MemberRow[] | undefined };
+  /** The tagged processes' SIGTERM pass, and their SIGKILL pass after the grace. */
+  term?: Promise<TagListing | undefined>;
+  kill?: Promise<TagListing | undefined>;
+}
+let shared: Share | undefined;
 
 /**
  * The process table now (one `ps`, bounded), or the one the running `sweep` took; empty when `ps` can't
@@ -70,8 +83,9 @@ function freshTable(log?: (message: string) => void): ProcessRow[] {
 
 /**
  * Runs `fn` with one process table for every close in it (a shutdown's, the kill switch's), so `ps` runs
- * once however many sessions close, and so do their sweeps' first listings (`PS_READS`). Each close stops its
- * CLI first (SIGSTOP), so nothing it lists starts new commands meanwhile.
+ * once however many sessions close, and so do their sweeps' listings (`endStragglers`): one of each kind
+ * for the first pass, one pair of tag listings for the SIGKILL pass. Each close stops its CLI first
+ * (SIGSTOP), so nothing it lists starts new commands meanwhile.
  */
 export function sweep<T>(fn: () => T): T {
   if (shared) return fn();
@@ -488,6 +502,51 @@ export async function readTags(
   return undefined;
 }
 
+/**
+ * The command lines of `pids` (`ps -ww -o pid=,command= -p …`), each its first `maxBytes` bytes (`cut`: it
+ * had more): read as a stream, so a long one costs time, never memory. Undefined when the listing failed or
+ * took too long; a pid that is gone is left out.
+ */
+export async function commandLines(
+  pids: readonly number[],
+  maxBytes = 4_096,
+  timeoutMs: number = PS_TIMEOUT_MS,
+): Promise<Map<number, { line: string; cut: boolean }> | undefined> {
+  const out = new Map<number, { line: string; cut: boolean }>();
+  const wanted = new Set(pids.filter((p) => Number.isInteger(p) && p > 0));
+  if (wanted.size === 0) return out;
+  let pid = 0;
+  let kept: Buffer[] = [];
+  let size = 0;
+  let cut = false;
+  const lines = new Lines({
+    start: (p) => {
+      pid = p;
+      kept = [];
+      size = 0;
+      cut = false;
+      return wanted.has(p);
+    },
+    body: (piece) => {
+      const take = piece.subarray(0, Math.max(0, maxBytes - size));
+      if (take.length < piece.length) cut = true;
+      if (take.length === 0) return;
+      kept.push(Buffer.from(take));
+      size += take.length;
+    },
+    end: () => {
+      out.set(pid, { line: Buffer.concat(kept).toString("utf8"), cut });
+    },
+  });
+  const ok = await streamPs(
+    ["-ww", "-o", "pid=,command=", "-p", [...wanted].join(",")],
+    (c) => lines.push(c),
+    timeoutMs,
+  );
+  // `ps -p` lists those still there; it exits 1 when none is (or, cut short by the time limit, part of them).
+  return ok || out.size > 0 ? out : undefined;
+}
+
 // -- The sweep --
 
 /**
@@ -499,12 +558,25 @@ export interface RecordedGroup {
   pgid: number;
   at: number;
   seen?: number;
+  /**
+   * When the owner was first asked about it (fushid's start: a leaderless group left too long to judge, on
+   * the leftover card, ../sessions/leftovers.ts): its 24 hours count from then, across restarts.
+   */
+  asked?: number;
 }
 
 /** What a sweep ends: processes by pid and groups by pgid. */
 export interface Stragglers {
   pids: number[];
   groups: number[];
+}
+
+/**
+ * What a sweep selects: what it ends, and the recorded groups it can't judge (`ambiguous`: at fushid's
+ * start, leaderless and not seen alive within the crash window), which it neither ends nor forgets.
+ */
+export interface Selection extends Stragglers {
+  ambiguous: number[];
 }
 
 /** Which processes a sweep ends. */
@@ -518,16 +590,18 @@ export interface SweepSpec {
   /** Groups never ended: the shells the owner approved to outlive the session (decision 10). */
   spareGroups?: () => Iterable<number>;
   /**
-   * fushid's start, after a crash: a leaderless recorded group is ended only if it was seen within this
-   * long. While fushid was down nobody watched it empty, so past that its pgid may be someone else's.
+   * fushid's start, after a crash: a leaderless recorded group is ended only if it was seen alive within
+   * `ms` before `at`, fushid's start. While fushid was down nobody watched it empty, so past that its pgid
+   * may be someone else's: it is ambiguous (`Selection.ambiguous`), for the owner to decide. Judged against
+   * the start, never the time of a retry, so a sweep tried again later decides every group the same way.
    */
-  crashWindowMs?: number;
+  crashWindow?: { ms: number; at: number };
 }
 
 /** `ps` gives start times to the second, and `etime` rounds. */
 const PID_REUSE_SLACK_MS = 2_000;
 /**
- * The start's crash window (`SweepSpec.crashWindowMs`): launchd starts fushid again within seconds, and a
+ * The start's crash window (`SweepSpec.crashWindow`): launchd starts fushid again within seconds, and a
  * pgid comes back only after the pid space wraps (about 100,000 processes), which takes far longer.
  */
 export const CRASH_WINDOW_MS = 5 * 60_000;
@@ -538,37 +612,39 @@ export const CRASH_WINDOW_MS = 5 * 60_000;
  * group, never pid or group 0 or 1, never what `spare` or `spareGroups` names. A recorded group is skipped
  * when a process now holds its leader's pid but started after the group was recorded (a reused pid). A
  * leaderless one is always ended within a live run (its record was dropped had it ever been seen empty);
- * at start, only if it was seen within the crash window (`crashWindowMs`).
+ * at start, only if it was seen within the crash window (`crashWindow`), else it is `ambiguous`.
  */
 export function stragglers(
   members: readonly MemberRow[],
   tags: ReadonlyMap<number, readonly string[]>,
   spec: SweepSpec,
   own: number = process.pid,
-  now: number = Date.now(),
-): Stragglers {
+): Selection {
   const ownGroup = members.find((r) => r.pid === own)?.pgid;
   const kept = new Set(spec.spareGroups?.() ?? []);
   const spared = (pgid: number) =>
     pgid <= 1 || pgid === ownGroup || pgid === spec.spare?.pgid || kept.has(pgid);
   const pids = new Set<number>();
   const groups = new Set<number>();
+  const ambiguous = new Set<number>();
   for (const r of members) {
     if (r.pid <= 1 || r.pid === own || r.pid === spec.spare?.pid || spared(r.pgid)) continue;
     if (!(tags.get(r.pid) ?? []).some((t) => spec.tagged(t))) continue;
     pids.add(r.pid);
     groups.add(r.pgid);
   }
+  const window = spec.crashWindow;
   for (const g of spec.groups?.() ?? []) {
     if (spared(g.pgid) || groups.has(g.pgid)) continue;
     const inIt = members.filter((r) => r.pgid === g.pgid && r.pid !== own);
     if (inIt.length === 0) continue;
     const leader = inIt.find((r) => r.pid === g.pgid);
     if (leader && leader.startMs > g.at + PID_REUSE_SLACK_MS) continue;
-    if (!leader && spec.crashWindowMs !== undefined && now - (g.seen ?? g.at) > spec.crashWindowMs) continue;
-    groups.add(g.pgid);
+    if (!leader && window && window.at - (g.seen ?? g.at) > window.ms) ambiguous.add(g.pgid);
+    else groups.add(g.pgid);
   }
-  return { pids: [...pids], groups: [...groups] };
+  for (const g of groups) ambiguous.delete(g);
+  return { pids: [...pids], groups: [...groups], ambiguous: [...ambiguous] };
 }
 
 /** How long the stragglers get after SIGTERM before SIGKILL. */
@@ -597,6 +673,11 @@ export interface SweepResult {
   ended: Stragglers;
   /** False: a listing failed, so something may be left: the caller keeps its records and tries again. */
   complete: boolean;
+  /**
+   * The recorded groups its first listing found it couldn't judge (`Selection.ambiguous`), left running;
+   * undefined when that listing failed.
+   */
+  ambiguous?: number[];
 }
 
 /** A sweep under way: it settles after its SIGKILL passes (or at once when nothing was found). */
@@ -610,22 +691,8 @@ export interface SweepReads {
   tags(log?: (message: string) => void): Promise<Map<number, string[]> | undefined>;
 }
 
-/**
- * The real listings. Inside `sweep` (a shutdown's, the kill switch's) every session's first pass shares
- * one of each: one bounded table, one pair of streamed `-E` listings, however many sessions close.
- */
-const PS_READS: SweepReads = {
-  members: (log) => {
-    if (!shared) return memberTable(log);
-    if (!("members" in shared)) shared.members = memberTable(log);
-    return shared.members;
-  },
-  tags: (log) => {
-    if (!shared) return readTags(log);
-    shared.tags ??= readTags(log);
-    return shared.tags;
-  },
-};
+/** The real listings. Inside `sweep` its closes share them (`endStragglers`). */
+const PS_READS: SweepReads = { members: memberTable, tags: readTags };
 
 const later = (ms: number) =>
   new Promise<void>((r) => {
@@ -638,15 +705,18 @@ const later = (ms: number) =>
  * from the bounded table: SIGTERM (and SIGCONT, so a stopped one gets it) now, synchronously, and SIGKILL
  * after `graceMs`, with the table read again. The tagged processes, from the streamed `-E` listings, which
  * a machine full of long command lines makes slow: the same, counted from when they are found. A listing
- * that fails leaves the rest to run and makes the sweep incomplete.
+ * that fails leaves the rest to run and makes the sweep incomplete. Inside `sweep`, every close in it reads
+ * the same listings: the recorded groups' first table, the tagged processes' SIGTERM pass and their SIGKILL
+ * pass (all its closes' tagged processes are found at once, so their graces end together).
  */
 export function endStragglers(
   spec: SweepSpec,
   log?: (message: string) => void,
   graceMs: number = STRAGGLER_GRACE_MS,
   reads: SweepReads = PS_READS,
-  now: () => number = Date.now,
 ): Sweep {
+  // The running sweep's listings, kept: its SIGKILL passes run after it returned.
+  const share = shared;
   const none = new Map<number, string[]>();
   let complete = true;
   const ended: Stragglers = { pids: [], groups: [] };
@@ -654,24 +724,34 @@ export function endStragglers(
     for (const p of s.pids) if (!ended.pids.includes(p)) ended.pids.push(p);
     for (const g of s.groups) if (!ended.groups.includes(g)) ended.groups.push(g);
   };
-  const recorded = (sig: NodeJS.Signals): Stragglers | undefined => {
-    const members = reads.members(log);
+  const recorded = (sig: NodeJS.Signals, firstPass = false): Selection | undefined => {
+    let members: MemberRow[] | undefined;
+    if (firstPass && share) {
+      share.members ??= { rows: reads.members(log) };
+      members = share.members.rows;
+    } else members = reads.members(log);
     if (!members) return undefined;
-    const s = stragglers(members, none, spec, process.pid, now());
+    const s = stragglers(members, none, spec, process.pid);
     signalAll(s, sig);
     return s;
   };
-  const tagged = async (sig: NodeJS.Signals): Promise<Stragglers | undefined> => {
+  const listTags = async (): Promise<TagListing | undefined> => {
     const tags = await reads.tags(log);
     const members = tags && tags.size > 0 ? reads.members(log) : [];
-    if (!tags || !members) return undefined;
-    const s = stragglers(members, tags, { ...spec, groups: () => [] }, process.pid, now());
+    return tags && members ? { tags, members } : undefined;
+  };
+  const tagged = async (sig: NodeJS.Signals): Promise<Stragglers | undefined> => {
+    const pass = sig === "SIGKILL" ? "kill" : "term";
+    if (share) share[pass] ??= listTags();
+    const l = await (share?.[pass] ?? listTags());
+    if (!l) return undefined;
+    const s = stragglers(l.members, l.tags, { ...spec, groups: () => [] }, process.pid);
     signalAll(s, sig);
     return s;
   };
-  let first: Stragglers | undefined;
+  let first: Selection | undefined;
   try {
-    first = recorded("SIGTERM");
+    first = recorded("SIGTERM", true);
     if (first) {
       add(first);
       signalAll(first, "SIGCONT");
@@ -699,12 +779,13 @@ export function endStragglers(
     signalAll(t, "SIGKILL");
     if (!(await tagged("SIGKILL"))) complete = false;
   })();
+  const ambiguous = first ? { ambiguous: first.ambiguous } : {};
   const done = Promise.all([groupsHalf, tagsHalf]).then(
-    () => ({ ended, complete }),
+    () => ({ ended, complete, ...ambiguous }),
     (err: unknown) => {
       log?.(`a session's stragglers weren't listed again: ${(err as Error).message}`);
       signalAll(ended, "SIGKILL");
-      return { ended, complete: false };
+      return { ended, complete: false, ...ambiguous };
     },
   );
   return { done };
@@ -987,7 +1068,6 @@ export class RunProcesses {
       this.#o.log,
       STRAGGLER_GRACE_MS,
       this.#o.reads,
-      this.#now,
     );
   }
 

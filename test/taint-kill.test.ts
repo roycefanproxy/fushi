@@ -35,12 +35,14 @@ import {
   RunProcesses,
   readTags,
   runScope,
+  type SweepReads,
   sparingApproved,
   stragglers,
   sweep,
   TagScan,
 } from "../src/core/process/tree.ts";
 import { getSession, updateSession } from "../src/core/registry/index.ts";
+import type { LeftoverGroup } from "../src/core/sessions/leftovers.ts";
 import { bashTmpdir } from "../src/core/sessions/profiles.ts";
 import { claudeCodeSpawner } from "../src/runtimes/claude/env.ts";
 import { claudeRuntime } from "../src/runtimes/claude/index.ts";
@@ -455,7 +457,7 @@ describe("a session's run: the sweep", () => {
       { pgid: 1100, at: day, seen: now - 2 * 60 * 60_000 },
     ];
     const spec = { tagged: (t: string) => t === TAG, groups, spareGroups: () => [900] };
-    const run = stragglers(members, tags, spec, 100, now);
+    const run = stragglers(members, tags, spec, 100);
     assert.deepEqual(run.pids.sort(), [200, 300]);
     // Within a live run a leaderless group is always ended, however old its record (a look drops one it sees
     // empty, so its pgid has been that group's all along): the relay, and the one last seen long ago.
@@ -464,20 +466,25 @@ describe("a session's run: the sweep", () => {
       [200, 300, 600, 1000, 1100],
     );
     // The kill switch keeps the warm process: its CLI and the CLI's group.
-    const ks = stragglers(members, tags, { ...spec, spare: { pid: 200, pgid: 200 } }, 100, now);
+    const ks = stragglers(members, tags, { ...spec, spare: { pid: 200, pgid: 200 } }, 100);
     assert.deepEqual(ks.pids, [300]);
     assert.deepEqual(
       ks.groups.sort((a, b) => a - b),
       [300, 600, 1000, 1100],
     );
+    assert.deepEqual(run.ambiguous, [], "nothing is ambiguous within a live run");
     // fushid's start: anything with this persona's scope, never another persona's or another home's; a
-    // leaderless group only if it was seen alive within the crash window.
+    // leaderless group only if it was seen alive within the crash window before the start, else it is the
+    // owner's to decide.
     const start = stragglers(
       members,
       tags,
-      { tagged: (t) => t.startsWith(`${SCOPE}.`), groups, crashWindowMs: CRASH_WINDOW_MS },
+      {
+        tagged: (t) => t.startsWith(`${SCOPE}.`),
+        groups,
+        crashWindow: { ms: CRASH_WINDOW_MS, at: now },
+      },
       100,
-      now,
     );
     assert.deepEqual(
       start.pids.sort((a, b) => a - b),
@@ -485,6 +492,7 @@ describe("a session's run: the sweep", () => {
     );
     assert.ok(start.groups.includes(1000), "the relay, seen 30 s before the start");
     assert.ok(!start.groups.includes(1100), "not seen since before the crash window");
+    assert.deepEqual(start.ambiguous, [1100], "neither ended nor forgotten: the owner's card");
   });
 
   it("fails closed: a tag listing that fails leaves the recorded groups ended and the sweep incomplete", async () => {
@@ -748,7 +756,7 @@ describe("owner decision 10: a command approved to outlive the session is left a
 
 describe("fushid's start: what the last fushid's sessions left recorded", () => {
   /** A session row of a fake world, and what a crashed fushid left recorded on it. */
-  async function leftover(groups: (now: number) => Array<{ pgid: number; at: number }>) {
+  async function leftover(groups: (now: number) => Array<{ pgid: number; at: number; seen?: number }>) {
     const h = harness();
     const { sid } = await started(h, "e1", dm("hi"));
     updateSession(h.db, sid, { cliGroups: groups(Date.now()) });
@@ -791,6 +799,54 @@ describe("fushid's start: what the last fushid's sessions left recorded", () => 
     }
   });
 
+  it("a leaderless group unwatched too long goes to the owner's card: not ended, its record kept with when the owner was asked, across a restart, until the card decides", async () => {
+    // A pgid no process has: nothing here may signal it, and a bug that did would reach nobody.
+    const pgid = 90_000_000;
+    const H = 60 * 60_000;
+    // Recorded and last seen just now (after this machine's boot, which a CI runner's may be minutes ago);
+    // fushid starts, by its own clock, two hours later.
+    const t0 = Date.now();
+    const { h, sid } = await leftover(() => [{ pgid, at: t0 - 1_000, seen: t0 }]);
+    const reads: SweepReads = {
+      members: () => [{ pid: pgid + 1, ppid: 1, pgid, startMs: t0 - 1_000 }],
+      tags: async () => new Map(),
+    };
+    const start = (offers: LeftoverGroup[][], after = 2 * H) => {
+      const next = harness({
+        db: h.db,
+        home: h.home,
+        realKills: true,
+        extra: {
+          sweepReads: reads,
+          processClock: () => t0 + after,
+          leftovers: { offer: (g) => offers.push([...g]) },
+        },
+      });
+      next.mgr.reconcileAtStart();
+      return next;
+    };
+    const first: LeftoverGroup[][] = [];
+    const a = start(first);
+    await until(() => first.length === 1, 5_000);
+    assert.deepEqual(
+      first[0]?.map((g) => [g.pgid, g.sessionIds, g.seen]),
+      [[pgid, [sid], t0]],
+    );
+    const asked = first[0]?.[0]?.asked as number;
+    assert.equal(asked, t0 + 2 * H, "asked at this start");
+    assert.ok(!a.logs.some((l) => /^ended what the last fushid/.test(l)), a.logs.join("\n"));
+    await until(() => getSession(h.db, sid)?.cliGroups[0]?.asked === asked, 5_000);
+    // fushid restarts before the owner answers (later still): the card again, its 24 h still counted from
+    // the first ask.
+    const second: LeftoverGroup[][] = [];
+    const b = start(second, 3 * H);
+    await until(() => second.length === 1, 5_000);
+    assert.equal(second[0]?.[0]?.asked, asked);
+    // The card is done with it (End, Leave them, or 24 h): its record goes.
+    b.mgr.leftoverDecided(pgid);
+    assert.deepEqual(getSession(h.db, sid)?.cliGroups, []);
+  });
+
   it("a record from before this machine's last boot is dropped, never swept", async () => {
     const other = child(["/bin/sh", "-c", "while :; do sleep 1; done"]);
     try {
@@ -826,14 +882,15 @@ describe("a relay, and when a recorded group was last seen alive", () => {
       const stale = stragglers(memberTable() ?? [], new Map(), {
         tagged: () => false,
         groups: () => [{ pgid, at: now - H2, seen: now - H2 }],
-        crashWindowMs: CRASH_WINDOW_MS,
+        crashWindow: { ms: CRASH_WINDOW_MS, at: now },
       });
       assert.deepEqual(stale.groups, []);
+      assert.deepEqual(stale.ambiguous, [pgid], "the owner's to decide");
       // At start, seen just before the crash: ended.
       const fresh = stragglers(memberTable() ?? [], new Map(), {
         tagged: () => false,
         groups: () => [{ pgid, at: now - H2, seen: now - 10_000 }],
-        crashWindowMs: CRASH_WINDOW_MS,
+        crashWindow: { ms: CRASH_WINDOW_MS, at: now },
       });
       assert.deepEqual(fresh.groups, [pgid]);
       const done = await endStragglers(
@@ -843,6 +900,46 @@ describe("a relay, and when a recorded group was last seen alive", () => {
       ).done;
       assert.deepEqual(done.ended.groups, [pgid]);
       await until(() => inGroup(pgid).length === 0, 5_000);
+    } finally {
+      try {
+        process.kill(-pgid, "SIGKILL");
+      } catch {}
+    }
+  });
+
+  it("fushid's start: a first sweep that can't list, then a retry ten minutes later, still ends a relay seen alive just before the start", async () => {
+    const r = relay();
+    const pgid = r.pid as number;
+    try {
+      await until(() => r.exitCode !== null, 5_000);
+      await new Promise((ok) => setTimeout(ok, 800));
+      assert.ok(inGroup(pgid).length > 0, "the relay runs on, its leader gone");
+      const t0 = Date.now();
+      const h = harness();
+      const { sid } = await started(h, "e1", dm("hi"));
+      updateSession(h.db, sid, { cliGroups: [{ pgid, at: t0 - H2, seen: t0 - 10_000 }] });
+      let lists = 0;
+      const offers: unknown[] = [];
+      const next = harness({
+        db: h.db,
+        home: h.home,
+        realKills: true,
+        extra: {
+          // The first listing fails. The retry comes 2 s later on the wall clock, but by fushid's clock ten
+          // minutes after its start: the crash window judged then would leave the relay running.
+          sweepReads: {
+            members: () => (lists++ === 0 ? undefined : memberTable()),
+            tags: async () => new Map(),
+          },
+          processClock: () => (lists === 0 ? t0 : t0 + 10 * 60_000),
+          leftovers: { offer: (g) => offers.push(g) },
+        },
+      });
+      next.mgr.reconcileAtStart();
+      await until(() => inGroup(pgid).length === 0, 10_000);
+      assert.ok(lists >= 2, "ended by the retry");
+      assert.deepEqual(offers, [], "judged at the start: ended, never the owner's to decide");
+      await until(() => getSession(h.db, sid)?.cliGroups.length === 0, 5_000);
     } finally {
       try {
         process.kill(-pgid, "SIGKILL");
@@ -935,6 +1032,41 @@ describe("a relay, and when a recorded group was last seen alive", () => {
       [],
     );
     run.end();
+  });
+
+  it("a sweep's closes share one tag listing for their SIGTERM pass and one for their SIGKILL pass", async () => {
+    const kids = [0, 1, 2].map(() => child(["/bin/sh", "-c", "while :; do sleep 1; done"]));
+    try {
+      await until(() => kids.every((k) => k.pid !== undefined && alive(k.pid)), 5_000);
+      await new Promise((ok) => setTimeout(ok, 200));
+      const count = { tags: 0, members: 0 };
+      const reads: SweepReads = {
+        members: () => {
+          count.members++;
+          return memberTable();
+        },
+        tags: async () => {
+          count.tags++;
+          return new Map(kids.map((k, i) => [k.pid as number, [`tag-${i}`]]));
+        },
+      };
+      const swept = sweep(() =>
+        kids.map((_, i) => endStragglers({ tagged: (t) => t === `tag-${i}` }, undefined, 100, reads)),
+      );
+      for (const s of swept) {
+        const r = await s.done;
+        assert.equal(r.complete, true);
+        assert.equal(r.ended.pids.length, 1, "each close's own tagged process");
+      }
+      await until(() => kids.every((k) => !alive(k.pid as number)), 5_000);
+      assert.deepEqual(count, { tags: 2, members: 3 }, "per pass, not per close: three closes, one of each");
+      // Outside a sweep, a close reads its own.
+      const alone = endStragglers({ tagged: () => false }, undefined, 100, reads);
+      await alone.done;
+      assert.deepEqual(count, { tags: 3, members: 5 });
+    } finally {
+      for (const k of kids) k.kill("SIGKILL");
+    }
   });
 
   it("a sweep shares one listing of each kind for every session it closes", async () => {

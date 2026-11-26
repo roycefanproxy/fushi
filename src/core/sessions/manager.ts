@@ -99,6 +99,7 @@ import { describeToolCall, isBookkeeping } from "./activity.ts";
 import { cardFromRegistry } from "./card.ts";
 import { sessionFacts } from "./detail.ts";
 import { Guard } from "./guard.ts";
+import type { LeftoverGroup } from "./leftovers.ts";
 import { auditFollowup, auditTurn, turnCost } from "./manager-audit.ts";
 import { see, unseen } from "./manager-chat.ts";
 import {
@@ -238,6 +239,8 @@ export class SessionManager implements SessionsForRouter {
   readonly #swept = new WeakSet<RunProcesses>();
   /** What the last fushid's sessions left recorded, by session, until a start's sweep finishes. */
   readonly #leftovers = new Map<string, RecordedGroup[]>();
+  /** What the start's sweep couldn't judge, by session: the owner's to decide (the leftover card). */
+  readonly #carded = new Map<string, RecordedGroup[]>();
   /** A sweep couldn't list everything since the last one that could: the owner was told. */
   #sweepTrouble = false;
   /** The run tags this fushid gave its processes: the start's sweep of the last fushid's never takes them. */
@@ -2566,16 +2569,21 @@ export class SessionManager implements SessionsForRouter {
     );
   }
 
-  /** fushid's start: what the last fushid's sessions left (`#leftovers`), and this persona's tags. */
-  #sweepLeftovers(attempt = 0): void {
+  /**
+   * fushid's start: what the last fushid's sessions left (`#leftovers`), and this persona's tags. `at`:
+   * fushid's start, which the crash window is judged against on every retry alike, so a group judged to be
+   * ended stays so however late the first listing that works comes.
+   */
+  #sweepLeftovers(attempt = 0, at: number = (this.#o.processClock ?? Date.now)()): void {
     const groups = [...this.#leftovers.values()].flat();
     // Its SIGKILL pass lists again: by then this fushid's own sessions may run, with tags of its own.
-    // A leaderless group nobody saw alive within the crash window may have emptied while fushid was down.
+    // A leaderless group nobody saw alive within the crash window may have emptied while fushid was down:
+    // the owner decides (`#askOwner`).
     const swept = endStragglers(
       {
         tagged: (t) => t.startsWith(`${this.#scope}.`) && !this.#issued.has(t),
         groups: () => groups,
-        crashWindowMs: CRASH_WINDOW_MS,
+        crashWindow: { ms: CRASH_WINDOW_MS, at },
       },
       this.#o.log,
       undefined,
@@ -2588,25 +2596,88 @@ export class SessionManager implements SessionsForRouter {
           this.#o.log?.(
             `ended what the last fushid's sessions left: groups ${g.join(", ") || "none"}; processes ${pids.join(", ") || "none"}`,
           );
+        // Judged once: off the list a retry sweeps, onto the owner's card. One the tags showed is ended.
+        if (r.ambiguous) this.#askOwner(r.ambiguous.filter((x) => !g.includes(x)));
         if (!r.complete) {
           this.#sweepAgain("the sweep of what the last fushid's sessions left", attempt, () =>
-            this.#sweepLeftovers(attempt + 1),
+            this.#sweepLeftovers(attempt + 1, at),
           );
           return;
         }
         this.#sweptOk();
         const sessions = [...this.#leftovers.keys()];
         this.#leftovers.clear();
-        for (const sid of sessions) {
-          const live = this.#live.get(sid);
-          if (live) this.#keepGroups(live);
-          else
-            try {
-              updateSession(this.#o.db, sid, { cliGroups: null });
-            } catch {}
-        }
+        for (const sid of sessions) this.#writeGroups(sid);
       }),
     );
+  }
+
+  /**
+   * Leaderless groups the start's sweep couldn't judge (safeguards §7 step 4): neither ended nor forgotten.
+   * Their records move from `#leftovers` to `#carded`, stay on their sessions' rows with when the owner was
+   * first asked, and go on one card (./leftovers.ts), which ends one only on the owner's click.
+   */
+  #askOwner(pgids: readonly number[]): void {
+    if (pgids.length === 0) return;
+    const now = (this.#o.processClock ?? Date.now)();
+    const asked = new Map<number, LeftoverGroup>();
+    for (const [sid, recs] of [...this.#leftovers]) {
+      const rest = recs.filter((g) => !pgids.includes(g.pgid));
+      if (rest.length === recs.length) continue;
+      for (const g of recs.filter((x) => pgids.includes(x.pgid))) {
+        const when = g.asked ?? now;
+        this.#carded.set(sid, [...(this.#carded.get(sid) ?? []), { ...g, asked: when }]);
+        // One card row per group, however many sessions recorded its number.
+        const had = asked.get(g.pgid);
+        if (had) {
+          had.sessionIds.push(sid);
+          had.asked = Math.min(had.asked, when);
+          continue;
+        }
+        const row = getSession(this.#o.db, sid);
+        asked.set(g.pgid, {
+          pgid: g.pgid,
+          sessionIds: [sid],
+          place: row ? sessionPlace(row) : "a session",
+          at: g.at,
+          ...(g.seen !== undefined ? { seen: g.seen } : {}),
+          asked: when,
+        });
+      }
+      if (rest.length > 0) this.#leftovers.set(sid, rest);
+      else this.#leftovers.delete(sid);
+      this.#writeGroups(sid);
+    }
+    this.#o.log?.(`left the last fushid's groups ${pgids.join(", ")} running: too long unwatched to judge`);
+    if (this.#o.leftovers) {
+      this.#o.leftovers.offer([...asked.values()]);
+      return;
+    }
+    for (const pgid of pgids) this.leftoverDecided(pgid);
+  }
+
+  /** The leftover card is done with a group (ended, left, gone or expired): its records go from the rows. */
+  leftoverDecided(pgid: number): void {
+    for (const [sid, recs] of [...this.#carded]) {
+      const rest = recs.filter((g) => g.pgid !== pgid);
+      if (rest.length === recs.length) continue;
+      if (rest.length > 0) this.#carded.set(sid, rest);
+      else this.#carded.delete(sid);
+      this.#writeGroups(sid);
+    }
+  }
+
+  /** A session's groups not yet swept or decided, on its row (a live session's with its runs'). */
+  #writeGroups(sessionId: string): void {
+    const live = this.#live.get(sessionId);
+    if (live) {
+      this.#keepGroups(live);
+      return;
+    }
+    const groups = [...(this.#leftovers.get(sessionId) ?? []), ...(this.#carded.get(sessionId) ?? [])];
+    try {
+      updateSession(this.#o.db, sessionId, { cliGroups: groups.length > 0 ? groups : null });
+    } catch {}
   }
 
   /**
@@ -2636,6 +2707,7 @@ export class SessionManager implements SessionsForRouter {
   #keepGroups(live: Live): void {
     const groups = [
       ...(this.#leftovers.get(live.sessionId) ?? []),
+      ...(this.#carded.get(live.sessionId) ?? []),
       ...[...(live.ending ?? []), ...(live.run ? [live.run] : [])].flatMap((r) => r.groups),
     ];
     try {

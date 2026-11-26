@@ -642,6 +642,7 @@ const PURPOSES: readonly CardPurpose[] = [
   "grant",
   "knowledge",
   "research",
+  "leftovers",
 ];
 const FIELD = /^[a-z_]{1,32}$/;
 /** One form text field is cut to this. */
