@@ -465,6 +465,8 @@ describe("the leftover card: the owner's answers", () => {
       commands: {} as never,
       approvals: { decide: () => {} },
       leftovers: { click: (i) => void clicks.push(i) },
+      // The card's clock: its token expires 24 h after it was issued, at T0, whatever today's date is.
+      now: () => new Date(w.clock.now),
     });
     const tapBy = (actorId: string, on: string): CardActionEvent => ({
       type: "card_action",
