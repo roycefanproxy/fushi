@@ -837,6 +837,21 @@ export class SessionManager implements SessionsForRouter {
   }
 
   /**
+   * Skills management: whether this session's running process started with other skills than the lock
+   * gives its kind now (an owner's `/fushi skills enable|disable` since). False without a running process:
+   * the next one opens with the lock's set anyway. Only sessions whose skills come from the packs.
+   */
+  skillsChanged(sessionId: string): boolean {
+    const live = this.#live.get(sessionId);
+    if (!live?.agent || !live.skillSet || !this.#o.skills) return false;
+    if (profileDef(live.profile).skills !== "packs") return false;
+    const now = this.#o.skills.forSession({ profile: live.profile });
+    const a = [...live.skillSet.skills].sort();
+    const b = [...now.skills].sort();
+    return a.length !== b.length || a.some((x, i) => x !== b[i]);
+  }
+
+  /**
    * The owner widened this session's network allowlist (a blocked-host card): its Claude Code process is
    * closed now if warm with no turn, or after the running turn, so the next turn starts with the new list.
    */

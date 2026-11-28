@@ -140,7 +140,14 @@ export interface ConsoleServices {
   /** T16: `daemon.env`, names only. */
   env?: () => Result<"daemon.env">;
   /** Skills and packs: `daemon.skills`. */
-  skills?: () => Result<"daemon.skills">;
+  skills?: () => Result<"daemon.skills"> | Promise<Result<"daemon.skills">>;
+  /** Skills management: `skills.available`, `skills.show`, `skills.enable`, `skills.disable`. */
+  skillsManage?: {
+    available(source: string | undefined): Promise<Result<"skills.available">>;
+    show(skill: string): Promise<Result<"skills.show">>;
+    enable(kind: string, skill: string, by: string): Promise<Result<"skills.enable">>;
+    disable(kind: string, skill: string, by: string): Promise<Result<"skills.disable">>;
+  };
   /** T19: `stats.report`. */
   stats?: (p: { last?: boolean | undefined }) => Result<"stats.report">;
   /** Repo clones: `repos.list`, `repos.fetch`. */
@@ -346,6 +353,13 @@ export function buildHandlers(s: ConsoleServices): Handlers {
   if (env) h["daemon.env"] = async () => env();
   const skills = s.skills;
   if (skills) h["daemon.skills"] = async () => skills();
+  const manage = s.skillsManage;
+  if (manage) {
+    h["skills.available"] = async (p) => manage.available(p.source);
+    h["skills.show"] = async (p) => manage.show(p.skill);
+    h["skills.enable"] = async (p, ctx) => manage.enable(p.kind, p.skill, ctx.actor);
+    h["skills.disable"] = async (p, ctx) => manage.disable(p.kind, p.skill, ctx.actor);
+  }
   const stats = s.stats;
   if (stats) h["stats.report"] = async (p) => stats(p);
   const repos = s.repos;

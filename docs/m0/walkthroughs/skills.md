@@ -2,7 +2,9 @@
 
 Status: **core built offline (2026-11-15)**, per the owner's decisions of 2026-11-14 on skills, sources, the lock and per-chat user-level data. It replaces T14's "packs load at start; a change takes a restart" and T12's "the repo's `.claude` from the owner's checkout". The company pack itself (its manifests, the owner-session skills it names, its knowledge) lives outside this repo.
 
-Code: `src/core/packs/{git,sources,lock,skillsets,updates,fingerprints,status,report}.ts`, `src/core/manifests/reduce.ts`, `src/core/manifests/aliases.ts` and `src/core/knowledge/aliases.ts` (§4c), `src/core/acl/userlevel.ts`, the profile builder (`src/core/sessions/profiles.ts`), the session manager's post-start check, registry migration 11.
+Skill management (the owner's decisions of 2026-11-28, §6a and §6b): commands to enable and disable skills in the lock, and a per-source `paths` rule for which upstream changes get an update card.
+
+Code: `src/core/packs/{git,sources,lock,skillsets,updates,watch,manage,fingerprints,status,report}.ts`, `src/core/manifests/reduce.ts`, `src/core/manifests/aliases.ts` and `src/core/knowledge/aliases.ts` (§4c), `src/core/acl/userlevel.ts`, the profile builder (`src/core/sessions/profiles.ts`), the session manager's post-start check, registry migration 11.
 
 ## 1. The rules
 
@@ -10,7 +12,7 @@ Code: `src/core/packs/{git,sources,lock,skillsets,updates,fingerprints,status,re
 |---|---|
 | Skills grant no power | a skill is instructions. Typed tools (manifests run by fushid's runner) are the only power of group and coding sessions; group sessions get no skills at all (the lock refuses a non-empty `group` list, and the profile passes `skills: []`, no plugins) |
 | Sources are pinned, immutable snapshots | `~/.fushi/sources/<id>@<commit>/`, written by fushid from git objects (`ls-tree`, `cat-file --batch`) of its own bare mirror (`sources/.mirrors/<id>.git`), never from a working tree; whole subtrees (helper scripts walk up to a shared `lib/`); made read-only; on the floor (write-denied to every session); a link that leaves the tree refuses the snapshot; the content hash is checked once per run before use |
-| The lock says what each kind of session gets | `personas/<p>/lock.yaml`: a pinned commit per source and an explicit list per kind (`owner`, `coding/<repoId>`, `group`). Read live by its stamp; a bad file keeps the last good lock and the owner is told once. Only fushid writes it (Pin, `/fushi skills pin`) |
+| The lock says what each kind of session gets | `personas/<p>/lock.yaml`: a pinned commit per source and an explicit list per kind (`owner`, `coding/<repoId>`, `group`). Read live by its stamp; a bad file keeps the last good lock and the owner is told once. Only fushid writes it, on the owner's decision (Pin, `/fushi skills pin`, `/fushi skills enable` and `disable`, §6a) |
 | Every session gets an explicit list | never `"all"`; `syncClaudeAiSkills: false`, `disableSkillShellExecution: true`; after start, the loaded skills, commands and subagents are compared with the set and a mismatch ends the session before its first turn reaches it (audited `skills.check`, the owner told) |
 | Coding sessions read nothing from the repo's config | `settingSources: []`, no `projectConfigRoot`: no repo hooks, settings, commands or agents. fushid reads the root `CLAUDE.md` / `AGENTS.md` at the base commit and adds it to the instructions; the repo's skills come from a snapshot of `skillsDir` (repos.yaml) at the base commit, filtered by the lock's `coding/<repoId>` |
 | Packs reload live | a change to a listed pack, the lock or the persona config's `packs` is picked up within 15 s; a pack that now fails is refused (the owner told, "it loads by itself" once fixed) |
@@ -185,11 +187,49 @@ Code: `src/core/manifests/aliases.ts` (the table), `src/core/manifests/build.ts`
 | Step | |
 |---|---|
 | Check | hourly tick; each source in the persona config's `skills.sources` (a git URL or local repo path, and the branch it follows) is fetched every `checkEveryHours` (24) into fushid's mirror |
-| Card | when the head moved past the pin: the skills that changed (new, removed), the scripts that changed and the typed tools they back, risk flags (owner-session skills, typed-tool scripts, shared code outside skill folders, coding skills), the diff stat and the `git diff` command on the mirror; [Pin] [Not now]. One card per head; a newer head supersedes a waiting card |
+| Card | when the head moved past the pin and the change touches what you use from the source (§6b): the skills that changed (new, removed), the scripts that changed and the typed tools they back, what of yours it touches, risk flags (owner-session skills, typed-tool scripts, shared code outside skill folders, coding skills), the diff stat and the `git diff` command on the mirror; [Pin] [Not now]. One card per head; a newer head supersedes a waiting card. A change that touches none of it is skipped quietly: no card |
 | Pin | writes the snapshot, dry-validates the packs with it (every tool that uses the source still loads and every `{source:}` path resolves), then writes the lock; refused otherwise, with the reason on the card |
 | Rollback | `/fushi skills pin <source> <commit>`: any commit the mirror has; old snapshots are kept |
 | CLIs on PATH | each manifest program's sha256 is recorded at load; when one changes, the owner is told once, naming the tools that run it; nothing is blocked |
-| Showing it | `/fushi skills` (DM) and `fushi skills` (`daemon.skills`): per kind, each skill with `source@commit` (or a pack, or the repo's own), the sources and the updates waiting |
+| Showing it | `/fushi skills` (DM) and `fushi skills` (`daemon.skills`): per kind, each skill with `source@commit` (or a pack, or the repo's own), how many more are available but off, the sources (with a skipped head: `upstream at 8a7b6c5d4e3f (21 commits, none touching your skills; …)`) and the updates waiting |
+
+## 6a. Managing the lock from the DM and the terminal
+
+The owner's DM and the terminal take the same verbs. At the terminal they go through the console protocol (`skills.available`, `skills.show`, `skills.enable`, `skills.disable`; [protocol reference](../../protocol/v1.md)), so only the owner can run them. Groups and sessions can't run them.
+
+```
+/fushi skills                                   what each session kind gets, plus how many more are available but off
+/fushi skills available [<source>]              every skill you could enable, on or off per kind, with its description
+/fushi skills enable  <kind> <source>:<skill>   kind: owner or coding/<repo>
+/fushi skills disable <kind> <source>:<skill>
+/fushi skills show <source>:<skill>             its SKILL.md at the pinned commit, read-only
+```
+
+| | |
+|---|---|
+| Names | as the lock reads them: `<source>:<skill>` is a pinned source's skill. A bare name is a loaded pack's skill for `owner`, or the repo's own (its `skillsDir`, read at each session's base commit) for `coding/<repo>`. A bare name that no pack or repo has is the one pinned source that has it, written into the lock as `<source>:<skill>`; two sources with it make it ambiguous. `disable` also takes the bare name of any entry in that kind's list |
+| `available` | each pinned source's snapshot, the loaded packs' skills and each coding repo's own skills (at its read commit: the default branch as last fetched), every skill marked `on: <kinds>` or `off`, with its SKILL.md `description` cut at 100 characters. With `<source>`, that source only, and a line on what its update cards watch (§6b). A long list comes in several messages |
+| `enable`, `disable` | fushid writes `lock.yaml`: first a backup of the file as it was beside it (`lock.yaml.pre-skills-<time>.bak`, the newest ten kept), then the YAML edited in place (comments and order kept), checked against the lock's schema, written atomically; an audit row `skills.enable` or `skills.disable` with the kind, the entry, its source and commit, and the backup's name. Without a lock file the owner's default (the packs' skills) is written out whole, so a new pack's skill then needs enabling too |
+| Live | the lock is read live, so new sessions get the change. Running ones keep the skills they started with: the reply says so, and `/fushi new` in the DM closes a conversation still running with the old set, so the next message starts one with the new set. A coding session keeps its skills to its end |
+| Refused | each with one line, nothing written: kind `group` (groups never get skills); an unknown kind, or a repo that isn't a coding repo in repos.yaml; a skill not at the source's pinned commit (pointing to `available`); a source that isn't in the persona config, or isn't pinned yet; an ambiguous bare name; a name the kind already has from elsewhere (two skills of one name can't both load). Refusals are audited too |
+| Already | enabling a skill that's on, or disabling one that's off, says so and writes nothing (no backup, no audit row) |
+| `show` | the SKILL.md where the lock would read it (a source's snapshot at its pin, a pack's folder, a repo's own at its read commit), cut at 3000 characters at a line end, with the snapshot file's path (or the `git show` for a repo's own) to read the rest. It enables nothing |
+
+`/fushi skills pin` and `/fushi skills check` stay in the DM.
+
+## 6b. Which updates get a card: `paths`
+
+An update card for a source is offered only when the change from the pin to the branch's head touches a file under the source's watched paths, or a script a loaded pack's tool runs (`{source:<id>}/…`, §3). The snapshot still holds the whole tree.
+
+| | |
+|---|---|
+| `paths` set | `skills.sources.<id>.paths` in the persona config: up to 50 path patterns in the repo (`skills/alert-rca`, `skills/querying-*`, `lib`). A pattern names a file or a folder (a file under it counts); `*` and `?` match within one name, `**` any number of folders. The pack scripts count as well, file by file |
+| `paths` absent | the default: (1) the folder of every skill the lock enables from that source, in any kind, at the pin and at the head; (2) for each pack script, the folder of the skill it sits in (its own folder when it sits in none); (3) every top-level folder of the source that holds no skill and that their code imports. An import is a Python `import <folder>` or `from <folder>`, or a relative path that climbs to it (`../lib/`, `../../lib`), found in the files of (1) and (2) in the pin's snapshot; the folders found are read too, until nothing new turns up. Without the pin's snapshot to read, every such folder counts |
+| Skipped | no card. The check records the head (`skill_checks.skipped`, registry migration 31: from, to, the commits and files between them) and audits `skills.check` with decision `skipped`. `/fushi skills` shows `upstream at <head> (N commits, none touching your skills; …)`. A card waiting for an older head goes, as with a newer card |
+| Judged at each check | the rule reads the lock in force, so enabling a skill the change touches brings the card at the next check. A card waiting for the same head, sent before this rule, is judged again: superseded (its card says why) when it touches nothing you use |
+| Forced | `/fushi skills check [<source>]` offers a card for the head whatever it touches; the card says it touches none of what you use, and the next check keeps it |
+
+The import scan reads text only and is loose on purpose: a false match costs a card you didn't need, a miss costs one you did.
 
 ## 7. Persona files
 
@@ -197,7 +237,10 @@ Code: `src/core/manifests/aliases.ts` (the table), `src/core/manifests/build.ts`
 # personas/fushi/config.yaml
 skills:
   sources:
-    team_skills: { git: "git@code.example:team/skills.git", ref: main }
+    team_skills:
+      git: "git@code.example:team/skills.git"
+      ref: main
+      paths: [skills/alert-rca, "skills/querying-*", lib]   # optional (§6b); absent: what the lock enables
 # personas/fushi/lock.yaml (written by fushid on the owner's decision)
 sources:
   team_skills: { commit: 3f9c2e1a0b4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f }

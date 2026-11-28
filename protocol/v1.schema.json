@@ -96,6 +96,18 @@
           "$ref": "#/$defs/DaemonSkillsRequest"
         },
         {
+          "$ref": "#/$defs/SkillsAvailableRequest"
+        },
+        {
+          "$ref": "#/$defs/SkillsShowRequest"
+        },
+        {
+          "$ref": "#/$defs/SkillsEnableRequest"
+        },
+        {
+          "$ref": "#/$defs/SkillsDisableRequest"
+        },
+        {
           "$ref": "#/$defs/ReposListRequest"
         },
         {
@@ -758,9 +770,393 @@
         "lockInvalid": {
           "description": "Why lock.yaml on disk isn't in force (the last good lock is); absent when it is.",
           "type": "string"
+        },
+        "off": {
+          "description": "Per kind, how many available skills are off; absent when they couldn't be counted.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "description": "The session kind: `owner` or `coding/<repo id>`."
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991,
+                "description": "Skills it could have (`skills.available`) that are off for it."
+              }
+            },
+            "required": ["kind", "count"]
+          }
         }
       },
       "required": ["kinds", "sources", "lines", "pending"]
+    },
+    "SkillsAvailableRequest": {
+      "description": "`skills.available`: Skills management: every skill that can be enabled, by where it comes from (each pinned source's snapshot, the loaded packs, each coding repo's own skills at its read commit), each with its description and the kinds it is on for. Read only.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "request",
+          "description": "Message type."
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Request id, unique on this connection; the response echoes it."
+        },
+        "method": {
+          "type": "string",
+          "description": "Method name from the method table.",
+          "const": "skills.available"
+        },
+        "params": {
+          "description": "The method's params; omitted means `{}`.",
+          "$ref": "#/$defs/SkillsAvailableParams"
+        }
+      },
+      "required": ["type", "id", "method"],
+      "additionalProperties": false
+    },
+    "SkillsAvailableParams": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "description": "Only this source's skills (a `skills.sources` id); omit for all.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        }
+      },
+      "additionalProperties": false
+    },
+    "SkillsAvailableResult": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean",
+          "description": "False when `source` names no source (`lines` says so)."
+        },
+        "kinds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The kinds skills can be enabled for: `owner`, then `coding/<repo id>` per coding repo."
+        },
+        "groups": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "from": {
+                "type": "string",
+                "enum": ["source", "packs", "repo"],
+                "description": "A pinned source, the loaded packs, or a coding repo's own skills."
+              },
+              "id": {
+                "type": "string",
+                "description": "The source's id, `packs`, or the repo's id."
+              },
+              "commit": {
+                "description": "The commit its skills are read at: a source's pin, a repo's read commit.",
+                "type": "string"
+              },
+              "note": {
+                "description": "Why its skills can't be listed: not pinned, no snapshot yet, no skills folder.",
+                "type": "string"
+              },
+              "kinds": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "The kinds its skills can be enabled for."
+              },
+              "skills": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "description": "The skill's name (its folder's)."
+                    },
+                    "entry": {
+                      "type": "string",
+                      "description": "What `skills.enable` takes for it: `<source>:<name>`, or the bare name for a pack's or a repo's own."
+                    },
+                    "folder": {
+                      "description": "Its folder in the source or repo; for a pack's, the pack's name.",
+                      "type": "string"
+                    },
+                    "description": {
+                      "description": "Its SKILL.md's `description`, on one line, cut at 100 characters.",
+                      "type": "string"
+                    },
+                    "on": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "description": "The kinds it is on for."
+                    }
+                  },
+                  "required": ["name", "entry", "on"]
+                },
+                "description": "By name."
+              }
+            },
+            "required": ["from", "id", "kinds", "skills"]
+          },
+          "description": "Sources by id, then the packs, then each coding repo."
+        },
+        "lines": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The same as text, as `/fushi skills available` shows it."
+        }
+      },
+      "required": ["ok", "kinds", "groups", "lines"]
+    },
+    "SkillsShowRequest": {
+      "description": "`skills.show`: Skills management: one skill's SKILL.md where the lock would read it (a source's at its pinned commit, a pack's, a repo's own at its read commit), cut at 3000 characters, with where to read the rest. Read only: it enables nothing.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "request",
+          "description": "Message type."
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Request id, unique on this connection; the response echoes it."
+        },
+        "method": {
+          "type": "string",
+          "description": "Method name from the method table.",
+          "const": "skills.show"
+        },
+        "params": {
+          "description": "The method's params; omitted means `{}`.",
+          "$ref": "#/$defs/SkillsShowParams"
+        }
+      },
+      "required": ["type", "id", "method", "params"],
+      "additionalProperties": false
+    },
+    "SkillsShowParams": {
+      "type": "object",
+      "properties": {
+        "skill": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "`<source>:<skill>`, or a bare name (a pack's, a coding repo's own, or the one source with it)."
+        }
+      },
+      "required": ["skill"],
+      "additionalProperties": false
+    },
+    "SkillsShowResult": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean",
+          "description": "False when the name resolves to nothing, or to more than one place (`text` says why)."
+        },
+        "entry": {
+          "description": "The skill as the lock names it.",
+          "type": "string"
+        },
+        "at": {
+          "description": "Where it was read, e.g. `team at 3f9c2e1a0b4d (skills/alpha/SKILL.md)`.",
+          "type": "string"
+        },
+        "on": {
+          "description": "The kinds it is on for.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "path": {
+          "description": "Where to read all of it: the snapshot's file, or the git command for a repo's own.",
+          "type": "string"
+        },
+        "text": {
+          "type": "string",
+          "description": "The SKILL.md (at most 3000 characters, cut at a line end), or why not."
+        },
+        "chars": {
+          "description": "The whole file's length in characters.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "truncated": {
+          "description": "Whether `text` was cut.",
+          "type": "boolean"
+        },
+        "lines": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The reply as text, as `/fushi skills show` gives it."
+        }
+      },
+      "required": ["ok", "text", "lines"]
+    },
+    "SkillsEnableRequest": {
+      "description": "`skills.enable`: Skills management: adds a skill to a session kind's list in the persona's lock.yaml, as the owner's `/fushi skills enable` does: a backup beside the file, the YAML edited in place (comments and order kept), an audit row `skills.enable` (kind, entry, source, commit). New sessions of that kind get it; running ones keep theirs. Refused (with `ok` false) for `group`, an unknown kind or repo, an unpinned or unknown source, a skill not at the pinned commit, an ambiguous bare name, or a name the kind already has from elsewhere; a skill already on changes nothing.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "request",
+          "description": "Message type."
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Request id, unique on this connection; the response echoes it."
+        },
+        "method": {
+          "type": "string",
+          "description": "Method name from the method table.",
+          "const": "skills.enable"
+        },
+        "params": {
+          "description": "The method's params; omitted means `{}`.",
+          "$ref": "#/$defs/SkillsEnableParams"
+        },
+        "idempotencyKey": {
+          "description": "Required on methods that change state, refused on the rest.",
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 200
+        }
+      },
+      "required": ["type", "id", "method", "params", "idempotencyKey"],
+      "additionalProperties": false
+    },
+    "SkillsEnableParams": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "`owner` or `coding/<repo id>`."
+        },
+        "skill": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "`<source>:<skill>`, or a bare name (a pack's for owner, the repo's own for coding)."
+        }
+      },
+      "required": ["kind", "skill"],
+      "additionalProperties": false
+    },
+    "SkillsEnableResult": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean",
+          "description": "False when refused; `text` says why."
+        },
+        "changed": {
+          "type": "boolean",
+          "description": "Whether lock.yaml was written."
+        },
+        "text": {
+          "type": "string",
+          "description": "What happened, as the DM reply says it."
+        }
+      },
+      "required": ["ok", "changed", "text"]
+    },
+    "SkillsDisableRequest": {
+      "description": "`skills.disable`: Skills management: removes a skill from a session kind's list in lock.yaml, as `/fushi skills disable` does (backup, in-place edit, audit row `skills.disable`). A bare name matches the kind's entry of that name. One that's already off changes nothing.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "request",
+          "description": "Message type."
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Request id, unique on this connection; the response echoes it."
+        },
+        "method": {
+          "type": "string",
+          "description": "Method name from the method table.",
+          "const": "skills.disable"
+        },
+        "params": {
+          "description": "The method's params; omitted means `{}`.",
+          "$ref": "#/$defs/SkillsDisableParams"
+        },
+        "idempotencyKey": {
+          "description": "Required on methods that change state, refused on the rest.",
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 200
+        }
+      },
+      "required": ["type", "id", "method", "params", "idempotencyKey"],
+      "additionalProperties": false
+    },
+    "SkillsDisableParams": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "`owner` or `coding/<repo id>` (any kind the lock lists)."
+        },
+        "skill": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "`<source>:<skill>`, or a bare name."
+        }
+      },
+      "required": ["kind", "skill"],
+      "additionalProperties": false
+    },
+    "SkillsDisableResult": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean",
+          "description": "False when refused; `text` says why."
+        },
+        "changed": {
+          "type": "boolean",
+          "description": "Whether lock.yaml was written."
+        },
+        "text": {
+          "type": "string",
+          "description": "What happened, as the DM reply says it."
+        }
+      },
+      "required": ["ok", "changed", "text"]
     },
     "ReposListRequest": {
       "description": "`repos.list`: Repo clones (docs/m0/walkthroughs/repo-clones.md §2.8): every registered repo and every clone FUSHI keeps under `~/.fushi/repos/`, with its state, size, last good fetch, its default branch's fetched tip and the coding trees on it.",

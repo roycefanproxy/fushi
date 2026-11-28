@@ -190,8 +190,68 @@ export async function skillsShow(ctx: Ctx, a: Args): Promise<number> {
     ctx.io.out(json(r));
     return 0;
   }
-  for (const l of skillsLines(r, r.lines)) ctx.io.out(l.replace(/\*\*/g, ""));
+  for (const l of skillsLines(r, r.lines)) ctx.io.out(plain(l));
   return 0;
+}
+
+/** Lines from fushid as the terminal shows them: chat bold removed. */
+const plain = (l: string) => l.replace(/\*\*/g, "");
+
+const NO_SKILLS_MANAGE =
+  "This fushid doesn't manage skills yet (it runs a release before `fushi skills enable`).";
+
+/** `fushi skills available [<source>] [--json]`: every skill that can be enabled, marked on per kind. */
+export async function skillsAvailable(ctx: Ctx, a: Args): Promise<number> {
+  const [source, ...rest] = a.pos;
+  if (rest.length > 0) throw new Exit(2, "usage: fushi skills available [<source>] [--json]");
+  ctx.checkWith = "fushi skills";
+  try {
+    const r = await ctx.call("skills.available", source ? { source } : {}, { retryUnavailable: false });
+    if (a.flags.has("--json")) ctx.io.out(json(r));
+    else for (const l of r.lines) ctx.io.out(plain(l));
+    return r.ok ? 0 : 1;
+  } catch (err) {
+    if (protocolError(err)?.code === "unavailable") throw new Exit(1, NO_SKILLS_MANAGE);
+    throw err;
+  }
+}
+
+/** `fushi skills show <skill> [--json]`: its SKILL.md where the lock would read it, capped; enables nothing. */
+export async function skillsShowOne(ctx: Ctx, a: Args): Promise<number> {
+  const [skill, ...rest] = a.pos;
+  if (skill === undefined || rest.length > 0) throw new Exit(2, "usage: fushi skills show <skill> [--json]");
+  ctx.checkWith = "fushi skills";
+  try {
+    const r = await ctx.call("skills.show", { skill }, { retryUnavailable: false });
+    if (a.flags.has("--json")) ctx.io.out(json(r));
+    else for (const l of r.lines) ctx.io.out(plain(l));
+    return r.ok ? 0 : 1;
+  } catch (err) {
+    if (protocolError(err)?.code === "unavailable") throw new Exit(1, NO_SKILLS_MANAGE);
+    throw err;
+  }
+}
+
+/** `fushi skills enable|disable <kind> <skill>`: the lock's list for that kind, as `/fushi skills` does it. */
+export async function skillsSet(ctx: Ctx, a: Args, verb: "enable" | "disable"): Promise<number> {
+  const [kind, skill, ...rest] = a.pos;
+  if (kind === undefined || skill === undefined || rest.length > 0)
+    throw new Exit(2, `usage: fushi skills ${verb} <kind> <skill>`);
+  ctx.checkWith = "fushi skills";
+  try {
+    const r = await ctx.call(
+      verb === "enable" ? "skills.enable" : "skills.disable",
+      { kind, skill },
+      {
+        retryUnavailable: false,
+      },
+    );
+    ctx.io.out(r.text);
+    return r.ok ? 0 : 1;
+  } catch (err) {
+    if (protocolError(err)?.code === "unavailable") throw new Exit(1, NO_SKILLS_MANAGE);
+    throw err;
+  }
 }
 
 /** `fushi stats [--last] [--json]` (T19): the weekly report's numbers. */

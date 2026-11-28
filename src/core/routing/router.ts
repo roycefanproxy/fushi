@@ -1320,6 +1320,28 @@ export class ChatRouter implements Router {
     return n;
   }
 
+  /**
+   * `/fushi new` after a skills change (skills management): closes the chat's open conversations whose
+   * running process started with other skills than the lock gives now (`stale`), so the next message starts
+   * one with the new set. Never a coding session's episode or a job run's. Returns how many it closed.
+   */
+  closeStaleSkills(chatId: string, by: string, stale: (sessionId: string) => boolean): number {
+    const db = this.#o.db;
+    const open = db
+      .prepare("SELECT episode_id FROM episodes WHERE chat_id = ? AND status = 'open'")
+      .all(chatId) as Array<{ episode_id: string }>;
+    let n = 0;
+    for (const { episode_id } of open) {
+      const s = openSessionOfEpisode(db, episode_id);
+      if (!s || s.jobId !== undefined || !stale(s.sessionId)) continue;
+      const ep = getEpisode(db, episode_id);
+      if (!ep || ep.origin === "coding" || ep.origin === "job") continue;
+      this.#close(ep, by, this.#now());
+      n++;
+    }
+    return n;
+  }
+
   #close(ep: EpisodeRow, by: string, at: Date): void {
     const db = this.#o.db;
     if (!closeEpisodeRow(db, ep.episodeId, by, at)) return;

@@ -15,6 +15,8 @@ export const CHAT_HANDLE = /^[a-z][a-z0-9-]{0,38}[a-z0-9]$/;
 export const REPO_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 /** A skill or tool-script source's id (persona config `skills.sources`, `lock.yaml`, `{source:<id>}`). */
 export const SOURCE_ID = /^[a-z][a-z0-9_-]{0,47}$/;
+/** A path pattern in a skills source (`skills.sources.<id>.paths`): `/`-separated names, `*`, `?`, `**`. */
+const SOURCE_PATH = /^[A-Za-z0-9._@+*?-]+(?:\/[A-Za-z0-9._@+*?-]+)*\/?$/;
 const BRANCH_PREFIX = /^[a-z0-9][a-z0-9._-]{0,31}\/$/;
 
 /** Every allowlisted chat is a group; its kind sets the context dial's default there. */
@@ -272,6 +274,33 @@ export const PersonaConfig = z
                   .refine((r) => !r.includes("..") && !r.startsWith("-"), "a branch name")
                   .default("main")
                   .describe("The branch the update check follows."),
+                // Skills management (2026-11-28): which upstream changes earn an update card.
+                paths: z
+                  .array(
+                    z
+                      .string()
+                      .min(1)
+                      .max(200)
+                      .regex(
+                        SOURCE_PATH,
+                        "a path in the repo: letters, digits, `._@+-`, `*` and `?`, `/` between",
+                      )
+                      .refine(
+                        (p) =>
+                          p
+                            .replace(/\/$/, "")
+                            .split("/")
+                            .every((s) => s !== "." && s !== ".."),
+                        "a path in the repo, without `.` or `..` segments",
+                      ),
+                  )
+                  .min(1)
+                  .max(50)
+                  .refine((l) => new Set(l).size === l.length, "paths must be unique")
+                  .optional()
+                  .describe(
+                    "The paths in the repo whose changes earn you an update card: folders or files (`skills/alert-rca`, `lib`), `*` and `?` matching within one name (`skills/querying-*`), `**` any number of folders. A card is offered only when the change from the pin to the branch's head touches a file under one of them, or a script a loaded pack's tool runs; otherwise the check records it as skipped, `/fushi skills` says so and `/fushi skills check` offers it anyway. Absent: the folders of the skills the lock enables from this source, the folder of each pack script's skill, and the top-level folders without skills that their code imports. The snapshot still holds the whole repo either way.",
+                  ),
               })
               .strict(),
           )

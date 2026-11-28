@@ -13,6 +13,10 @@ export interface OfferSummary {
   tools: string[];
   flags: string[];
   stat: string;
+  /** What of the source's watched paths it touches (`skills/alpha (alpha)`); absent on older offers. */
+  touches?: string[];
+  /** Offered because the owner asked (`/fushi skills check`), though it touches none of them. */
+  forced?: boolean;
 }
 
 export interface SkillOffer {
@@ -133,16 +137,35 @@ export function decideOffer(
   return Number(r.changes) === 1;
 }
 
+/** A head a check skipped quietly: its changes touch none of the source's watched paths (migration 31). */
+export interface SkippedHead {
+  from: string;
+  to: string;
+  /** Commits from `from` to `to`; undefined when git couldn't count them. */
+  commits?: number;
+  /** Files the change touches. */
+  files: number;
+  at: string;
+}
+
 export interface SkillCheck {
   sourceId: string;
   checkedAt: string;
   head: string | undefined;
   error: string | undefined;
+  /** The head the last check skipped quietly, if it did. */
+  skipped: SkippedHead | undefined;
 }
 
 export function lastCheck(db: Db, sourceId: string): SkillCheck | undefined {
   const r = db.prepare("SELECT * FROM skill_checks WHERE source_id = ?").get(sourceId) as
-    | { source_id: string; checked_at: string; head: string | null; error: string | null }
+    | {
+        source_id: string;
+        checked_at: string;
+        head: string | null;
+        error: string | null;
+        skipped: string | null;
+      }
     | undefined;
   return r
     ? {
@@ -150,8 +173,17 @@ export function lastCheck(db: Db, sourceId: string): SkillCheck | undefined {
         checkedAt: r.checked_at,
         head: r.head ?? undefined,
         error: r.error ?? undefined,
+        skipped: r.skipped ? (JSON.parse(r.skipped) as SkippedHead) : undefined,
       }
     : undefined;
+}
+
+/** Records the head the source's last check skipped quietly, or (undefined) that it skipped none. */
+export function recordSkipped(db: Db, sourceId: string, skipped: SkippedHead | undefined): void {
+  db.prepare("UPDATE skill_checks SET skipped = ? WHERE source_id = ?").run(
+    skipped ? JSON.stringify(skipped) : null,
+    sourceId,
+  );
 }
 
 export function recordCheck(db: Db, sourceId: string, at: Date, head?: string, error?: string): void {

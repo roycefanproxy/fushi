@@ -161,7 +161,13 @@ The help lists these groups in this order. Setup (`fushi init`, genericity plan 
 | Jobs | `fushi jobs [list]` · `pause\|resume\|delete <id>` | `jobs.*` | pause, resume, delete | delete | `/fushi jobs …` |
 | Secrets | `fushi secret set <NAME>` | `events.subscribe`, `secrets.set` | yes | — | — (never in chat) |
 | Config files | `fushi config migrate [--dry-run]` | none: the persona's `config.yaml` and `acl.yaml` on disk, each with a backup (fushid reads them live; [runbook](../../runbook.md#config-file-versions-and-fushi-config-migrate)) | — | — | — |
+| Skills | `fushi skills [--json]` | `daemon.skills` | no | — | `/fushi skills` |
+| | `fushi skills available [<source>]` | `skills.available` | no | — | `/fushi skills available [<source>]` |
+| | `fushi skills enable <kind> <skill>` · `disable <kind> <skill>` | `skills.enable` · `skills.disable` | yes | no (a backup of lock.yaml is kept) | `/fushi skills enable\|disable <kind> <skill>` |
+| | `fushi skills show <skill>` | `skills.show` | no | — | `/fushi skills show <skill>` |
 | Help | `fushi help [<group>]` | none | — | — | `/fushi help` |
+
+`/fushi skills pin` and `/fushi skills check` stay in the DM: a pin and an update card are answered there ([skills walkthrough §6a](skills.md#6a-managing-the-lock-from-the-dm-and-the-terminal)).
 
 Not on the console, as in owner commands §2.1: the ACL and groups (edit the ACL file), `/fushi stop` alone for one chat, `/fushi handle` (the away list is picked in the DM), voice, stickers and `/fushi saved`. `fushi shutdown` arrives with `daemon.shutdown` in T16.
 

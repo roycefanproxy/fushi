@@ -1864,6 +1864,14 @@ CREATE TRIGGER card_tokens_used_once BEFORE UPDATE OF used_at ON card_tokens
   BEGIN SELECT RAISE(ABORT, 'a card token is used once'); END;
 `;
 
+// Migration 31 (skills management, 2026-11-28): a source's last check records a head it skipped quietly
+// (its changes touch none of the source's watched paths, src/core/packs/watch.ts), as JSON: `from`, `to`,
+// the commits and files between them, when. `/fushi skills` shows it; nothing is offered. Additive: a
+// nullable column.
+const v31 = `
+ALTER TABLE skill_checks ADD COLUMN skipped TEXT CHECK (skipped IS NULL OR json_valid(skipped));
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, sql: v1 },
   { version: 2, sql: v2 },
@@ -1906,4 +1914,5 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 28, sql: v28, kind: "expand", name: "sessions keep their private reads" },
   { version: 29, sql: v29, kind: "expand", name: "sessions record their commands' process groups" },
   { version: 30, sql: v30, kind: "expand", name: "leftover card tokens" },
+  { version: 31, sql: v31, kind: "expand", name: "skills checks record a head skipped quietly" },
 ];

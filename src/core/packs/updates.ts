@@ -5,8 +5,11 @@
 // diff stat, [Pin] [Not now]. Pin writes the new snapshot, dry-validates the typed tools that use the
 // source (the manifest loads, every `{source:}` path resolves), then updates the lock, which every reader
 // picks up live. `/fushi skills pin <source> <commit>` pins any commit the mirror has (a rollback: old
-// snapshots are kept). Nothing is applied without the owner.
+// snapshots are kept). Nothing is applied without the owner. A head whose changes touch none of the source's
+// watched paths (./watch.ts) gets no card: the check records it as skipped quietly, `/fushi skills` shows it,
+// and `/fushi skills check` offers it anyway.
 import { randomBytes } from "node:crypto";
+import { readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, posix } from "node:path";
 import { bindCardToken, issueCardToken } from "../adapter/cards.ts";
@@ -25,6 +28,7 @@ import {
   offerFor,
   offers,
   recordCheck,
+  recordSkipped,
   type SkillOffer,
   setOfferCard,
 } from "../registry/index.ts";
@@ -40,6 +44,7 @@ import {
   snapshotsOf,
   sourceSnapshotDir,
 } from "./sources.ts";
+import { touched, type WatchSet, watchLine, watchSet } from "./watch.ts";
 
 export const SKILLS_CHOICES = ["pin", "not_now"] as const;
 const BUTTONS: CardButton[] = [
@@ -168,8 +173,12 @@ export class SkillSources {
       await this.check(id).catch((err: unknown) => this.#log(`check ${id}: ${(err as Error).message}`));
   }
 
-  /** Fetches one source; offers its head when it moved past the pin. The line for the owner. */
-  check(id: string): Promise<string> {
+  /**
+   * Fetches one source; offers its head when it moved past the pin and its changes touch the source's
+   * watched paths (./watch.ts), else records it as skipped quietly. `force` (the owner's `/fushi skills
+   * check`): offered whatever it touches. The line for the owner.
+   */
+  check(id: string, o: { force?: boolean } = {}): Promise<string> {
     return this.#serial(async () => {
       const src = this.#o.config().sources[id];
       if (!src) return `${id}: not a source in the persona config.`;
@@ -191,16 +200,44 @@ export class SkillSources {
       }
       recordCheck(this.#o.db, id, at, head);
       const pin = this.#o.lock.current().pins.get(id);
-      this.#o.audit.write({
-        actor: "fushid",
-        kind: "skills.check",
-        decision: "checked",
-        refs: { source: id, head, pin: pin ?? null },
-      });
-      if (pin === head) return `${id}: up to date (${short(head)}).`;
+      if (pin === head) {
+        recordSkipped(this.#o.db, id, undefined);
+        this.#checked(id, head, pin, "up_to_date");
+        return `${id}: up to date (${short(head)}).`;
+      }
       const known = offerFor(this.#o.db, id, head);
-      if (known) return `${id}: ${short(head)} was offered already (${known.state}).`;
-      const summary = await this.#summary(id, pin, head);
+      if (known && known.state !== "pending") {
+        this.#checked(id, head, pin, "offered_already");
+        return `${id}: ${short(head)} was offered already (${known.state}).`;
+      }
+      const diff = await this.#diff(id, pin, head);
+      const hits = pin ? touched(diff.watch, diff.files) : [];
+      const quiet = pin !== undefined && hits.length === 0 && o.force !== true;
+      if (known) {
+        // A card waiting for this head, sent before the paths rule or before the lock changed: judged again.
+        // One the owner asked for stays.
+        if (!quiet || known.summary.forced === true) {
+          this.#checked(id, head, pin, "offered_already");
+          return `${id}: ${short(head)} was offered already (pending).`;
+        }
+        decideOffer(
+          this.#o.db,
+          known.offerId,
+          "superseded",
+          "fushid",
+          at,
+          "touches none of the watched paths",
+        );
+        await this.#resolveCard(
+          known,
+          `Skipped: none of its changes touch what you use from ${id} (${watchLine(diff.watch, 4)}). \`/fushi skills check ${id}\` offers it again.`,
+        );
+      }
+      if (quiet && pin) return this.#skip(id, pin, head, diff, at);
+      recordSkipped(this.#o.db, id, undefined);
+      const summary = await this.#summary(id, pin, head, diff);
+      if (hits.length > 0) summary.touches = hits.map((h) => `${h.path} (${h.why})`);
+      else if (pin) summary.forced = true;
       for (const old of offers(this.#o.db, { state: "pending", sourceId: id })) {
         decideOffer(this.#o.db, old.offerId, "superseded", "fushid", at, `superseded by ${short(head)}`);
         await this.#resolveCard(old, `Superseded: ${id} moved on to ${short(head)} (a new card).`);
@@ -213,21 +250,99 @@ export class SkillSources {
         summary,
         at,
       });
+      this.#checked(id, head, pin, "offered");
       await this.#sendCard(offer);
-      return `${id}: ${short(head)} offered (${pin ? `pinned at ${short(pin)}` : "not pinned yet"}).`;
+      return `${id}: ${short(head)} offered (${pin ? `pinned at ${short(pin)}` : "not pinned yet"})${summary.forced ? ": none of its changes touch what you use, offered because you asked" : ""}.`;
     });
   }
 
-  /** What changed between the pin and the head: skills, scripts, the tools they back, risk flags. */
-  async #summary(id: string, pin: string | undefined, head: string): Promise<OfferSummary> {
+  #checked(id: string, head: string, pin: string | undefined, outcome: string): void {
+    this.#o.audit.write({
+      actor: "fushid",
+      kind: "skills.check",
+      decision: "checked",
+      refs: { source: id, head, pin: pin ?? null, outcome },
+    });
+  }
+
+  /** A head whose changes touch none of the watched paths: recorded, no card; older waiting cards go. */
+  async #skip(id: string, pin: string, head: string, diff: Diff, at: Date): Promise<string> {
+    let commits: number | undefined;
+    try {
+      commits = await this.#o.git.count?.(this.#mirror(id), pin, head);
+    } catch {}
+    recordSkipped(this.#o.db, id, {
+      from: pin,
+      to: head,
+      ...(commits !== undefined ? { commits } : {}),
+      files: diff.files.length,
+      at: at.toISOString(),
+    });
+    for (const old of offers(this.#o.db, { state: "pending", sourceId: id })) {
+      if (old.summary.forced === true) continue;
+      decideOffer(
+        this.#o.db,
+        old.offerId,
+        "superseded",
+        "fushid",
+        at,
+        `superseded by ${short(head)} (skipped)`,
+      );
+      await this.#resolveCard(
+        old,
+        `Superseded: ${id} moved on to ${short(head)}, whose changes touch none of what you use (no card).`,
+      );
+    }
+    this.#o.audit.write({
+      actor: "fushid",
+      kind: "skills.check",
+      decision: "skipped",
+      refs: {
+        source: id,
+        head,
+        pin,
+        commits: commits ?? null,
+        files: diff.files.length,
+        watched: diff.watch.paths.map((w) => w.path).slice(0, 50),
+        explicit: diff.watch.explicit,
+      },
+    });
+    const n = commits === undefined ? "its changes" : `its ${commits} commit${commits === 1 ? "" : "s"}`;
+    return `${id}: ${short(head)} skipped quietly: ${n} touch none of what you use (pinned at ${short(pin)}). \`/fushi skills check ${id}\` offers it anyway.`;
+  }
+
+  /** The files changed from the pin to the head, the skills at each, and the watched paths. */
+  async #diff(id: string, pin: string | undefined, head: string): Promise<Diff> {
     const gitDir = this.#mirror(id);
-    const headSkills = findSkills((await this.#o.git.lsTree(gitDir, head)).map((e) => e.path)).skills;
-    const pinSkills = pin
-      ? (readSnapshot(sourceSnapshotDir(this.#o.sourcesDir, id, pin))?.skills ??
-        findSkills((await this.#o.git.lsTree(gitDir, pin)).map((e) => e.path)).skills)
-      : {};
-    const changed = pin ? await this.#o.git.changed(gitDir, pin, head) : [];
-    const paths = new Set(changed.map((c) => c.path));
+    const headTree = (await this.#o.git.lsTree(gitDir, head)).map((e) => e.path);
+    const headSkills = findSkills(headTree).skills;
+    const pinSnap = pin ? readSnapshot(sourceSnapshotDir(this.#o.sourcesDir, id, pin)) : undefined;
+    const pinTree = pin && !pinSnap ? (await this.#o.git.lsTree(gitDir, pin)).map((e) => e.path) : [];
+    const pinSkills = pin ? (pinSnap?.skills ?? findSkills(pinTree).skills) : {};
+    const files = pin ? (await this.#o.git.changed(gitDir, pin, head)).map((c) => c.path) : [];
+    const lock = this.#o.lock.current();
+    const enabled = Object.entries(lock.skills).flatMap(([, l]) =>
+      l.map(parseSkillEntry).flatMap((r) => (r.source === id ? [r.name] : [])),
+    );
+    const top = (p: string) => (p.includes("/") ? [p.split("/")[0] as string] : []);
+    const configured = this.#o.config().sources[id]?.paths;
+    const watch = watchSet({
+      ...(configured ? { configured } : {}),
+      enabled,
+      pinSkills,
+      headSkills,
+      scripts: this.#o.scripts().filter((s) => s.source === id),
+      tops: [...new Set([...headTree.flatMap(top), ...pinTree.flatMap(top), ...topsOf(pinSnap?.tree)])],
+      ...(pinSnap ? { tree: pinSnap.tree } : {}),
+    });
+    return { files, headSkills, pinSkills, watch };
+  }
+
+  /** What changed between the pin and the head: skills, scripts, the tools they back, risk flags. */
+  async #summary(id: string, pin: string | undefined, head: string, diff: Diff): Promise<OfferSummary> {
+    const gitDir = this.#mirror(id);
+    const { headSkills, pinSkills } = diff;
+    const paths = new Set(diff.files);
     const inside = (folder: string) => [...paths].some((p) => p === folder || p.startsWith(`${folder}/`));
     const skills = pin
       ? [...new Set([...Object.keys(headSkills), ...Object.keys(pinSkills)])]
@@ -280,6 +395,11 @@ export class SkillSources {
       `Skills changed: ${list(s.skills)}${s.added.length > 0 ? ` · new: ${list(s.added, 6)}` : ""}${s.removed.length > 0 ? ` · removed: ${list(s.removed, 6)}` : ""}`,
       `Scripts changed: ${list(s.scripts, 8)}`,
       `Typed tools those scripts back: ${list(s.tools)}`,
+      ...(s.touches && s.touches.length > 0
+        ? [`Touches what you use: ${list(s.touches, 6)}`]
+        : s.forced
+          ? ["Touches none of what you use: offered because you asked (`/fushi skills check`)"]
+          : []),
       `Risk: ${s.flags.length > 0 ? s.flags.join(" · ") : "docs only"}`,
       `Diff: ${s.stat} · git --git-dir ${this.#mirror(o.sourceId)} diff ${short(o.fromCommit)} ${short(o.toCommit)}`,
       "Pin: the new snapshot is written, the tools that use it are checked, then every new session uses it. Rollback: /fushi skills pin <source> <commit>.",
@@ -458,7 +578,7 @@ export class SkillSources {
     });
   }
 
-  /** `/fushi skills`: the sources, their pins and snapshots kept, and the updates waiting. */
+  /** `/fushi skills`: the sources, their pins and snapshots kept, and the updates waiting or skipped. */
   sourceLines(): string[] {
     const lock = this.#o.lock.current();
     const ids = [...new Set([...Object.keys(this.#o.config().sources), ...lock.pins.keys()])].sort();
@@ -467,13 +587,35 @@ export class SkillSources {
       const pin = lock.pins.get(id);
       const check = lastCheck(this.#o.db, id);
       const kept = snapshotsOf(this.#o.sourcesDir, id).length;
+      const sk = check?.skipped;
+      const skipped =
+        sk && sk.to === check?.head && sk.from === pin
+          ? ` (${sk.commits === undefined ? "" : `${sk.commits} commit${sk.commits === 1 ? "" : "s"}, `}none touching your skills; \`/fushi skills check ${id}\` offers it anyway)`
+          : "";
       lines.push(
-        `- ${id}: pinned ${short(pin)}${check?.head && check.head !== pin ? `, upstream ${short(check.head)}` : ""}` +
+        `- ${id}: pinned ${short(pin)}${check?.head && check.head !== pin ? `, upstream at ${short(check.head)}${skipped}` : ""}` +
           `${check ? `, checked ${check.checkedAt.slice(0, 16).replace("T", " ")}` : ", never checked"}` +
           `${check?.error ? ` (failed: ${check.error.slice(0, 80)})` : ""}, ${kept} snapshot${kept === 1 ? "" : "s"} kept`,
       );
     }
     return lines;
+  }
+
+  /** What a source's update check watches now (`/fushi skills available <source>`): one line. */
+  async watching(id: string): Promise<string | undefined> {
+    const pin = this.#o.lock.current().pins.get(id);
+    if (!pin) return undefined;
+    try {
+      const d = await this.#diff(id, pin, pin);
+      return `${d.watch.explicit ? "Cards for" : "Cards for (by default)"} ${id}: changes to ${watchLine(d.watch, 10)}.`;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Runs `fn` after every check, pin or lock write before it (the lock has one writer at a time). */
+  exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    return this.#serial(fn);
   }
 
   /** The source ids in the persona config. */
@@ -487,6 +629,26 @@ export class SkillSources {
 
   #log(message: string): void {
     this.#o.log?.(`skills: ${message}`);
+  }
+}
+
+interface Diff {
+  /** The files changed from the pin to the head (none without a pin). */
+  files: string[];
+  headSkills: Record<string, string>;
+  pinSkills: Record<string, string>;
+  watch: WatchSet;
+}
+
+/** A snapshot tree's top-level folders. */
+function topsOf(tree: string | undefined): string[] {
+  if (!tree) return [];
+  try {
+    return readdirSync(tree, { withFileTypes: true })
+      .filter((e) => e.isDirectory())
+      .map((e) => e.name);
+  } catch {
+    return [];
   }
 }
 

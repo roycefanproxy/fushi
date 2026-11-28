@@ -1179,8 +1179,146 @@ export const methods = {
         .string()
         .optional()
         .describe("Why lock.yaml on disk isn't in force (the last good lock is); absent when it is."),
+      off: z
+        .array(
+          z.object({
+            kind: z.string().describe("The session kind: `owner` or `coding/<repo id>`."),
+            count: z
+              .number()
+              .int()
+              .nonnegative()
+              .describe("Skills it could have (`skills.available`) that are off for it."),
+          }),
+        )
+        .optional()
+        .describe("Per kind, how many available skills are off; absent when they couldn't be counted."),
     }),
     mutates: false,
+  },
+  "skills.available": {
+    summary:
+      "Skills management: every skill that can be enabled, by where it comes from (each pinned source's snapshot, the loaded packs, each coding repo's own skills at its read commit), each with its description and the kinds it is on for. Read only.",
+    params: p({
+      source: z
+        .string()
+        .min(1)
+        .max(64)
+        .optional()
+        .describe("Only this source's skills (a `skills.sources` id); omit for all."),
+    }),
+    result: z.object({
+      ok: z.boolean().describe("False when `source` names no source (`lines` says so)."),
+      kinds: z
+        .array(z.string())
+        .describe("The kinds skills can be enabled for: `owner`, then `coding/<repo id>` per coding repo."),
+      groups: z
+        .array(
+          z.object({
+            from: z
+              .enum(["source", "packs", "repo"])
+              .describe("A pinned source, the loaded packs, or a coding repo's own skills."),
+            id: z.string().describe("The source's id, `packs`, or the repo's id."),
+            commit: z
+              .string()
+              .optional()
+              .describe("The commit its skills are read at: a source's pin, a repo's read commit."),
+            note: z
+              .string()
+              .optional()
+              .describe("Why its skills can't be listed: not pinned, no snapshot yet, no skills folder."),
+            kinds: z.array(z.string()).describe("The kinds its skills can be enabled for."),
+            skills: z
+              .array(
+                z.object({
+                  name: z.string().describe("The skill's name (its folder's)."),
+                  entry: z
+                    .string()
+                    .describe(
+                      "What `skills.enable` takes for it: `<source>:<name>`, or the bare name for a pack's or a repo's own.",
+                    ),
+                  folder: z
+                    .string()
+                    .optional()
+                    .describe("Its folder in the source or repo; for a pack's, the pack's name."),
+                  description: z
+                    .string()
+                    .optional()
+                    .describe("Its SKILL.md's `description`, on one line, cut at 100 characters."),
+                  on: z.array(z.string()).describe("The kinds it is on for."),
+                }),
+              )
+              .describe("By name."),
+          }),
+        )
+        .describe("Sources by id, then the packs, then each coding repo."),
+      lines: z.array(z.string()).describe("The same as text, as `/fushi skills available` shows it."),
+    }),
+    mutates: false,
+  },
+  "skills.show": {
+    summary:
+      "Skills management: one skill's SKILL.md where the lock would read it (a source's at its pinned commit, a pack's, a repo's own at its read commit), cut at 3000 characters, with where to read the rest. Read only: it enables nothing.",
+    params: p({
+      skill: z
+        .string()
+        .min(1)
+        .max(120)
+        .describe(
+          "`<source>:<skill>`, or a bare name (a pack's, a coding repo's own, or the one source with it).",
+        ),
+    }),
+    result: z.object({
+      ok: z
+        .boolean()
+        .describe("False when the name resolves to nothing, or to more than one place (`text` says why)."),
+      entry: z.string().optional().describe("The skill as the lock names it."),
+      at: z
+        .string()
+        .optional()
+        .describe("Where it was read, e.g. `team at 3f9c2e1a0b4d (skills/alpha/SKILL.md)`."),
+      on: z.array(z.string()).optional().describe("The kinds it is on for."),
+      path: z
+        .string()
+        .optional()
+        .describe("Where to read all of it: the snapshot's file, or the git command for a repo's own."),
+      text: z.string().describe("The SKILL.md (at most 3000 characters, cut at a line end), or why not."),
+      chars: z.number().int().nonnegative().optional().describe("The whole file's length in characters."),
+      truncated: z.boolean().optional().describe("Whether `text` was cut."),
+      lines: z.array(z.string()).describe("The reply as text, as `/fushi skills show` gives it."),
+    }),
+    mutates: false,
+  },
+  "skills.enable": {
+    summary:
+      "Skills management: adds a skill to a session kind's list in the persona's lock.yaml, as the owner's `/fushi skills enable` does: a backup beside the file, the YAML edited in place (comments and order kept), an audit row `skills.enable` (kind, entry, source, commit). New sessions of that kind get it; running ones keep theirs. Refused (with `ok` false) for `group`, an unknown kind or repo, an unpinned or unknown source, a skill not at the pinned commit, an ambiguous bare name, or a name the kind already has from elsewhere; a skill already on changes nothing.",
+    params: p({
+      kind: z.string().min(1).max(80).describe("`owner` or `coding/<repo id>`."),
+      skill: z
+        .string()
+        .min(1)
+        .max(120)
+        .describe("`<source>:<skill>`, or a bare name (a pack's for owner, the repo's own for coding)."),
+    }),
+    result: z.object({
+      ok: z.boolean().describe("False when refused; `text` says why."),
+      changed: z.boolean().describe("Whether lock.yaml was written."),
+      text: z.string().describe("What happened, as the DM reply says it."),
+    }),
+    mutates: true,
+  },
+  "skills.disable": {
+    summary:
+      "Skills management: removes a skill from a session kind's list in lock.yaml, as `/fushi skills disable` does (backup, in-place edit, audit row `skills.disable`). A bare name matches the kind's entry of that name. One that's already off changes nothing.",
+    params: p({
+      kind: z.string().min(1).max(80).describe("`owner` or `coding/<repo id>` (any kind the lock lists)."),
+      skill: z.string().min(1).max(120).describe("`<source>:<skill>`, or a bare name."),
+    }),
+    result: z.object({
+      ok: z.boolean().describe("False when refused; `text` says why."),
+      changed: z.boolean().describe("Whether lock.yaml was written."),
+      text: z.string().describe("What happened, as the DM reply says it."),
+    }),
+    mutates: true,
   },
   "repos.list": {
     summary:

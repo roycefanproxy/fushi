@@ -37,7 +37,10 @@ import {
   sessionsShow,
   sessionsStart,
   sessionsStop,
+  skillsAvailable,
+  skillsSet,
   skillsShow,
+  skillsShowOne,
   startAll,
   statsShow,
   status,
@@ -97,6 +100,7 @@ const SUBCOMMANDS: Record<string, readonly string[]> = {
   repos: ["list", "fetch"],
   releases: ["fetch"],
   eval: ["list", "show", "cause", "delete", "forget", "run", "lint", "check", "fill"],
+  skills: ["list", "available", "enable", "disable", "show"],
   secret: ["set"],
   config: ["migrate"],
 };
@@ -201,7 +205,7 @@ async function dispatch(argv: readonly string[], ctx: Ctx): Promise<number> {
     case "env":
       return envShow(ctx, flagsOnly(rest, ["--json"], usageOf("process", 4)));
     case "skills":
-      return skillsShow(ctx, flagsOnly(rest, ["--json"], usageOf("process", 5)));
+      return skillsCommand(ctx, rest);
     case "stats":
       return statsShow(ctx, flagsOnly(rest, ["--last", "--json"], usageOf("status", 3)));
     default:
@@ -338,6 +342,22 @@ function jobsCommand(ctx: Ctx, rest: readonly string[]): Promise<number> {
       ? { flags: ["--yes"], usage: usageOf("jobs", 3) }
       : { usage: `fushi jobs ${verb} <id>` };
   return jobsChange(ctx, parseArgs(s.args, spec), verb);
+}
+
+function skillsCommand(ctx: Ctx, rest: readonly string[]): Promise<number> {
+  const s = sub(rest, "skills");
+  switch (s.name) {
+    case "list":
+      return skillsShow(ctx, flagsOnly(s.args, ["--json"], usageOf("skills", 0)));
+    case "available":
+      return skillsAvailable(ctx, parseArgs(s.args, { flags: ["--json"], usage: usageOf("skills", 1) }));
+    case "show":
+      return skillsShowOne(ctx, parseArgs(s.args, { flags: ["--json"], usage: usageOf("skills", 4) }));
+    default: {
+      const verb = s.name as "enable" | "disable";
+      return skillsSet(ctx, parseArgs(s.args, { usage: usageOf("skills", verb === "enable" ? 2 : 3) }), verb);
+    }
+  }
 }
 
 function reposCommand(ctx: Ctx, rest: readonly string[]): Promise<number> {

@@ -62,6 +62,7 @@ import {
   AlertPersons,
   BUNDLED_PACKS,
   bundledPacksDir,
+  catalogueLines,
   LockSource,
   linkSkills,
   loadPacks,
@@ -74,9 +75,12 @@ import {
   readSnapshot,
   realSourceGit,
   repoSnapshotDir,
+  SkillManager,
   SkillSets,
   SkillSources,
   type SnapshotInfo,
+  showLines,
+  skillsConsole,
   skillsLines,
   skillsStatus,
   ToolFingerprints,
@@ -491,7 +495,8 @@ export function compose(o: ComposeOptions): Fushid {
     taint: () => s.packs.taint(),
     stopHooks: sessionStopHooks(s.sessions, s.scheduler),
     // Skills and packs: `fushi skills`.
-    skills: () => ({ ...skillsOf(s), lines: s.skillSources.sourceLines() }),
+    skills: async () => ({ ...(await skillsOf(s)), lines: s.skillSources.sourceLines() }),
+    skillsManage: skillsConsole(s.skillManager, (id) => s.skillSources.watching(id)),
     // T19: `fushi stats`.
     // Repo clones: `fushi repos`, `fushi repos fetch`.
     repos: {
@@ -806,10 +811,14 @@ export function compose(o: ComposeOptions): Fushid {
     upgrade: { command: (a, by) => upgrades.command(a, by), status: () => upgrades.status() },
     // T19: `/fushi stats [last]`.
     stats: { command: (a) => s.usageReports.command(a) },
+    // Safeguards §4 step 4: `/fushi new` closes our DM's conversations that read outside content; skills
+    // management: also those still running with the skills they started with before a change.
+    conversations: {
+      closeMarked: (chatId, by) => s.router.closeMarked(chatId, by),
+      closeStale: (chatId, by) => s.router.closeStaleSkills(chatId, by, (id) => s.sessions.skillsChanged(id)),
+    },
     // Safeguards §2.5: `/fushi send <group>` forwards one of FUSHI's DM messages, verbatim, as the owner's
     // instruction (a `post_only` group takes it), through the outbox and its membership check.
-    // Safeguards §4 step 4: `/fushi new` closes our DM's conversations that read outside content.
-    conversations: { closeMarked: (chatId, by) => s.router.closeMarked(chatId, by) },
     send: {
       db,
       groups: postGroups,
@@ -1256,6 +1265,29 @@ function sessionsAndRouting(
     ownerId: () => acl().owner.id,
     changed: () => packs.reload(),
     log,
+  });
+  // Skills management: `/fushi skills available|enable|disable|show` and `fushi skills …` edit the lock's
+  // lists (one writer at a time with the pins); a repo's own skills are read at its read commit.
+  const skillManager = new SkillManager({
+    lockFile: paths.lockFile,
+    lock: packs.lock,
+    snapshot: (id, commit) => packs.sets.snapshot(id, commit),
+    configured: () => Object.keys(personaLive.current().skills.sources),
+    packSkills: () => packs.load.skills,
+    repos: () =>
+      repos
+        .current()
+        .filter((r) => r.allow === "code")
+        .map((r) => ({
+          id: r.id,
+          ...(r.skillsDir ? { skillsDir: r.skillsDir } : {}),
+          gitDir: r.gitDir,
+          defaultBranch: r.defaultBranch,
+        })),
+    repoGit: knowledgeGit,
+    audit,
+    // Its write re-reads the lock, whose change reloads the packs (LockSource's onChange): nothing more.
+    exclusive: (fn) => skillSources.exclusive(fn),
   });
   // Undeclared hosts a tool tried: blocked by the runner; the owner hears once per tool and host per run.
   const blockedToldOwner = new Set<string>();
@@ -2144,6 +2176,7 @@ function sessionsAndRouting(
     scheduler,
     coding,
     skillSources,
+    skillManager,
     usageReports,
     repos,
     clones,
@@ -2168,8 +2201,10 @@ function sessionsAndRouting(
 type Wired = ReturnType<typeof sessionsAndRouting>;
 
 /** Skills and packs: what `/fushi skills` and `fushi skills` show. */
-function skillsOf(s: Wired) {
+async function skillsOf(s: Wired) {
+  const off = await s.skillManager.offCounts().catch(() => undefined);
   return skillsStatus({
+    ...(off ? { off } : {}),
     lock: s.packs.lock.current(),
     ...(() => {
       const why = s.packs.lock.invalid();
@@ -2185,21 +2220,53 @@ function skillsOf(s: Wired) {
   });
 }
 
-/** `/fushi skills [pin <source> <commit> | check]`. */
-async function skillsCommand(s: Wired, args: readonly string[], by: string): Promise<string> {
+/** Long answers go as several messages of at most this many lines. */
+const SKILLS_CHUNK_LINES = 60;
+
+/**
+ * `/fushi skills [available [<source>] | enable <kind> <skill> | disable <kind> <skill> | show <skill> |
+ * pin <source> <commit> | check [<source>]]`.
+ */
+async function skillsCommand(s: Wired, args: readonly string[], by: string): Promise<string | string[]> {
   const [verb, ...rest] = args;
-  if (verb === undefined) return skillsLines(skillsOf(s), s.skillSources.sourceLines()).join("\n");
+  if (verb === undefined) return skillsLines(await skillsOf(s), s.skillSources.sourceLines()).join("\n");
+  if (verb === "available" && rest.length <= 1) {
+    const r = await s.skillManager.available(rest[0]);
+    if (!r.ok) return r.text ?? "No such source.";
+    const watching = rest[0] ? await s.skillSources.watching(rest[0]) : undefined;
+    const lines = [...catalogueLines(r.catalogue), ...(watching ? [watching] : [])];
+    const out: string[] = [];
+    for (let i = 0; i < lines.length; i += SKILLS_CHUNK_LINES)
+      out.push(lines.slice(i, i + SKILLS_CHUNK_LINES).join("\n"));
+    return out.length === 1 ? (out[0] as string) : out;
+  }
+  if ((verb === "enable" || verb === "disable") && rest.length === 2) {
+    const [kind, skill] = rest as [string, string];
+    const r =
+      verb === "enable"
+        ? await s.skillManager.enable(kind, skill, by)
+        : await s.skillManager.disable(kind, skill, by);
+    return r.text;
+  }
+  if (verb === "show" && rest.length === 1) {
+    const r = await s.skillManager.show(rest[0] as string);
+    return r.ok ? showLines(r).join("\n") : r.text;
+  }
   if (verb === "pin" && rest.length === 2)
     return s.skillSources.pin(rest[0] as string, rest[1] as string, by);
   if (verb === "check" && rest.length <= 1) {
     const ids = rest.length === 1 ? rest : s.skillSources.configured();
     if (ids.length === 0) return "No skills sources in the persona config (`skills.sources`).";
     const lines: string[] = [];
-    for (const id of ids) lines.push(await s.skillSources.check(id as string));
+    // The owner asked: a head is offered whatever it touches.
+    for (const id of ids) lines.push(await s.skillSources.check(id as string, { force: true }));
     return lines.join("\n");
   }
-  return "Usage: `/fushi skills` · `/fushi skills pin <source> <commit>` · `/fushi skills check [<source>]`";
+  return SKILLS_USAGE;
 }
+
+const SKILLS_USAGE =
+  "Usage: `/fushi skills` · `available [<source>]` · `enable <kind> <skill>` · `disable <kind> <skill>` · `show <skill>` · `pin <source> <commit>` · `check [<source>]` (kinds: owner, coding/<repo>; skills: `<source>:<skill>`, or a bare name for a pack's or the repo's own)";
 
 /**
  * T14: the packs the persona config lists (a bad pack refused whole, fushid running without it), their

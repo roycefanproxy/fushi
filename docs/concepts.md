@@ -46,7 +46,7 @@ A job run takes its destination's profile. Why each profile is shaped this way i
 A **pack** is a folder that brings one environment's tools and knowledge. It holds:
 - `pack.yaml`: its name, version and `schemaVersion`;
 - **tool manifests** (`tools.yaml`): typed tools, each an argv template FUSHI's runner fills in and runs, never through a shell, with the data class of what it returns and the profiles that see it. A **passthrough** tool lets owner sessions run a CLI's read subcommands, checked argument by argument;
-- **skills** (`skills/<name>/SKILL.md`): instructions for owner sessions. A skill grants no power: typed tools are the only power of group and coding sessions;
+- **skills** (`skills/<name>/SKILL.md`): instructions for owner sessions. A skill grants no power: typed tools are the only power of group and coding sessions. Which skills each kind of session gets is the persona's `lock.yaml`, changed with `/fushi skills enable` and `disable`;
 - **knowledge** docs (`knowledge/`), with an index;
 - **policy** (`policy.yaml`): ID patterns, person-identifying patterns and alert-card shapes.
 

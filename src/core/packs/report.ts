@@ -16,6 +16,8 @@ export interface SkillsStatus {
   }>;
   /** Why the lock file on disk isn't the lock in force. */
   lockInvalid?: string | undefined;
+  /** Per kind, the skills it could have and doesn't (`/fushi skills available` lists them). */
+  off?: Array<{ kind: string; count: number }> | undefined;
 }
 
 /** The status as chat lines. */
@@ -36,6 +38,10 @@ export function skillsLines(s: SkillsStatus, sourceLines: readonly string[] = []
     for (const sk of k.skills)
       lines.push(`- ${sk.name} · ${sk.from}${sk.loaded ? "" : ` · not loaded: ${sk.reason ?? "missing"}`}`);
   }
+  if (s.off && s.off.length > 0)
+    lines.push(
+      `Available but off: ${s.off.map((o) => `${o.kind} ${o.count}`).join(", ")} · \`/fushi skills available\` lists them, \`/fushi skills enable <kind> <skill>\` turns one on.`,
+    );
   if (sourceLines.length > 0) lines.push("**Sources**:", ...sourceLines);
   if (s.pending.length > 0) {
     lines.push("**Updates waiting** (their cards are in this DM):");

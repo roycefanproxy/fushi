@@ -36,6 +36,8 @@ export interface SourceGit {
   ): Promise<Array<{ status: string; path: string }>>;
   /** `git diff --shortstat` between two commits (e.g. "3 files changed, 10 insertions(+)"). */
   shortstat(gitDir: string, from: string, to: string, path?: string): Promise<string>;
+  /** The commits reachable from `to` and not from `from` (`git rev-list --count from..to`). */
+  count?(gitDir: string, from: string, to: string): Promise<number>;
   /**
    * The committer date (`YYYY-MM-DD`) of the last commit reachable from `commit` that touched `paths`, or
    * undefined (knowledge read from a repo: a doc's `updated`).
@@ -166,6 +168,13 @@ export function realSourceGit(o: {
         ...(path ? ["--", path] : []),
       ]);
       return out.toString("utf8").trim();
+    },
+    async count(gitDir, from, to) {
+      if (!FULL.test(from) || !FULL.test(to)) throw new GitError("count: not full commit hashes");
+      const out = await run([...g(gitDir), "rev-list", "--count", `${from}..${to}`]);
+      const n = Number(out.toString("utf8").trim());
+      if (!Number.isInteger(n) || n < 0) throw new GitError("rev-list gave no count");
+      return n;
     },
     async lastChange(gitDir, commit, paths) {
       if (!FULL.test(commit)) return undefined;

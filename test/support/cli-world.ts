@@ -447,6 +447,8 @@ export interface WorldOptions {
    * whole retry window, 3 s with FAST) before it shows no clone rows.
    */
   repos?: boolean;
+  /** Skills management's `skills.*` (built on the world's registry and paths). */
+  skillsManage?: (db: Db, paths: Paths) => NonNullable<ConsoleOptions["skillsManage"]>;
 }
 
 const auditSeed = (db: Db) => new AuditLog(db);
@@ -512,6 +514,7 @@ export async function world(o: WorldOptions = {}): Promise<World> {
     ...(o.packs ? { packs: o.packs } : {}),
     ...(o.stats ? { stats: o.stats(db) } : {}),
     ...(o.evals ? { evals: o.evals(db, paths, hub) } : {}),
+    ...(o.skillsManage ? { skillsManage: o.skillsManage(db, paths) } : {}),
     ...(o.repos !== false
       ? { repos: { list: async () => ({ repos: [], lines: [] }), fetch: async () => undefined } }
       : {}),

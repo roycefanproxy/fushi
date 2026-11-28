@@ -364,15 +364,49 @@ The variables sessions get from your shell, and those dropped: names only.
 
 Example: `fushi env`
 
+## Skills
+
 ### `fushi skills [--json]`
 
-The skills each kind of session gets, their source and pinned commit, and updates waiting.
+The skills each kind of session gets, their source and pinned commit, what is available but off, and updates waiting or skipped.
 
 | Option | |
 |---|---|
 | `--json` | as one JSON line |
 
 Example: `fushi skills`
+
+### `fushi skills available [<source>] [--json]`
+
+Every skill that can be enabled (pinned sources, packs, coding repos' own), on or off per kind, with its description.
+
+| Option | |
+|---|---|
+| `--json` | as one JSON line |
+
+Example: `fushi skills available team_skills`
+
+### `fushi skills enable <kind> <skill>`
+
+Adds a skill to a kind's list in lock.yaml (a backup beside it); kind: owner or coding/<repo>; new sessions get it.
+
+Example: `fushi skills enable owner team_skills:querying-logs`
+
+### `fushi skills disable <kind> <skill>`
+
+Takes a skill off a kind's list in lock.yaml (a backup beside it); running sessions keep theirs.
+
+Example: `fushi skills disable coding/web lint`
+
+### `fushi skills show <skill> [--json]`
+
+A skill's SKILL.md at the pinned commit, read-only and capped, with where to read the rest.
+
+| Option | |
+|---|---|
+| `--json` | as one JSON line |
+
+Example: `fushi skills show team_skills:querying-logs`
 
 ## Help
 

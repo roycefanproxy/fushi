@@ -338,10 +338,38 @@ export const GROUPS: readonly GroupHelp[] = [
         example: "fushi env",
         options: [["--json", "as one JSON line"]],
       },
+    ],
+  },
+  {
+    name: "skills",
+    title: "Skills",
+    commands: [
       {
         usage: "fushi skills [--json]",
-        does: "the skills each kind of session gets, their source and pinned commit, and updates waiting",
+        does: "the skills each kind of session gets, their source and pinned commit, what is available but off, and updates waiting or skipped",
         example: "fushi skills",
+        options: [["--json", "as one JSON line"]],
+      },
+      {
+        usage: "fushi skills available [<source>] [--json]",
+        does: "every skill that can be enabled (pinned sources, packs, coding repos' own), on or off per kind, with its description",
+        example: "fushi skills available team_skills",
+        options: [["--json", "as one JSON line"]],
+      },
+      {
+        usage: "fushi skills enable <kind> <skill>",
+        does: "adds a skill to a kind's list in lock.yaml (a backup beside it); kind: owner or coding/<repo>; new sessions get it",
+        example: "fushi skills enable owner team_skills:querying-logs",
+      },
+      {
+        usage: "fushi skills disable <kind> <skill>",
+        does: "takes a skill off a kind's list in lock.yaml (a backup beside it); running sessions keep theirs",
+        example: "fushi skills disable coding/web lint",
+      },
+      {
+        usage: "fushi skills show <skill> [--json]",
+        does: "a skill's SKILL.md at the pinned commit, read-only and capped, with where to read the rest",
+        example: "fushi skills show team_skills:querying-logs",
         options: [["--json", "as one JSON line"]],
       },
     ],
@@ -381,7 +409,7 @@ export const COMMANDS: Record<string, string> = {
   shutdown: "process",
   restart: "process",
   env: "process",
-  skills: "process",
+  skills: "skills",
   help: "help",
 };
 
@@ -394,7 +422,7 @@ export function overview(): string[] {
     lines.push(`  e.g. ${g.commands[0]?.example ?? ""}`, "");
   }
   lines.push(
-    "fushi help <group> shows a group's options: init, status, stop, sessions, approvals, memory, jobs, secret, config, process.",
+    "fushi help <group> shows a group's options: init, status, stop, sessions, approvals, memory, jobs, secret, config, process, skills.",
   );
   return lines;
 }

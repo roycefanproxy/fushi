@@ -74,6 +74,8 @@ export interface ConsoleOptions {
   env?: ConsoleServices["env"];
   /** Skills and packs: `daemon.skills`. */
   skills?: ConsoleServices["skills"];
+  /** Skills management: `skills.available|show|enable|disable`. */
+  skillsManage?: ConsoleServices["skillsManage"];
   /** T19: `stats.report`. */
   stats?: ConsoleServices["stats"];
   /** Repo clones: `repos.list`, `repos.fetch`. */
@@ -147,6 +149,7 @@ export function wireConsole(w: ConsoleWiring): Console {
     ...(w.shutdown ? { shutdown: w.shutdown } : {}),
     ...(w.env ? { env: w.env } : {}),
     ...(w.skills ? { skills: w.skills } : {}),
+    ...(w.skillsManage ? { skillsManage: w.skillsManage } : {}),
     ...(w.stats ? { stats: w.stats } : {}),
     ...(w.repos ? { repos: w.repos } : {}),
     ...(w.evals ? { evals: w.evals } : {}),

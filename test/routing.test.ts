@@ -964,6 +964,39 @@ describe("router: asking in text", () => {
   });
 });
 
+describe("router: `/fushi new` after a skills change closes the conversations running with old skills", () => {
+  it("closes only those the predicate names; never a coding session's or a job run's", async () => {
+    const h = harness();
+    const old = episodeOf(await h.work(DM, "checkout errors in region A?"));
+    h.clock.advance(1);
+    const fresh = episodeOf(await h.send(DM, "hello there"));
+    const stale = new Set([h.sessions.sessionOf(old)?.sessionId as string, "sjob"]);
+    h.db.exec("PRAGMA foreign_keys = OFF");
+    createEpisode(h.db, { episodeId: "Ejob", chatId: DM, label: "Daily summary", origin: "job", at: T0 });
+    insertSession(h.db, {
+      sessionId: "sjob",
+      chatId: DM,
+      episodeId: "Ejob",
+      profile: "owner",
+      model: "x",
+      cwd: "/",
+      dial: "light",
+      at: T0,
+      jobId: "j1",
+    });
+    assert.equal(
+      h.router.closeStaleSkills(DM, OWNER, (id) => stale.has(id)),
+      1,
+    );
+    assert.deepEqual([...h.sessions.closed], [old]);
+    assert.ok(h.sessions.sessionOf(fresh), "one with the lock's skills stays open");
+    assert.equal(
+      h.router.closeStaleSkills(DM, OWNER, () => false),
+      0,
+    );
+  });
+});
+
 describe("router: `/fushi new` closes the conversations that read outside content (safeguards §4 step 4)", () => {
   it("closes the chat's marked conversations, chat and labelled; a clean one stays; the next message starts clean", async () => {
     const h = harness();

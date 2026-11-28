@@ -11,6 +11,11 @@
 //     group: []                                                always empty: skills grant no power
 //
 // A missing file is the default lock: no sources, the owner gets the loaded packs' skills, nothing else.
+// The owner's `/fushi skills enable|disable` (./manage.ts) edit one kind's list in place: a backup of the file
+// beside it first (`lock.yaml.pre-skills-<time>.bak`, the newest ten kept), comments and order kept.
+import { readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { isScalar, isSeq } from "yaml";
 import { z } from "zod";
 import { parseFile, stampOf } from "../config/load.ts";
 import { REPO_ID, SOURCE_ID } from "../config/schema.ts";
@@ -185,4 +190,106 @@ export function writePin(
     return true;
   });
   return { changed: r.changed, ...(before ? { before } : {}) };
+}
+
+/** Lock backups kept beside the file. */
+const KEEP_BACKUPS = 10;
+
+/** `lock.yaml.pre-skills-20261128T101500Z.bak`, beside the file. */
+export function lockBackupName(file: string, now: Date): string {
+  const ts = now
+    .toISOString()
+    .replace(/\.\d+Z$/, "Z")
+    .replace(/[-:]/g, "");
+  return `${file}.pre-skills-${ts}.bak`;
+}
+
+/** Writes `text` (the file as read) as a backup beside it, never over another; the oldest beyond ten go. */
+function writeBackup(file: string, text: string, mode: number, now: Date): string {
+  let backup = lockBackupName(file, now);
+  for (let i = 1; exists(backup); i++) backup = lockBackupName(file, now).replace(/\.bak$/, `-${i}.bak`);
+  writeFileSync(backup, text, { flag: "wx", mode });
+  const prefix = `${basename(file)}.pre-skills-`;
+  try {
+    const old = readdirSync(dirname(file))
+      .filter((n) => n.startsWith(prefix) && n.endsWith(".bak"))
+      .sort()
+      .reverse()
+      .slice(KEEP_BACKUPS);
+    for (const n of old) unlinkSync(join(dirname(file), n));
+  } catch {}
+  return backup;
+}
+
+function exists(p: string): boolean {
+  try {
+    statSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Adds or removes one entry of a kind's list in the lock file (fushid only, on the owner's command): a
+ * backup of the file as it was beside it, the YAML edited in place (comments and order kept), checked
+ * against the lock's schema, written atomically. `effective` is the kind's list in force: a kind the file
+ * doesn't name yet (the default lock's owner list) is written out whole. Nothing is written, and no backup
+ * kept, when the list already says so. Throws ConfigWriteRefused, naming the problem.
+ */
+export function writeSkillEntry(
+  file: string,
+  kind: SkillKind,
+  op: "add" | "remove",
+  entry: string,
+  effective: readonly string[],
+  now: Date,
+): { changed: boolean; backup?: string } {
+  if (kind === "group") throw new ConfigWriteRefused("group sessions get no skills");
+  if (!SKILL_ENTRY.test(entry)) throw new ConfigWriteRefused(`not a skill entry: ${entry.slice(0, 80)}`);
+  let text: string | undefined;
+  let mode = 0o600;
+  try {
+    text = readFileSync(file, "utf8");
+    mode = statSync(file).mode & 0o777;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  const backup = text === undefined ? undefined : writeBackup(file, text, mode, now);
+  const drop = () => {
+    if (backup)
+      try {
+        unlinkSync(backup);
+      } catch {}
+  };
+  try {
+    const r = editYamlFile(file, LockFile, (doc) => {
+      const seq = doc.getIn(["skills", kind], true);
+      if (isSeq(seq)) {
+        const i = seq.items.findIndex((it) => (isScalar(it) ? it.value : it) === entry);
+        if (op === "add") {
+          if (i >= 0) return false;
+          seq.add(doc.createNode(entry));
+        } else {
+          if (i < 0) return false;
+          seq.items.splice(i, 1);
+        }
+        return true;
+      }
+      if (seq !== undefined && seq !== null)
+        throw new ConfigWriteRefused(`skills.${kind} in lock.yaml isn't a list: fix it first`);
+      const next =
+        op === "add"
+          ? [...effective.filter((e) => e !== entry), entry]
+          : effective.filter((e) => e !== entry);
+      if (next.length === effective.length && next.every((e, i) => e === effective[i])) return false;
+      doc.setIn(["skills", kind], doc.createNode(next));
+      return true;
+    });
+    if (!r.changed) drop();
+    return { changed: r.changed, ...(r.changed && backup ? { backup } : {}) };
+  } catch (err) {
+    drop();
+    throw err;
+  }
 }

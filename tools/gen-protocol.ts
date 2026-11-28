@@ -352,6 +352,77 @@ const methodExamples: { [M in v1.MethodName]: Example<M> } = {
           at: AT,
         },
       ],
+      off: [
+        { kind: "owner", count: 12 },
+        { kind: "coding/web", count: 14 },
+      ],
+    },
+  },
+  "skills.available": {
+    params: { source: "team_skills" },
+    result: {
+      ok: true,
+      kinds: ["owner", "coding/web"],
+      groups: [
+        {
+          from: "source",
+          id: "team_skills",
+          commit: "3f9c2e1a0b4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f",
+          kinds: ["owner", "coding/web"],
+          skills: [
+            {
+              name: "alert-rca",
+              entry: "team_skills:alert-rca",
+              folder: "skills/alert-rca",
+              description: "Find the likely cause of an alert from its metrics and recent changes.",
+              on: ["owner"],
+            },
+            {
+              name: "querying-logs",
+              entry: "team_skills:querying-logs",
+              folder: "skills/querying-logs",
+              on: [],
+            },
+          ],
+        },
+      ],
+      lines: [
+        "**team_skills** at 3f9c2e1a0b4d: 2 skills, 1 on",
+        "- team_skills:alert-rca · on: owner · Find the likely cause of an alert from its metrics and recent changes.",
+        "- team_skills:querying-logs · off",
+      ],
+    },
+  },
+  "skills.show": {
+    params: { skill: "team_skills:querying-logs" },
+    result: {
+      ok: true,
+      entry: "team_skills:querying-logs",
+      at: "team_skills at 3f9c2e1a0b4d (skills/querying-logs/SKILL.md)",
+      on: [],
+      path: "~/.fushi/sources/team_skills@3f9c2e1a0b4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f/tree/skills/querying-logs/SKILL.md",
+      text: "---\nname: querying-logs\n---\nSearch the service logs.\n",
+      chars: 52,
+      truncated: false,
+      lines: [
+        "`team_skills:querying-logs` · team_skills at 3f9c2e1a0b4d (skills/querying-logs/SKILL.md) · off",
+      ],
+    },
+  },
+  "skills.enable": {
+    params: { kind: "owner", skill: "team_skills:querying-logs" },
+    result: {
+      ok: true,
+      changed: true,
+      text: "Enabled `team_skills:querying-logs` for owner sessions (team_skills at 3f9c2e1a0b4d, skills/querying-logs). New ones get it; conversations running now keep the skills they started with: `/fushi new` in our DM starts one with the new set.",
+    },
+  },
+  "skills.disable": {
+    params: { kind: "coding/web", skill: "lint" },
+    result: {
+      ok: true,
+      changed: false,
+      text: "`lint` is already off for coding/web sessions: nothing changed.",
     },
   },
   "evals.list": {

@@ -180,7 +180,7 @@ export const COMMANDS: readonly CommandHelp[] = [
     group: "Stop and start",
     usage: "/fushi new",
     detail:
-      "Closes our conversations that read outside content (web pages, logs, forwards, other people's messages), so your next message starts a clean one: with your environment, the web and your folder grants again. Only here in our DM.",
+      "Closes our conversations that read outside content (web pages, logs, forwards, other people's messages), so your next message starts a clean one: with your environment, the web and your folder grants again. Also those still running with the skills they started with before a `/fushi skills enable` or `disable`, so the next one has the new set. Only here in our DM.",
     example: "/fushi new",
     where: "dm",
   },
@@ -339,10 +339,11 @@ export const COMMANDS: readonly CommandHelp[] = [
   {
     verb: "skills",
     group: "Skills",
-    usage: "/fushi skills · pin <source> <commit> · check",
+    usage:
+      "/fushi skills · available [<source>] · enable <kind> <skill> · disable <kind> <skill> · show <skill> · pin <source> <commit> · check [<source>]",
     detail:
-      "The skills each kind of session gets (owner, each repo's coding sessions; groups get none), with their source and pinned commit, and the updates waiting. `pin` sets a source back (or forward) to a commit: its snapshot is written if it isn't kept already and the lock is updated at once. `check` looks for updates now.",
-    example: "/fushi skills pin team_skills 3f9c2e1",
+      "The skills each kind of session gets (owner, each repo's coding sessions; groups get none), with their source and pinned commit, how many more are available but off, and the updates waiting or skipped. `available` lists every skill you could enable (the pinned sources, the packs, each coding repo's own), on or off per kind, with its description. `enable` and `disable` change one kind's list in lock.yaml (kind: `owner` or `coding/<repo>`; skill: `<source>:<skill>`, or a bare name for a pack's or the repo's own): a backup is kept beside it, new sessions get the change, running ones keep theirs. `show` prints a skill's SKILL.md at the pinned commit without enabling it. `pin` sets a source back (or forward) to a commit: its snapshot is written if it isn't kept already and the lock is updated at once. `check` looks for updates now and offers a card even when the change touches none of the skills you use.",
+    example: "/fushi skills enable owner team_skills:querying-logs",
     where: "dm",
   },
   {

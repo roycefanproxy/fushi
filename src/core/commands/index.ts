@@ -207,7 +207,7 @@ export interface OwnerCommandsOptions {
   /** After an ACL change the writer made (the alert poll: a group polled now starts from now). */
   aclChanged?: () => void;
   /** Skills and packs: `/fushi skills …` (the lock, pins, pending updates). */
-  skills?: { command(args: readonly string[], by: string): Promise<string> };
+  skills?: { command(args: readonly string[], by: string): Promise<string | string[]> };
   /** Write grants: `/fushi grants` lists the folders owner sessions may write, `revoke <n>` takes one back. */
   grants?: { command(args: readonly string[], by: string): Promise<string> };
   /** Knowledge (§2.8): `/fushi knowledge overrides` lists the owner's class overrides, `reset <n|doc>` one. */
@@ -230,7 +230,11 @@ export interface OwnerCommandsOptions {
    * `/fushi new` (safeguards §4 step 4): closes the chat's open conversations that read outside content, so
    * the owner's next message starts a clean one; how many it closed.
    */
-  conversations?: { closeMarked(chatId: string, by: string): number };
+  conversations?: {
+    closeMarked(chatId: string, by: string): number;
+    /** Skills management: closes those whose running process has other skills than the lock gives now. */
+    closeStale?(chatId: string, by: string): number;
+  };
   /** T17: `/fushi evals on|off`, config.yaml's `evals.record` (read live; written by fushid). */
   evals?: { recording(): boolean; setRecording(on: boolean): void };
   /** How long `groupAdded` waits for more before the setup cards go (default SETUP_BATCH_MS). */
@@ -599,12 +603,20 @@ export class OwnerCommandHandler implements OwnerCommands {
       return { outcome: "refused", refs: { reason: "no-conversations" } };
     }
     const n = this.#o.conversations.closeMarked(c.event.chatId, c.event.senderId);
+    // Skills management: a conversation running with the skills it started with, before a change.
+    const m = this.#o.conversations.closeStale?.(c.event.chatId, c.event.senderId) ?? 0;
+    const skills =
+      m > 0
+        ? `${n > 0 ? " Also closed" : "Closed"} ${m === 1 ? "the conversation" : `${m} conversations`} here that ran with the skills ${m === 1 ? "it" : "they"} started with before your skills change${n > 0 ? "." : ": your next message starts one with the skills the lock gives now. A reply to one of its messages still goes back to it. Coding sessions and job runs stay as they are."}`
+        : "";
     await this.#say(
       n > 0
-        ? `Closed ${n === 1 ? "the conversation" : `${n} conversations`} here that read outside content: your next message starts a clean one. A turn still running there was stopped, and its scratch files are gone; a reply to one of its messages still goes back to it. Coding sessions and job runs stay as they are.`
-        : "Nothing here read outside content: your next message carries on as usual.",
+        ? `Closed ${n === 1 ? "the conversation" : `${n} conversations`} here that read outside content: your next message starts a clean one. A turn still running there was stopped, and its scratch files are gone; a reply to one of its messages still goes back to it. Coding sessions and job runs stay as they are.${skills}`
+        : m > 0
+          ? skills.trim()
+          : "Nothing here read outside content: your next message carries on as usual.",
     );
-    return { outcome: "done", refs: { closed: n } };
+    return { outcome: "done", refs: { closed: n, ...(m > 0 ? { stale: m } : {}) } };
   }
 
   /**
@@ -651,8 +663,10 @@ export class OwnerCommandHandler implements OwnerCommands {
       await this.#say("Skills aren't available.");
       return { outcome: "refused", refs: { reason: "no-skills" } };
     }
-    await this.#say(await this.#o.skills.command(c.p.args, c.event.senderId));
-    return { outcome: "done" };
+    // A long answer (`available`) comes as several messages.
+    const out = await this.#o.skills.command(c.p.args, c.event.senderId);
+    for (const text of typeof out === "string" ? [out] : out) await this.#say(text);
+    return { outcome: "done", refs: { args: c.p.args.slice(0, 1) } };
   }
 
   async #grants(c: Ctx): Promise<Done> {

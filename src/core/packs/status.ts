@@ -24,6 +24,8 @@ export interface SkillsStatusInput {
   sets: Pick<SkillSets, "snapshot">;
   sources?: Pick<SkillSources, "pending">;
   codingRepos: readonly string[];
+  /** Per kind, the skills it could have and doesn't (./manage.ts `offCounts`). */
+  off?: Array<{ kind: string; count: number }>;
 }
 
 export function skillsStatus(i: SkillsStatusInput): SkillsStatus {
@@ -71,5 +73,6 @@ export function skillsStatus(i: SkillsStatusInput): SkillsStatus {
       at: o.createdAt,
     })),
     ...(i.lockInvalid ? { lockInvalid: i.lockInvalid } : {}),
+    ...(i.off ? { off: i.off } : {}),
   };
 }

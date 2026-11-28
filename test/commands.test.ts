@@ -223,6 +223,10 @@ function setup(o: { logins?: LoginConfig[] } = {}) {
   const stickerAsks: Array<{ chatId: string; parentId?: string }> = [];
   let aclChanges = 0;
   const closedMarked: Array<[string, string]> = [];
+  // Skills management: how many conversations each `/fushi new` finds running with old skills.
+  const staleSkills: number[] = [];
+  // Skills management: what `/fushi skills …` reached, and a long answer in two messages.
+  const skillsCalls: Array<[readonly string[], string]> = [];
   // Safeguards §2.5: `/fushi send`'s forwards, as the outbox would take them.
   const forwards: Array<{ chatId: string; message: unknown }> = [];
   const cmd = new OwnerCommandHandler({
@@ -278,9 +282,16 @@ function setup(o: { logins?: LoginConfig[] } = {}) {
         closedMarked.push([chatId, by]);
         return closedMarked.length === 1 ? 2 : 0;
       },
+      closeStale: () => staleSkills.shift() ?? 0,
     },
     // T19: `/fushi stats [last]`.
     stats: { command: (args) => `stats ${args.join(" ") || "this week"}` },
+    skills: {
+      command: async (args, by) => {
+        skillsCalls.push([args, by]);
+        return args[0] === "available" ? ["first part", "second part"] : `skills ${args.join(" ")}`;
+      },
+    },
     // T17: `/fushi evals on|off`, config.yaml's `evals.record`, read live.
     evals: {
       recording: () => personaLive.current().evals.record,
@@ -448,6 +459,8 @@ function setup(o: { logins?: LoginConfig[] } = {}) {
     voice: () => voice,
     aclChanges: () => aclChanges,
     closedMarked,
+    staleSkills,
+    skillsCalls,
     setNow: (d: Date) => {
       now = d;
     },
@@ -529,6 +542,30 @@ describe("owner commands: a. help and unknown commands", () => {
     assert.deepEqual(s.acks, [[TEAM, f("gh")]]);
     assert.equal(s.sent().filter((x) => x.chat === "team").length, 0, "nothing is posted in the group");
     assert.equal(s.audits("acl.decision").at(-1)?.reason, "owner-help");
+  });
+
+  it("/fushi skills enable|disable|available|show: the owner's DM only; a long answer comes as several messages", async () => {
+    const s = setup();
+    assert.deepEqual((await s.owner("/fushi skills enable owner team:alpha")).said, [
+      "skills enable owner team:alpha",
+    ]);
+    assert.deepEqual((await s.owner("/fushi skills available")).said, ["first part", "second part"]);
+    assert.deepEqual(s.skillsCalls, [
+      [["enable", "owner", "team:alpha"], OWNER],
+      [["available"], OWNER],
+    ]);
+    // In a group the owner's skills commands are ordinary input: nothing reaches the lock.
+    await s.msg({
+      chat: "team",
+      sender: "owner",
+      text: "/fushi skills disable owner team:alpha",
+      mentionsBot: true,
+    });
+    assert.equal(s.skillsCalls.length, 2);
+    assert.match(
+      (await s.owner("/fushi help skills")).said.join("\n"),
+      /enable <kind> <skill> · disable <kind> <skill> · show <skill>/,
+    );
   });
 
   it("5-6, h: anyone else's /fushi …, and the owner's other commands in a group, are ordinary input", async () => {
@@ -1802,6 +1839,17 @@ describe("owner commands: g. memory, jobs, saved, voice, stickers", () => {
       [DM, OWNER],
       [DM, OWNER],
     ]);
+    // Skills management: one still running with the skills it started with before an enable or disable.
+    s.staleSkills.push(1);
+    assert.match(
+      (await s.owner("/fushi new")).said[0] ?? "",
+      /^Closed the conversation here that ran with the skills it started with before your skills change: your next message starts one with the skills the lock gives now\./,
+    );
+    s.staleSkills.push(0);
+    assert.equal(
+      (await s.owner("/fushi new")).said[0],
+      "Nothing here read outside content: your next message carries on as usual.",
+    );
     assert.match((await s.owner("/fushi help new")).said.join("\n"), /\/fushi new/);
   });
 
