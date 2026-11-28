@@ -8,9 +8,18 @@
 // check (tools/github-release.ts get against a FakeGitHub serving the bare `origin`, whose Releases are what
 // the fake gh made), then publishes it; a failing `release create`, install check or `release edit` leaves
 // the pushed tag and prints the command to run by hand. With --mac-local (CI's mac job never got a runner), a
-// fake `uname` and the fake pnpm's `test:mac` output stand in for this Mac and its [mac] tests.
+// fake `uname` and the fake pnpm's `test:mac` output stand in for this Mac and its [mac] tests; with --local
+// (GitHub Actions runs nothing), the fake pnpm's outputs stand in for every check, run in the script's clone.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it, type TestContext } from "node:test";
@@ -21,14 +30,26 @@ const ROOT = resolve(import.meta.dirname, "..");
 const SCRIPT = join(ROOT, "tools", "release.sh");
 const NODE_VERSION = process.versions.node;
 
-// Any pnpm call is logged to $FAKE_STATE/log: there should be none, but with --mac-local. There, `pnpm
-// install` exits 0, or with --offline $FAKE_STATE/offline-exit (default 0), and `pnpm test:mac` prints
-// $FAKE_STATE/mac.log and exits with $FAKE_STATE/mac-exit (default 0).
+// Any pnpm call is logged to $FAKE_STATE/log: there should be none, but with --mac-local or --local. There,
+// `pnpm install` exits 0, or with --offline $FAKE_STATE/offline-exit (default 0); `pnpm exec node --version`
+// prints $FAKE_STATE/node-version, or FUSHI_NODE's; and any other command prints $FAKE_STATE/<name>.log and exits
+// with $FAKE_STATE/<name>-exit (default 0), its name: mac for `test:mac`, vocab for `vocab:check`, rerun-mac for
+// `test:files` with a name pattern (test:mac's re-run), rerun-test for one without, else the script's
+// (typecheck, lint, test). Each of those also appends where it ran to $FAKE_STATE/where (see `where` in setup).
 const FAKE_PNPM = `#!/bin/bash
 echo "$*" >> "$FAKE_STATE/log"
+out() {
+  echo "$PWD $(git rev-parse HEAD 2>/dev/null) $(git status --porcelain 2>/dev/null | wc -l | tr -d ' ') $([ -e leak.txt ] && echo leak || echo -) \${FUSHI_TEST_SHARD:--} \${FUSHI_LIVE_LAUNCHD:--} \${FUSHI_PRIVATE_VOCAB_FILE:--}" >> "$FAKE_STATE/where"
+  cat "$FAKE_STATE/$1.log" 2>/dev/null
+  exit "$(cat "$FAKE_STATE/$1-exit" 2>/dev/null || echo 0)"
+}
 case "$1" in
   install) case " $* " in *" --offline "*) exit "$(cat "$FAKE_STATE/offline-exit" 2>/dev/null || echo 0)" ;; esac ;;
-  test:mac) cat "$FAKE_STATE/mac.log" 2>/dev/null; exit "$(cat "$FAKE_STATE/mac-exit" 2>/dev/null || echo 0)" ;;
+  exec) cat "$FAKE_STATE/node-version" 2>/dev/null || "$FUSHI_NODE" --version ;;
+  test:mac) out mac ;;
+  vocab:check) out vocab ;;
+  test:files) case "$2" in --test-name-pattern=*) out rerun-mac ;; *) out rerun-test ;; esac ;;
+  *) out "$1" ;;
 esac
 `;
 
@@ -55,6 +76,54 @@ function macLog(mac: number, skipped = 0) {
     lines.push(`ℹ ${k} ${v}`);
   }
   return `${lines.join("\n")}\nℹ duration_ms 20.5\n`;
+}
+
+/**
+ * What node --test prints (its spec reporter) for `pass` passing tests, `skipped` skipped and `todo` todo ones,
+ * a failed test placed at each of `failed` and a cancelled one at each of `cancelled` (the list it ends with
+ * names their places, "test at <file>:L:C"), and `files` files none of whose tests matched the name pattern
+ * (one passing test each, to node).
+ */
+function nodeTestLog({
+  pass = 0,
+  skipped = 0,
+  todo = 0,
+  failed = [] as string[],
+  cancelled = [] as string[],
+  files = 0,
+} = {}) {
+  const lines: string[] = [];
+  for (let i = 0; i < files; i++) lines.push(`✔ test/none${i}.test.ts (1.5ms)`);
+  lines.push("▶ the suite");
+  for (let i = 0; i < pass; i++) lines.push(`  ✔ [mac] case ${i} (3.1ms)`);
+  for (let i = 0; i < skipped; i++) lines.push(`  ﹣ [mac] skipped ${i} (0.1ms) # SKIP not here`);
+  for (let i = 0; i < todo; i++) lines.push(`  ✔ [mac] todo ${i} (0.1ms) # TODO`);
+  const bad = [
+    ...failed.map((at) => ({ at, why: "AssertionError [ERR_ASSERTION]: 1 !== 2" })),
+    ...cancelled.map((at) => ({ at, why: "'test timed out after 120000ms'" })),
+  ];
+  bad.forEach((_, i) => {
+    lines.push(`  ✖ [mac] bad ${i} (2.2ms)`);
+  });
+  lines.push(`${bad.length ? "✖" : "✔"} the suite (20.1ms)`);
+  const counts = {
+    tests: files + pass + skipped + todo + bad.length,
+    suites: 1,
+    pass: files + pass,
+    fail: failed.length,
+    cancelled: cancelled.length,
+    skipped,
+    todo,
+  };
+  for (const [k, v] of Object.entries(counts)) lines.push(`ℹ ${k} ${v}`);
+  lines.push("ℹ duration_ms 25.5");
+  if (bad.length) {
+    lines.push("", "✖ failing tests:", "");
+    bad.forEach(({ at, why }, i) => {
+      lines.push(`test at ${at}:${10 + i}:3`, `✖ [mac] bad ${i} (2.2ms)`, `  ${why}`, "");
+    });
+  }
+  return `${lines.join("\n")}\n`;
 }
 
 /** CI run 7's jobs, as GitHub lists them, with the mac job given: the shards, lint and check all passed. */
@@ -191,10 +260,13 @@ async function git(dir: string, ...args: string[]) {
  * commit. With `squashHistory`, `base` is commits on main after a release v0.1.0 at the first commit: one
  * pushed with no PR, #10's merge commit (from before squash merges), and squash commits #9 (this repo's),
  * #8 (no such PR here), #7 (this repo's #7 is another commit) and #5, whose title names an old #6.
+ * With `local`, the PR also adds test files (test/a, b and m.test.ts, and test/support/shared.ts), the private
+ * vocabulary list is in HOME's ~/.config/fushi, and the fake pnpm's outputs are those of passing checks: the
+ * vocabulary check's 2 tests, the full suite's 9 passed and 1 skipped, the 3 [mac] tests in 5.
  */
 async function setup(
   c: Pick<TestContext, "after">,
-  { history = false, squash = false, squashHistory = false } = {},
+  { history = false, squash = false, squashHistory = false, local = false } = {},
 ) {
   const t = mkdtempSync(join(tmpdir(), "frel-"));
   const repo = join(t, "repo");
@@ -268,6 +340,17 @@ async function setup(
   const base = await git(repo, "rev-parse", "HEAD");
   await git(repo, "checkout", "-q", "-b", "feature");
   writeFileSync(join(repo, "feature.txt"), "b\n");
+  if (local) {
+    mkdirSync(join(repo, "test", "support"), { recursive: true });
+    for (const f of ["a.test.ts", "b.test.ts", "m.test.ts", "support/shared.ts"]) {
+      writeFileSync(join(repo, "test", f), "// a test\n");
+    }
+    mkdirSync(join(t, ".config", "fushi"), { recursive: true });
+    writeFileSync(join(t, ".config", "fushi", "private-vocab.txt"), "some-term\n");
+    writeFileSync(join(state, "vocab.log"), nodeTestLog({ pass: 2 }));
+    writeFileSync(join(state, "test.log"), nodeTestLog({ pass: 9, skipped: 1 }));
+    writeFileSync(join(state, "mac.log"), macLog(3));
+  }
   await git(repo, "add", "-A");
   await git(repo, "commit", "-q", "-m", "b");
   const prHead = await git(repo, "rev-parse", "HEAD");
@@ -395,6 +478,34 @@ async function setup(
     writeFileSync(join(bin, "uname"), fakeUname(os), { mode: 0o755 });
     return release(version, "", {}, ["--mac-local"]);
   };
+  /** tools/release.sh <version> --local (or `flags`), on a machine whose uname says `os`. */
+  const releaseLocal = (
+    version: string,
+    { os = "Darwin", flags = ["--local"], more = {} as Record<string, string> } = {},
+  ) => {
+    writeFileSync(join(bin, "uname"), fakeUname(os), { mode: 0o755 });
+    return release(version, "", more, flags);
+  };
+  /** Where each pnpm check ran, a line each: its folder, that folder's HEAD, `git status --porcelain`'s
+   * line count, "leak" if leak.txt was there, and FUSHI_TEST_SHARD, FUSHI_LIVE_LAUNCHD and
+   * FUSHI_PRIVATE_VOCAB_FILE ("-" when unset). */
+  const where = () => {
+    try {
+      return readFileSync(join(state, "where"), "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => {
+          const [dir = "", head = "", dirty = "", leak = "", shard = "", launchd = "", vocab = ""] =
+            l.split(" ");
+          return { dir, head, dirty, leak, shard, launchd, vocab };
+        });
+    } catch {
+      return [];
+    }
+  };
+  /** The folders --local made in TMPDIR (its clone and logs) that are still there. */
+  const localDirs = () => readdirSync(t).filter((n) => n.startsWith("fushi-release-local."));
   /** What gh was asked, one call's args a line. */
   const ghLog = () => {
     try {
@@ -423,6 +534,7 @@ async function setup(
   };
   return {
     t,
+    bin,
     repo,
     remote,
     state,
@@ -435,6 +547,9 @@ async function setup(
     releaseState,
     release,
     releaseMacLocal,
+    releaseLocal,
+    where,
+    localDirs,
     notes,
     ghLog,
     localTags,
@@ -463,6 +578,22 @@ async function refused(
     "no GitHub Release",
   );
   assert.equal(s.ran(), "", "pnpm never ran");
+}
+
+/** A --local refusal at step local: exit 1, no tag or Release, and the logs kept without the clone, their
+ * folder printed; that folder is returned. */
+async function refusedLocal(s: Setup, r: { code: number | null; err: string }, reason: RegExp) {
+  assert.equal(r.code, 1, r.err);
+  assert.match(r.err, /release: FAILED at local: /);
+  assert.match(r.err, reason);
+  assert.deepEqual(await s.localTags(), [], "no new local tag");
+  assert.deepEqual(await s.remoteTags(), [], "no tag on the remote");
+  assert.ok(!s.ghLog().some((l) => l.startsWith("release ")), "no GitHub Release");
+  const kept = r.err.match(/^release: --local: the logs are kept in (\S+)$/m)?.[1] ?? "";
+  assert.ok(existsSync(join(kept, "clone.log")), r.err);
+  assert.ok(!existsSync(join(kept, "clone")), "the clone is removed");
+  assert.deepEqual(s.localDirs(), [kept.split("/").pop()]);
+  return kept;
 }
 
 describe("tools/release.sh", { concurrency: 8 }, () => {
@@ -1257,5 +1388,343 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     assert.equal(r.code, 1);
     assert.match(r.err, /release: FAILED at version: v1\.0\.0 isn't above the newest tag v2\.0\.0/);
     assert.deepEqual(await s2.remoteTags(), ["v2.0.0"]);
+  });
+
+  it("--local, with no CI run at all, checks HEAD in a fresh clone here as CI would, tags 'ci: local' with the counts, and releases as without it", async (t) => {
+    const s = await setup(t, { squash: true, local: true });
+    // GitHub Actions ran nothing; --local never asks.
+    s.gh.runs([]);
+    // An ignored file in this checkout (the tree is clean all the same) doesn't reach the clone.
+    writeFileSync(join(s.repo, ".git", "info", "exclude"), "leak.txt\n");
+    writeFileSync(join(s.repo, "leak.txt"), "local edit\n");
+    const r = await s.releaseLocal("0.1.0", { more: { FUSHI_TEST_SHARD: "1/3", FUSHI_LIVE_LAUNCHD: "1" } });
+    assert.equal(r.code, 0, r.err + r.out);
+    assert.match(
+      r.out,
+      /release: PR #12 landed as HEAD [0-9a-f]{12}; --local: checking it here, as CI would, instead of its CI run\n/,
+    );
+    assert.match(r.out, /release: --local: pnpm test passed: test 9\/10, 1 skipped\n/);
+    assert.match(r.out, /release: --local: pnpm test:mac passed: mac 3\/3\n/);
+    assert.match(
+      r.out,
+      /release: --local: HEAD [0-9a-f]{12} \(PR #12\) passed here: install, typecheck, lint, vocab:check, test 9\/10, 1 skipped · mac 3\/3\n/,
+    );
+    // Each check once, in that order, after the offline install.
+    assert.equal(
+      s.ran(),
+      "install --frozen-lockfile --offline\nexec node --version\ntypecheck\nlint\nvocab:check\ntest\ntest:mac\n",
+    );
+    // All in the clone: not this checkout, at HEAD, clean, without the ignored file; the full suite unsharded and
+    // without the real LaunchAgent test, the vocabulary check given the list.
+    const ran = s.where();
+    assert.equal(ran.length, 5);
+    for (const w of ran) {
+      assert.match(w.dir, /\/fushi-release-local\.[^/]+\/clone$/);
+      assert.deepEqual([w.head, w.dirty, w.leak], [s.merge, "0", "-"]);
+    }
+    assert.deepEqual(
+      ran.map((w) => [w.shard, w.launchd]),
+      [
+        ["1/3", "1"],
+        ["1/3", "1"],
+        ["1/3", "1"],
+        ["-", "-"],
+        ["1/3", "1"],
+      ],
+    );
+    assert.equal(ran[2]?.vocab, join(s.t, ".config", "fushi", "private-vocab.txt"));
+    // The clone and its logs are gone.
+    assert.deepEqual(s.localDirs(), []);
+    assert.ok(!existsSync(ran[0]?.dir ?? ""));
+    // The tag says where it was checked, with node's counts, and nothing of this machine's.
+    const line = `ci: local (PR #12) · test 9/10, 1 skipped · mac 3/3 · node ${NODE_VERSION} · schema 7 · floor 5`;
+    assert.equal(await git(s.remote, "tag", "-l", "--format=%(contents)", "v0.1.0"), `v0.1.0\n\n${line}`);
+    assert.equal(await git(s.remote, "rev-parse", "v0.1.0^{commit}"), s.merge);
+    assert.equal(
+      s.notes(),
+      `${line}\n\nVerified locally, because CI was unavailable: tools/release.sh --local ran the install, typecheck, lint, the vocabulary check, the full suite and the [mac] tests on a fresh clone of this commit, instead of the PR's CI run.\n\nPull requests merged:\n- feat: b (#12)\n`,
+    );
+    // gh: the PR merged as HEAD, then steps 5 to 9 as without --local; no CI run, job or tested merge.
+    const log = s.ghLog();
+    assert.equal(
+      log[0],
+      `pr list --state merged --base main --search ${s.merge} --json number,headRefOid,mergeCommit`,
+    );
+    assert.ok(!log.some((l) => /^run |actions\/runs|\/commits\//.test(l)), log.join("\n"));
+    assert.match(r.out, /release: install check passed: v0\.1\.0 /);
+    assert.equal(s.releaseState("v0.1.0"), "published");
+    // A clean run with nothing skipped: N/N.
+    const s2 = await setup(t, { squash: true, local: true });
+    writeFileSync(join(s2.state, "test.log"), nodeTestLog({ pass: 10 }));
+    const r2 = await s2.releaseLocal("0.1.0");
+    assert.equal(r2.code, 0, r2.err + r2.out);
+    assert.match(
+      await git(s2.remote, "tag", "-l", "--format=%(contents)", "v0.1.0"),
+      /\n\nci: local \(PR #12\) · test 10\/10 · mac 3\/3 · node /,
+    );
+  });
+
+  it("--local refuses when a check fails or breaks CI's rules, with no tag or Release, its logs kept", async (t) => {
+    const cases: [string, (state: string) => void, RegExp, string][] = [
+      [
+        "typecheck",
+        (d) => writeFileSync(join(d, "typecheck-exit"), "2\n"),
+        /pnpm typecheck exited 2\n/,
+        "typecheck",
+      ],
+      ["lint", (d) => writeFileSync(join(d, "lint-exit"), "1\n"), /pnpm lint exited 1\n/, "lint"],
+      [
+        "node",
+        (d) => writeFileSync(join(d, "node-version"), "v1.2.3\n"),
+        new RegExp(`pnpm's scripts run node v1\\.2\\.3, not ${NODE_VERSION.replaceAll(".", "\\.")} `),
+        "node",
+      ],
+      [
+        "a vocabulary check that skips",
+        (d) => writeFileSync(join(d, "vocab.log"), nodeTestLog({ pass: 1, skipped: 1 })),
+        /pnpm vocab:check skipped 1 tests: every one must run here/,
+        "vocab",
+      ],
+      [
+        "a failing vocabulary check",
+        (d) => {
+          writeFileSync(join(d, "vocab.log"), nodeTestLog({ pass: 1, failed: ["test/a.test.ts"] }));
+          writeFileSync(join(d, "vocab-exit"), "1\n");
+        },
+        /pnpm vocab:check exited 1, 1 failed and 0 cancelled\n/,
+        "vocab",
+      ],
+      [
+        "a todo test",
+        (d) => writeFileSync(join(d, "test.log"), nodeTestLog({ pass: 9, todo: 1 })),
+        /pnpm test has 1 todo tests, which CI refuses\n/,
+        "test",
+      ],
+      [
+        "counts that don't add up",
+        (d) =>
+          writeFileSync(join(d, "test.log"), nodeTestLog({ pass: 9 }).replace("ℹ tests 9", "ℹ tests 12")),
+        /pnpm test has counts that don't add up: 9 passed, 0 failed, 0 cancelled, 0 skipped of 12\n/,
+        "test",
+      ],
+      [
+        "no counts",
+        (d) => writeFileSync(join(d, "test.log"), "boom\n"),
+        /pnpm test has no 'ℹ tests N' line\n/,
+        "test",
+      ],
+      [
+        "an exit without a failed test",
+        (d) => writeFileSync(join(d, "test-exit"), "1\n"),
+        /pnpm test exited 1, with no test failed\n/,
+        "test",
+      ],
+      [
+        "a skipped [mac] test",
+        (d) => writeFileSync(join(d, "mac.log"), macLog(3, 1)),
+        /pnpm test:mac skipped 1 tests: every one must run here \(no 'ℹ skipped 0'\)\n/,
+        "mac",
+      ],
+      [
+        "no [mac] test",
+        (d) => writeFileSync(join(d, "mac.log"), macLog(0)),
+        /pnpm test:mac ran 0 \[mac\] tests\n/,
+        "mac",
+      ],
+    ];
+    await Promise.all(
+      cases.map(async ([what, make, reason, log]) => {
+        const s = await setup(t, { squash: true, local: true });
+        make(s.state);
+        const r = await s.releaseLocal("0.1.0");
+        const kept = await refusedLocal(s, r, reason).catch((e: Error) => {
+          throw new Error(`${what}: ${e.message}`);
+        });
+        assert.ok(existsSync(join(kept, `${log}.log`)), `${what}: its log is kept`);
+        assert.doesNotMatch(s.ran(), /test:files/, `${what}: nothing run again`);
+      }),
+    );
+  });
+
+  it("--local runs the files of a failed or cancelled test again, once, alone, and goes on when they pass, recording them", async (t) => {
+    const s = await setup(t, { squash: true, local: true });
+    // The full suite: a test failed in a.test.ts, two timed out in b.test.ts; then those two files pass.
+    writeFileSync(
+      join(s.state, "test.log"),
+      nodeTestLog({ pass: 7, failed: ["test/a.test.ts"], cancelled: ["test/b.test.ts", "test/b.test.ts"] }),
+    );
+    writeFileSync(join(s.state, "test-exit"), "1\n");
+    writeFileSync(join(s.state, "rerun-test.log"), nodeTestLog({ pass: 5 }));
+    // The [mac] tests: one failed in m.test.ts; then it passes, alone.
+    writeFileSync(join(s.state, "mac.log"), nodeTestLog({ pass: 2, failed: ["test/m.test.ts"], files: 2 }));
+    writeFileSync(join(s.state, "mac-exit"), "1\n");
+    writeFileSync(join(s.state, "rerun-mac.log"), nodeTestLog({ pass: 2 }));
+    const r = await s.releaseLocal("0.1.0");
+    assert.equal(r.code, 0, r.err + r.out);
+    assert.match(
+      r.out,
+      /release: --local: pnpm test: 1 failed and 2 cancelled \(test 7\/10\), in test\/a\.test\.ts test\/b\.test\.ts; running only those files again, once\n/,
+    );
+    assert.match(
+      r.out,
+      /release: --local: pnpm test: test\/a\.test\.ts test\/b\.test\.ts passed when run again \(test 5\/5\): a flake, which the tag records\n/,
+    );
+    assert.match(
+      r.out,
+      /release: --local: pnpm test:mac: test\/m\.test\.ts passed when run again \(mac 2\/2\): a flake, which the tag records\n/,
+    );
+    // Only those files, once each, test:mac's with its name pattern and the real LaunchAgent test's switch.
+    assert.equal(
+      s.ran(),
+      [
+        "install --frozen-lockfile --offline",
+        "exec node --version",
+        "typecheck",
+        "lint",
+        "vocab:check",
+        "test",
+        "test:files test/a.test.ts test/b.test.ts",
+        "test:mac",
+        "test:files --test-name-pattern=\\[mac\\] test/m.test.ts",
+        "",
+      ].join("\n"),
+    );
+    assert.deepEqual(
+      s.where().map((w) => w.launchd),
+      ["-", "-", "-", "-", "-", "-", "1"],
+    );
+    const line = `ci: local (PR #12) · test 7/10 · mac 2/3 · re-ran: test/a.test.ts test/b.test.ts (test 5/5); test/m.test.ts (mac 2/2) · node ${NODE_VERSION} · schema 7 · floor 5`;
+    assert.equal(await git(s.remote, "tag", "-l", "--format=%(contents)", "v0.1.0"), `v0.1.0\n\n${line}`);
+    assert.match(
+      s.notes(),
+      new RegExp(`^${line.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\n\nVerified locally, `),
+    );
+    assert.equal(s.releaseState("v0.1.0"), "published");
+    assert.deepEqual(s.localDirs(), []);
+  });
+
+  it("--local refuses a file that fails again when run alone, and a failure it can't run again alone", async (t) => {
+    // The full suite's a.test.ts fails twice.
+    const s = await setup(t, { squash: true, local: true });
+    writeFileSync(join(s.state, "test.log"), nodeTestLog({ pass: 9, failed: ["test/a.test.ts"] }));
+    writeFileSync(join(s.state, "test-exit"), "1\n");
+    writeFileSync(join(s.state, "rerun-test.log"), nodeTestLog({ pass: 3, failed: ["test/a.test.ts"] }));
+    writeFileSync(join(s.state, "rerun-test-exit"), "1\n");
+    const kept = await refusedLocal(
+      s,
+      await s.releaseLocal("0.1.0"),
+      /FAILED at local: pnpm test: run again, test\/a\.test\.ts exited 1, 1 failed and 0 cancelled: it failed twice, so it isn't a flake\n/,
+    );
+    assert.ok(existsSync(join(kept, "rerun-test.log")));
+    assert.equal(s.ran().match(/^test:files /gm)?.length, 1, "run again once, never twice");
+    assert.doesNotMatch(s.ran(), /test:mac/, "nothing after it");
+
+    // test:mac's m.test.ts fails twice, the second time with a [mac] test skipped.
+    const s2 = await setup(t, { squash: true, local: true });
+    writeFileSync(join(s2.state, "mac.log"), nodeTestLog({ pass: 2, failed: ["test/m.test.ts"], files: 1 }));
+    writeFileSync(join(s2.state, "mac-exit"), "1\n");
+    writeFileSync(join(s2.state, "rerun-mac.log"), nodeTestLog({ pass: 1, skipped: 1 }));
+    await refusedLocal(
+      s2,
+      await s2.releaseLocal("0.1.0"),
+      /FAILED at local: pnpm test:mac: run again, test\/m\.test\.ts skipped 1 tests: every one must run here .*: it failed twice/,
+    );
+    assert.equal(s2.ran().match(/^test:files /gm)?.length, 1);
+
+    // A failed test that node places in test/support/ (a shared test), or in a file the clone hasn't: no test
+    // file to run alone, so nothing is run again.
+    for (const at of ["test/support/shared.ts", "test/gone.test.ts", "/elsewhere/test/a.test.ts"]) {
+      const s3 = await setup(t, { squash: true, local: true });
+      writeFileSync(join(s3.state, "test.log"), nodeTestLog({ pass: 9, failed: ["test/a.test.ts", at] }));
+      writeFileSync(join(s3.state, "test-exit"), "1\n");
+      await refusedLocal(
+        s3,
+        await s3.releaseLocal("0.1.0"),
+        new RegExp(
+          `pnpm test: a failing test is at ${at.replaceAll(".", "\\.")}, in no test file of its own: there's none to run again alone\n`,
+        ),
+      );
+      assert.doesNotMatch(s3.ran(), /test:files/);
+    }
+    // Failures, but no place named for them.
+    const s4 = await setup(t, { squash: true, local: true });
+    writeFileSync(
+      join(s4.state, "test.log"),
+      nodeTestLog({ pass: 9, failed: ["test/a.test.ts"] }).replace(/^test at .*\n/m, ""),
+    );
+    writeFileSync(join(s4.state, "test-exit"), "1\n");
+    await refusedLocal(
+      s4,
+      await s4.releaseLocal("0.1.0"),
+      /pnpm test: 1 failed and 0 cancelled, but node --test named no failing test's file\n/,
+    );
+  });
+
+  it("--local refuses before anything is asked or run: without the private vocabulary list, off macOS, or with --mac-local", async (t) => {
+    const s = await setup(t, { squash: true, local: true });
+    const list = join(s.t, ".config", "fushi", "private-vocab.txt");
+    rmSync(list);
+    const none =
+      /--local runs pnpm vocab:check, which needs the private vocabulary list: there is none at ~\/\.config\/fushi\/private-vocab\.txt \(set FUSHI_PRIVATE_VOCAB_FILE\), and it is never skipped/;
+    await refused(s, await s.releaseLocal("0.1.0"), "setup", none);
+    // An empty list is none.
+    writeFileSync(list, "");
+    await refused(s, await s.releaseLocal("0.1.0"), "setup", none);
+    // One named by FUSHI_PRIVATE_VOCAB_FILE must be there too; then it is the one used.
+    const named = join(s.t, "vocab.txt");
+    await refused(
+      s,
+      await s.releaseLocal("0.1.0", { more: { FUSHI_PRIVATE_VOCAB_FILE: named } }),
+      "setup",
+      /there is none at \S+vocab\.txt/,
+    );
+    assert.deepEqual(s.ghLog(), [], "gh never asked");
+    writeFileSync(named, "some-term\n");
+    const r = await s.releaseLocal("0.1.0", { more: { FUSHI_PRIVATE_VOCAB_FILE: named } });
+    assert.equal(r.code, 0, r.err + r.out);
+    assert.equal(s.where().find((w) => w.vocab !== "-")?.vocab, named);
+
+    const s2 = await setup(t, { squash: true, local: true });
+    await refused(
+      s2,
+      await s2.releaseLocal("0.1.0", { os: "Linux" }),
+      "setup",
+      /--local runs the \[mac\] tests on this machine, which must be macOS; uname says Linux/,
+    );
+    for (const flags of [
+      ["--local", "--mac-local"],
+      ["--mac-local", "--local"],
+    ]) {
+      await refused(
+        s2,
+        await s2.releaseLocal("0.1.0", { flags }),
+        "setup",
+        /--mac-local and --local don't go together: --local runs every check here, the \[mac\] tests among them/,
+      );
+    }
+    assert.deepEqual(s2.ghLog(), [], "gh never asked");
+    const r2 = await s2.releaseLocal("0.1.0", { flags: ["--locally"] });
+    assert.equal(r2.code, 2);
+    assert.equal(r2.err, "usage: tools/release.sh <version> [--mac-local | --local]\n");
+  });
+
+  it("without --local, the PR's CI run decides as before, though all --local needs is there", async (t) => {
+    const s = await setup(t, { squash: true, local: true });
+    writeFileSync(join(s.bin, "uname"), fakeUname("Darwin"), { mode: 0o755 });
+    s.gh.runs([]);
+    await refused(s, await s.release("0.1.0"), "ci", /PR #12 has no CI run for its head [0-9a-f]{12}/);
+    s.gh.runs([{ databaseId: 7 }]);
+    const r = await s.release("0.1.0");
+    assert.equal(r.code, 0, r.err + r.out);
+    assert.match(
+      r.out,
+      /release: CI run 7 passed for PR #12, tested on [0-9a-f]{12} as it landed, with its mac job/,
+    );
+    assert.doesNotMatch(r.out, /--local/);
+    assert.equal(s.ran(), "", "pnpm never ran");
+    assert.deepEqual(s.localDirs(), []);
+    const line = `ci run 7 (PR #12) · node ${NODE_VERSION} · schema 7 · floor 5`;
+    assert.equal(await git(s.remote, "tag", "-l", "--format=%(contents)", "v0.1.0"), `v0.1.0\n\n${line}`);
+    assert.equal(s.notes(), `${line}\n\nPull requests merged:\n- feat: b (#12)\n`);
   });
 });
