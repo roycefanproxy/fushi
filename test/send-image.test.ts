@@ -76,8 +76,8 @@ import { FakeLarkPlatform } from "./support/lark-platform.ts";
 import { ALICE, DM, dm, finish, GROUP, grp, harness, started } from "./support/sessions-world.ts";
 
 /** One command, as the tests' only child processes go: through the spawn helper. */
-const run = async (argv: string[]) => {
-  const r = await spawnProcess(argv, { env: { kind: "allowlist" }, secrets: new Map(), timeoutMs: 20_000 });
+const run = async (argv: string[], timeoutMs = 20_000) => {
+  const r = await spawnProcess(argv, { env: { kind: "allowlist" }, secrets: new Map(), timeoutMs });
   assert.equal(r.exitCode, 0, `${argv.join(" ")}: ${r.stderr.text}`);
   return r.stdout.text;
 };
@@ -207,7 +207,9 @@ const CHART = [
   "</svg>",
 ].join("\n");
 
-function senderWorld(o: { tool?: ImageTool; svg?: SvgTool; caps?: { imageSend?: boolean } } = {}) {
+function senderWorld(
+  o: { tool?: ImageTool; svg?: SvgTool; caps?: { imageSend?: boolean }; timeoutMs?: number } = {},
+) {
   const root = tmp("fushi-sendimg-");
   const db = openRegistry(join(root, "registry", "fushi.sqlite"));
   const audit = new AuditLog(db);
@@ -225,6 +227,7 @@ function senderWorld(o: { tool?: ImageTool; svg?: SvgTool; caps?: { imageSend?: 
     ...(o.svg ? { svg: o.svg } : {}),
     tmpDir,
     audit,
+    ...(o.timeoutMs ? { timeoutMs: o.timeoutMs } : {}),
   });
   const delivered: string[] = [];
   const facts: Array<{ sha256: string; outside: boolean }> = [];
@@ -1442,12 +1445,24 @@ const NO_RESVG =
 describe("[mac] send_image: SVG through the real resvg, in the image tool's sandbox", {
   skip: NO_RESVG,
 }, () => {
+  // A text SVG has resvg read the system's fonts: 0.2 s warm and 4 s cold on an idle Mac, 11 to 31 s during a
+  // full `pnpm test` on the same Mac (the font files drop out of the cache and the disk is busy), past the 20 s
+  // fushid gives a render (imagetool.ts `REENCODE_TIMEOUT_MS`). That limit isn't what these tests check: their
+  // renders, fushid's and their own, get a minute, a send (a render, then a re-encode) two, and the test that
+  // renders twice five.
+  const RENDER_MS = 60_000;
   const svgTool = () =>
-    platformSvgTool({ secrets: () => new Map(), platform: "darwin", resvgDirs: RESVG_SEARCH });
+    platformSvgTool({
+      secrets: () => new Map(),
+      platform: "darwin",
+      resvgDirs: RESVG_SEARCH,
+      timeoutMs: RENDER_MS,
+    });
   const realWorld = () =>
     senderWorld({
       tool: platformImageTool({ secrets: () => new Map(), platform: "darwin" }),
       svg: svgTool(),
+      timeoutMs: 2 * RENDER_MS,
     });
   /** A PNG's pixels as the system decodes them (sips to BMP), 8-bit RGB. */
   const pixels = async (png: Uint8Array, dir: string, name: string) => {
@@ -1465,7 +1480,9 @@ describe("[mac] send_image: SVG through the real resvg, in the image tool's sand
     return n;
   };
 
-  it("[mac] a chart renders at 2× and goes out from a clean session as a PNG of exactly resvg's pixels, CJK text included", async () => {
+  it("[mac] a chart renders at 2× and goes out from a clean session as a PNG of exactly resvg's pixels, CJK text included", {
+    timeout: 5 * RENDER_MS,
+  }, async () => {
     const w = realWorld();
     const r = await w.send({ svg: CHART });
     assert.ok(r.ok, JSON.stringify(r));
@@ -1475,17 +1492,20 @@ describe("[mac] send_image: SVG through the real resvg, in the image tool's sand
     // The same SVG rendered by resvg directly, the way fushid asks for it.
     const dir = tmp("fushi-resvg-ref-");
     writeFileSync(join(dir, "in.svg"), CHART);
-    await run([
-      RESVG as string,
-      "--width",
-      "1600",
-      "--height",
-      "800",
-      "--background",
-      "white",
-      join(dir, "in.svg"),
-      join(dir, "ref.png"),
-    ]);
+    await run(
+      [
+        RESVG as string,
+        "--width",
+        "1600",
+        "--height",
+        "800",
+        "--background",
+        "white",
+        join(dir, "in.svg"),
+        join(dir, "ref.png"),
+      ],
+      RENDER_MS,
+    );
     const sent = await pixels(up?.bytes as Uint8Array, dir, "sent");
     const ref = await pixels(readFileSync(join(dir, "ref.png")), dir, "ref");
     assert.deepEqual([sent.width, sent.height], [1600, 800]);

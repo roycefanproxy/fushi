@@ -69,6 +69,15 @@ async function until(fn: () => boolean, ms = 20_000): Promise<void> {
   throw new Error("condition never held");
 }
 
+/**
+ * How long a test waits on a real sweep. Its `ps -E` listings read every process's command line and
+ * environment, so a busy machine makes them slow, long command lines most: on one Mac 0.15 s during a full
+ * `pnpm test`, 4.3 s while the filler test below had its 75 up, 3 to 20 s beside more of them (past the 5 s
+ * this wait had). A sweep gives each listing 15 s (tree.ts `TAG_READ_TIMEOUT_MS`) before it counts as
+ * incomplete and tries again 2 s later: this outlasts both, so the wait fails only when the sweep does.
+ */
+const SWEEP_MS = 60_000;
+
 describe("what taint changes: the kill [mac]", () => {
   it("[mac] killing the session's process group ends its foreground command and its background task", {
     skip: NO_REAL_SANDBOX,
@@ -574,7 +583,7 @@ describe("a session's run: the gate records each command's group before it runs"
     const p: GateProbe = {
       resume: (pid) => resumed.push(pid),
       table: async () => {
-        looks.push(Date.now());
+        looks.push(performance.now());
         return rows();
       },
       commands: async (pids) =>
@@ -616,9 +625,15 @@ describe("a session's run: the gate records each command's group before it runs"
     await new Promise((r) => setTimeout(r, 50));
     assert.equal(looks.length, 0, "no CLI yet: nothing to look under");
     run.attach(200);
-    await until(() => looks.length >= 3, 2_000);
-    const gaps = looks.slice(1).map((t, i) => t - (looks[i] as number));
-    assert.ok((gaps.at(-1) ?? 0) >= (gaps[0] ?? 0), `backs off: ${gaps}`);
+    await until(() => looks.length >= 4, 2_000);
+    // The waits double from 10 ms: 20, 40, then 80 ms between looks. A busy machine runs a timer late, never
+    // early, so each gap is at least its wait (comparing the last gap with the first, as this did, fails
+    // when the first look runs late).
+    const gaps = looks.slice(1, 4).map((t, i) => t - (looks[i] as number));
+    assert.ok(
+      gaps.every((g, i) => g >= 20 * 2 ** i - 1),
+      `backs off: ${gaps}`,
+    );
     run.done("toolu_2");
     assert.equal(run.waiting("toolu_2"), true, "still looked for after its call ended");
     clock += 31_000;
@@ -789,11 +804,18 @@ describe("fushid's start: what the last fushid's sessions left recorded", () => 
         [pgid],
         "kept for the next try",
       );
-      await new Promise((r) => setTimeout(r, 300));
+      // Its retry, 2 s later, can't list either: the owner isn't told again, and the record stays.
+      await until(() => failing.logs.some((l) => /again in 10 s$/.test(l)), SWEEP_MS);
       assert.equal(lines.length, 1, "told once");
+      assert.deepEqual(
+        getSession(h.db, sid)?.cliGroups.map((g) => g.pgid),
+        [pgid],
+        "still kept",
+      );
+      // A working sweep's listings are real ones: on a busy machine they take seconds (SWEEP_MS).
       const working = harness({ db: h.db, home: h.home, realKills: true });
       working.mgr.reconcileAtStart();
-      await until(() => getSession(h.db, sid)?.cliGroups.length === 0, 5_000);
+      await until(() => getSession(h.db, sid)?.cliGroups.length === 0, SWEEP_MS);
     } finally {
       loop.kill("SIGKILL");
     }
@@ -868,7 +890,8 @@ describe("a relay, and when a recorded group was last seen alive", () => {
   const H2 = 2 * 60 * 60_000;
   /** Each generation starts the next in the same group, then exits: every member is young, its leader gone. */
   const relay = () => child(["/bin/sh", "-c", "r() { ( sleep 0.5; r ) & }; r; sleep 0.3"]);
-  const inGroup = (pgid: number) => (memberTable() ?? []).filter((r) => r.pgid === pgid);
+  /** The group's members now; undefined when `ps` couldn't say (never read as an empty group). */
+  const inGroup = (pgid: number) => memberTable()?.filter((r) => r.pgid === pgid);
 
   it("within a live run a relay whose record is two hours old dies: a leaderless group is never skipped there", async () => {
     const r = relay();
@@ -876,7 +899,7 @@ describe("a relay, and when a recorded group was last seen alive", () => {
     try {
       await until(() => r.exitCode !== null, 5_000);
       await new Promise((ok) => setTimeout(ok, 800));
-      assert.ok(inGroup(pgid).length > 0, "the relay runs on, its leader gone");
+      assert.ok((inGroup(pgid)?.length ?? 0) > 0, "the relay runs on, its leader gone");
       const now = Date.now();
       // At start, seen two hours ago: skipped (it may have emptied while fushid was down).
       const stale = stragglers(memberTable() ?? [], new Map(), {
@@ -899,7 +922,7 @@ describe("a relay, and when a recorded group was last seen alive", () => {
         200,
       ).done;
       assert.deepEqual(done.ended.groups, [pgid]);
-      await until(() => inGroup(pgid).length === 0, 5_000);
+      await until(() => inGroup(pgid)?.length === 0, 5_000);
     } finally {
       try {
         process.kill(-pgid, "SIGKILL");
@@ -913,7 +936,7 @@ describe("a relay, and when a recorded group was last seen alive", () => {
     try {
       await until(() => r.exitCode !== null, 5_000);
       await new Promise((ok) => setTimeout(ok, 800));
-      assert.ok(inGroup(pgid).length > 0, "the relay runs on, its leader gone");
+      assert.ok((inGroup(pgid)?.length ?? 0) > 0, "the relay runs on, its leader gone");
       const t0 = Date.now();
       const h = harness();
       const { sid } = await started(h, "e1", dm("hi"));
@@ -936,7 +959,7 @@ describe("a relay, and when a recorded group was last seen alive", () => {
         },
       });
       next.mgr.reconcileAtStart();
-      await until(() => inGroup(pgid).length === 0, 10_000);
+      await until(() => inGroup(pgid)?.length === 0, 10_000);
       assert.ok(lists >= 2, "ended by the retry");
       assert.deepEqual(offers, [], "judged at the start: ended, never the owner's to decide");
       await until(() => getSession(h.db, sid)?.cliGroups.length === 0, 5_000);
@@ -968,7 +991,7 @@ describe("a relay, and when a recorded group was last seen alive", () => {
           },
         },
       );
-      await until(() => inGroup(pgid).length === 0, 5_000);
+      await until(() => inGroup(pgid)?.length === 0, 5_000);
       assert.ok(
         Date.now() - t0 < 2_000 && !tagsDone,
         `killed after ${Date.now() - t0} ms, before the tags came`,
