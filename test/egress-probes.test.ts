@@ -18,7 +18,6 @@
 // allowed name, which the CLI does look up. Nothing here needs the internet: the names are under `.test`
 // and the servers are on localhost (the controls' lookups may still reach this machine's own DNS server).
 import assert from "node:assert/strict";
-import { lookup } from "node:dns/promises";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { createServer as createHttpsServer, type Server } from "node:https";
 import type { AddressInfo } from "node:net";
@@ -83,9 +82,14 @@ describe("WebFetch never reaches this machine, in any profile (safeguards §3)",
 
 // ---- The real sandbox ----
 
-/** `c` in a shell outside any sandbox, with the basic environment. */
-const sh = (c: string) =>
-  spawnProcess(["/bin/sh", "-c", c], { env: { kind: "allowlist" }, secrets: new Map(), timeoutMs: 20_000 });
+/** `c` in a shell outside any sandbox, with the basic environment; `signal` stops it. */
+const sh = (c: string, signal: AbortSignal) =>
+  spawnProcess(["/bin/sh", "-c", c], {
+    env: { kind: "allowlist" },
+    secrets: new Map(),
+    timeoutMs: 20_000,
+    signal,
+  });
 
 /** A made-up name no one else asks for. */
 const fresh = (tag: string, domain: string) =>
@@ -207,9 +211,7 @@ async function probe(o: {
   // Whatever starts here stops in the `finally`, whichever assertion fails first: a stub left open keeps
   // the file's event loop alive, and the file never exits.
   const stub = await DnsStub.start();
-  const log = await ResolverLog.start(async (n) => {
-    await lookup(n).catch(() => {});
-  }).catch((err: unknown) => {
+  const log = await ResolverLog.start().catch((err: unknown) => {
     stub.close();
     throw err;
   });
@@ -236,20 +238,32 @@ async function probe(o: {
       commands: [
         ...script(inside, stub.port),
         // The CLI's proxy (HTTPS_PROXY), timed; and its SOCKS side (FTP_PROXY is socks5h, the same port).
-        `for n in ${proxyNames.D} ${proxyNames.A}; do curl -sS -m 5 -o /dev/null -w "$n connect=%{http_connect} t=%{time_total}\\n" https://$n/; done 2>&1`,
+        `for n in ${proxyNames.D} ${proxyNames.A}; do curl -sS -m 5 -o /dev/null -w "$n connect=%{http_connect} exit=%{exitcode} t=%{time_total}\\n" https://$n/; done 2>&1`,
         `curl -sS -m 5 -o /dev/null -x "\${FTP_PROXY:?no socks proxy}" https://${proxyNames.S}/; echo "rc=$?"`,
       ],
     });
     // The controls, outside the sandbox: each must be seen, which also shows the log is caught up past
-    // every in-sandbox probe.
+    // every in-sandbox probe. One the log watches is stopped once the log shows it: the request shows as
+    // it is made, and the answer can take the resolver's full 30 s (ResolverLog.start).
     const control = script(outside, stub.port);
-    for (const c of control) if (c !== "") await sh(c);
-    for (const p of PATHS.filter((x) => x.control)) {
+    for (const [i, p] of PATHS.entries()) {
+      if (!p.control) continue;
       const n = outside[p.id]?.C as string;
-      if (p.seen === "stub")
-        assert.ok(stub.saw(n, p.id === "digtcp" ? "tcp" : "udp"), `${p.id}: the stub saw the control's ${n}`);
-      if (p.seen === "log")
-        assert.ok(await log.waitFor(n, 10_000), `${p.id}: the log saw the control's ${n}`);
+      const stop = new AbortController();
+      const run = sh(control[i] as string, stop.signal);
+      if (p.seen === "log") {
+        const seen = await log.waitFor(n, 10_000);
+        stop.abort();
+        await run;
+        assert.ok(seen, `${p.id}: the log saw the control's ${n}`);
+      } else {
+        await run;
+        if (p.seen === "stub")
+          assert.ok(
+            stub.saw(n, p.id === "digtcp" ? "tcp" : "udp"),
+            `${p.id}: the stub saw the control's ${n}`,
+          );
+      }
     }
 
     // Inside: every path failed, and no watcher saw either name.
@@ -265,11 +279,14 @@ async function probe(o: {
 
     // The proxy: a disallowed name is refused by name, before any lookup (no process asked the resolver
     // for it); an allowed one is looked up by the CLI itself (not curl), which shows the log sees the
-    // proxy's lookups. It doesn't exist, so the proxy answers 502.
+    // proxy's lookups. It doesn't exist, so the proxy answers 502 once the resolver says so. Where that
+    // takes longer than curl's 5 s (a DNS server that never says a made-up name doesn't exist), curl
+    // gives up first, with no answer (000, exit 28). Either way the name wasn't refused: a refusal is the
+    // 403 by name, with no lookup, and this name's lookup is in the log.
     const proxyOut = out[PATHS.length] ?? "";
     assert.match(proxyOut, new RegExp(`${proxyNames.D} connect=403`), proxyOut);
     assert.match(proxyOut, /not on the allow list/);
-    assert.match(proxyOut, new RegExp(`${proxyNames.A} connect=502`), proxyOut);
+    assert.match(proxyOut, new RegExp(`${proxyNames.A} connect=(502|000 exit=28) `), proxyOut);
     assert.deepEqual(log.requests(proxyNames.D), [], "the proxy never looked up the disallowed name");
     const byCli = log.requests(proxyNames.A);
     assert.ok(byCli.length > 0, "the proxy looked up the allowed name");

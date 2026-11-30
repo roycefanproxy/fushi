@@ -5,7 +5,7 @@
 // lookup of a name it made up reached the resolver, and from which process, without the name leaving the
 // log. Seen on macOS 26 (2026-11-19).
 import { setTimeout as sleep } from "node:timers/promises";
-import { type StreamingChild, spawnStreaming } from "../../src/core/process/spawn.ts";
+import { type StreamingChild, spawnProcess, spawnStreaming } from "../../src/core/process/spawn.ts";
 
 /** mDNSResponder's `name hash` of `name`: 32-bit FNV-1a over its DNS wire form (length-prefixed labels). */
 export function nameHash(name: string): string {
@@ -35,11 +35,13 @@ const REQUEST = /client pid: (\d+) \(([^)]*)\), name hash: ([0-9a-f]+)/;
 export class ResolverLog {
   readonly #child: StreamingChild;
   readonly #seen: ResolverRequest[] = [];
+  readonly #printed: Promise<void>;
   #buf = "";
 
   private constructor(child: StreamingChild) {
     this.#child = child;
     child.stdout.setEncoding("utf8");
+    this.#printed = new Promise((r) => child.stdout.once("data", () => r()));
     child.stdout.on("data", (d: string) => {
       this.#buf += d;
       for (let i = this.#buf.indexOf("\n"); i >= 0; i = this.#buf.indexOf("\n")) {
@@ -58,11 +60,18 @@ export class ResolverLog {
   }
 
   /**
-   * Starts the stream and waits until it shows a lookup `probe` makes (a name of its own, outside any
-   * sandbox): the log is live from then on. Undefined when no lookup shows within `timeoutMs` (no
-   * `log`, or mDNSResponder's messages aren't readable here).
+   * Starts the stream and waits until it shows a lookup of a name of its own, made outside any sandbox:
+   * the log is live from then on. Undefined when none shows within `timeoutMs` (no `log`, or
+   * mDNSResponder's messages aren't readable here).
+   *
+   * A lookup shows in the log as it is made, but its answer can take mDNSResponder's full 30 s: where
+   * the DNS server never says that a made-up name doesn't exist, every such lookup does (2026-11-29). So
+   * no lookup is waited on. Each one is a `dscacheutil` child, fired every 2 s with a new name until the
+   * log shows one, and killed as the start returns. A lookup in this process couldn't be stopped, and
+   * would hold one of the two threads libuv gives getaddrinfo until it was answered.
    */
-  static async start(probe: (name: string) => Promise<void>, timeoutMs = 20_000) {
+  static async start(timeoutMs = 20_000): Promise<ResolverLog | undefined> {
+    const end = Date.now() + timeoutMs;
     const child = spawnStreaming(
       [
         "/usr/bin/log",
@@ -76,11 +85,36 @@ export class ResolverLog {
     );
     child.on("error", () => {});
     const log = new ResolverLog(child);
-    const end = Date.now() + timeoutMs;
-    for (let i = 0; Date.now() < end; i++) {
-      const name = `live-${process.pid}-${Date.now()}-${i}.fushi-probe.test`;
-      await probe(name);
-      if (await log.waitFor(name, 1500)) return log;
+    // `log stream` prints a header line as it starts; a lookup made before it isn't in the stream.
+    await new Promise<void>((r) => {
+      const t = setTimeout(r, 1000);
+      void log.#printed.then(() => {
+        clearTimeout(t);
+        r();
+      });
+    });
+    const lookups = new AbortController();
+    const names: string[] = [];
+    const shown = () => names.some((n) => log.requests(n).length > 0);
+    try {
+      for (let i = 0; Date.now() < end; i++) {
+        const name = `live-${process.pid}-${Date.now()}-${i}.fushi-probe.test`;
+        names.push(name);
+        void spawnProcess(["/usr/bin/dscacheutil", "-q", "host", "-a", "name", name], {
+          env: { kind: "allowlist" },
+          secrets: new Map(),
+          timeoutMs,
+          signal: lookups.signal,
+        });
+        const next = Math.min(Date.now() + 2000, end);
+        while (Date.now() < next) {
+          if (shown()) return log;
+          await sleep(50);
+        }
+      }
+      if (shown()) return log;
+    } finally {
+      lookups.abort();
     }
     log.stop();
     return undefined;
