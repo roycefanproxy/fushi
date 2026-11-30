@@ -29,6 +29,7 @@ export type ToolOptions = Pick<
   | "runTool"
   | "aliases"
   | "gate"
+  | "reachability"
   | "recorder"
   | "userLevel"
   | "groups"
@@ -309,6 +310,7 @@ export async function runManifest(
       ...(o.baseEnv ? { baseEnv: o.baseEnv } : {}),
       ...(o.aliases ? { aliases: o.aliases } : {}),
       ...(record ? { record } : {}),
+      ...(o.reachability ? { reachability: o.reachability } : {}),
     });
     // The Gate's note never reaches a recording: the Recorder saw the result before it.
     return gate.note ? { ...r, note: r.note ? `${gate.note} ${r.note}` : gate.note } : r;

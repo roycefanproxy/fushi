@@ -48,7 +48,7 @@ export const GROUPS: readonly GroupHelp[] = [
       },
       {
         usage: "fushi doctor",
-        does: "the secrets and socket permissions, the LaunchAgent (its last exit and what it means), then whether fushid answers and its state",
+        does: "the secrets and socket permissions, the LaunchAgent (its last exit and what it means), then whether fushid answers, its state, and whether the pack tools' hosts are reachable",
         example: "fushi doctor",
       },
       {

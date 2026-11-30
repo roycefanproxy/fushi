@@ -407,6 +407,16 @@ const samples: { [M in MethodName]: { params: unknown; result: unknown } } = {
       lines: ["**Last week** · Mon 11-09 – Sun 11-15 (Asia/Singapore)"],
     },
   },
+  "daemon.hostCheck": {
+    params: {},
+    result: {
+      checkedAt: AT,
+      hosts: [
+        { host: "api.example.com", reachable: false },
+        { host: "10.1.2.3", reachable: true },
+      ],
+    },
+  },
   "daemon.env": {
     params: {},
     result: {

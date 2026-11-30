@@ -90,6 +90,9 @@
           "$ref": "#/$defs/DaemonShutdownRequest"
         },
         {
+          "$ref": "#/$defs/DaemonHostCheckRequest"
+        },
+        {
           "$ref": "#/$defs/DaemonEnvRequest"
         },
         {
@@ -531,6 +534,42 @@
         }
       },
       "required": ["deadline"]
+    },
+    "DaemonHostCheckRequest": {
+      "description": "`daemon.hostCheck`: Checks whether the hosts the loaded pack tools declare are reachable from this machine now (`fushi doctor`): a TCP connection to port 443 of each, 2 seconds at most, in parallel, at most 16 hosts; a host probed in the last 60 seconds isn't probed again. Changes nothing but `daemon.status`'s `toolHosts`.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "request",
+          "description": "Message type."
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Request id, unique on this connection; the response echoes it."
+        },
+        "method": {
+          "type": "string",
+          "description": "Method name from the method table.",
+          "const": "daemon.hostCheck"
+        },
+        "params": {
+          "description": "The method's params; omitted means `{}`.",
+          "$ref": "#/$defs/DaemonHostCheckParams"
+        }
+      },
+      "required": ["type", "id", "method"],
+      "additionalProperties": false
+    },
+    "DaemonHostCheckParams": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "DaemonHostCheckResult": {
+      "$ref": "#/$defs/ToolHostCheck"
     },
     "DaemonEnvRequest": {
       "description": "`daemon.env`: The environment sessions get from the owner's login shell: names only, never values. What each profile gets, and what was dropped and why.",
@@ -5010,6 +5049,10 @@
           },
           "required": ["offered"]
         },
+        "toolHosts": {
+          "description": "The last check of pack tools' hosts: after a session's tool timed out or failed with a network error, or a `daemon.hostCheck` (`fushi doctor`). Absent before the first.",
+          "$ref": "#/$defs/ToolHostCheck"
+        },
         "configRenamed": {
           "description": "config.yaml keys still under an old name, each read as its new one (`fushi doctor` says to rename them); absent when there are none.",
           "type": "array",
@@ -5722,6 +5765,39 @@
       "format": "date-time",
       "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$",
       "description": "RFC 3339 date and time with seconds and a `Z` or `±hh:mm` offset."
+    },
+    "ToolHostCheck": {
+      "type": "object",
+      "properties": {
+        "checkedAt": {
+          "description": "When the oldest answer this check uses was probed: a host's answer is reused for 60 seconds.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "hosts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "host": {
+                "type": "string",
+                "description": "A host a pack tool declares (`hosts` in its tools.yaml), as declared."
+              },
+              "reachable": {
+                "type": "boolean",
+                "description": "A TCP connection to it on port 443 opened within 2 seconds, the name lookup included."
+              }
+            },
+            "required": ["host", "reachable"]
+          },
+          "description": "The hosts checked, in the order the tools declare them. Names and IP addresses only: a wildcard pattern names no one host to try."
+        },
+        "tool": {
+          "description": "The tool whose failure started the check (it timed out, or failed with a network error); absent for a `daemon.hostCheck`.",
+          "type": "string"
+        }
+      },
+      "required": ["checkedAt", "hosts"],
+      "description": "Whether the hosts pack tools declare answer from this machine: fushid's own TCP connect, outside any sandbox. None answering usually means the network or a VPN is down."
     },
     "Topic": {
       "type": "string",

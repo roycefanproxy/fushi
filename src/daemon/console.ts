@@ -72,6 +72,9 @@ export interface ConsoleOptions {
   /** T16: `daemon.shutdown` and `daemon.env`; while shutting down only `daemon.status` answers. */
   shutdown?: ConsoleServices["shutdown"];
   env?: ConsoleServices["env"];
+  /** `daemon.hostCheck` (`fushi doctor`), and the last check of pack tools' hosts for `daemon.status`. */
+  hostCheck?: ConsoleServices["hostCheck"];
+  toolHosts?: () => DaemonStatus["toolHosts"];
   /** Skills and packs: `daemon.skills`. */
   skills?: ConsoleServices["skills"];
   /** Skills management: `skills.available|show|enable|disable`. */
@@ -114,6 +117,7 @@ export function wireConsole(w: ConsoleWiring): Console {
       ...(w.taint ? { taint: w.taint } : {}),
       ...(w.research ? { research: w.research } : {}),
       ...(w.configRenamed ? { configRenamed: w.configRenamed } : {}),
+      ...(w.toolHosts ? { toolHosts: w.toolHosts } : {}),
       ...(w.commit ? { commit: w.commit } : {}),
       ...(w.version ? { version: w.version } : {}),
       ...(w.trial ? { trial: w.trial } : {}),
@@ -148,6 +152,7 @@ export function wireConsole(w: ConsoleWiring): Console {
     ...(w.log ? { log: w.log } : {}),
     ...(w.shutdown ? { shutdown: w.shutdown } : {}),
     ...(w.env ? { env: w.env } : {}),
+    ...(w.hostCheck ? { hostCheck: w.hostCheck } : {}),
     ...(w.skills ? { skills: w.skills } : {}),
     ...(w.skillsManage ? { skillsManage: w.skillsManage } : {}),
     ...(w.stats ? { stats: w.stats } : {}),

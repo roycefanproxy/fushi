@@ -1,7 +1,8 @@
 // `daemon.status` (T2): the protocol's view of the daemon, built from the lifecycle snapshot, the kill
 // switch and registry counts; and the reporter that sends a `daemon.status` event at start and whenever
 // the state or an adapter changes (not for count changes).
-import type { DaemonState, DaemonStatus } from "../../protocol/v1.ts";
+import type { DaemonState, DaemonStatus, ToolHostCheck } from "../../protocol/v1.ts";
+import type { HostCheck } from "../core/network/reachability.ts";
 import type { EventHub } from "../core/protocol/hub.ts";
 import {
   countAway,
@@ -54,6 +55,8 @@ export interface StatusSource {
   research?: () => DaemonStatus["research"];
   /** config.yaml keys still under an old name (read at start). */
   configRenamed?: () => DaemonStatus["configRenamed"];
+  /** The last check of pack tools' hosts (src/core/network/reachability.ts); undefined before the first. */
+  toolHosts?: () => DaemonStatus["toolHosts"];
   /** T16: the checkout's commit, read once at start. */
   commit?: string;
   /** The release (`v0.3.0`) or `dev <commit>`, read once at start. */
@@ -69,6 +72,15 @@ export interface StatusSource {
   /** Defaults: this process, and `supervisorOf(process.env)`. */
   pid?: number;
   supervisor?: "launchd" | "manual";
+}
+
+/** A check of pack tools' hosts as the protocol has it (`daemon.status`'s `toolHosts`, `daemon.hostCheck`). */
+export function toolHostCheck(c: HostCheck): ToolHostCheck {
+  return {
+    checkedAt: c.checkedAt.toISOString(),
+    hosts: c.hosts.map((h) => ({ host: h.host, reachable: h.reachable })),
+    ...(c.tool !== undefined ? { tool: c.tool } : {}),
+  };
 }
 
 /** The LaunchAgent labels FUSHI installs start with this (src/cli/launchd.ts). */
@@ -131,6 +143,8 @@ export function daemonStatus(src: StatusSource): DaemonStatus {
   }
   const research = src.research?.();
   if (research) status.research = { ...research };
+  const hosts = src.toolHosts?.();
+  if (hosts) status.toolHosts = { ...hosts, hosts: hosts.hosts.map((h) => ({ ...h })) };
   const renamed = src.configRenamed?.() ?? [];
   if (renamed.length > 0) status.configRenamed = renamed.map((r) => ({ ...r }));
   const packs = src.packs?.();

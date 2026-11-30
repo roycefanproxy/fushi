@@ -7,11 +7,15 @@
 // that shapes its output or is user-level: then only what the session was served (the eval Recorder).
 // A passthrough tool (./passthrough.ts), and a typed tool that declares `writable`, runs with a write scope:
 // its per-call temp folder (also its cwd and TMPDIR) and its declared `writable` folders, nothing else. No
-// call writes in FUSHI's runtime home (`homeWriteDeny`), scoped or not, but in its own temp folder.
+// call writes in FUSHI's runtime home (`homeWriteDeny`), scoped or not, but in its own temp folder. A call
+// that timed out, or exited non-zero with stderr that reads like a network failure, gets fushid's check of
+// its declared hosts when the caller passes `reachability` (sessions do): when none answers, its `hint`
+// says so, added after the audit row and the recording, so neither holds it.
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { AuditLog } from "../audit/index.ts";
+import { type HostReachability, NETWORK_FAILURE, unreachableHint } from "../network/reachability.ts";
 import { hardenGit } from "../process/git-safe.ts";
 import { type CapturedStream, type SpawnResult, spawnProcess } from "../process/spawn.ts";
 import type { Secrets } from "../secrets/file.ts";
@@ -39,6 +43,11 @@ export interface ToolResult {
   timedOut: boolean;
   /** Why it was refused or failed, written for the model (for a failure, with the start of stderr). */
   reason?: string;
+  /**
+   * fushid's own line for the session about a failure, never the tool's output: none of the tool's declared
+   * hosts answered (src/core/network/reachability.ts). Served after the result, never recorded or audited.
+   */
+  hint?: string;
 }
 
 export interface RunOptions {
@@ -78,6 +87,11 @@ export interface RunOptions {
    * such a tool's call. Without them those arguments take their values only.
    */
   aliases?: ArgAliases;
+  /**
+   * fushid's check of the tool's declared hosts after a timeout or a network-like failure; without it no
+   * check runs. Sessions pass it; the scheduler's checks, the desk and eval replays don't.
+   */
+  reachability?: Pick<HostReachability, "check">;
 }
 
 /** One call that ran, for the eval Recorder: the input, the raw output, and what the session was served. */
@@ -249,17 +263,23 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
     }
   }
 
-  // `summary` goes to the audit row: no stderr, which may echo arguments or file content.
+  // `summary` goes to the audit row: no stderr, which may echo arguments or file content. `network`: the
+  // call timed out, or exited non-zero with stderr that reads like a network failure.
   let summary: string | undefined;
+  let network = false;
   if (!run) summary = `could not start ${call.argv[0]}: ${startError}`;
-  else if (run.timedOut) summary = `timed out after ${call.timeoutMs} ms and was killed`;
-  else if (run.error !== undefined) summary = `could not start ${call.argv[0]}: ${run.error}`;
+  else if (run.timedOut) {
+    summary = `timed out after ${call.timeoutMs} ms and was killed`;
+    network = true;
+  } else if (run.error !== undefined) summary = `could not start ${call.argv[0]}: ${run.error}`;
   else if (run.aborted) summary = "stopped before it finished";
   else if (run.exitCode === null) summary = `killed by ${run.signal ?? "a signal"}`;
   else if (run.exitCode === WRAPPER_EXEC_FAILED && WRAPPER_EXEC.test(run.stderr.text))
     summary = `could not start ${call.argv[0]}: ENOENT (${WRAPPER_EXEC.exec(run.stderr.text)?.[1] ?? "not found"})`;
-  else if (!call.okExitCodes.includes(run.exitCode)) summary = `exited with code ${run.exitCode}`;
-  else if (shapeFailed !== undefined) summary = shapeFailed;
+  else if (!call.okExitCodes.includes(run.exitCode)) {
+    summary = `exited with code ${run.exitCode}`;
+    network = NETWORK_FAILURE.test(run.stderr.text);
+  } else if (shapeFailed !== undefined) summary = shapeFailed;
   if (summary !== undefined) {
     result.outcome = run?.timedOut ? "timedOut" : "failed";
     if (call.output?.reduce) result.text = "";
@@ -343,6 +363,11 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
     } catch {
       // A recording never fails the call (T17): the hook logs its own failures.
     }
+  }
+  // After the audit row and the recording: the hint is fushid's, not the tool's.
+  if (network && options.reachability) {
+    const hint = await unreachableHint(options.reachability, call.tool, call.hosts);
+    if (hint !== undefined) result.hint = hint;
   }
   return result;
 }

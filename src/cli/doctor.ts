@@ -1,10 +1,10 @@
 // `fushi doctor` limited to M0 checks (T15, walkthrough journey h): the local permission checks of the
 // secrets file and the socket folder (`lstat`s, the only files the command looks at), then whether fushid
-// answers `hello` and what `daemon.status` says. It sends no idempotency key: it changes nothing. The full
-// External-stage self-check comes later.
+// answers `hello`, what `daemon.status` says, and whether the pack tools' hosts answer (fushid's own check).
+// It sends no idempotency key: it changes nothing. The full External-stage self-check comes later.
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import type { DaemonStatus } from "../../protocol/v1.ts";
+import type { DaemonStatus, ToolHostCheck } from "../../protocol/v1.ts";
 import { resolvePaths } from "../core/config/load.ts";
 import { versionProblems } from "../core/config/migrate.ts";
 import { checkSocketDir, checkSocketFile } from "../core/protocol/socketdir.ts";
@@ -169,6 +169,49 @@ export function repoRows(repos: readonly RepoRow[], now: Date): CheckResult[] {
   return out;
 }
 
+/**
+ * Tool hosts (owner decision 2026-11-30): whether the hosts the loaded pack tools declare answer from this
+ * machine now, fushid's own check (`daemon.hostCheck`). Nothing from an older fushid, or with no host to try.
+ */
+export async function toolHostChecks(client: Pick<Client, "request">): Promise<CheckResult[]> {
+  try {
+    return toolHostRows(await client.request("daemon.hostCheck", {}, { retryUnavailable: false }));
+  } catch {
+    return [];
+  }
+}
+
+/** Names shown in a tool-hosts line. */
+const HOSTS_SHOWN = 5;
+
+/** `tool hosts: N of M reachable`: warn when none is, naming what didn't answer. */
+export function toolHostRows(c: Pick<ToolHostCheck, "hosts">): CheckResult[] {
+  const name = "tool hosts";
+  const m = c.hosts.length;
+  if (m === 0) return [];
+  const down = c.hosts.filter((h) => !h.reachable).map((h) => h.host);
+  const n = m - down.length;
+  const shown =
+    down.length > HOSTS_SHOWN
+      ? `${down.slice(0, HOSTS_SHOWN).join(", ")} and ${down.length - HOSTS_SHOWN} more`
+      : down.join(", ");
+  if (n === 0)
+    return [
+      {
+        name,
+        level: "warn",
+        detail: `0 of ${m} reachable (${shown}): the network or a VPN may be down`,
+      },
+    ];
+  return [
+    {
+      name,
+      level: "ok",
+      detail: `${n} of ${m} reachable${down.length > 0 ? `; not reachable: ${shown}` : ""}`,
+    },
+  ];
+}
+
 export interface DoctorReport {
   checks: CheckResult[];
   summary?: string;
@@ -328,6 +371,7 @@ export async function runDoctor(env: Env): Promise<DoctorReport> {
     const now = env.io.now();
     checks.push(...stateCheck(st, now));
     checks.push(...(await repoChecks(client, now)));
+    checks.push(...(await toolHostChecks(client)));
     const summary = [
       `fushid ${st.serverVersion}`,
       `persona ${st.persona}`,

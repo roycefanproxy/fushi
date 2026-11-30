@@ -578,6 +578,39 @@ export const AdapterStatus = z
   })
   .meta({ id: "AdapterStatus", description: "One chat adapter." });
 
+export const ToolHostCheck = z
+  .object({
+    checkedAt: Timestamp.describe(
+      "When the oldest answer this check uses was probed: a host's answer is reused for 60 seconds.",
+    ),
+    hosts: z
+      .array(
+        z.object({
+          host: z.string().describe("A host a pack tool declares (`hosts` in its tools.yaml), as declared."),
+          reachable: z
+            .boolean()
+            .describe(
+              "A TCP connection to it on port 443 opened within 2 seconds, the name lookup included.",
+            ),
+        }),
+      )
+      .describe(
+        "The hosts checked, in the order the tools declare them. Names and IP addresses only: a wildcard pattern names no one host to try.",
+      ),
+    tool: z
+      .string()
+      .optional()
+      .describe(
+        "The tool whose failure started the check (it timed out, or failed with a network error); absent for a `daemon.hostCheck`.",
+      ),
+  })
+  .meta({
+    id: "ToolHostCheck",
+    description:
+      "Whether the hosts pack tools declare answer from this machine: fushid's own TCP connect, outside any sandbox. None answering usually means the network or a VPN is down.",
+  });
+export type ToolHostCheck = z.infer<typeof ToolHostCheck>;
+
 export const DaemonStatus = z
   .object({
     serverVersion: z.string().describe("fushid build version."),
@@ -758,6 +791,9 @@ export const DaemonStatus = z
       .describe(
         "The quarantined researcher (safeguards §5); absent from a daemon whose runtime has no research model.",
       ),
+    toolHosts: ToolHostCheck.optional().describe(
+      "The last check of pack tools' hosts: after a session's tool timed out or failed with a network error, or a `daemon.hostCheck` (`fushi doctor`). Absent before the first.",
+    ),
     configRenamed: z
       .array(
         z.object({
@@ -1091,6 +1127,13 @@ export const methods = {
       deadline: Timestamp.describe("fushid exits by then; past it, non-zero."),
     }),
     mutates: true,
+  },
+  "daemon.hostCheck": {
+    summary:
+      "Checks whether the hosts the loaded pack tools declare are reachable from this machine now (`fushi doctor`): a TCP connection to port 443 of each, 2 seconds at most, in parallel, at most 16 hosts; a host probed in the last 60 seconds isn't probed again. Changes nothing but `daemon.status`'s `toolHosts`.",
+    params: p({}),
+    result: ToolHostCheck,
+    mutates: false,
   },
   "daemon.env": {
     summary:

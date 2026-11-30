@@ -139,6 +139,8 @@ export interface ConsoleServices {
   shutdown?: ShutdownControl;
   /** T16: `daemon.env`, names only. */
   env?: () => Result<"daemon.env">;
+  /** `daemon.hostCheck`: whether the loaded pack tools' hosts answer from this machine now. */
+  hostCheck?: () => Promise<Result<"daemon.hostCheck">>;
   /** Skills and packs: `daemon.skills`. */
   skills?: () => Result<"daemon.skills"> | Promise<Result<"daemon.skills">>;
   /** Skills management: `skills.available`, `skills.show`, `skills.enable`, `skills.disable`. */
@@ -351,6 +353,8 @@ export function buildHandlers(s: ConsoleServices): Handlers {
   if (chats) h["chats.list"] = async () => ({ chats: chats.list() });
   const env = s.env;
   if (env) h["daemon.env"] = async () => env();
+  const hostCheck = s.hostCheck;
+  if (hostCheck) h["daemon.hostCheck"] = async () => hostCheck();
   const skills = s.skills;
   if (skills) h["daemon.skills"] = async () => skills();
   const manage = s.skillsManage;

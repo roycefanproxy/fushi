@@ -58,6 +58,7 @@ import type { ToolSpec } from "../core/manifests/schema.ts";
 import { reportLines, UsageReports } from "../core/metrics/index.ts";
 import { HostAccess } from "../core/network/access.ts";
 import { floorNote } from "../core/network/hosts.ts";
+import { HostReachability } from "../core/network/reachability.ts";
 import {
   AlertPersons,
   BUNDLED_PACKS,
@@ -168,6 +169,7 @@ import { type AdapterSpec, Daemon, LifecycleState } from "./lifecycle.ts";
 import { LogRotator } from "./logs.ts";
 import { type DaemonNotices, noLifecycle } from "./notices.ts";
 import { type BeginOptions, Shutdown, type ShutdownOutcome, type ShutdownStep } from "./shutdown.ts";
+import { toolHostCheck } from "./status.ts";
 import { GITHUB_TOKEN_SECRET, type GitHubPlace, prepareRunner, releasesFor } from "./upgrade.ts";
 
 export interface ComposeOptions {
@@ -471,6 +473,12 @@ export function compose(o: ComposeOptions): Fushid {
       request: (by, options) => stopper.request(by, options?.restart ? { restart: true } : {}),
     },
     ...(base.shell ? { env: () => base.shell?.report() as ReturnType<ShellEnv["report"]> } : {}),
+    // Whether pack tools' hosts answer from this machine: `fushi doctor` asks now, `daemon.status` has the last.
+    hostCheck: async () => toolHostCheck(await s.reachability.checkTools(s.packs.load.tools)),
+    toolHosts: () => {
+      const last = s.reachability.last();
+      return last ? toolHostCheck(last) : undefined;
+    },
     hub,
     lifecycle,
     secretsChanged: () => notices.ask("secrets.changed", {}, noLifecycle),
@@ -1289,6 +1297,9 @@ function sessionsAndRouting(
     // Its write re-reads the lock, whose change reloads the packs (LockSource's onChange): nothing more.
     exclusive: (fn) => skillSources.exclusive(fn),
   });
+  // A session's typed tool that timed out or failed on the network: fushid checks whether its declared
+  // hosts answer at all (each answer kept a minute), and `fushi doctor` checks every loaded tool's.
+  const reachability = new HostReachability();
   // Undeclared hosts a tool tried: blocked by the runner; the owner hears once per tool and host per run.
   const blockedToldOwner = new Set<string>();
   // The Gate before every typed tool that reads a repo (repo-clones.md §2.3): the scheduler's checks and the
@@ -1868,6 +1879,8 @@ function sessionsAndRouting(
     aliases: argAliases,
     // Repo clones: the Gate before a typed tool reads a repo (a missing commit fetched, `fresh` refs).
     gate: (spec, args) => gateCall(clones, spec, args),
+    // Owner decision 2026-11-30: a failed tool's session hears when none of its hosts is reachable.
+    reachability,
     // T17: each session call's typed-tool input and raw output, recorded by data class.
     recorder,
     // `chat_history`: the session's own chat, through the adapter's history read.
@@ -2186,6 +2199,7 @@ function sessionsAndRouting(
     evalsRecording,
     evals,
     runManifestTool,
+    reachability,
     researcher,
     researchCards,
     leftovers,

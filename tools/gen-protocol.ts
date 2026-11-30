@@ -639,6 +639,16 @@ const methodExamples: { [M in v1.MethodName]: Example<M> } = {
       lines: ["**Last week** · Mon 11-09 – Sun 11-15 (Europe/Paris)"],
     },
   },
+  "daemon.hostCheck": {
+    params: {},
+    result: {
+      checkedAt: AT,
+      hosts: [
+        { host: "api.example.com", reachable: false },
+        { host: "logs.example.com", reachable: false },
+      ],
+    },
+  },
   "daemon.env": {
     params: {},
     result: {

@@ -1356,9 +1356,11 @@ export function buildFushiServer(o: FushiToolsOptions): FushiServer {
         shapeOf(spec),
         async (args) => {
           const r = await o.runManifest(spec, args);
+          // fushid's own line after a failure (none of the tool's hosts answered), marked as fushid's.
+          const hint = r.hint ? `\n[fushid] ${r.hint}` : "";
           if (r.outcome === "refused" || r.outcome === "failed")
-            return text(`${r.outcome}: ${r.reason ?? ""}`, true);
-          if (r.outcome === "timedOut") return text("timed out", true);
+            return text(`${r.outcome}: ${r.reason ?? ""}${hint}`, true);
+          if (r.outcome === "timedOut") return text(`timed out${hint}`, true);
           return text(`[${r.dataClass}]${r.note ? ` ${r.note}` : ""}\n${r.text}`);
         },
         extras,

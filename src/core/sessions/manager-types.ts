@@ -19,6 +19,7 @@ import type { ServiceHints } from "../knowledge/services.ts";
 import type { ArgAliases } from "../manifests/aliases.ts";
 import type { RunRecord, runTool } from "../manifests/run.ts";
 import type { ToolSpec } from "../manifests/schema.ts";
+import type { HostReachability } from "../network/reachability.ts";
 import type { SkillSet } from "../packs/skillsets.ts";
 import type { PeopleAccess } from "../people/index.ts";
 import type { StreamingChild } from "../process/spawn.ts";
@@ -222,6 +223,11 @@ export interface SessionManagerOptions {
     spec: ToolSpec,
     args: unknown,
   ) => Promise<{ ok: true; note?: string } | { ok: false; reason: string }>;
+  /**
+   * fushid's check of a failed typed tool's declared hosts (src/core/network/reachability.ts): after a
+   * timeout or a network-like failure, the result says when none answers. An eval replay passes none.
+   */
+  reachability?: Pick<HostReachability, "check">;
   /**
    * T17's Recorder (src/core/evals/recorder.ts): the runner's `record` hook for one session call, or
    * undefined when nothing is recorded. Only session turns come here, never the scheduler or the desk.

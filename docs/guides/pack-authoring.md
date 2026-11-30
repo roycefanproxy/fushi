@@ -85,7 +85,7 @@ tools:
 | `timeoutMs`, `cap` | the time limit (100 ms to 10 min) and the most output a session gets (`bytes`, `lines`) |
 | `dataClass` | what the output is: `code`, `docs`, `aggregate` (counts, rates, no one's records) or `user-level` (people's records, raw log lines). It decides taint (below) and who may have the tool |
 | `profiles` | which sessions get it: `owner`, `group`, `coding`. A `user-level` tool never goes to coding sessions, and goes to a group only where you allowed user-level data |
-| `hosts` | [host patterns](../reference/config.md#host-patterns) the command may reach; default none |
+| `hosts` | [host patterns](../reference/config.md#host-patterns) the command may reach; default none. When the tool times out or fails with a network error, fushid tries the first few names and IPs here on port 443 and, if none answers, tells the session the network or a VPN may be down; `fushi doctor` checks them too. A wildcard names no one host to try, so declare the hosts the tool talks to by name |
 | `risky` | `true`: every call waits for your tap on an approval card |
 | `env` | variables the command needs beyond the basics, passed from fushid's environment by name; credential-looking ones are still stripped |
 | `writable` | the tool's own data and cache folders, the only places besides a per-call temp folder it may write. Recommended for every typed tool ([skills §4b](../m0/walkthroughs/skills.md#4b-writable-on-typed-tools)) |
