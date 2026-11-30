@@ -204,12 +204,17 @@ async function probe(o: {
   cwd: string;
   allowedDomain: string;
 }) {
+  // Whatever starts here stops in the `finally`, whichever assertion fails first: a stub left open keeps
+  // the file's event loop alive, and the file never exits.
   const stub = await DnsStub.start();
   const log = await ResolverLog.start(async (n) => {
     await lookup(n).catch(() => {});
+  }).catch((err: unknown) => {
+    stub.close();
+    throw err;
   });
-  assert.ok(log, "mDNSResponder's log shows a lookup made outside the sandbox (log stream)");
   try {
+    assert.ok(log, "mDNSResponder's log shows a lookup made outside the sandbox (log stream)");
     const inside: Record<string, Record<string, string>> = {};
     const outside: Record<string, Record<string, string>> = {};
     for (const p of PATHS) {
@@ -276,7 +281,7 @@ async function probe(o: {
     assert.match(socksOut, /rc=97/, socksOut);
     assert.deepEqual(log.requests(proxyNames.S), [], "the SOCKS side never looked up the disallowed name");
   } finally {
-    log.stop();
+    log?.stop();
     stub.close();
   }
 }
