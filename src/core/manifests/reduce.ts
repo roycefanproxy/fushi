@@ -4,13 +4,16 @@
 //   reduce: log_signatures   log entries become signatures: numbers, hex, UUIDs, long IDs and quoted values
 //                          replaced by `<*>`, grouped with counts, first and last seen and the top locations.
 //                          Only the signatures reach the session; a raw line never does.
+//   reduce: timeseries_summary  a list of time series becomes one table: a row per series, a total, the
+//                          series count, a flag when the backend's series limit may have cut the list.
+//                          `reduceUnless` skips it for a call (raw points on request).
 //   project: [paths]       keeps only these JSON paths
 //   drop: [paths]          removes these JSON paths (e.g. operator names)
 //
 // Paths are keys and `*` (`a.b[*].c`), and `[field=value]` picks the items of a list whose `field` is
 // `value`, for logs that come as key/value pairs (`messages[key=_msg].value`). Pure: no I/O. Output that
 // isn't JSON passes nothing on.
-import type { OutputSpec } from "./schema.ts";
+import { type OutputSpec, reduceUnlessParts } from "./schema.ts";
 
 export type Shaped = { ok: true; text: string } | { ok: false; reason: string };
 
@@ -286,8 +289,19 @@ function maskLocation(loc: string): string {
   );
 }
 
+/**
+ * What a call's arguments decide about its shaping, resolved by the argv builder (./build.ts) from the
+ * spec's `reduceUnless` and `seriesLimit`.
+ */
+export interface ShapeArgs {
+  /** `reduceUnless` holds: the reducer is skipped, and its list comes one item per line. */
+  skipReduce?: boolean;
+  /** The series limit in force: the fixed one, or the value of the int argument that sets it. */
+  seriesLimit?: number;
+}
+
 /** Applies a tool's `output` to its stdout. */
-export function shapeOutput(stdout: string, spec: OutputSpec): Shaped {
+export function shapeOutput(stdout: string, spec: OutputSpec, args: ShapeArgs = {}): Shaped {
   let root: Json;
   // Live: a CLI's config SDK logs to stdout before its JSON; those lines are dropped, never passed on.
   const start = spec.jsonStart ? stdout.search(/^[[{]/m) : 0;
@@ -298,6 +312,295 @@ export function shapeOutput(stdout: string, spec: OutputSpec): Shaped {
   }
   if (spec.project) root = projectPaths(root, spec.project);
   for (const d of spec.drop ?? []) root = dropPath(root, pathSegments(d));
+  // The schema refuses `reduceUnless` with log_signatures: its raw lines never reach a session.
+  if (spec.reduce === "timeseries_summary" && args.skipReduce) return seriesLines(root, spec);
   if (spec.reduce === "log_signatures") return logSignatures(root, spec);
+  if (spec.reduce === "timeseries_summary") {
+    const limit = args.seriesLimit ?? (typeof spec.seriesLimit === "number" ? spec.seriesLimit : undefined);
+    return timeseriesSummary(root, spec, limit);
+  }
   return { ok: true, text: `${JSON.stringify(root, null, 2)}\n` };
+}
+
+// ---- timeseries_summary (owner decision 2026-12-01) ----
+//
+// A metric tool's raw JSON is a list of series, each with tags (or a metric name and tags) and its points
+// (`dps: {timestamp: value}`, the OpenTSDB shape, or `[[timestamp, value], …]`). Summarised, it is a
+// fraction of the size and fits the tool's cap however many points each series has: one row per series
+// (its tags as compact `k=v`, the number of points, the first and last timestamps, mean, min, max and the
+// last value), the highest mean first, then a total row (the sum across series at each timestamp), the
+// series count, and a flag when the count equals the backend's series limit (the list may have been cut).
+
+/** The default paths in a series, relative to it. */
+const SERIES_DEFAULTS = { metric: "metric", tags: "tags", points: "dps" } as const;
+/** The most characters a series label keeps. */
+const LABEL_MAX = 120;
+
+interface SeriesStats {
+  n: number;
+  first: number;
+  last: number;
+  mean: number;
+  min: number;
+  max: number;
+  lastValue: number;
+}
+
+interface ParsedSeries {
+  metric?: string;
+  tags: Array<[string, string]>;
+  /** Sorted by time; a repeated timestamp keeps its last value. */
+  points: Array<[number, number]>;
+  /** Points whose value is null or not a number, or whose timestamp can't be read. */
+  skipped: number;
+}
+
+/** A point's value: a finite number, or a string holding one (`"12.5"`); anything else isn't a value. */
+export function pointValue(v: Json | undefined): number | undefined {
+  if (typeof v === "number") return Number.isFinite(v) ? v : undefined;
+  if (typeof v !== "string") return undefined;
+  const s = v.trim();
+  if (!/^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?$/.test(s)) return undefined;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+/** The series list at `seriesPath` (or the output itself); undefined when the output has none. */
+function seriesList(root: Json, spec: OutputSpec): Json[] | undefined {
+  if (spec.seriesPath)
+    return getAll(root, pathSegments(spec.seriesPath)).flatMap((v) => (Array.isArray(v) ? v : [v]));
+  if (root === null) return [];
+  if (Array.isArray(root)) return root;
+  // One series on its own: an object with points.
+  const points = pathSegments(spec.pointsPath ?? SERIES_DEFAULTS.points);
+  if (typeof root === "object" && getAll(root, points).length > 0) return [root];
+  return undefined;
+}
+
+function parseSeries(s: Json, spec: OutputSpec): ParsedSeries {
+  const metric = getAll(s, pathSegments(spec.metricPath ?? SERIES_DEFAULTS.metric))[0];
+  const rawTags = getAll(s, pathSegments(spec.tagsPath ?? SERIES_DEFAULTS.tags))[0];
+  const tags: Array<[string, string]> = [];
+  if (rawTags !== null && typeof rawTags === "object" && !Array.isArray(rawTags))
+    for (const [k, v] of Object.entries(rawTags))
+      if (v !== null && typeof v !== "object") tags.push([k, String(v)]);
+  tags.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const raw = getAll(s, pathSegments(spec.pointsPath ?? SERIES_DEFAULTS.points))[0];
+  const pairs: Array<[Json | undefined, Json | undefined]> = [];
+  if (Array.isArray(raw)) {
+    for (const p of raw) pairs.push(Array.isArray(p) ? [p[0], p[1]] : [undefined, undefined]);
+  } else if (raw !== null && raw !== undefined && typeof raw === "object") {
+    for (const [k, v] of Object.entries(raw)) pairs.push([k, v]);
+  }
+  const byTime = new Map<number, number>();
+  let skipped = 0;
+  for (const [t, v] of pairs) {
+    const at = toTime(t, spec.timeUnit);
+    const value = pointValue(v);
+    if (at === undefined || value === undefined) {
+      skipped++;
+      continue;
+    }
+    byTime.set(at, value);
+  }
+  return {
+    ...(typeof metric === "string" || typeof metric === "number" ? { metric: String(metric) } : {}),
+    tags,
+    points: [...byTime].sort((a, b) => a[0] - b[0]),
+    skipped,
+  };
+}
+
+function statsOf(points: ReadonlyArray<[number, number]>): SeriesStats | undefined {
+  const first = points[0];
+  const last = points.at(-1);
+  if (!first || !last) return undefined;
+  let sum = 0;
+  let min = Number.POSITIVE_INFINITY;
+  let max = Number.NEGATIVE_INFINITY;
+  for (const [, v] of points) {
+    sum += v;
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
+  return {
+    n: points.length,
+    first: first[0],
+    last: last[0],
+    mean: sum / points.length,
+    min,
+    max,
+    lastValue: last[1],
+  };
+}
+
+/** The most common gap between a series' consecutive points (its interval), in ms; none below 2 points. */
+function stepOf(points: ReadonlyArray<[number, number]>): number | undefined {
+  const gaps = new Map<number, number>();
+  for (let i = 1; i < points.length; i++) {
+    const g = (points[i] as [number, number])[0] - (points[i - 1] as [number, number])[0];
+    gaps.set(g, (gaps.get(g) ?? 0) + 1);
+  }
+  let best: number | undefined;
+  let count = 0;
+  for (const [g, c] of gaps)
+    if (c > count || (c === count && best !== undefined && g < best)) {
+      best = g;
+      count = c;
+    }
+  return best;
+}
+
+/** 60000 → "1m", 30000 → "30s", 5400000 → "90m". */
+export function stepText(ms: number): string {
+  for (const [unit, size] of [
+    ["d", 86_400_000],
+    ["h", 3_600_000],
+    ["m", 60_000],
+    ["s", 1000],
+  ] as const)
+    if (ms >= size && ms % size === 0) return `${ms / size}${unit}`;
+  return `${ms}ms`;
+}
+
+/** A value for the table: whole numbers as they are, others to 4 significant digits (whole from 1000). */
+export function num(v: number): string {
+  if (Number.isInteger(v)) return String(v);
+  if (Math.abs(v) >= 1000) return String(Math.round(v));
+  return String(Number(v.toPrecision(4)));
+}
+
+/** A label cell: no line breaks or control characters, `|` escaped for the table, at most LABEL_MAX. */
+function cell(text: string): string {
+  const flat = text.replace(/[\p{Cc}\p{Cf}]+/gu, " ").trim();
+  const clipped = flat.length > LABEL_MAX ? `${flat.slice(0, LABEL_MAX - 1)}…` : flat;
+  return clipped.replace(/\|/g, "\\|");
+}
+
+/** Times as the table shows them: the date once in the heading when every time is on one UTC day. */
+function timeFormat(times: readonly number[]): {
+  heading: (a: number, b: number) => string;
+  at: (t: number) => string;
+} {
+  const seconds = times.some((t) => Math.floor(t / 1000) % 60 !== 0);
+  const clock = (t: number) => new Date(t).toISOString().slice(11, seconds ? 19 : 16);
+  const date = (t: number) => new Date(t).toISOString().slice(0, 10);
+  const day = times[0] === undefined ? undefined : date(times[0]);
+  if (day !== undefined && times.every((t) => date(t) === day))
+    return { heading: (a, b) => `${day} ${clock(a)} → ${clock(b)} UTC`, at: clock };
+  const full = (t: number) => `${date(t)} ${clock(t)}`;
+  return { heading: (a, b) => `${full(a)} → ${full(b)} UTC`, at: full };
+}
+
+/** A list of time series as one compact table (see above). Pure. */
+export function timeseriesSummary(root: Json, spec: OutputSpec, seriesLimit?: number): Shaped {
+  const list = seriesList(root, spec);
+  if (list === undefined)
+    return { ok: false, reason: "the output isn't a list of series (set output.seriesPath)" };
+  const head = "[timeseries_summary]";
+  if (list.length === 0)
+    return {
+      ok: true,
+      text: `${head} No series: nothing matched. Check the metric name, the filters and the time window.\n`,
+    };
+  const series = list.map((s) => parseSeries(s, spec));
+  const metrics = new Set(series.map((s) => s.metric ?? ""));
+  const oneMetric = metrics.size === 1 ? [...metrics][0] : undefined;
+  // Tags every series shares go in the heading once.
+  const common =
+    series.length > 1
+      ? (series[0] as ParsedSeries).tags.filter(([k, v]) =>
+          series.every((s) => s.tags.some(([k2, v2]) => k2 === k && v2 === v)),
+        )
+      : [];
+  const isCommon = (k: string, v: string) => common.some(([ck, cv]) => ck === k && cv === v);
+  const labelOf = (s: ParsedSeries) => {
+    const parts = [
+      ...(oneMetric === undefined && s.metric ? [s.metric] : []),
+      ...s.tags.filter(([k, v]) => !isCommon(k, v)).map(([k, v]) => `${k}=${v}`),
+    ];
+    return parts.length > 0 ? cell(parts.join(" ")) : "(no other tags)";
+  };
+  const rows = series.map((s) => ({ label: labelOf(s), stats: statsOf(s.points), s }));
+  const withPoints: Array<{ label: string; stats: SeriesStats; s: ParsedSeries }> = [];
+  const empty: string[] = [];
+  for (const r of rows)
+    if (r.stats) withPoints.push({ label: r.label, stats: r.stats, s: r.s });
+    else empty.push(r.label);
+  const skipped = series.reduce((n, s) => n + s.skipped, 0);
+  const unless = spec.reduceUnless ? reduceUnlessParts(spec.reduceUnless) : undefined;
+  const limitArg = typeof spec.seriesLimit === "string" ? spec.seriesLimit : undefined;
+  const cut =
+    seriesLimit !== undefined && series.length === seriesLimit
+      ? `Possibly cut: ${grouped(series.length)} series is the query's series limit, so more may exist and the total may miss them. ${
+          limitArg ? `Raise \`${limitArg}\`` : "Add a top-N"
+        } or narrow the filters.`
+      : undefined;
+  const listed = (labels: readonly string[], n: number) =>
+    `${labels.slice(0, n).join("; ")}${labels.length > n ? `; +${labels.length - n} more` : ""}`;
+
+  const heading = oneMetric ? [`metric ${cell(oneMetric)}`] : [];
+  if (withPoints.length === 0) {
+    const lines = [
+      `${[head, ...heading].join(" ")} ${grouped(series.length)} series, none with a point (every point was null, missing or unreadable): ${listed(empty, 10)}.`,
+    ];
+    if (cut) lines.push(cut);
+    return { ok: true, text: `${lines.join("\n")}\n` };
+  }
+
+  // The total: the sum across series at each timestamp.
+  const sums = new Map<number, number>();
+  for (const r of withPoints) for (const [t, v] of r.s.points) sums.set(t, (sums.get(t) ?? 0) + v);
+  const total = statsOf([...sums].sort((a, b) => a[0] - b[0])) as SeriesStats;
+  const fmt = timeFormat(withPoints.flatMap((r) => [r.stats.first, r.stats.last]));
+  const steps = [...new Set(withPoints.flatMap((r) => stepOf(r.s.points) ?? []).filter((x) => x > 0))].sort(
+    (a, b) => a - b,
+  );
+  heading.push(fmt.heading(total.first, total.last));
+  if (steps.length === 1) heading.push(`step ${stepText(steps[0] as number)}`);
+  if (common.length > 0)
+    heading.push(`on every series: ${cell(common.map(([k, v]) => `${k}=${v}`).join(" "))}`);
+
+  withPoints.sort(
+    (a, b) => b.stats.mean - a.stats.mean || (a.label < b.label ? -1 : a.label > b.label ? 1 : 0),
+  );
+  const shown = withPoints.slice(0, spec.top);
+  const row = (label: string, st: SeriesStats) =>
+    `| ${label} | ${st.n} | ${fmt.at(st.first)} | ${fmt.at(st.last)} | ${num(st.mean)} | ${num(st.min)} | ${num(st.max)} | ${num(st.lastValue)} |`;
+  const lines = [
+    `${head} ${heading.join(" · ")}`,
+    "| series | n | first | last | mean | min | max | last value |",
+    "|---|---|---|---|---|---|---|---|",
+    ...shown.map((r) => row(r.label, r.stats)),
+  ];
+  if (series.length > 1)
+    lines.push(row(`total (sum of ${grouped(withPoints.length)} series per timestamp)`, total));
+  lines.push(
+    `Series: ${grouped(series.length)}${shown.length < withPoints.length ? `, ${grouped(shown.length)} shown` : ""}.`,
+  );
+  if (cut) lines.push(cut);
+  if (shown.length < withPoints.length)
+    lines.push(
+      `${grouped(withPoints.length - shown.length)} more series not shown (lower means; the total includes them). Narrow the filters to see them${
+        unless ? `, or pass \`${unless.name}: ${unless.values[0]}\` for every series' points` : ""
+      }.`,
+    );
+  if (empty.length > 0) lines.push(`No points in ${grouped(empty.length)} series: ${listed(empty, 5)}.`);
+  if (skipped > 0) lines.push(`${grouped(skipped)} null or unreadable points left out.`);
+  if (steps.length > 1)
+    lines.push(
+      `The series report at different intervals (${steps.map(stepText).join(", ")}): the total adds whichever series have a point at each timestamp.`,
+    );
+  return { ok: true, text: `${lines.join("\n")}\n` };
+}
+
+/**
+ * The series list with the reducer skipped (`reduceUnless`): each series as one compact JSON line, so the
+ * cap cuts whole series; the output as one line when it has no list.
+ */
+function seriesLines(root: Json, spec: OutputSpec): Shaped {
+  const list = seriesList(root, spec);
+  if (list === undefined) return { ok: true, text: `${JSON.stringify(root)}\n` };
+  const head = `[timeseries_summary skipped: raw points] ${grouped(list.length)} series, one per line.`;
+  return { ok: true, text: `${[head, ...list.map((s) => JSON.stringify(s))].join("\n")}\n` };
 }

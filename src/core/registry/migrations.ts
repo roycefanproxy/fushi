@@ -1872,6 +1872,15 @@ const v31 = `
 ALTER TABLE skill_checks ADD COLUMN skipped TEXT CHECK (skipped IS NULL OR json_valid(skipped));
 `;
 
+// Migration 32 (CLI version drift, 2026-12-01): each manifest program's record keeps the version its probe
+// printed, and the last change (when, and the version, hash and path before it) for \`fushi doctor\`'s
+// warning. Additive: nullable columns; an older fushid reads the hash only.
+const v32 = `
+ALTER TABLE tool_fingerprints ADD COLUMN version TEXT;
+ALTER TABLE tool_fingerprints ADD COLUMN changed_at TEXT;
+ALTER TABLE tool_fingerprints ADD COLUMN previous TEXT CHECK (previous IS NULL OR json_valid(previous));
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, sql: v1 },
   { version: 2, sql: v2 },
@@ -1915,4 +1924,5 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 29, sql: v29, kind: "expand", name: "sessions record their commands' process groups" },
   { version: 30, sql: v30, kind: "expand", name: "leftover card tokens" },
   { version: 31, sql: v31, kind: "expand", name: "skills checks record a head skipped quietly" },
+  { version: 32, sql: v32, kind: "expand", name: "programs' records keep their version and last change" },
 ];

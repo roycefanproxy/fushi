@@ -17,6 +17,7 @@ import {
   ManifestError,
   type OldRoleUse,
   type PackFile,
+  type ProgramSpec,
   parsePackFile,
   parseToolsYaml,
   type ToolSpec,
@@ -92,6 +93,15 @@ export interface LoadedPack {
   executables: string[];
   /** Its tools' scripts in source snapshots. */
   scripts: ScriptRef[];
+  /** `pack.yaml`'s `programs`: how to read a program's version, the versions its tools expect. */
+  programs: Record<string, ProgramSpec>;
+}
+
+/** A program's version settings from one pack's `pack.yaml` (CLI version drift). */
+export interface ProgramSetting extends ProgramSpec {
+  pack: string;
+  /** As the pack's tools name it in `command[0]`. */
+  program: string;
 }
 
 export interface DocProblem {
@@ -106,6 +116,8 @@ export interface PackLoad {
   skills: Array<{ pack: string; name: string; dir: string }>;
   /** Every loaded tool's scripts in source snapshots. */
   scripts: ScriptRef[];
+  /** Every loaded pack's `programs` settings, in load order. */
+  programs: ProgramSetting[];
   library: Library;
   policy: Policy;
   /** Docs left out. */
@@ -257,6 +269,9 @@ export function loadPacks(o: LoadPacksOptions): PackLoad {
     tools: packs.flatMap((p) => p.tools),
     skills: packs.flatMap((p) => p.skills.map((sk) => ({ pack: p.name, ...sk }))),
     scripts: packs.flatMap((p) => p.scripts),
+    programs: packs.flatMap((p) =>
+      Object.entries(p.programs).map(([program, spec]) => ({ pack: p.name, program, ...spec })),
+    ),
     library: new Library(docs, indexes),
     policy,
     refusedDocs,
@@ -343,6 +358,12 @@ function stagePack(name: string, o: LoadPacksOptions): Staged {
     skills.push({ name: s, dir: join(dir, "skills", s) });
   }
 
+  // CLI version drift: a pack says how to read the versions of programs its own tools run, nothing else.
+  const programs = meta.programs ?? {};
+  for (const program of Object.keys(programs))
+    if (!tools.some((t) => t.command[0] === program))
+      throw new PackRefused(`pack.yaml: programs.${program}: no tool of this pack runs it (command[0])`);
+
   let policy: PolicyFile | undefined;
   if (has("policy.yaml")) {
     let raw: unknown;
@@ -391,6 +412,7 @@ function stagePack(name: string, o: LoadPacksOptions): Staged {
       alertSources: policy?.alert_sources.length ?? 0,
       executables: [...executables(dir, files.keys())],
       scripts,
+      programs,
     },
     declared,
     ...(policy ? { policy } : {}),

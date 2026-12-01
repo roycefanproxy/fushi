@@ -4,12 +4,14 @@
 import { type AliasLookup, aliasSource } from "./aliases.ts";
 import type { EnumAliases, EnumArgSpec } from "./args.ts";
 import { checkPassthrough } from "./passthrough.ts";
+import type { ShapeArgs } from "./reduce.ts";
 import {
   type DataClass,
   guardHolds,
   type OutputSpec,
   type Part,
   parseElement,
+  reduceUnlessParts,
   type ToolSpec,
 } from "./schema.ts";
 import { type Checked, checkValue } from "./values.ts";
@@ -59,6 +61,8 @@ export interface BuiltCall {
   aliased?: Aliased[];
   /** The tool's output shaping (a reducer, field projection), applied before the session sees it. */
   output?: OutputSpec;
+  /** What this call's arguments decide about the shaping: the reducer skipped, the series limit. */
+  shaping?: ShapeArgs;
   /**
    * A narrow write scope (./sandbox.ts `writeScopeRules`): the command may write only in a per-call temp
    * folder and these declared folders (`~/` not yet resolved). Passthrough tools always have one; a typed
@@ -166,6 +170,7 @@ export function buildCall(tool: ToolSpec, rawArgs: unknown, ctx: BuildContext): 
     args: audit,
     ...(aliased.length > 0 ? { aliased } : {}),
     ...(tool.output ? { output: tool.output } : {}),
+    ...(tool.output ? shapingOf(tool.output, values) : {}),
     // Its declared folders, as a passthrough tool's (without them, the runner's default sandbox).
     ...(tool.writable ? { writes: { dirs: [...tool.writable] } } : {}),
   };
@@ -274,6 +279,29 @@ function resolveAlias(
 export function aliasNote(aliased: readonly Aliased[] | undefined): string | undefined {
   if (!aliased || aliased.length === 0) return undefined;
   return aliased.map((a) => `${a.arg}: \`${a.from}\` → \`${a.to}\``).join("; ");
+}
+
+/**
+ * The shaping a call's arguments decide (owner decision 2026-12-01): `reduceUnless` skips the reducer when
+ * its enum argument has one of its values; `seriesLimit` naming an int argument takes that argument's value
+ * (none when it is absent and has no default: the backend's own limit isn't known then).
+ */
+function shapingOf(
+  output: OutputSpec,
+  values: ReadonlyMap<string, Exclude<Checked, { ok: false }>>,
+): { shaping: ShapeArgs } | Record<string, never> {
+  const shaping: ShapeArgs = {};
+  const unless = output.reduceUnless ? reduceUnlessParts(output.reduceUnless) : undefined;
+  if (unless) {
+    const v = textOf(values.get(unless.name));
+    if (v !== undefined && unless.values.includes(v)) shaping.skipReduce = true;
+  }
+  if (typeof output.seriesLimit === "number") shaping.seriesLimit = output.seriesLimit;
+  else if (output.seriesLimit !== undefined) {
+    const v = values.get(output.seriesLimit);
+    if (v?.kind === "int") shaping.seriesLimit = v.value;
+  }
+  return Object.keys(shaping).length > 0 ? { shaping } : {};
 }
 
 /** A checked enum or text value, for a guard; undefined for an absent argument or another kind. */

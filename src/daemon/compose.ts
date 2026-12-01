@@ -169,7 +169,7 @@ import { type AdapterSpec, Daemon, LifecycleState } from "./lifecycle.ts";
 import { LogRotator } from "./logs.ts";
 import { type DaemonNotices, noLifecycle } from "./notices.ts";
 import { type BeginOptions, Shutdown, type ShutdownOutcome, type ShutdownStep } from "./shutdown.ts";
-import { toolHostCheck } from "./status.ts";
+import { programCheck, toolHostCheck } from "./status.ts";
 import { GITHUB_TOKEN_SECRET, type GitHubPlace, prepareRunner, releasesFor } from "./upgrade.ts";
 
 export interface ComposeOptions {
@@ -199,6 +199,11 @@ export interface ComposeOptions {
   shellEnv?: boolean;
   /** T16: rotate `logs/fushid.{out,err}.log` (fushid only). */
   rotateLogs?: boolean;
+  /**
+   * CLI version drift: check the programs pack tools run (hash and version probe) at each pack load and
+   * hourly (fushid only; tests leave it off and call `daemon.programCheck`).
+   */
+  checkPrograms?: boolean;
   /** T16: called once a shutdown ends (fushid exits with the code); 130 on a second signal. */
   exit?: (code: number, outcome?: ShutdownOutcome) => void;
   /** T16: the shutdown's hard deadline; default 15 s. */
@@ -479,6 +484,12 @@ export function compose(o: ComposeOptions): Fushid {
       const last = s.reachability.last();
       return last ? toolHostCheck(last) : undefined;
     },
+    // CLI version drift: `fushi doctor` asks for a check now, `daemon.status` has the last.
+    programCheck: async () => programCheck(await s.packs.programs.checkNow()),
+    programs: () => {
+      const last = s.packs.programs.last();
+      return last ? programCheck(last) : undefined;
+    },
     hub,
     lifecycle,
     secretsChanged: () => notices.ask("secrets.changed", {}, noLifecycle),
@@ -644,6 +655,9 @@ export function compose(o: ComposeOptions): Fushid {
   // snapshot written at start (then the packs reload so `{source:}` resolves), and the update check hourly.
   const packWatch = setInterval(() => s.packs.watch(), 15_000);
   packWatch.unref();
+  // CLI version drift: the tools' programs checked hourly too (an update outside FUSHI changes no pack).
+  const programsTick = o.checkPrograms ? setInterval(() => s.packs.programs.tick(), 60 * 60_000) : undefined;
+  programsTick?.unref();
   // Knowledge §2.8: docs read from repos and the service index follow each repo's read commit (a fetch,
   // a clone becoming ready): checked each minute, and once at start.
   const knowledgeTick = () => {
@@ -1099,6 +1113,8 @@ export function compose(o: ComposeOptions): Fushid {
         clearInterval(codingTick);
         clearInterval(codingSweep);
         clearInterval(packWatch);
+        clearInterval(programsTick);
+        s.packs.programs.close();
         clearInterval(knowledgeWatch);
         clearInterval(skillsCheck);
         s.desk.close();
@@ -2396,7 +2412,19 @@ function installedPacks(
   const persons = new AlertPersons();
   const isAlertSource = (sender: string, chatId: string) =>
     acl().alertSources.some((a) => a.id === sender && (a.chats === "all" || a.chats.includes(chatId)));
-  const fingerprints = new ToolFingerprints({ db, audit, notify });
+  // CLI version drift (owner decision 2026-12-01): the programs the tools run, their hashes and versions.
+  const fingerprints = new ToolFingerprints({
+    db,
+    audit,
+    notify,
+    notices: b.onceNotices,
+    secrets: () => b.lifecycle.secrets,
+    ...(b.now ? { now: b.now } : {}),
+  });
+  const checkPrograms = () =>
+    void fingerprints
+      .check(state.load)
+      .catch((err: unknown) => log(`packs: programs not checked: ${(err as Error).message}`));
   let topicPolicy = packTopicPolicy(new Policy([]), { persons });
   // A pack file's old name for a key or role is read as the new one: one log line each per fushid process,
   // however often the packs reload.
@@ -2475,11 +2503,8 @@ function installedPacks(
       log(`packs: alert person fields not rebuilt: ${(err as Error).message}`);
     }
     topicPolicy = packTopicPolicy(load.policy, { persons });
-    try {
-      fingerprints.check(load.tools);
-    } catch (err) {
-      log(`packs: tool fingerprints not checked: ${(err as Error).message}`);
-    }
+    // In the background: each probe may take its few seconds.
+    if (b.checkPrograms) checkPrograms();
     const names = b.personaLive.current().packs;
     const inHouse = names.some((n) => n !== "git" && n !== "knowledge");
     const problems =
@@ -2604,6 +2629,13 @@ function installedPacks(
     validate,
     reload,
     watch,
+    /** CLI version drift: the last check, a check now (`daemon.programCheck`), the hourly one, the stop. */
+    programs: {
+      last: () => fingerprints.last(),
+      checkNow: () => fingerprints.check(state.load),
+      tick: checkPrograms,
+      close: () => fingerprints.close(),
+    },
     get dirs() {
       return { bundled, knowledge: state.load.knowledgeDirs };
     },

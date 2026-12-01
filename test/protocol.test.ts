@@ -407,6 +407,38 @@ const samples: { [M in MethodName]: { params: unknown; result: unknown } } = {
       lines: ["**Last week** · Mon 11-09 – Sun 11-15 (Asia/Singapore)"],
     },
   },
+  "daemon.programCheck": {
+    params: {},
+    result: {
+      checkedAt: "2026-12-01T09:00:00Z",
+      programs: [
+        {
+          program: "metrics-cli",
+          path: "/usr/local/bin/metrics-cli",
+          version: "2.4.0",
+          sha256: "9f2c4e1a7b3d5f60817a2b4c6d8e0f1a3b5c7d9e1f2a4b6c8d0e2f4a6b8c0d2e",
+          since: "2026-11-30T22:10:00Z",
+          tools: ["metric_query"],
+          change: {
+            at: "2026-11-30T22:10:00Z",
+            fromVersion: "2.3.1",
+            toVersion: "2.4.0",
+            fromSha256: "1b3d5f7092a4c6e8f0b2d4f6a8c0e2a4b6d8f0a2c4e6b8d0f2a4c6e8b0d2f4a6",
+            toSha256: "9f2c4e1a7b3d5f60817a2b4c6d8e0f1a3b5c7d9e1f2a4b6c8d0e2f4a6b8c0d2e",
+          },
+          expected: [{ pack: "metrics", range: ">=2.3 <2.4", inRange: false }],
+        },
+        {
+          program: "git",
+          path: "/usr/bin/git",
+          version: "2.47.1",
+          sha256: "4e6a8c0e2b4d6f8a0c2e4a6c8e0a2c4e6a8c0e2b4d6f8a0c2e4a6c8e0a2c4e6a",
+          since: "2026-11-02T08:00:00Z",
+          tools: ["code_grep", "code_log", "code_read"],
+        },
+      ],
+    },
+  },
   "daemon.hostCheck": {
     params: {},
     result: {

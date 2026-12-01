@@ -103,6 +103,7 @@ async function run(paths: Paths): Promise<number | undefined> {
       },
       shellEnv: true,
       rotateLogs: true,
+      checkPrograms: true,
       // The adapter's connection may hold the event loop: exit once what was written is out. An unpromoted
       // trial never exits 0 (the old version must start next), unless the owner shut it down.
       exit: (code) => {

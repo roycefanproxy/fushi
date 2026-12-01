@@ -330,7 +330,11 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
       exitCode: result.exitCode,
       timedOut: result.timedOut,
       truncated: result.truncated,
-      ...(call.output?.reduce ? { reduced: call.output.reduce } : {}),
+      ...(call.output?.reduce
+        ? call.shaping?.skipReduce
+          ? { reduceSkipped: call.output.reduce }
+          : { reduced: call.output.reduce }
+        : {}),
       sandbox: sandbox.kind,
       ...(call.hosts.length > 0 ? { hosts: call.hosts } : {}),
       ...(denied.length > 0 ? { deniedHosts: denied } : {}),
@@ -403,7 +407,7 @@ function shaped(
   if (!call.output) throw new Error("unreachable: no output spec");
   if (stdout.truncated)
     return { failed: `the output is over ${SELECT_READ_LIMIT_BYTES} bytes, so nothing from it is passed on` };
-  const r = shapeOutput(stdout.text, call.output);
+  const r = shapeOutput(stdout.text, call.output, call.shaping);
   if (!r.ok) return { failed: r.reason };
   return capOutput(r.text, call.cap);
 }
@@ -426,6 +430,71 @@ function shape(stdout: CapturedStream, call: BuiltCall): { text: string; truncat
   return { text: capped.text, truncated: true, note: capped.note ? `${capped.note} ${readNote}` : readNote };
 }
 
+/** How fushid runs a fixed argv of its own the way the runner runs a tool (`runProbe`). */
+export interface ProbeOptions extends Homes {
+  secrets: Secrets;
+  timeoutMs: number;
+  /** Variables beyond the basics, by name, as a tool's `env` (secrets still stripped). */
+  env?: readonly string[];
+  /** Folders it may write besides its temp folder, as a tool's `writable` (each checked as theirs). */
+  writable?: readonly string[];
+  sandbox?: RunnerSandbox;
+  baseEnv?: NodeJS.ProcessEnv;
+  killGraceMs?: number;
+  signal?: AbortSignal;
+}
+
+/**
+ * Runs a fixed argv for fushid's own check (a program's version probe, CLI version drift) the way the
+ * runner runs a typed tool: in the runner's sandbox with no hosts (no network), the allowlisted environment,
+ * a fresh temp folder as its cwd and TMPDIR, writes only there and in `writable` where the sandbox scopes
+ * writes, never in FUSHI's runtime home. A small capture. Audits nothing: the caller does.
+ */
+export async function runProbe(
+  argv: readonly string[],
+  o: ProbeOptions,
+): Promise<{ ran: SpawnResult } | { refused: string }> {
+  const sandbox = o.sandbox ?? platformSandbox();
+  const s = writeScope(o.writable ?? [], o);
+  if ("refused" in s) return s;
+  try {
+    let prepared: Awaited<ReturnType<RunnerSandbox["prepare"]>>;
+    try {
+      const denyWrites = homeWriteDeny(o, s.tmp);
+      prepared = await sandbox.prepare(
+        argv,
+        [],
+        sandbox.writeScopes ? { writes: [s.tmp, ...s.dirs], denyWrites } : { denyWrites },
+      );
+    } catch (err) {
+      return { refused: `the runner's sandbox could not start: ${(err as Error).message}` };
+    }
+    if ("refused" in prepared) return prepared;
+    try {
+      const ran = await spawnProcess(prepared.argv, {
+        env: { kind: "allowlist", extra: [...(o.env ?? [])] },
+        set: { ...prepared.env, TMPDIR: s.tmp },
+        secrets: o.secrets,
+        ...(o.baseEnv ? { baseEnv: o.baseEnv } : {}),
+        cwd: s.tmp,
+        timeoutMs: o.timeoutMs,
+        ...(o.killGraceMs === undefined ? {} : { killGraceMs: o.killGraceMs }),
+        capture: { bytes: 4096, lines: 20 },
+        stderrCapture: { bytes: 4096, lines: 20 },
+        ...(o.signal ? { signal: o.signal } : {}),
+      });
+      return { ran };
+    } finally {
+      await prepared.finish();
+    }
+  } finally {
+    rmSync(s.tmp, { recursive: true, force: true });
+  }
+}
+
+/** Where the runner's write rules find the homes and its temp folders (`RunOptions`, `ProbeOptions`). */
+type Homes = Pick<RunOptions, "homes" | "tmpRoot">;
+
 /**
  * A write-scoped call's folders: a new per-call temp folder, and the declared `writable` folders resolved
  * (`~/` against the home) to real paths, each refused when it is the home, FUSHI's home, or holds or sits in
@@ -433,7 +502,7 @@ function shape(stdout: CapturedStream, call: BuiltCall): { text: string; truncat
  */
 function writeScope(
   declaredDirs: readonly string[],
-  options: RunOptions,
+  options: Homes,
 ): { tmp: string; dirs: string[] } | { refused: string } {
   const homes = homesOf(options);
   const home = realish(homes.home);
@@ -451,7 +520,7 @@ function writeScope(
 }
 
 /** The owner's home and FUSHI's runtime home (`RunOptions.homes`, or this user's and `FUSHI_HOME`'s). */
-function homesOf(options: RunOptions): { home: string; fushiHome: string } {
+function homesOf(options: Homes): { home: string; fushiHome: string } {
   return options.homes ?? { home: homedir(), fushiHome: process.env.FUSHI_HOME ?? join(homedir(), ".fushi") };
 }
 
@@ -461,7 +530,7 @@ function homesOf(options: RunOptions): { home: string; fushiHome: string } {
  * lies inside. Its persona config, packs and lock file are read live, so a command that wrote them would
  * change what FUSHI trusts; its registry and secrets are FUSHI's own.
  */
-function homeWriteDeny(options: RunOptions, tmp?: string): { dirs: string[]; keep: string[] } {
+function homeWriteDeny(options: Homes, tmp?: string): { dirs: string[]; keep: string[] } {
   const fushiHome = homesOf(options).fushiHome;
   const link = join(realish(dirname(fushiHome)), basename(fushiHome));
   return { dirs: [...new Set([realish(fushiHome), link])], keep: tmp === undefined ? [] : [tmp] };

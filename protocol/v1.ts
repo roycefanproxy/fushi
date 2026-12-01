@@ -611,6 +611,84 @@ export const ToolHostCheck = z
   });
 export type ToolHostCheck = z.infer<typeof ToolHostCheck>;
 
+export const ProgramCheck = z
+  .object({
+    checkedAt: Timestamp.describe("When the check ran."),
+    programs: z
+      .array(
+        z.object({
+          program: z
+            .string()
+            .describe(
+              "The program as the tools name it (`command[0]`): a name on PATH, or an absolute path.",
+            ),
+          path: z.string().optional().describe("Its resolved real path; absent when it isn't found."),
+          version: z
+            .string()
+            .optional()
+            .describe(
+              "The version recorded: the first version number its probe printed (`--version`, or the pack's `versionArgs`), or else its first line. When this check's probe failed, the last one read.",
+            ),
+          versionError: z
+            .string()
+            .optional()
+            .describe(
+              "Why this check read no version: the probe timed out, exited non-zero or printed nothing.",
+            ),
+          sha256: z
+            .string()
+            .optional()
+            .describe("The sha256 of its file (the binary, or a script CLI's entry file)."),
+          since: Timestamp.optional().describe("When this path, hash and version were first recorded."),
+          tools: z
+            .array(z.string())
+            .describe(
+              "The loaded tools that run it; an interpreter's tools that run a pinned source script are left out.",
+            ),
+          change: z
+            .object({
+              at: Timestamp.describe("When fushid saw the change."),
+              fromVersion: z.string().optional().describe("The version before, when one was read."),
+              toVersion: z.string().optional().describe("The version after, when one was read."),
+              fromSha256: z.string().describe("The file's sha256 before."),
+              toSha256: z.string().describe("The file's sha256 after."),
+            })
+            .optional()
+            .describe(
+              "The last change of its hash or version; `fushi doctor` warns about one less than 7 days old.",
+            ),
+          expected: z
+            .array(
+              z.object({
+                pack: z.string().describe("The pack whose `pack.yaml` sets the range."),
+                range: z.string().describe("The versions its tools expect (`programs.<program>.expect`)."),
+                inRange: z
+                  .boolean()
+                  .optional()
+                  .describe(
+                    "Whether the recorded version is in the range; absent when it can't be compared.",
+                  ),
+              }),
+            )
+            .optional()
+            .describe(
+              "The packs' expected version ranges; a version outside one is a `fushi doctor` warning.",
+            ),
+          problem: z
+            .string()
+            .optional()
+            .describe("Why it isn't checked now: not found on fushid's PATH, or its file can't be read."),
+        }),
+      )
+      .describe("Each distinct program the loaded pack tools run, by name."),
+  })
+  .meta({
+    id: "ProgramCheck",
+    description:
+      "The programs pack tools run (CLI version drift): each one's path, file hash and version, read by a probe in the runner's sandbox with no network. A change is told to the owner once; nothing is ever blocked.",
+  });
+export type ProgramCheck = z.infer<typeof ProgramCheck>;
+
 export const DaemonStatus = z
   .object({
     serverVersion: z.string().describe("fushid build version."),
@@ -793,6 +871,9 @@ export const DaemonStatus = z
       ),
     toolHosts: ToolHostCheck.optional().describe(
       "The last check of pack tools' hosts: after a session's tool timed out or failed with a network error, or a `daemon.hostCheck` (`fushi doctor`). Absent before the first.",
+    ),
+    programs: ProgramCheck.optional().describe(
+      "The last check of the programs pack tools run: at each pack load, hourly, and at a `daemon.programCheck` (`fushi doctor`). Absent before the first.",
     ),
     configRenamed: z
       .array(
@@ -1133,6 +1214,13 @@ export const methods = {
       "Checks whether the hosts the loaded pack tools declare are reachable from this machine now (`fushi doctor`): a TCP connection to port 443 of each, 2 seconds at most, in parallel, at most 16 hosts; a host probed in the last 60 seconds isn't probed again. Changes nothing but `daemon.status`'s `toolHosts`.",
     params: p({}),
     result: ToolHostCheck,
+    mutates: false,
+  },
+  "daemon.programCheck": {
+    summary:
+      "Checks the programs the loaded pack tools run now (`fushi doctor`): each one's path, file hash and version, read by its version probe in the runner's sandbox with no network, 5 seconds at most each. Records what changed and tells the owner once per change, as the hourly check does; blocks nothing.",
+    params: p({}),
+    result: ProgramCheck,
     mutates: false,
   },
   "daemon.env": {

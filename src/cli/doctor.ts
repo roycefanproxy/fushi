@@ -1,12 +1,14 @@
 // `fushi doctor` limited to M0 checks (T15, walkthrough journey h): the local permission checks of the
 // secrets file and the socket folder (`lstat`s, the only files the command looks at), then whether fushid
-// answers `hello`, what `daemon.status` says, and whether the pack tools' hosts answer (fushid's own check).
+// answers `hello`, what `daemon.status` says, whether the pack tools' hosts answer (fushid's own check) and
+// whether the programs those tools run changed lately or are outside a pack's expected versions.
 // It sends no idempotency key: it changes nothing. The full External-stage self-check comes later.
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import type { DaemonStatus, ToolHostCheck } from "../../protocol/v1.ts";
+import type { DaemonStatus, ProgramCheck, ToolHostCheck } from "../../protocol/v1.ts";
 import { resolvePaths } from "../core/config/load.ts";
 import { versionProblems } from "../core/config/migrate.ts";
+import { changeWords, recentChange } from "../core/manifests/versions.ts";
 import { checkSocketDir, checkSocketFile } from "../core/protocol/socketdir.ts";
 import { checkSecretsPermissions } from "../core/secrets/file.ts";
 import { linkTarget, unreportedState } from "../core/upgrade/files.ts";
@@ -212,6 +214,72 @@ export function toolHostRows(c: Pick<ToolHostCheck, "hosts">): CheckResult[] {
   ];
 }
 
+/**
+ * CLI version drift (owner decision 2026-12-01): fushid checks the programs the loaded pack tools run now
+ * (`daemon.programCheck`: each probe up to 5 s, four at a time). When that fails, the last check
+ * (`daemon.status`'s `programs`); nothing from an older fushid.
+ */
+export async function programChecks(
+  client: Pick<Client, "request">,
+  now: Date,
+  last?: Pick<ProgramCheck, "programs">,
+): Promise<CheckResult[]> {
+  try {
+    const c = await client.request(
+      "daemon.programCheck",
+      {},
+      { retryUnavailable: false, timeoutMs: 120_000 },
+    );
+    return programRows(c, now);
+  } catch {
+    return last ? programRows(last, now) : [];
+  }
+}
+
+/** Tools named in a programs line. */
+const TOOLS_SHOWN = 4;
+
+/**
+ * One ok line with each program's version; a warning for a change in the last week ("<program> changed
+ * from X to Y since <date>: check its tools"), a version outside a pack's expected range, a range that
+ * can't be checked, and a program not found.
+ */
+export function programRows(c: Pick<ProgramCheck, "programs">, now: Date): CheckResult[] {
+  const name = "programs";
+  if (c.programs.length === 0) return [];
+  const out: CheckResult[] = [];
+  const warn = (detail: string) => out.push({ name, level: "warn", detail });
+  for (const p of c.programs) {
+    const tools =
+      p.tools.length > TOOLS_SHOWN
+        ? `${p.tools.slice(0, TOOLS_SHOWN).join(", ")} and ${p.tools.length - TOOLS_SHOWN} more`
+        : p.tools.join(", ");
+    if (p.problem) {
+      warn(`${p.program}: ${p.problem}; its tools fail (${tools})`);
+      continue;
+    }
+    if (p.change && recentChange(p.change.at, now))
+      warn(
+        `${p.program} changed ${changeWords(p.change)} since ${when(p.change.at, now)}: check its tools (${tools})`,
+      );
+    for (const e of p.expected ?? []) {
+      if (e.inRange === false)
+        warn(
+          `${p.program} ${p.version} is outside what pack ${e.pack} expects (${e.range}): check its tools (${tools})`,
+        );
+      else if (e.inRange === undefined)
+        warn(
+          `${p.program}: its version can't be read${p.versionError ? ` (${p.versionError})` : ""}, so pack ${e.pack}'s range ${e.range} can't be checked`,
+        );
+    }
+  }
+  const versions = c.programs.map((p) =>
+    p.problem ? `${p.program} (${p.problem})` : `${p.program} ${p.version ?? "(version unknown)"}`,
+  );
+  out.unshift({ name, level: "ok", detail: versions.join(", ") });
+  return out;
+}
+
 export interface DoctorReport {
   checks: CheckResult[];
   summary?: string;
@@ -372,6 +440,7 @@ export async function runDoctor(env: Env): Promise<DoctorReport> {
     checks.push(...stateCheck(st, now));
     checks.push(...(await repoChecks(client, now)));
     checks.push(...(await toolHostChecks(client)));
+    checks.push(...(await programChecks(client, now, st.programs)));
     const summary = [
       `fushid ${st.serverVersion}`,
       `persona ${st.persona}`,

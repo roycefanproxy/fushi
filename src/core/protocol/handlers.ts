@@ -141,6 +141,8 @@ export interface ConsoleServices {
   env?: () => Result<"daemon.env">;
   /** `daemon.hostCheck`: whether the loaded pack tools' hosts answer from this machine now. */
   hostCheck?: () => Promise<Result<"daemon.hostCheck">>;
+  /** `daemon.programCheck`: the programs the loaded pack tools run, checked now (CLI version drift). */
+  programCheck?: () => Promise<Result<"daemon.programCheck">>;
   /** Skills and packs: `daemon.skills`. */
   skills?: () => Result<"daemon.skills"> | Promise<Result<"daemon.skills">>;
   /** Skills management: `skills.available`, `skills.show`, `skills.enable`, `skills.disable`. */
@@ -355,6 +357,8 @@ export function buildHandlers(s: ConsoleServices): Handlers {
   if (env) h["daemon.env"] = async () => env();
   const hostCheck = s.hostCheck;
   if (hostCheck) h["daemon.hostCheck"] = async () => hostCheck();
+  const programCheck = s.programCheck;
+  if (programCheck) h["daemon.programCheck"] = async () => programCheck();
   const skills = s.skills;
   if (skills) h["daemon.skills"] = async () => skills();
   const manage = s.skillsManage;

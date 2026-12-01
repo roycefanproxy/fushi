@@ -395,3 +395,249 @@ describe("skills and packs 7: the runner passes only the reduction", () => {
     assert.doesNotMatch(f.reason ?? "", /7301234567890123/);
   });
 });
+
+// Owner decision 2026-12-01: a metric tool's raw series are 2–4× the size of a summary, and a big breakdown
+// hit the line cap and lost data. `reduce: timeseries_summary` turns OpenTSDB-shaped series into one table.
+describe("timeseries_summary", () => {
+  const T0 = Date.UTC(2026, 10, 30, 10, 0, 0) / 1000;
+  const dps = (f: (i: number) => number | string | null, n = 5, step = 60) =>
+    Object.fromEntries(Array.from({ length: n }, (_, i) => [String(T0 + i * step), f(i)]));
+  const ts = (o: Record<string, unknown> = {}) => OutputSpec.parse({ reduce: "timeseries_summary", ...o });
+  const run = (out: unknown, o: Record<string, unknown> = {}, args = {}) => {
+    const r = shapeOutput(JSON.stringify(out), ts(o), args);
+    assert.ok(r.ok, r.ok ? "" : r.reason);
+    return r.ok ? r.text : "";
+  };
+  const series = [
+    { metric: "http.errors", tags: { env: "prod", host: "web-1" }, dps: dps((i) => i) },
+    { metric: "http.errors", tags: { env: "prod", host: "web-2" }, dps: dps((i) => 10 * i) },
+    { metric: "http.errors", tags: { env: "prod", host: "web-3" }, dps: dps(() => 1) },
+  ];
+
+  it("one row per series, the highest mean first, then the total and the series count", () => {
+    const text = run(series);
+    const lines = text.trimEnd().split("\n");
+    assert.equal(
+      lines[0],
+      "[timeseries_summary] metric http.errors · 2026-11-30 10:00 → 10:04 UTC · step 1m · on every series: env=prod",
+    );
+    assert.equal(lines[1], "| series | n | first | last | mean | min | max | last value |");
+    assert.equal(lines[3], "| host=web-2 | 5 | 10:00 | 10:04 | 20 | 0 | 40 | 40 |");
+    assert.equal(lines[4], "| host=web-1 | 5 | 10:00 | 10:04 | 2 | 0 | 4 | 4 |");
+    assert.equal(lines[5], "| host=web-3 | 5 | 10:00 | 10:04 | 1 | 1 | 1 | 1 |");
+    // The total sums the series at each timestamp: 1, 12, 23, 34, 45.
+    assert.equal(
+      lines[6],
+      "| total (sum of 3 series per timestamp) | 5 | 10:00 | 10:04 | 23 | 1 | 45 | 45 |",
+    );
+    assert.equal(lines[7], "Series: 3.");
+    assert.equal(lines.length, 8);
+  });
+
+  it("flags a list as possibly cut when its series count equals the limit, fixed or an argument's", () => {
+    assert.match(
+      run(series, { seriesLimit: 3 }),
+      /^Possibly cut: 3 series is the query's series limit.*Add a top-N or narrow the filters\.$/m,
+    );
+    assert.doesNotMatch(run(series, { seriesLimit: 4 }), /Possibly cut/);
+    assert.doesNotMatch(run(series), /Possibly cut/);
+    // The limit an int argument sets: the call's value wins, and the line names the argument.
+    const text = run(series, { seriesLimit: "top" }, { seriesLimit: 3 });
+    assert.match(text, /^Series: 3\.\nPossibly cut: .*Raise `top` or narrow the filters\.$/m);
+  });
+
+  it("says plainly when nothing matched, or when no series has a point", () => {
+    assert.match(run([]), /^\[timeseries_summary\] No series: nothing matched\./);
+    assert.match(run(null), /No series/);
+    assert.match(run({ results: [] }, { seriesPath: "results" }), /No series/);
+    const none = run([
+      { tags: { host: "a" }, dps: { [T0]: null } },
+      { tags: { host: "b" }, dps: {} },
+    ]);
+    assert.match(none, /2 series, none with a point .*: host=a; host=b\./);
+    // Output with no series list at all is refused, not guessed at.
+    assert.equal(shapeOutput(JSON.stringify({ rows: 1 }), ts()).ok, false);
+  });
+
+  it("leaves out null points, reads numeric strings, and reads [timestamp, value] pairs", () => {
+    const text = run(
+      [
+        { tags: { host: "a" }, dps: { [T0]: "2.5", [T0 + 60]: null, [T0 + 120]: "x", [T0 + 180]: 3.5 } },
+        {
+          tags: { host: "b" },
+          values: [
+            [T0, "1"],
+            [T0 + 60, "2"],
+          ],
+        },
+      ],
+      { pointsPath: "dps" },
+    );
+    assert.match(text, /^\| host=a \| 2 \| 10:00 \| 10:03 \| 3 \| 2\.5 \| 3\.5 \| 3\.5 \|$/m);
+    assert.match(text, /^No points in 1 series: host=b\.$/m);
+    assert.match(text, /^2 null or unreadable points left out\.$/m);
+    const pairs = run(
+      [
+        {
+          tags: { host: "b" },
+          values: [
+            [T0, "1"],
+            [T0 + 60, "2"],
+          ],
+        },
+      ],
+      { pointsPath: "values" },
+    );
+    assert.match(pairs, /^\| host=b \| 2 \| 10:00 \| 10:01 \| 1\.5 \| 1 \| 2 \| 2 \|$/m);
+  });
+
+  it("says when series report at different intervals; times keep their date across days", () => {
+    const text = run([
+      { tags: { host: "a" }, dps: dps(() => 1, 4, 30) },
+      { tags: { host: "b" }, dps: dps(() => 1, 4, 60) },
+    ]);
+    assert.match(text, /^The series report at different intervals \(30s, 1m\): the total adds/m);
+    assert.doesNotMatch(text.split("\n")[0] ?? "", /step/);
+    const days = run([{ tags: { host: "a" }, dps: { [T0]: 1, [T0 + 86_400]: 2 } }]);
+    assert.match(days, /2026-11-30 10:00 → 2026-12-01 10:00 UTC · step 1d/);
+    assert.match(days, /\| 2026-11-30 10:00 \| 2026-12-01 10:00 \|/);
+  });
+
+  it("caps the rows, saying how many were left out and how to see them", () => {
+    const many = Array.from({ length: 7 }, (_, k) => ({ tags: { host: `h${k}` }, dps: dps(() => k) }));
+    const text = run(many, { top: 3, reduceUnless: "raw=yes" });
+    assert.equal(text.split("\n").filter((l) => /^\| host=h\d/.test(l)).length, 3);
+    assert.match(text, /^\| host=h6 \|/m);
+    assert.match(text, /^\| total \(sum of 7 series per timestamp\) \| 5 \| .* \| 21 \|/m);
+    assert.match(text, /^Series: 7, 3 shown\.$/m);
+    assert.match(
+      text,
+      /^4 more series not shown \(lower means; the total includes them\)\. Narrow the filters to see them, or pass `raw: yes` for every series' points\.$/m,
+    );
+  });
+
+  it("several metrics label each row; labels stay one table cell", () => {
+    const text = run([
+      { metric: "a.count", tags: { k: "x|y" }, dps: dps(() => 2) },
+      { metric: "b.count", tags: { k: "z\nw" }, dps: dps(() => 1) },
+    ]);
+    assert.match(text, /^\[timeseries_summary\] 2026/);
+    assert.match(text, /^\| a\.count k=x\\\|y \| 5 \|/m);
+    assert.match(text, /^\| b\.count k=z w \| 5 \|/m);
+  });
+
+  it("reduceUnless skips the summary for a call: each series on its own line", () => {
+    const text = run({ data: series }, { seriesPath: "data", reduceUnless: "raw=yes" }, { skipReduce: true });
+    const lines = text.trimEnd().split("\n");
+    assert.equal(lines[0], "[timeseries_summary skipped: raw points] 3 series, one per line.");
+    assert.deepEqual(JSON.parse(lines[1] ?? ""), series[0]);
+    assert.equal(lines.length, 4);
+  });
+
+  it("the schema: reducer fields stay with their reducer; reduceUnless and seriesLimit name declared arguments", () => {
+    assert.ok(!OutputSpec.safeParse({ reduce: "log_signatures", seriesPath: "a" }).success);
+    assert.ok(!OutputSpec.safeParse({ reduce: "timeseries_summary", entriesPath: "a" }).success);
+    assert.ok(!OutputSpec.safeParse({ drop: ["x"], seriesLimit: 20 }).success);
+    // log_signatures keeps raw lines out of every session: it can't be skipped.
+    assert.ok(!OutputSpec.safeParse({ reduce: "log_signatures", reduceUnless: "raw=yes" }).success);
+    assert.ok(!OutputSpec.safeParse({ drop: ["x"], reduceUnless: "raw=yes" }).success);
+    assert.ok(!OutputSpec.safeParse({ reduce: "timeseries_summary", reduceUnless: "raw" }).success);
+    const tool = (output: Record<string, unknown>, args: Record<string, unknown> = {}) =>
+      ToolSpec.safeParse({
+        name: "metric_query",
+        description: "d",
+        args: { top: { type: "int", min: 1, max: 100, optional: true, default: 20 }, ...args },
+        command: ["metrics-cli", "query", "--top={top}"],
+        timeoutMs: 1000,
+        cap: { bytes: 1000, lines: 10 },
+        dataClass: "aggregate",
+        profiles: ["owner"],
+        output: { reduce: "timeseries_summary", ...output },
+      });
+    const raw = { raw: { type: "enum", values: ["yes", "no"], optional: true, default: "no" } };
+    // An argument only reduceUnless reads counts as used.
+    assert.ok(tool({ seriesLimit: "top", reduceUnless: "raw=yes" }, raw).success);
+    assert.ok(!tool({ reduceUnless: "raw=yes" }).success, "no such argument");
+    assert.ok(!tool({ reduceUnless: "raw=maybe" }, raw).success, "not one of its values");
+    assert.ok(!tool({ reduceUnless: "top=1" }).success, "not an enum");
+    assert.ok(!tool({ seriesLimit: "raw" }, raw).success, "not an int");
+    // New fields are optional without defaults: a tool's manifest hash is unchanged by them.
+    assert.deepEqual(Object.keys(OutputSpec.parse({ drop: ["x"] })).sort(), ["drop", "messagePath", "top"]);
+  });
+});
+
+describe("timeseries_summary through the runner", () => {
+  const db = openRegistry(join(mkdtempSync(join(tmpdir(), "fushi-series-")), "registry", "fushi.sqlite"));
+  const passThrough = {
+    kind: "test",
+    prepare: async (argv: readonly string[]) => ({
+      argv: [...argv],
+      env: {},
+      finish: async () => ({ denied: [] }),
+    }),
+  };
+  const opts = {
+    repos: { repos: [] },
+    secrets: new Map<string, string>(),
+    audit: new AuditLog(db, { secretValues: () => [] }),
+    actor: "session:t",
+    baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tmpdir() },
+    sandbox: passThrough,
+  };
+  const dir = mkdtempSync(join(tmpdir(), "fushi-series-scripts-"));
+  const T0 = Date.UTC(2026, 10, 30, 10, 0, 0) / 1000;
+  const out = Array.from({ length: 30 }, (_, k) => ({
+    metric: "queue.depth",
+    tags: { shard: `s${k}` },
+    dps: Object.fromEntries(Array.from({ length: 240 }, (_, i) => [String(T0 + 30 * i), k + (i % 5)])),
+  }));
+  const file = join(dir, "series.js");
+  writeFileSync(file, `process.stdout.write(${JSON.stringify(JSON.stringify(out))});`);
+  const tool = parseToolsYaml(`tools:
+  - name: queue_depth
+    description: Queue depth by shard.
+    args:
+      top: { type: int, min: 1, max: 100, optional: true, default: 30 }
+      raw: { type: enum, values: [yes, no], optional: true, default: no }
+    command: [${JSON.stringify(process.execPath)}, ${JSON.stringify(file)}, "--top={top}"]
+    timeoutMs: 20000
+    cap: { bytes: 65536, lines: 200 }
+    dataClass: aggregate
+    profiles: [owner]
+    output: { reduce: timeseries_summary, seriesLimit: top, top: 10, reduceUnless: raw=yes }
+`).tools[0] as ToolSpec;
+  const lastRefs = () =>
+    JSON.parse(
+      (
+        db.prepare("SELECT refs FROM audit WHERE kind = 'tool.call' ORDER BY audit_id DESC").get() as {
+          refs: string;
+        }
+      ).refs,
+    ) as Record<string, unknown>;
+
+  it("a whole breakdown fits the cap as a summary; the default limit flags it as possibly cut", async () => {
+    const r = await runTool(tool, {}, opts);
+    assert.equal(r.outcome, "ok", r.reason ?? "");
+    assert.equal(r.truncated, false);
+    assert.match(
+      r.text,
+      /^\[timeseries_summary\] metric queue\.depth · 2026-11-30 10:00:00 → 11:59:30 UTC · step 30s/,
+    );
+    assert.match(r.text, /^\| shard=s29 \| 240 \|/m);
+    assert.ok(r.text.length < JSON.stringify(out).length / 50, "a fraction of the raw size");
+    assert.match(r.text, /^Series: 30, 10 shown\.\nPossibly cut: 30 series .*Raise `top`/m);
+    assert.equal(lastRefs().reduced, "timeseries_summary");
+    // A call that raises the limit past the count isn't flagged.
+    assert.doesNotMatch((await runTool(tool, { top: 50 }, opts)).text, /Possibly cut/);
+  });
+
+  it("raw: yes skips the reducer: the series come one per line, and the cap cuts whole series", async () => {
+    const r = await runTool(tool, { raw: "yes" }, opts);
+    assert.equal(r.outcome, "ok", r.reason ?? "");
+    assert.match(r.text, /^\[timeseries_summary skipped: raw points\] 30 series, one per line\.\n\{"metric"/);
+    assert.equal(r.truncated, true, "240 points × 30 series are over 64 KiB");
+    for (const line of r.text.trimEnd().split("\n").slice(1)) JSON.parse(line);
+    assert.equal(lastRefs().reduceSkipped, "timeseries_summary");
+    assert.equal(lastRefs().reduced, undefined);
+  });
+});

@@ -9,6 +9,7 @@ import { ArgSpec, type ArgType } from "./args.ts";
 import { gitCommandProblems, isGitAlias, isGitProgram } from "./git.ts";
 import { hasControlChar, PassthroughSpec } from "./passthrough.ts";
 import { checkValue, durationSeconds } from "./values.ts";
+import { parseRange } from "./versions.ts";
 
 export const PROFILES = ["owner", "group", "coding"] as const;
 export type ProfileName = (typeof PROFILES)[number];
@@ -197,15 +198,31 @@ export const JsonPath = z
   .max(200)
   .regex(JSON_PATH, "a JSON path like a.b, items[*].msg, messages[key=_msg].value or $.data.*");
 
+/** `<arg>=<value>|<value>…`: an enum argument and the values that skip a tool's reducer (`reduceUnless`). */
+const REDUCE_UNLESS = /^([a-zA-Z][a-zA-Z0-9]{0,31})=([^{}|=\s]+(?:\|[^{}|=\s]+)*)$/;
+
+/** A `reduceUnless`'s argument and values; undefined when the text isn't one. */
+export function reduceUnlessParts(text: string): { name: string; values: string[] } | undefined {
+  const m = REDUCE_UNLESS.exec(text);
+  return m?.[1] && m[2] ? { name: m[1], values: m[2].split("|") } : undefined;
+}
+
+/** Fields that belong to one reducer, refused with another (or none). */
+const LOG_FIELDS = ["entriesPath", "timePath", "locationPath"] as const;
+const SERIES_FIELDS = ["seriesPath", "metricPath", "tagsPath", "pointsPath", "seriesLimit"] as const;
+
 /**
  * How fushid shapes a tool's JSON output before the session sees it (skills and packs, owner decision
  * 2026-11-14). `reduce: log_signatures` turns log entries into `<*>` signatures with counts, first and last
- * seen and top locations: only that reaches the session, never a raw line. `project` keeps only the listed
- * paths; `drop` removes them (e.g. operator names). Output that isn't JSON passes nothing on.
+ * seen and top locations: only that reaches the session, never a raw line. `reduce: timeseries_summary`
+ * (owner decision 2026-12-01) turns a list of time series into one table: a row per series, a total, the
+ * series count and a flag when the list may have been cut at the backend's limit. `project` keeps only the
+ * listed paths; `drop` removes them (e.g. operator names). Output that isn't JSON passes nothing on.
+ * New fields stay optional without a default: a tool's manifest hash covers its parsed spec.
  */
 export const OutputSpec = z
   .object({
-    reduce: z.enum(["log_signatures"]).optional(),
+    reduce: z.enum(["log_signatures", "timeseries_summary"]).optional(),
     /** Where the entries are; the output itself when omitted (an array of entries). */
     entriesPath: JsonPath.optional(),
     /** Each entry's message, relative to the entry. */
@@ -216,8 +233,39 @@ export const OutputSpec = z
     timeUnit: z.enum(["s", "ms", "us", "ns"]).optional(),
     /** Each entry's location (file:line, a function, a host), relative to the entry. */
     locationPath: JsonPath.optional(),
-    /** At most this many signatures, the most frequent first. */
+    /** At most this many signatures (the most frequent first), or series rows (the highest mean first). */
     top: z.int().min(1).max(500).default(50),
+    /** `timeseries_summary`: where the series list is; the output itself when omitted. */
+    seriesPath: JsonPath.optional(),
+    /** `timeseries_summary`: each series' metric name, relative to the series (default `metric`). */
+    metricPath: JsonPath.optional(),
+    /** `timeseries_summary`: each series' tags, an object, relative to the series (default `tags`). */
+    tagsPath: JsonPath.optional(),
+    /**
+     * `timeseries_summary`: each series' points, relative to the series (default `dps`): an object of
+     * timestamp to value, or a list of `[timestamp, value]` pairs.
+     */
+    pointsPath: JsonPath.optional(),
+    /**
+     * `timeseries_summary`: the backend's series limit (its top-N), or the name of the int argument that
+     * sets it. A result with exactly that many series is flagged as possibly cut.
+     */
+    seriesLimit: z
+      .union([
+        z.int().min(1).max(100_000),
+        z.string().regex(ARG_NAME, "a number, or the name of an int argument"),
+      ])
+      .optional(),
+    /**
+     * `<arg>=<value>|<value>…`: an enum argument and the values that skip the reducer for a call (raw
+     * output on request). `project`, `drop` and `jsonStart` still apply; the reducer's list comes one item
+     * per line. Never with `log_signatures`, which is what keeps raw lines out of every session.
+     */
+    reduceUnless: z
+      .string()
+      .max(300)
+      .regex(REDUCE_UNLESS, "an enum argument and its values, like raw=yes")
+      .optional(),
     project: z.array(JsonPath).min(1).max(64).optional(),
     drop: z.array(JsonPath).min(1).max(64).optional(),
     /**
@@ -230,7 +278,23 @@ export const OutputSpec = z
   .refine(
     (o) => o.reduce !== undefined || o.project !== undefined || o.drop !== undefined || o.jsonStart === true,
     { message: "output needs reduce, project, drop or jsonStart" },
-  );
+  )
+  .superRefine((o, ctx) => {
+    const issue = (message: string, path: string) => ctx.addIssue({ code: "custom", message, path: [path] });
+    if (o.reduce !== "log_signatures")
+      for (const f of LOG_FIELDS) if (o[f] !== undefined) issue(`${f} goes with reduce: log_signatures`, f);
+    if (o.reduce !== "timeseries_summary")
+      for (const f of SERIES_FIELDS)
+        if (o[f] !== undefined) issue(`${f} goes with reduce: timeseries_summary`, f);
+    if (o.reduceUnless !== undefined) {
+      if (o.reduce === undefined) issue("reduceUnless skips a reducer: name one in reduce", "reduceUnless");
+      if (o.reduce === "log_signatures")
+        issue(
+          "log_signatures can't be skipped: it is what keeps raw lines out of every session (a tool for raw lines is a separate, user-level one)",
+          "reduceUnless",
+        );
+    }
+  });
 export type OutputSpec = z.infer<typeof OutputSpec>;
 
 /** Splits a command element into literal and placeholder parts; throws on malformed braces. */
@@ -466,6 +530,28 @@ export const ToolSpec = z
     const used = new Set<string>(
       [tool.selectLines?.from, tool.selectLines?.to].filter((n) => n !== undefined),
     );
+    // `reduceUnless` is an argument's use of its own: it decides the output, not the argv.
+    const unless = tool.output?.reduceUnless ? reduceUnlessParts(tool.output.reduceUnless) : undefined;
+    if (unless) {
+      const spec = tool.args[unless.name];
+      if (spec?.type !== "enum")
+        issue(`output.reduceUnless: ${unless.name} needs a declared enum argument`, [
+          "output",
+          "reduceUnless",
+        ]);
+      else {
+        used.add(unless.name);
+        const stray = unless.values.filter((v) => !spec.values.includes(v));
+        if (stray.length > 0)
+          issue(`output.reduceUnless: not one of ${unless.name}'s values: ${stray.join(", ")}`, [
+            "output",
+            "reduceUnless",
+          ]);
+      }
+    }
+    const limitArg = tool.output?.seriesLimit;
+    if (typeof limitArg === "string" && tool.args[limitArg]?.type !== "int")
+      issue(`output.seriesLimit: ${limitArg} needs a declared int argument`, ["output", "seriesLimit"]);
     tool.command.forEach((element, i) => {
       let parts: Part[];
       try {
@@ -622,6 +708,43 @@ export const ToolsFile = z
   .strict();
 export type ToolsFile = z.infer<typeof ToolsFile>;
 
+/** A program as a tool's `command[0]` names it: a bare name, or an absolute path. */
+const PROGRAM_KEY = /^(?:[A-Za-z0-9_][A-Za-z0-9._+-]{0,127}|\/[^{}\s"\\]{1,499})$/;
+
+/**
+ * How fushid reads the version of a program the pack's tools run (owner decision 2026-12-01, CLI version
+ * drift): the arguments of its version probe (default `--version`), and the versions the pack's tools were
+ * written for. Reporting only: a program outside its range is a `fushi doctor` warning, never blocked.
+ */
+export const ProgramSpec = z
+  .object({
+    /** The probe's arguments after the program: `[--version]` when absent; `[version, --short]`. */
+    versionArgs: z
+      .array(
+        z
+          .string()
+          .min(1)
+          .max(100)
+          .refine((a) => !hasControlChar(a) && !/[{}]/.test(a), "no control characters or braces"),
+      )
+      .min(1)
+      .max(8)
+      .optional(),
+    /** The versions the pack's tools expect: `>=2.3 <3`, `^1.4.0`, `~2.3`, `2.3`, alternatives with `||`. */
+    expect: z
+      .string()
+      .min(1)
+      .max(100)
+      .superRefine((r, ctx) => {
+        const parsed = parseRange(r);
+        if ("problem" in parsed) ctx.addIssue({ code: "custom", message: parsed.problem });
+      })
+      .optional(),
+  })
+  .strict()
+  .refine((p) => p.versionArgs !== undefined || p.expect !== undefined, "set versionArgs, expect or both");
+export type ProgramSpec = z.infer<typeof ProgramSpec>;
+
 export const PackFile = z
   .object({
     /**
@@ -633,6 +756,14 @@ export const PackFile = z
     name: z.string().regex(PACK_NAME, "lowercase letters, digits and dashes"),
     version: z.string().regex(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, "semantic version"),
     description: z.string().min(1).max(500),
+    /**
+     * Optional, by program as the pack's tools name it in `command[0]`: how to read its version and the
+     * versions the tools expect (CLI version drift, owner decision 2026-12-01). Additive within format 1.
+     */
+    programs: z
+      .record(z.string().regex(PROGRAM_KEY, "a program as command[0] names it"), ProgramSpec)
+      .refine((p) => Object.keys(p).length <= 32, "at most 32 programs")
+      .optional(),
   })
   .strict();
 export type PackFile = z.infer<typeof PackFile>;

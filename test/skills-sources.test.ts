@@ -573,7 +573,7 @@ describe("skills and packs 9: updates, Pin, Not now and rollback", () => {
 });
 
 describe("skills and packs 10: CLI fingerprints", () => {
-  it("records each program on PATH and tells the owner once when one changes; nothing blocks", () => {
+  it("records each program on PATH and tells the owner once when one changes; nothing blocks", async () => {
     const h = home();
     const bin = join(h.root, "bin");
     mkdirSync(bin);
@@ -587,6 +587,10 @@ describe("skills and packs 10: CLI fingerprints", () => {
       audit: new AuditLog(db, { secretValues: () => [] }),
       notify: (t) => notes.push(t),
       path: () => bin,
+      sandbox: {
+        kind: "test",
+        prepare: async (argv) => ({ argv: [...argv], env: {}, finish: async () => ({ denied: [] }) }),
+      },
     });
     const tools = parseToolsYaml(`tools:
   - name: alert_show
@@ -604,17 +608,17 @@ describe("skills and packs 10: CLI fingerprints", () => {
     dataClass: aggregate
     profiles: [owner]
 `).tools;
-    assert.deepEqual(fp.check(tools), []);
-    assert.deepEqual(fp.check(tools), []);
+    assert.deepEqual((await fp.check({ tools })).changes, []);
+    assert.deepEqual((await fp.check({ tools })).changes, []);
     writeFileSync(cli, "#!/bin/sh\necho v2\n");
-    const changes = fp.check(tools);
+    const changes = (await fp.check({ tools })).changes;
     assert.deepEqual(
       changes.map((c) => [c.program, c.tools]),
       [["alertcli", ["alert_show"]]],
     );
     assert.equal(notes.length, 1);
-    assert.match(notes[0] ?? "", /`alertcli` changed .*Tools that run it: alert_show\. Nothing is blocked/);
-    assert.deepEqual(fp.check(tools), [], "told once");
+    assert.match(notes[0] ?? "", /`alertcli` changed .*Tools that run it: alert_show\. .*Nothing is blocked/);
+    assert.deepEqual((await fp.check({ tools })).changes, [], "told once");
     assert.equal(notes.length, 1);
   });
 });

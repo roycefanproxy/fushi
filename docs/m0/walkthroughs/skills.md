@@ -4,7 +4,7 @@ Status: **core built offline (2026-11-15)**, per the owner's decisions of 2026-1
 
 Skill management (the owner's decisions of 2026-11-28, §6a and §6b): commands to enable and disable skills in the lock, and a per-source `paths` rule for which upstream changes get an update card.
 
-Code: `src/core/packs/{git,sources,lock,skillsets,updates,watch,manage,fingerprints,status,report}.ts`, `src/core/manifests/reduce.ts`, `src/core/manifests/aliases.ts` and `src/core/knowledge/aliases.ts` (§4c), `src/core/acl/userlevel.ts`, the profile builder (`src/core/sessions/profiles.ts`), the session manager's post-start check, registry migration 11.
+Code: `src/core/packs/{git,sources,lock,skillsets,updates,watch,manage,fingerprints,status,report}.ts`, `src/core/manifests/reduce.ts`, `src/core/manifests/aliases.ts` and `src/core/knowledge/aliases.ts` (§4c), `src/core/acl/userlevel.ts`, the profile builder (`src/core/sessions/profiles.ts`), the session manager's post-start check, registry migrations 11 and 32.
 
 ## 1. The rules
 
@@ -51,6 +51,8 @@ command: [python3, -I, "{source:team_skills}/skills/querying-metrics/scripts/que
 | Manifest `output` | What the session gets |
 |---|---|
 | `reduce: log_signatures` | the tool's JSON log entries (`entriesPath`, default the output itself) as signatures: numbers, hex, UUIDs, long IDs and quoted values become `<*>`, except error and status codes (below); grouped with counts, first and last seen (`timePath`: ISO text or an epoch number, its unit read from its size or set by `timeUnit: s/ms/us/ns`) and top locations (`locationPath`); `messagePath` defaults to `message`; `top` signatures. Raw lines, and the tool's stderr, never reach the session; a final pass removes any UUID or run of 6+ digits |
+| `reduce: timeseries_summary` | the tool's JSON time series (`seriesPath`, default the output itself; in each, `metricPath`, `tagsPath`, `pointsPath`, default `metric`, `tags`, `dps`: an object of timestamp to value, or `[timestamp, value]` pairs) as one table: a row per series, the highest mean first (its non-shared tags as `k=v`, points, first and last timestamps, mean, min, max, last value), at most `top` rows with a line on how many were left out, a total row (the sum across series per timestamp), the series count, and a "possibly cut" line when the count equals `seriesLimit` (a number, or the int argument that sets the backend's top-N). No series, `null` points, numeric strings and mixed intervals are each said plainly ([pack guide](../../guides/pack-authoring.md#time-series-output)) |
+| `reduceUnless: <arg>=<value>\|…` | with `timeseries_summary` only: a call whose enum argument has one of those values skips the reducer and gets the list one item per line (raw points on request); `project`, `drop` and `jsonStart` still apply. Refused with `log_signatures`, which is what keeps raw lines out of every session |
 | `project: [paths]` / `drop: [paths]` | the JSON output with only, or without, those paths (`a.b`, `items[*].op`, `$.data.*`; `messages[key=_msg].value` picks a list's items by a field's value, in every path) |
 | output that isn't JSON | nothing is passed on; the call fails |
 
@@ -190,7 +192,7 @@ Code: `src/core/manifests/aliases.ts` (the table), `src/core/manifests/build.ts`
 | Card | when the head moved past the pin and the change touches what you use from the source (§6b): the skills that changed (new, removed), the scripts that changed and the typed tools they back, what of yours it touches, risk flags (owner-session skills, typed-tool scripts, shared code outside skill folders, coding skills), the diff stat and the `git diff` command on the mirror; [Pin] [Not now]. One card per head; a newer head supersedes a waiting card. A change that touches none of it is skipped quietly: no card |
 | Pin | writes the snapshot, dry-validates the packs with it (every tool that uses the source still loads and every `{source:}` path resolves), then writes the lock; refused otherwise, with the reason on the card |
 | Rollback | `/fushi skills pin <source> <commit>`: any commit the mirror has; old snapshots are kept |
-| CLIs on PATH | each manifest program's sha256 is recorded at load; when one changes, the owner is told once, naming the tools that run it; nothing is blocked |
+| CLIs on PATH | each manifest program's path, sha256 and version (its probe, `--version` or the pack's `versionArgs`, in the runner's sandbox with no network) are recorded at load, hourly and at `fushi doctor`; when the hash or version changes, the owner is told once, naming the tools that run it, and `fushi doctor` warns for 7 days; a version outside a pack's `expect` range is a doctor warning; an interpreter running a pinned source script isn't tracked for that tool; nothing is blocked ([pack guide](../../guides/pack-authoring.md#programs-and-their-versions)) |
 | Showing it | `/fushi skills` (DM) and `fushi skills` (`daemon.skills`): per kind, each skill with `source@commit` (or a pack, or the repo's own), how many more are available but off, the sources (with a skipped head: `upstream at 8a7b6c5d4e3f (21 commits, none touching your skills; …)`) and the updates waiting |
 
 ## 6a. Managing the lock from the DM and the terminal

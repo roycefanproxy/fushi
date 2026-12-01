@@ -1,8 +1,9 @@
 // `daemon.status` (T2): the protocol's view of the daemon, built from the lifecycle snapshot, the kill
 // switch and registry counts; and the reporter that sends a `daemon.status` event at start and whenever
 // the state or an adapter changes (not for count changes).
-import type { DaemonState, DaemonStatus, ToolHostCheck } from "../../protocol/v1.ts";
+import type { DaemonState, DaemonStatus, ProgramCheck, ToolHostCheck } from "../../protocol/v1.ts";
 import type { HostCheck } from "../core/network/reachability.ts";
+import type { ProgramCheck as ProgramRecords } from "../core/packs/fingerprints.ts";
 import type { EventHub } from "../core/protocol/hub.ts";
 import {
   countAway,
@@ -57,6 +58,8 @@ export interface StatusSource {
   configRenamed?: () => DaemonStatus["configRenamed"];
   /** The last check of pack tools' hosts (src/core/network/reachability.ts); undefined before the first. */
   toolHosts?: () => DaemonStatus["toolHosts"];
+  /** The last check of the programs pack tools run (CLI version drift); undefined before the first. */
+  programs?: () => DaemonStatus["programs"];
   /** T16: the checkout's commit, read once at start. */
   commit?: string;
   /** The release (`v0.3.0`) or `dev <commit>`, read once at start. */
@@ -80,6 +83,19 @@ export function toolHostCheck(c: HostCheck): ToolHostCheck {
     checkedAt: c.checkedAt.toISOString(),
     hosts: c.hosts.map((h) => ({ host: h.host, reachable: h.reachable })),
     ...(c.tool !== undefined ? { tool: c.tool } : {}),
+  };
+}
+
+/** A check of the tools' programs as the protocol has it (`daemon.status`'s `programs`, `daemon.programCheck`). */
+export function programCheck(c: ProgramRecords): ProgramCheck {
+  return {
+    checkedAt: c.checkedAt.toISOString(),
+    programs: c.programs.map((p) => ({
+      ...p,
+      tools: [...p.tools],
+      ...(p.change ? { change: { ...p.change } } : {}),
+      ...(p.expected ? { expected: p.expected.map((e) => ({ ...e })) } : {}),
+    })),
   };
 }
 
@@ -145,6 +161,8 @@ export function daemonStatus(src: StatusSource): DaemonStatus {
   if (research) status.research = { ...research };
   const hosts = src.toolHosts?.();
   if (hosts) status.toolHosts = { ...hosts, hosts: hosts.hosts.map((h) => ({ ...h })) };
+  const programs = src.programs?.();
+  if (programs) status.programs = programs;
   const renamed = src.configRenamed?.() ?? [];
   if (renamed.length > 0) status.configRenamed = renamed.map((r) => ({ ...r }));
   const packs = src.packs?.();

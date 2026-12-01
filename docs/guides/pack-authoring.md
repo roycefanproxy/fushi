@@ -43,6 +43,29 @@ description: Read-only tools and docs for Acme's services.
 | `name` | lowercase letters, digits and dashes, starting with a letter (up to 64); the folder's name. `repo` is reserved |
 | `version` | a semantic version, `1.4.0` |
 | `description` | one line, up to 500 characters |
+| `programs` | optional: how fushid reads the version of a program the pack's tools run, and the versions they expect ([below](#programs-and-their-versions)) |
+
+### Programs and their versions
+
+Tools run programs from `PATH` or absolute paths, and those change outside FUSHI: a CLI that updates itself can change its flags and break a tool without a word. So fushid keeps a record of each program the loaded tools run (`command[0]`): its resolved path, a sha256 of its file (the binary, or a script CLI's entry file) and its version. It reads the version with a probe, `<program> --version`, run like a tool: in the runner's sandbox with no network, at most 5 s, its output's first version number kept (`git version 2.47.1` → `2.47.1`). It checks at each pack load, every hour, and when you run `fushi doctor`. An interpreter running a pinned source script (`python3 -I {source:…}/x.py`) isn't tracked for that tool: the source's pin already covers the script.
+
+When a program's hash or version changes, you hear once in the DM, an audit row is written, and `fushi doctor` warns for 7 days: `metrics-cli changed from 2.3.1 to 2.4.0 since 12-01 10:00: check its tools (…)`. Nothing is ever blocked. What to do then: the [runbook](../runbook.md#when-a-program-changes-under-its-tools).
+
+`programs` tunes this per program, keyed as the tools name it in `command[0]`:
+
+```yaml
+programs:
+  metrics-cli:
+    versionArgs: [version, --short]   # the probe's arguments; default [--version]
+    expect: ">=2.3 <3"                # the versions the tools were written for
+```
+
+| Field | Rule |
+|---|---|
+| `versionArgs` | 1 to 8 fixed arguments after the program, no placeholders. For a CLI whose `--version` isn't one, or prints too much |
+| `expect` | a version range: comparators joined by spaces, all of which must hold (`>=2.3 <3`), `^1.4.0` (below 2), `~2.3` (2.3.x), `2.3` (any 2.3.x), alternatives with `\|\|`. A version outside it is a `fushi doctor` warning, never a block |
+
+Set at least one of the two. A key no tool of the pack runs refuses the pack. When two packs set `versionArgs` for one program, the first in load order wins; every pack's `expect` is checked.
 
 **The format promise.** A FUSHI reads its own pack version and the one before it. Within a version, changes are additive: new optional files and fields, whose meaning never changes. A safety check may be added at any time and may refuse a pack that loaded before; the release notes say so.
 
@@ -89,7 +112,7 @@ tools:
 | `risky` | `true`: every call waits for your tap on an approval card |
 | `env` | variables the command needs beyond the basics, passed from fushid's environment by name; credential-looking ones are still stripped |
 | `writable` | the tool's own data and cache folders, the only places besides a per-call temp folder it may write. Recommended for every typed tool ([skills §4b](../m0/walkthroughs/skills.md#4b-writable-on-typed-tools)) |
-| `output` | shaping fushid applies to JSON output before the session sees it: `reduce: log_signatures` (log lines become counted signatures, never raw lines), `project` or `drop` (keep or remove paths), `jsonStart` ([skills §4](../m0/walkthroughs/skills.md#4-output-reducers)) |
+| `output` | shaping fushid applies to JSON output before the session sees it: `reduce: log_signatures` (log lines become counted signatures, never raw lines), `reduce: timeseries_summary` (metric series become one table, [below](#time-series-output)), `project` or `drop` (keep or remove paths), `jsonStart` ([skills §4](../m0/walkthroughs/skills.md#4-output-reducers)) |
 | `okExitCodes`, `selectLines`, `fresh`, `window`, `replay` | exit codes that mean success (`[0, 1]` for grep); a line range from two int arguments; how fresh a repo's fetch must be; which arguments are the call's time window (for evals); how evals replay it, `live` (recorded) or `fixture` |
 | `role` | `change_open_draft` or `change_status`: a code-host tool fushid runs itself for coding sessions' draft changes, with fixed arguments ([coding walkthrough](../m0/walkthroughs/coding.md)) |
 
@@ -123,6 +146,43 @@ args:
 ```
 
 A call that gives `zone-b1` runs with `region-b`, and the session is told so. An alias naming two values is refused. Details: [skills §4c](../m0/walkthroughs/skills.md#4c-enum-arguments-that-take-aliases).
+
+### Time series output
+
+A metric tool's raw JSON, a list of series each with its tags and points, is several times the size of a summary of it, and a big breakdown can hit the tool's `cap` and lose series. `reduce: timeseries_summary` turns it into one table. It reads the OpenTSDB shape by default, `[{metric, tags: {k: v}, dps: {"<timestamp>": value}}]`, and points as `[[timestamp, value], …]` pairs as well:
+
+```yaml
+    args:
+      limit: { type: int, min: 1, max: 100, optional: true, default: 20, description: How many series. }
+      raw: { type: enum, values: [yes, no], optional: true, default: no, description: yes for every point. }
+    command: [metrics-cli, query, "--limit={limit}", "{if:raw=yes}--keep-nulls"]
+    output:
+      reduce: timeseries_summary
+      seriesPath: data.series      # where the list is; the output itself when omitted
+      seriesLimit: limit           # the backend's top-N: a number, or the int argument that sets it
+      top: 30                      # at most this many rows (default 50)
+      reduceUnless: raw=yes        # these values of an enum argument skip the summary
+```
+
+What the session gets:
+
+```
+[timeseries_summary] metric http.errors · 2026-11-30 10:00 → 10:04 UTC · step 1m · on every series: env=prod
+| series | n | first | last | mean | min | max | last value |
+|---|---|---|---|---|---|---|---|
+| host=web-2 | 5 | 10:00 | 10:04 | 20 | 0 | 40 | 40 |
+| host=web-1 | 5 | 10:00 | 10:04 | 2 | 0 | 4 | 4 |
+| host=web-3 | 5 | 10:00 | 10:04 | 1 | 1 | 1 | 1 |
+| total (sum of 3 series per timestamp) | 5 | 10:00 | 10:04 | 23 | 1 | 45 | 45 |
+Series: 3.
+```
+
+- **Rows:** one per series, the highest mean first: its tags as `k=v` (tags every series shares go in the heading once; the metric name too when there is one), the number of points, the first and last timestamps, mean, min, max and the last value. Past `top` rows, a line says how many were left out and how to see them.
+- **The total:** the sum across series at each timestamp, summarised the same way. When series report at different intervals, a line says the total adds whichever have a point at each timestamp.
+- **Possibly cut:** when the series count equals `seriesLimit`, a line says more may exist and tells the session to raise the top-N or narrow the filters.
+- **Robust:** no series says so plainly; `null` and non-numeric points are left out and counted; numeric strings (`"12.5"`) are read; timestamps are epoch numbers (unit by size, or `timeUnit`) or ISO text.
+- **Paths:** `seriesPath`, and within each series `metricPath` (default `metric`), `tagsPath` (`tags`), `pointsPath` (`dps`).
+- **Raw points on request:** `reduceUnless: <arg>=<value>|…` names an enum argument; a call with one of those values skips the summary and gets each series as one compact JSON line, so the cap cuts whole series. `project`, `drop` and `jsonStart` still apply. Never with `log_signatures`, which is what keeps raw log lines out of every session. An argument only `reduceUnless` reads counts as used.
 
 ### Passthrough tools
 

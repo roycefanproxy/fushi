@@ -165,6 +165,10 @@ export async function status(ctx: Ctx, a: Args): Promise<number> {
       `Packs: ${st.packs.length > 0 ? st.packs.map((p) => `${p.name} ${p.version}`).join(", ") : "none"}`,
     );
   for (const r of st.packsRefused ?? []) io.out(`Pack refused: ${r.name}: ${r.reason}`);
+  if (st.programs && st.programs.programs.length > 0)
+    io.out(
+      `Programs: ${st.programs.programs.map((p) => `${p.program} ${p.problem ? `(${p.problem})` : (p.version ?? "(version unknown)")}`).join(", ")}`,
+    );
   io.out(`Process: pid ${st.pid}, ${st.supervisor === "launchd" ? "run by launchd" : "started by hand"}`);
   const ld = await launchdLine(ctx).catch(() => undefined);
   if (ld) io.out(ld);

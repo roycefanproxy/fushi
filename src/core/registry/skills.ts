@@ -198,32 +198,84 @@ export interface ToolFingerprint {
   program: string;
   path: string;
   sha256: string;
+  /** When this path, hash and version were first recorded. */
   recordedAt: string;
   notifiedSha: string | undefined;
+  /** What the program's version probe printed (its version number when it has one); none read yet. */
+  version: string | undefined;
+  /** The last change of hash or version (CLI version drift): when, and what was recorded before it. */
+  changedAt: string | undefined;
+  previous: { sha256: string; version?: string; path: string } | undefined;
 }
 
 export function fingerprint(db: Db, program: string): ToolFingerprint | undefined {
   const r = db.prepare("SELECT * FROM tool_fingerprints WHERE program = ?").get(program) as
-    | { program: string; path: string; sha256: string; recorded_at: string; notified_sha: string | null }
-    | undefined;
-  return r
-    ? {
-        program: r.program,
-        path: r.path,
-        sha256: r.sha256,
-        recordedAt: r.recorded_at,
-        notifiedSha: r.notified_sha ?? undefined,
+    | {
+        program: string;
+        path: string;
+        sha256: string;
+        recorded_at: string;
+        notified_sha: string | null;
+        version: string | null;
+        changed_at: string | null;
+        previous: string | null;
       }
-    : undefined;
+    | undefined;
+  if (!r) return undefined;
+  let previous: ToolFingerprint["previous"];
+  try {
+    const p = r.previous === null ? undefined : (JSON.parse(r.previous) as Record<string, unknown>);
+    if (p && typeof p.sha256 === "string" && typeof p.path === "string")
+      previous = {
+        sha256: p.sha256,
+        path: p.path,
+        ...(typeof p.version === "string" ? { version: p.version } : {}),
+      };
+  } catch {}
+  return {
+    program: r.program,
+    path: r.path,
+    sha256: r.sha256,
+    recordedAt: r.recorded_at,
+    notifiedSha: r.notified_sha ?? undefined,
+    version: r.version ?? undefined,
+    changedAt: r.changed_at ?? undefined,
+    previous,
+  };
 }
 
+/**
+ * Writes a program's record. `version` absent keeps the recorded one (a probe that failed); `change` sets
+ * the last change; `notifiedSha` absent keeps the recorded one.
+ */
 export function recordFingerprint(
   db: Db,
-  f: { program: string; path: string; sha256: string; at: Date; notifiedSha?: string },
+  f: {
+    program: string;
+    path: string;
+    sha256: string;
+    at: Date;
+    notifiedSha?: string;
+    version?: string;
+    change?: { at: Date; previous: { sha256: string; version?: string; path: string } };
+  },
 ): void {
   db.prepare(
-    `INSERT INTO tool_fingerprints (program, path, sha256, recorded_at, notified_sha) VALUES (?, ?, ?, ?, ?)
+    `INSERT INTO tool_fingerprints (program, path, sha256, recorded_at, notified_sha, version, changed_at, previous)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT (program) DO UPDATE SET path = excluded.path, sha256 = excluded.sha256,
-       recorded_at = excluded.recorded_at, notified_sha = coalesce(excluded.notified_sha, tool_fingerprints.notified_sha)`,
-  ).run(f.program, f.path, f.sha256, f.at.toISOString(), f.notifiedSha ?? null);
+       recorded_at = excluded.recorded_at, notified_sha = coalesce(excluded.notified_sha, tool_fingerprints.notified_sha),
+       version = coalesce(excluded.version, tool_fingerprints.version),
+       changed_at = coalesce(excluded.changed_at, tool_fingerprints.changed_at),
+       previous = coalesce(excluded.previous, tool_fingerprints.previous)`,
+  ).run(
+    f.program,
+    f.path,
+    f.sha256,
+    f.at.toISOString(),
+    f.notifiedSha ?? null,
+    f.version ?? null,
+    f.change ? f.change.at.toISOString() : null,
+    f.change ? JSON.stringify(f.change.previous) : null,
+  );
 }

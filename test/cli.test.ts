@@ -564,6 +564,9 @@ describe("built only on the protocol", () => {
       // `fushi config migrate` and doctor's schemaVersion check: the persona's config files, read and
       // rewritten on disk (fushid reads them live), never fushid's state.
       /^\.\.\/core\/config\/migrate\.ts$/,
+      // CLI version drift: doctor's week of warnings and the change's wording, as the DM line has them (a
+      // leaf module, no imports).
+      /^\.\.\/core\/manifests\/versions\.ts$/,
       /^node:/,
     ];
     for (const f of [
