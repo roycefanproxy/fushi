@@ -9,7 +9,7 @@ import { ArgSpec, type ArgType } from "./args.ts";
 import { gitCommandProblems, isGitAlias, isGitProgram } from "./git.ts";
 import { hasControlChar, PassthroughSpec } from "./passthrough.ts";
 import { checkValue, durationSeconds } from "./values.ts";
-import { parseRange } from "./versions.ts";
+import { parseRange, versionPatternProblem } from "./versions.ts";
 
 export const PROFILES = ["owner", "group", "coding"] as const;
 export type ProfileName = (typeof PROFILES)[number];
@@ -218,7 +218,8 @@ const SERIES_FIELDS = ["seriesPath", "metricPath", "tagsPath", "pointsPath", "se
  * (owner decision 2026-12-01) turns a list of time series into one table: a row per series, a total, the
  * series count and a flag when the list may have been cut at the backend's limit. `project` keeps only the
  * listed paths; `drop` removes them (e.g. operator names). Output that isn't JSON passes nothing on.
- * New fields stay optional without a default: a tool's manifest hash covers its parsed spec.
+ * `errorPath` names the fields a failed call's reason may carry. New fields stay optional without a
+ * default: a tool's manifest hash covers its parsed spec.
  */
 export const OutputSpec = z
   .object({
@@ -273,6 +274,16 @@ export const OutputSpec = z
      * stdout) are dropped and never reach the session.
      */
     jsonStart: z.boolean().optional(),
+    /**
+     * A failed call's error (owner decision 2026-12-01): one JSON path, or up to 8, into the whole output
+     * (after `jsonStart`; `project` and `drop` don't apply). When the call fails and its output is JSON, only
+     * the values at these paths reach the session, as the failure's reason: each flattened to one line,
+     * without control characters, at most ERROR_FIELD_MAX characters (./reduce.ts). Nothing else of the
+     * output or of stderr does. When the output isn't JSON or no path holds a value, the failure reads as it
+     * would without it: a reducer's passes nothing on. Like `project`, the pack author names fields that
+     * hold no user data.
+     */
+    errorPath: z.union([JsonPath, z.array(JsonPath).min(1).max(8)]).optional(),
   })
   .strict()
   .refine(
@@ -713,8 +724,9 @@ const PROGRAM_KEY = /^(?:[A-Za-z0-9_][A-Za-z0-9._+-]{0,127}|\/[^{}\s"\\]{1,499})
 
 /**
  * How fushid reads the version of a program the pack's tools run (owner decision 2026-12-01, CLI version
- * drift): the arguments of its version probe (default `--version`), and the versions the pack's tools were
- * written for. Reporting only: a program outside its range is a `fushi doctor` warning, never blocked.
+ * drift): the arguments of its version probe (default `--version`), how its output is read, and the
+ * versions the pack's tools were written for. Reporting only: a program outside its range is a `fushi
+ * doctor` warning, never blocked.
  */
 export const ProgramSpec = z
   .object({
@@ -730,6 +742,21 @@ export const ProgramSpec = z
       .min(1)
       .max(8)
       .optional(),
+    /**
+     * Pins how the probe's output is read: a regex (the `m` and `u` flags) with exactly one capture group,
+     * the version (`^acme-cli (\S+)$`). Without it, a number named by the word `version` or a `v` is
+     * preferred, then the first one that isn't an IPv4 address or a clock time. Output it doesn't match
+     * reads no version, and the last one recorded stays.
+     */
+    versionPattern: z
+      .string()
+      .min(1)
+      .max(200)
+      .superRefine((p, ctx) => {
+        const problem = versionPatternProblem(p);
+        if (problem) ctx.addIssue({ code: "custom", message: problem });
+      })
+      .optional(),
     /** The versions the pack's tools expect: `>=2.3 <3`, `^1.4.0`, `~2.3`, `2.3`, alternatives with `||`. */
     expect: z
       .string()
@@ -742,7 +769,10 @@ export const ProgramSpec = z
       .optional(),
   })
   .strict()
-  .refine((p) => p.versionArgs !== undefined || p.expect !== undefined, "set versionArgs, expect or both");
+  .refine(
+    (p) => p.versionArgs !== undefined || p.versionPattern !== undefined || p.expect !== undefined,
+    "set at least one of versionArgs, versionPattern, expect",
+  );
 export type ProgramSpec = z.infer<typeof ProgramSpec>;
 
 export const PackFile = z

@@ -8,8 +8,15 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import fc from "fast-check";
 import { AuditLog } from "../src/core/audit/index.ts";
-import { logSignatures, maskMessage, SIGNATURE_MAX, shapeOutput } from "../src/core/manifests/reduce.ts";
-import { runTool } from "../src/core/manifests/run.ts";
+import {
+  ERROR_FIELD_MAX,
+  errorFields,
+  logSignatures,
+  maskMessage,
+  SIGNATURE_MAX,
+  shapeOutput,
+} from "../src/core/manifests/reduce.ts";
+import { type RunRecord, runTool } from "../src/core/manifests/run.ts";
 import { OutputSpec, parseToolsYaml, ToolSpec } from "../src/core/manifests/schema.ts";
 import { openRegistry } from "../src/core/registry/index.ts";
 import { NO_REAL_SANDBOX } from "./support/sandbox.ts";
@@ -639,5 +646,165 @@ describe("timeseries_summary through the runner", () => {
     for (const line of r.text.trimEnd().split("\n").slice(1)) JSON.parse(line);
     assert.equal(lastRefs().reduceSkipped, "timeseries_summary");
     assert.equal(lastRefs().reduced, undefined);
+  });
+});
+
+// Owner decision 2026-12-01: a reducer passes nothing of a failed call on, so a metrics tool's bad query read
+// only "exited with code 1". `output.errorPath` names the JSON fields that say why; only they come back.
+describe("output.errorPath: a failed call's error", () => {
+  const long = "x".repeat(400);
+  const errorOut = JSON.stringify({
+    error: { message: `unknown metric "http.erors"\n\tat line 1\u0007${long}`, code: 400, detail: null },
+    data: { rows: ["raw user 7301234567890123"] },
+  });
+
+  it("only the named fields, each one line without control characters, cut to ERROR_FIELD_MAX", () => {
+    const spec = OutputSpec.parse({
+      reduce: "timeseries_summary",
+      errorPath: ["error.message", "error.code"],
+    });
+    const text = errorFields(errorOut, spec) ?? "";
+    const [message, code] = text.split("; ");
+    assert.match(message ?? "", /^error\.message: unknown metric "http\.erors" at line 1 x+…$/);
+    assert.equal((message ?? "").length, "error.message: ".length + ERROR_FIELD_MAX);
+    assert.equal(code, "error.code: 400");
+    assert.doesNotMatch(text, /[\p{Cc}]|7301234567890123|rows/u);
+    // One path as plain text; a path through a list gives its values; jsonStart drops the lines before.
+    const one = OutputSpec.parse({ project: ["data"], errorPath: "errors[*].reason", jsonStart: true });
+    assert.equal(
+      errorFields('WARN sdk 10.0.0.1\n{"errors": [{"reason": "quota"}, {"reason": "auth"}]}', one),
+      "errors[*].reason: quota, auth",
+    );
+  });
+
+  it("nothing when the output isn't JSON, no path holds a value, or the spec names none", () => {
+    const spec = OutputSpec.parse({ reduce: "log_signatures", errorPath: ["error.message"] });
+    assert.equal(errorFields("error: raw line 7301234567890123\n", spec), undefined);
+    assert.equal(errorFields('{"error": {"message": null}}', spec), undefined);
+    assert.equal(errorFields('{"error": {"message": "  "}}', spec), undefined);
+    assert.equal(errorFields('{"other": 1}', spec), undefined);
+    assert.equal(errorFields(errorOut, OutputSpec.parse({ reduce: "log_signatures" })), undefined);
+  });
+
+  it("the schema: a path or up to 8, with any reducer or project; not output on its own", () => {
+    for (const o of [
+      { reduce: "log_signatures", errorPath: "error.message" },
+      { reduce: "timeseries_summary", errorPath: ["error.message", "error.code"] },
+      { project: ["data"], errorPath: ["errors[*].reason"] },
+    ])
+      assert.ok(OutputSpec.safeParse(o).success, JSON.stringify(o));
+    assert.ok(!OutputSpec.safeParse({ errorPath: "error.message" }).success, "errorPath shapes nothing");
+    assert.ok(!OutputSpec.safeParse({ project: ["a"], errorPath: "a..b" }).success);
+    assert.ok(!OutputSpec.safeParse({ project: ["a"], errorPath: [] }).success);
+    const nine = Array.from({ length: 9 }, (_, i) => `e${i}`);
+    assert.ok(!OutputSpec.safeParse({ project: ["a"], errorPath: nine }).success);
+  });
+
+  describe("through the runner", () => {
+    const db = openRegistry(
+      join(mkdtempSync(join(tmpdir(), "fushi-errorpath-")), "registry", "fushi.sqlite"),
+    );
+    const records: RunRecord[] = [];
+    const opts = {
+      repos: { repos: [] },
+      secrets: new Map<string, string>(),
+      audit: new AuditLog(db, { secretValues: () => [] }),
+      actor: "session:t",
+      baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tmpdir() },
+      sandbox: {
+        kind: "test",
+        prepare: async (argv: readonly string[]) => ({
+          argv: [...argv],
+          env: {},
+          finish: async () => ({ denied: [] }),
+        }),
+      },
+      record: (r: RunRecord) => records.push(r),
+    };
+    const dir = mkdtempSync(join(tmpdir(), "fushi-errorpath-scripts-"));
+    let n = 0;
+    /** A tool whose command prints `stdout`, writes a raw line to stderr and exits `code`. */
+    const tool = (output: string, stdout: string, code = 1) => {
+      const file = join(dir, `e${++n}.js`);
+      writeFileSync(
+        file,
+        `process.stdout.write(${JSON.stringify(stdout)}); process.stderr.write("stderr raw 7301234567890123\\n"); process.exitCode = ${code};`,
+      );
+      return parseToolsYaml(`tools:
+  - name: acme_query
+    description: A query.
+    command: [${JSON.stringify(process.execPath)}, ${JSON.stringify(file)}]
+    timeoutMs: 20000
+    cap: { bytes: 4000, lines: 40 }
+    dataClass: aggregate
+    profiles: [owner]
+    output: ${output}
+`).tools[0] as ToolSpec;
+    };
+    const lastAudit = () =>
+      db.prepare("SELECT reason, refs FROM audit WHERE kind = 'tool.call' ORDER BY audit_id DESC").get() as {
+        reason: string | null;
+        refs: string;
+      };
+    const series = "{ reduce: timeseries_summary, errorPath: [error.message, error.code] }";
+
+    it("a failed reducer tool returns only its errorPath fields: no text, no stderr, no other field", async () => {
+      const r = await runTool(tool(series, errorOut), {}, opts);
+      assert.equal(r.outcome, "failed");
+      assert.equal(r.text, "");
+      assert.match(
+        r.reason ?? "",
+        /^exited with code 1: error\.message: unknown metric "http\.erors" at line 1 x+…; error\.code: 400$/,
+      );
+      assert.doesNotMatch(r.reason ?? "", /7301234567890123|stderr raw|rows|[\p{Cc}]/u);
+      // The audit row keeps the summary only, as for every failure; the recording, what the session got.
+      assert.equal(lastAudit().reason, "exited with code 1");
+      assert.doesNotMatch(lastAudit().refs, /unknown metric|7301234567890123/);
+      const rec = records.at(-1);
+      assert.equal(rec?.shapedOnly, true);
+      assert.equal(rec?.stdout, undefined);
+      assert.equal(rec?.stderr, undefined);
+      assert.equal(rec?.result.reason, r.reason);
+    });
+
+    it("an exit 0 whose output isn't a series list says why, from the same fields", async () => {
+      const r = await runTool(tool(series, errorOut, 0), {}, opts);
+      assert.equal(r.outcome, "failed");
+      assert.match(
+        r.reason ?? "",
+        /^the output isn't a list of series \(set output\.seriesPath\): error\.message: unknown metric/,
+      );
+    });
+
+    it("without errorPath, or with output that isn't JSON, a reducer's failure stays blank", async () => {
+      for (const t of [
+        tool("{ reduce: timeseries_summary }", errorOut),
+        tool("{ reduce: log_signatures, messagePath: msg }", errorOut),
+        tool(series, "error: raw user 7301234567890123\n"),
+        tool(
+          `{ reduce: log_signatures, messagePath: msg, errorPath: error.message }`,
+          "Traceback 7301234567890123",
+        ),
+      ]) {
+        const r = await runTool(t, {}, opts);
+        assert.equal(r.outcome, "failed");
+        assert.equal(r.text, "");
+        assert.equal(r.reason, "exited with code 1", JSON.stringify(t.output));
+      }
+    });
+
+    it("a project tool with errorPath passes the fields instead of its text and stderr; without, as before", async () => {
+      const out = JSON.stringify({ error: { message: "rate limited" }, data: { id: 7 } });
+      const r = await runTool(tool("{ project: [data], errorPath: error.message }", out), {}, opts);
+      assert.equal(r.text, "");
+      assert.equal(r.reason, "exited with code 1: error.message: rate limited");
+      // What a project tool did before stays: its projected text, and stderr in the reason.
+      const before = await runTool(tool("{ project: [data] }", out), {}, opts);
+      assert.match(before.text, /"id": 7/);
+      assert.equal(before.reason, "exited with code 1: stderr raw 7301234567890123");
+      // errorPath finding nothing reads the same as without it.
+      const none = await runTool(tool("{ project: [data], errorPath: error.code }", out), {}, opts);
+      assert.equal(none.reason, "exited with code 1: stderr raw 7301234567890123");
+    });
   });
 });

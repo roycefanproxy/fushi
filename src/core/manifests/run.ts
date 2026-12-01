@@ -22,7 +22,7 @@ import type { Secrets } from "../secrets/file.ts";
 import { grantRefusal } from "../sessions/writescope.ts";
 import { type ArgAliases, hasAliases } from "./aliases.ts";
 import { aliasNote, type BuiltCall, buildCall, capOutput, type RepoSet, selectLines } from "./build.ts";
-import { shapeOutput } from "./reduce.ts";
+import { errorFields, shapeOutput } from "./reduce.ts";
 import { platformSandbox, type RunnerSandbox } from "./sandbox.ts";
 import type { DataClass, ToolSpec } from "./schema.ts";
 
@@ -41,7 +41,10 @@ export interface ToolResult {
   note?: string;
   exitCode: number | null;
   timedOut: boolean;
-  /** Why it was refused or failed, written for the model (for a failure, with the start of stderr). */
+  /**
+   * Why it was refused or failed, written for the model: for a failure, with the start of stderr, or, for a
+   * tool with `output.errorPath`, only those fields of its JSON output (a reducer's: nothing else).
+   */
   reason?: string;
   /**
    * fushid's own line for the session about a failure, never the tool's output: none of the tool's declared
@@ -251,7 +254,7 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
     timedOut: run?.timedOut ?? false,
   };
   // Skills and packs: a tool with `output` passes on only its shaped output; a reducer's raw output (and its
-  // stderr, which may echo lines) never reaches the session.
+  // stderr, which may echo lines) never reaches the session, and of a failure only its `errorPath` fields.
   let shapeFailed: string | undefined;
   if (run) {
     const output = call.output ? shaped(run.stdout, call) : shape(run.stdout, call);
@@ -282,10 +285,17 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
   } else if (shapeFailed !== undefined) summary = shapeFailed;
   if (summary !== undefined) {
     result.outcome = run?.timedOut ? "timedOut" : "failed";
-    if (call.output?.reduce) result.text = "";
-    const stderr = call.output?.reduce ? "" : (run?.stderr.text.trim().slice(0, REASON_STDERR_CHARS) ?? "");
-    result.reason = stderr === "" ? summary : `${summary}: ${stderr}`;
-    if (denied.length === 0 && DIRECT_BLOCKED.test(stderr))
+    // `errorPath` (owner decision 2026-12-01): only the named fields of the JSON output, as the reason; no
+    // text, no stderr. Without it, or when it finds nothing, a reducer's failure passes nothing on.
+    const fields =
+      run && !run.stdout.truncated && call.output?.errorPath !== undefined
+        ? errorFields(run.stdout.text, call.output)
+        : undefined;
+    if (call.output?.reduce || fields !== undefined) result.text = "";
+    const detail =
+      fields ?? (call.output?.reduce ? "" : (run?.stderr.text.trim().slice(0, REASON_STDERR_CHARS) ?? ""));
+    result.reason = detail === "" ? summary : `${summary}: ${detail}`;
+    if (denied.length === 0 && DIRECT_BLOCKED.test(detail))
       result.reason +=
         call.hosts.length === 0
           ? ` [The runner's sandbox gives ${call.tool} no network: its manifest declares no hosts.]`

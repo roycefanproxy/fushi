@@ -47,7 +47,7 @@ description: Read-only tools and docs for Acme's services.
 
 ### Programs and their versions
 
-Tools run programs from `PATH` or absolute paths, and those change outside FUSHI: a CLI that updates itself can change its flags and break a tool without a word. So fushid keeps a record of each program the loaded tools run (`command[0]`): its resolved path, a sha256 of its file (the binary, or a script CLI's entry file) and its version. It reads the version with a probe, `<program> --version`, run like a tool: in the runner's sandbox with no network, at most 5 s, its output's first version number kept (`git version 2.47.1` → `2.47.1`). It checks at each pack load, every hour, and when you run `fushi doctor`. An interpreter running a pinned source script (`python3 -I {source:…}/x.py`) isn't tracked for that tool: the source's pin already covers the script.
+Tools run programs from `PATH` or absolute paths, and those change outside FUSHI: a CLI that updates itself can change its flags and break a tool without a word. So fushid keeps a record of each program the loaded tools run (`command[0]`): its resolved path, a sha256 of its file (the binary, or a script CLI's entry file) and its version. It reads the version with a probe, `<program> --version`, run like a tool: in the runner's sandbox with no network, at most 5 s. From what it prints, a number named by the word `version` or a `v` is kept (`git version 2.47.1` → `2.47.1`, `acme-cli version v0.1.3` → `0.1.3`), else the first version number that isn't an IPv4 address or a clock time (`Python 3.12.4` → `3.12.4`), else the first that is, else the first line. So a CLI whose SDK logs the machine's address before its version still reads as its version, and a new address is no change. It checks at each pack load, every hour, and when you run `fushi doctor`. An interpreter running a pinned source script (`python3 -I {source:…}/x.py`) isn't tracked for that tool: the source's pin already covers the script.
 
 When a program's hash or version changes, you hear once in the DM, an audit row is written, and `fushi doctor` warns for 7 days: `metrics-cli changed from 2.3.1 to 2.4.0 since 12-01 10:00: check its tools (…)`. Nothing is ever blocked. What to do then: the [runbook](../runbook.md#when-a-program-changes-under-its-tools).
 
@@ -57,15 +57,17 @@ When a program's hash or version changes, you hear once in the DM, an audit row 
 programs:
   metrics-cli:
     versionArgs: [version, --short]   # the probe's arguments; default [--version]
+    versionPattern: '^metrics-cli (\S+)$'  # optional: pins how its output is read
     expect: ">=2.3 <3"                # the versions the tools were written for
 ```
 
 | Field | Rule |
 |---|---|
 | `versionArgs` | 1 to 8 fixed arguments after the program, no placeholders. For a CLI whose `--version` isn't one, or prints too much |
+| `versionPattern` | a regex with exactly one capture group, the version, matched against the probe's output with the `m` and `u` flags (`^` and `$` match at each line). For output the default reading gets wrong. Output it doesn't match reads no version: the last one recorded stays, and nothing is told |
 | `expect` | a version range: comparators joined by spaces, all of which must hold (`>=2.3 <3`), `^1.4.0` (below 2), `~2.3` (2.3.x), `2.3` (any 2.3.x), alternatives with `\|\|`. A version outside it is a `fushi doctor` warning, never a block |
 
-Set at least one of the two. A key no tool of the pack runs refuses the pack. When two packs set `versionArgs` for one program, the first in load order wins; every pack's `expect` is checked.
+Set at least one of the three. A key no tool of the pack runs refuses the pack. When two packs set `versionArgs` or `versionPattern` for one program, the first in load order wins; every pack's `expect` is checked.
 
 **The format promise.** A FUSHI reads its own pack version and the one before it. Within a version, changes are additive: new optional files and fields, whose meaning never changes. A safety check may be added at any time and may refuse a pack that loaded before; the release notes say so.
 
@@ -112,7 +114,7 @@ tools:
 | `risky` | `true`: every call waits for your tap on an approval card |
 | `env` | variables the command needs beyond the basics, passed from fushid's environment by name; credential-looking ones are still stripped |
 | `writable` | the tool's own data and cache folders, the only places besides a per-call temp folder it may write. Recommended for every typed tool ([skills §4b](../m0/walkthroughs/skills.md#4b-writable-on-typed-tools)) |
-| `output` | shaping fushid applies to JSON output before the session sees it: `reduce: log_signatures` (log lines become counted signatures, never raw lines), `reduce: timeseries_summary` (metric series become one table, [below](#time-series-output)), `project` or `drop` (keep or remove paths), `jsonStart` ([skills §4](../m0/walkthroughs/skills.md#4-output-reducers)) |
+| `output` | shaping fushid applies to JSON output before the session sees it: `reduce: log_signatures` (log lines become counted signatures, never raw lines), `reduce: timeseries_summary` (metric series become one table, [below](#time-series-output)), `project` or `drop` (keep or remove paths), `jsonStart`, `errorPath` (a failed call's error, [below](#a-failed-calls-error)) ([skills §4](../m0/walkthroughs/skills.md#4-output-reducers)) |
 | `okExitCodes`, `selectLines`, `fresh`, `window`, `replay` | exit codes that mean success (`[0, 1]` for grep); a line range from two int arguments; how fresh a repo's fetch must be; which arguments are the call's time window (for evals); how evals replay it, `live` (recorded) or `fixture` |
 | `role` | `change_open_draft` or `change_status`: a code-host tool fushid runs itself for coding sessions' draft changes, with fixed arguments ([coding walkthrough](../m0/walkthroughs/coding.md)) |
 
@@ -183,6 +185,24 @@ Series: 3.
 - **Robust:** no series says so plainly; `null` and non-numeric points are left out and counted; numeric strings (`"12.5"`) are read; timestamps are epoch numbers (unit by size, or `timeUnit`) or ISO text.
 - **Paths:** `seriesPath`, and within each series `metricPath` (default `metric`), `tagsPath` (`tags`), `pointsPath` (`dps`).
 - **Raw points on request:** `reduceUnless: <arg>=<value>|…` names an enum argument; a call with one of those values skips the summary and gets each series as one compact JSON line, so the cap cuts whole series. `project`, `drop` and `jsonStart` still apply. Never with `log_signatures`, which is what keeps raw log lines out of every session. An argument only `reduceUnless` reads counts as used.
+
+### A failed call's error
+
+A reducer passes nothing of a failed call on: its output and its stderr may hold raw lines, so the session reads only `exited with code 1`, not why. When the CLI prints its error as JSON, `errorPath` names the fields that say why:
+
+```yaml
+    output:
+      reduce: timeseries_summary
+      errorPath: [error.message, error.code]   # one path, or up to 8
+```
+
+A bad query then reads `exited with code 1: error.message: unknown metric "http.erors"; error.code: 400`.
+
+- **Only those fields:** when the call fails (an exit code not in `okExitCodes`, or output the reducer can't read), fushid parses the output as JSON (after `jsonStart`; `project` and `drop` don't apply) and passes on the values at those paths as the failure's reason, nothing else: no output text, no stderr. Each value is flattened to one line without control characters and cut at 300 characters; a path through a list gives its values joined by commas.
+- **Otherwise as before:** output that isn't JSON, or no path holding a value, reads as without `errorPath`. A reducer's failure then passes nothing on, so a `log_signatures` tool without it stays blank.
+- **Any shaping:** with either reducer, `project`, `drop` or `jsonStart`. On a tool without a reducer, the fields replace the failure's projected text and stderr.
+- **Your responsibility:** as with `project`, name fields that hold no user data. An error message that echoes a query's values or a log line passes them on.
+- **Records:** the audit row keeps the summary only (`exited with code 1`), as for every failure; an eval recording keeps the reason the session got.
 
 ### Passthrough tools
 

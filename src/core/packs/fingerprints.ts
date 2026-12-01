@@ -3,12 +3,13 @@
 // FUSHI: a CLI that updates itself can change its flags and break a tool silently. For each distinct program
 // the loaded packs' tools run as `command[0]`, fushid records its resolved path, a sha256 of the file (the
 // binary, or a script CLI's entry file) and its version, read by a probe (`--version`, or the pack's
-// `versionArgs`) run in the runner's sandbox with no network and a short timeout. An interpreter running a
-// pinned source script (`python3 -I {source:…}/x.py`) isn't tracked for that tool: the source's pin covers
-// the script. When the hash or the version changes, the owner is told once (the once store, slot
-// `program:<program>`), an audit row is written, and `fushi doctor` warns for a week; a pack's `expect`
-// range turns a version outside it into a doctor warning. Checked at each pack load, hourly and on
-// `daemon.programCheck`. Nothing is ever blocked: it only reports.
+// `versionArgs`; its output read by `versions.ts`, or the pack's `versionPattern`) run in the runner's
+// sandbox with no network and a short timeout. An interpreter running a pinned source script
+// (`python3 -I {source:…}/x.py`) isn't tracked for that tool: the source's pin covers the script. When the
+// hash or the version changes, the owner is told once (the once store, slot `program:<program>`), an audit
+// row is written, and `fushi doctor` warns for a week; a pack's `expect` range turns a version outside it
+// into a doctor warning. Checked at each pack load, hourly and on `daemon.programCheck`. Nothing is ever
+// blocked: it only reports.
 import { createHash } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
@@ -120,6 +121,8 @@ interface Program {
   env: Set<string>;
   writable: Set<string>;
   versionArgs: readonly string[];
+  /** The pack's `versionPattern`: how the probe's output is read; the default reading when absent. */
+  versionPattern?: string;
   expected: Array<{ pack: string; range: string }>;
 }
 
@@ -150,11 +153,13 @@ export function programsOf(src: ProgramSource): Program[] {
   for (const s of src.programs ?? []) {
     const p = by.get(s.program);
     if (!p) continue;
-    // The first pack that sets the probe's arguments wins; every pack's range is checked.
+    // The first pack that sets the probe's arguments wins, and the first that sets its pattern; every
+    // pack's range is checked.
     if (s.versionArgs && !argsSet.has(s.program)) {
       p.versionArgs = s.versionArgs;
       argsSet.add(s.program);
     }
+    if (s.versionPattern !== undefined && p.versionPattern === undefined) p.versionPattern = s.versionPattern;
     if (s.expect) p.expected.push({ pack: s.pack, range: s.expect });
   }
   for (const p of by.values()) p.tools.sort();
@@ -419,8 +424,17 @@ export class ToolFingerprints {
     if (ran.error !== undefined) return { error: `${shown} could not start: ${ran.error}` };
     if (ran.exitCode !== 0)
       return { error: `${shown} exited with ${ran.exitCode ?? ran.signal ?? "a signal"}` };
-    const version = versionOf(ran.stdout.text.trim() !== "" ? ran.stdout.text : ran.stderr.text);
-    return version === undefined ? { error: `${shown} printed nothing` } : { version };
+    const version = versionOf(
+      ran.stdout.text.trim() !== "" ? ran.stdout.text : ran.stderr.text,
+      p.versionPattern,
+    );
+    if (version !== undefined) return { version };
+    return {
+      error:
+        p.versionPattern === undefined
+          ? `${shown} printed nothing`
+          : `${shown} printed nothing versionPattern matches`,
+    };
   }
 }
 

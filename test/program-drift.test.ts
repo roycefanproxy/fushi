@@ -195,6 +195,35 @@ describe("CLI version drift: records, notices and doctor", () => {
     );
   });
 
+  it("an SDK's address logged before the version isn't the version; the pack's versionPattern pins the read", async () => {
+    const w = world();
+    // Live: a CLI's SDK logged the machine's IPv4 address before `acme-cli version v0.1.3`.
+    const sdk = "2026-12-01 09:00:00.123 INFO sdk: local address 10.37.2.118";
+    w.cli("acme-cli", `${sdk}\nacme-cli version v0.1.3`);
+    const t = tools(tool("acme_list", ["acme-cli", "list"]));
+    const plain = await w.fingerprints().check({ tools: t });
+    assert.equal(plain.programs[0]?.version, "0.1.3");
+    // A new address is no change.
+    w.setVersion("acme-cli", `${sdk.replace("10.37.2.118", "10.37.9.7")}\nacme-cli version v0.1.3`);
+    assert.equal((await w.fingerprints().check({ tools: t })).changes.length, 0);
+    // A pattern reads its capture group: here the build, which the default reading wouldn't take.
+    w.setVersion("acme-cli", `${sdk}\nacme-cli version v0.1.3\nbuild: 2026.11-7`);
+    const programs: ProgramSetting[] = [
+      { pack: "acme", program: "acme-cli", versionPattern: "^build: (\\S+)$" },
+    ];
+    const pinned = await w.fingerprints().check({ tools: t, programs });
+    assert.equal(pinned.programs[0]?.version, "2026.11-7");
+    // Output the pattern doesn't match reads no version, and the recorded one stays: no change.
+    w.setVersion("acme-cli", `${sdk}\nacme-cli version v0.1.4`);
+    const unmatched = await w.fingerprints().check({ tools: t, programs });
+    assert.equal(unmatched.programs[0]?.version, "2026.11-7");
+    assert.equal(
+      unmatched.programs[0]?.versionError,
+      "acme-cli --version printed nothing versionPattern matches",
+    );
+    assert.equal(unmatched.changes.length, 0);
+  });
+
   it("an interpreter running a pinned source script isn't tracked; the same interpreter run directly is", async () => {
     const w = world();
     w.cli("pyrun", "Pyrun 3.12.4");
@@ -374,7 +403,8 @@ describe("CLI version drift: records, notices and doctor", () => {
 });
 
 describe("CLI version drift: versions and ranges", () => {
-  it("reads the first version number a probe prints, or its first line", () => {
+  it("reads the version number a probe prints, or its first line", () => {
+    const sdk = "2026-12-01 09:00:00.123 INFO sdk: local address 10.37.2.118\n";
     const cases: Array<[string, string | undefined]> = [
       ["git version 2.47.1\n", "2.47.1"],
       ["Pyrun 3.12.4", "3.12.4"],
@@ -384,8 +414,25 @@ describe("CLI version drift: versions and ranges", () => {
       ["tool 1.2.3.4", "1.2.3.4"],
       ["\n  nightly build\nmore", "nightly build"],
       ["", undefined],
+      // An IPv4 address or a clock time before the version is never taken over it.
+      [`${sdk}acme-cli version v0.1.3`, "0.1.3"],
+      [`${sdk}acme-cli 0.1.3`, "0.1.3"],
+      ["connected to 10.0.0.1:443\ntool 1.2.3", "1.2.3"],
+      // A number named by the word `version` or a `v` is preferred to an earlier one.
+      ["acme-sdk/9.9.1 started\nacme version 2.0.1", "2.0.1"],
+      ["Client Version: v1.31.0\nKustomize Version: v5.4.2", "1.31.0"],
+      ['{"name": "acme", "version": "3.4.5"}', "3.4.5"],
+      ["tool version 10.0.0.1", "10.0.0.1"],
     ];
     for (const [out, want] of cases) assert.equal(versionOf(out), want, JSON.stringify(out));
+  });
+
+  it("a versionPattern reads its capture group, and nothing when it doesn't match", () => {
+    const out = "acme-sdk/9.9.1 started\nacme version 2.0.1 (build 77-a)\n";
+    assert.equal(versionOf(out, "\\(build (\\S+)\\)"), "77-a");
+    assert.equal(versionOf(out, "^acme-sdk/(\\S+)"), "9.9.1");
+    assert.equal(versionOf(out, "^nope (\\S+)$"), undefined);
+    assert.equal(versionOf("v: \u0007\n", "^v:(\\s*)"), undefined, "an empty capture is no version");
   });
 
   it("ranges: comparators, caret, tilde, prefixes and alternatives", () => {
@@ -432,13 +479,19 @@ describe("CLI version drift: the pack format", () => {
   const head =
     "schemaVersion: 1\nname: acme\nversion: 2.3.0\ndescription: An in-house pack (test fixture).\n";
 
-  it("programs set a probe's arguments and an expected range for a program the pack's tools run", () => {
+  it("programs set a probe's arguments, its pattern and an expected range for a program the pack's tools run", () => {
     const l = load(
-      `${head}programs:\n  metrics-cli:\n    versionArgs: [version, --short]\n    expect: ">=2.3 <3"\n`,
+      `${head}programs:\n  metrics-cli:\n    versionArgs: [version, --short]\n    versionPattern: '^metrics-cli (\\S+)$'\n    expect: ">=2.3 <3"\n`,
     );
     assert.deepEqual(l.refused, []);
     assert.deepEqual(l.programs, [
-      { pack: "acme", program: "metrics-cli", versionArgs: ["version", "--short"], expect: ">=2.3 <3" },
+      {
+        pack: "acme",
+        program: "metrics-cli",
+        versionArgs: ["version", "--short"],
+        versionPattern: "^metrics-cli (\\S+)$",
+        expect: ">=2.3 <3",
+      },
     ]);
   });
 
@@ -449,7 +502,19 @@ describe("CLI version drift: the pack format", () => {
       /programs\.other-cli: no tool of this pack runs it/,
     );
     assert.match(refused("programs:\n  metrics-cli: { expect: latest }\n"), /isn't a comparator/);
-    assert.match(refused("programs:\n  metrics-cli: {}\n"), /set versionArgs, expect or both/);
+    assert.match(
+      refused("programs:\n  metrics-cli: {}\n"),
+      /set at least one of versionArgs, versionPattern, expect/,
+    );
+    assert.match(
+      refused("programs:\n  metrics-cli: { versionPattern: 'v\\d+' }\n"),
+      /exactly one capture group/,
+    );
+    assert.match(
+      refused("programs:\n  metrics-cli: { versionPattern: '(a)(b)' }\n"),
+      /exactly one capture group/,
+    );
+    assert.match(refused("programs:\n  metrics-cli: { versionPattern: '(' }\n"), /a regex that compiles/);
     assert.match(
       refused("programs:\n  metrics-cli: { versionArgs: ['{x}'] }\n"),
       /no control characters or braces/,

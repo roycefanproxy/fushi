@@ -627,13 +627,13 @@ export const ProgramCheck = z
             .string()
             .optional()
             .describe(
-              "The version recorded: the first version number its probe printed (`--version`, or the pack's `versionArgs`), or else its first line. When this check's probe failed, the last one read.",
+              "The version recorded, read from what its probe printed (`--version`, or the pack's `versionArgs`): the capture of the pack's `versionPattern` when it sets one; else a number named by the word `version` or a `v`, else the first version number that isn't an IPv4 address or a clock time, else the first that is, else its first line. When this check's probe failed, the last one read.",
             ),
           versionError: z
             .string()
             .optional()
             .describe(
-              "Why this check read no version: the probe timed out, exited non-zero or printed nothing.",
+              "Why this check read no version: the probe timed out, exited non-zero, or printed nothing (nothing the pack's `versionPattern` matches).",
             ),
           sha256: z
             .string()

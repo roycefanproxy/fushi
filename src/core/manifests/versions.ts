@@ -11,21 +11,65 @@ export const VERSION_MAX = 80;
 
 /** A version number in a probe's output: 2 to 4 dotted numbers, not glued to a digit or a dot before them. */
 const NUMBER =
-  /(?<![\d.])(\d{1,9}(?:\.\d{1,9}){1,3})(?![\d])(-(?:alpha|beta|rc|pre|dev|preview)[0-9A-Za-z.]*)?/i;
+  /(?<![\d.])(\d{1,9}(?:\.\d{1,9}){1,3})(?![\d])(-(?:alpha|beta|rc|pre|dev|preview)[0-9A-Za-z.]*)?/gi;
 
 /**
- * What a version probe printed, as the version to record: the first version number in it (`git version
- * 2.47.1` → `2.47.1`, `go1.22.5` → `1.22.5`), or else its first line (clipped); undefined when it printed
- * nothing.
+ * What comes right before a number that names it as the version: the word `version` (`version 1.2`,
+ * `Version: v1.2`, `"version": "1.2"`), or a `v` that opens a word (`v1.2`, not `node-v26.1`).
  */
-export function versionOf(output: string): string | undefined {
-  const m = NUMBER.exec(output);
-  if (m?.[1]) return `${m[1]}${m[2] ?? ""}`.slice(0, VERSION_MAX);
+const LABEL = /(?:\bversion[\s:="']*v?|(?:^|[\s("'=:,])v)$/i;
+
+/**
+ * A number that is more likely part of a log line than a version: an IPv4 address (four groups of 1 to 3
+ * digits, each at most 255) or a clock time's seconds (`10:00:00.123`, glued to `<digit>:` before it).
+ */
+function unlikely(n: string, before: string): boolean {
+  const g = n.split(".");
+  return (g.length === 4 && g.every((x) => x.length <= 3 && Number(x) <= 255)) || /\d:$/.test(before);
+}
+
+/**
+ * What a version probe printed, as the version to record. With the pack's `versionPattern`: its capture
+ * group in the first match, or undefined when nothing matches. Without it: the first number the word
+ * `version` or a `v` names (`acme-cli version v0.1.3` → `0.1.3`, `git version 2.47.1` → `2.47.1`), else
+ * the first version number that isn't an IPv4 address or a clock time (`go1.22.5` → `1.22.5`), else the
+ * first that is (`tool 1.2.3.4`), else its first line (clipped); undefined when it printed nothing. A
+ * CLI's SDK may log the machine's address before its version: that is never taken over a version (owner
+ * decision 2026-12-01).
+ */
+export function versionOf(output: string, pattern?: string): string | undefined {
+  if (pattern !== undefined) {
+    const m = new RegExp(pattern, "mu").exec(output);
+    const v = m?.[1]?.replace(/[\p{Cc}\p{Cf}]+/gu, " ").trim();
+    return v ? v.slice(0, VERSION_MAX) : undefined;
+  }
+  let first: string | undefined;
+  let fallback: string | undefined;
+  for (const m of output.matchAll(NUMBER)) {
+    const n = m[1] as string;
+    const v = `${n}${m[2] ?? ""}`.slice(0, VERSION_MAX);
+    const before = output.slice(Math.max(0, m.index - 40), m.index);
+    if (LABEL.test(before)) return v;
+    if (unlikely(n, before)) fallback ??= v;
+    else first ??= v;
+  }
+  if (first !== undefined || fallback !== undefined) return first ?? fallback;
   const line = output
     .split(/\r?\n/)
     .map((l) => l.replace(/[\p{Cc}\p{Cf}]+/gu, " ").trim())
     .find((l) => l !== "");
   return line === undefined ? undefined : line.slice(0, VERSION_MAX);
+}
+
+/** Why `pattern` isn't a `versionPattern` (a regex, flags `mu`, one capture group); undefined if it is. */
+export function versionPatternProblem(pattern: string): string | undefined {
+  let groups: number;
+  try {
+    groups = (new RegExp(`${pattern}|`, "mu").exec("")?.length ?? 1) - 1;
+  } catch {
+    return "a regex that compiles";
+  }
+  return groups === 1 ? undefined : "a regex with exactly one capture group, the version";
 }
 
 /** A version's numbers (`2.47.1-rc1` → [2, 47, 1]); undefined when it holds none. */

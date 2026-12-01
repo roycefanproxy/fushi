@@ -9,6 +9,7 @@
 //                          `reduceUnless` skips it for a call (raw points on request).
 //   project: [paths]       keeps only these JSON paths
 //   drop: [paths]          removes these JSON paths (e.g. operator names)
+//   errorPath: path(s)     on a failed call, only the values at these paths, short, as the reason
 //
 // Paths are keys and `*` (`a.b[*].c`), and `[field=value]` picks the items of a list whose `field` is
 // `value`, for logs that come as key/value pairs (`messages[key=_msg].value`). Pure: no I/O. Output that
@@ -300,16 +301,22 @@ export interface ShapeArgs {
   seriesLimit?: number;
 }
 
-/** Applies a tool's `output` to its stdout. */
-export function shapeOutput(stdout: string, spec: OutputSpec, args: ShapeArgs = {}): Shaped {
-  let root: Json;
+/** A tool's stdout as JSON (from its first `{` or `[` line with `jsonStart`); undefined when it isn't. */
+function parseOutput(stdout: string, spec: OutputSpec): { root: Json } | undefined {
   // Live: a CLI's config SDK logs to stdout before its JSON; those lines are dropped, never passed on.
   const start = spec.jsonStart ? stdout.search(/^[[{]/m) : 0;
   try {
-    root = JSON.parse(start > 0 ? stdout.slice(start) : stdout) as Json;
+    return { root: JSON.parse(start > 0 ? stdout.slice(start) : stdout) as Json };
   } catch {
-    return { ok: false, reason: "the tool's output isn't JSON, so nothing from it is passed on" };
+    return undefined;
   }
+}
+
+/** Applies a tool's `output` to its stdout. */
+export function shapeOutput(stdout: string, spec: OutputSpec, args: ShapeArgs = {}): Shaped {
+  const parsed = parseOutput(stdout, spec);
+  if (!parsed) return { ok: false, reason: "the tool's output isn't JSON, so nothing from it is passed on" };
+  let root = parsed.root;
   if (spec.project) root = projectPaths(root, spec.project);
   for (const d of spec.drop ?? []) root = dropPath(root, pathSegments(d));
   // The schema refuses `reduceUnless` with log_signatures: its raw lines never reach a session.
@@ -320,6 +327,48 @@ export function shapeOutput(stdout: string, spec: OutputSpec, args: ShapeArgs = 
     return timeseriesSummary(root, spec, limit);
   }
   return { ok: true, text: `${JSON.stringify(root, null, 2)}\n` };
+}
+
+// ---- errorPath (owner decision 2026-12-01) ----
+//
+// A reducer passes nothing of a failed call on (log lines must never reach a session), so a metrics tool's
+// bad query read only "exited with code 1". `errorPath` names the fields of the CLI's JSON that say why
+// (`error.message`, `error.code`); on a failure, those values alone become the reason.
+
+/** The most characters one `errorPath` field passes on. */
+export const ERROR_FIELD_MAX = 300;
+/** The most values one path passes on (a path through a list matches many). */
+const ERROR_VALUES_MAX = 10;
+
+/** A value as one short line: no control characters, spaces collapsed, at most ERROR_FIELD_MAX. */
+function errorText(text: string): string {
+  const flat = text
+    .replace(/[\p{Cc}\p{Cf}]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return flat.length > ERROR_FIELD_MAX ? `${flat.slice(0, ERROR_FIELD_MAX - 1)}…` : flat;
+}
+
+/**
+ * A failed call's `errorPath` fields, as `path: value` joined by `; ` (a path's several values joined by
+ * `, `), each value cut to ERROR_FIELD_MAX characters; undefined when the spec has none, the output isn't
+ * JSON, or no path holds a value (null and empty text hold none). Nothing else of the output. Pure.
+ */
+export function errorFields(stdout: string, spec: OutputSpec): string | undefined {
+  if (spec.errorPath === undefined) return undefined;
+  const parsed = parseOutput(stdout, spec);
+  if (!parsed) return undefined;
+  const fields: string[] = [];
+  for (const path of typeof spec.errorPath === "string" ? [spec.errorPath] : spec.errorPath) {
+    const values = getAll(parsed.root, pathSegments(path))
+      .slice(0, ERROR_VALUES_MAX)
+      .map((v) => (v === null ? "" : typeof v === "string" ? v : JSON.stringify(v)))
+      .filter((v) => v.trim() !== "");
+    if (values.length === 0) continue;
+    const text = errorText(values.join(", "));
+    if (text !== "") fields.push(`${path}: ${text}`);
+  }
+  return fields.length > 0 ? fields.join("; ") : undefined;
 }
 
 // ---- timeseries_summary (owner decision 2026-12-01) ----
