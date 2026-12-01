@@ -1,5 +1,6 @@
 // Argument value checks for tool manifests (T8). Pure; shared by the schema (defaults) and the argv builder.
 import type { ArgSpec } from "./args.ts";
+import { checkExpression } from "./expression.ts";
 
 /** A checked value, before rendering into argv. Repo values are registry ids, resolved by the builder. */
 export type Checked =
@@ -81,6 +82,11 @@ export function checkValue(spec: ArgSpec, raw: unknown): Checked {
       const lower = raw.toLowerCase();
       if (!COMMIT.test(lower)) return fail("must be a full 40-character commit hash");
       return { ok: true, kind: "text", text: lower };
+    }
+    case "expression": {
+      // Its canonical text, never the session's own (./expression.ts).
+      const checked = checkExpression(spec, raw);
+      return checked.ok ? { ok: true, kind: "text", text: checked.text } : fail(checked.reason);
     }
   }
 }

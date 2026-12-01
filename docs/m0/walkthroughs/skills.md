@@ -176,6 +176,25 @@ Field paths are the service index's (knowledge.md §2.8): `.`-separated keys, `[
 
 Code: `src/core/manifests/aliases.ts` (the table), `src/core/manifests/build.ts` (resolution), `src/core/knowledge/aliases.ts` (the index read from repos), `src/core/config/fieldpath.ts` (field paths).
 
+## 4d. Expression arguments
+
+Owner decision 2026-12-02. A metrics CLI may take a formula: `$name = …` lines of `q("<query>", "<window>", "<step>")` calls, reducers, numbers, arithmetic, comparisons and logic. A `pattern` can't hold that within 500 characters, and a `string` would let a steered session pass anything to the CLI. An `expression` argument declares the language, and fushid checks the text against it before the argv is built. The fields, an example and the list of refusals are in the [pack guide](../../guides/pack-authoring.md#expression-arguments).
+
+| | |
+|---|---|
+| Parser | hand-written: a tokenizer (names, `$variables`, numbers, double-quoted strings without escapes, operators, parentheses, commas, line breaks and `;` between statements) and a recursive-descent parser with the usual precedence. It types what it reads: an expression or a string. A string goes only into a string parameter, directly or through a `$variable`, and meets that parameter's pattern there |
+| Every string checked | a string variable no function argument uses is refused, as is one overwritten before use, so no string in the text reaches the CLI without meeting a pattern. Its length is checked first, against the parameter's `maxLen` (256 by default, or the named pattern argument's), so a pattern's regex never runs on more |
+| What a string holds | printable ASCII by default, never `$`, `\` or `"`. An evaluator may expand `$name` as text even inside a string, so `$a = q(" + evil(1) + ")` then `q("x$a")` would call a function outside the allowlist: `$` is the language's sigil, never string content. Other characters only with `strings: unicode`, and then never a control, format (bidi, tags), surrogate, private-use or unassigned one, each checked by code point: a CLI may drop or rewrite lines holding other scripts, and with the `u` flag a case-insensitive `[a-z]` matches `ſ` and the Kelvin sign |
+| The argv | the canonical text of what was parsed, not the session's: one statement per line, single spaces around binary operators and between two unary ones (`- -1`, never `--1`). A real evaluator refused `;` between statements (HTTP 400), so line breaks are what it gets; and nothing the tokenizer skipped (other whitespace, line-ending styles) can reach the CLI. The canonical text checks to itself |
+| Textual expansion | an evaluator may expand `$a` into its right-hand side's text, so `$a = x + 1` then `$a * 2` would read `x + 1 * 2`. The canonical text puts a compound right-hand side in parentheses (`$a = (x + 1)`), and keeps parentheses the session put around a whole one; the right-hand side counts as one level of `maxDepth` either way, so the canonical text checks to itself. A test evaluates random programs both ways, by value and by expansion, and gets the same numbers |
+| Numbers | a leading `0` before a digit is refused: an evaluator with Go's number syntax reads `010` as octal |
+| Errors | `at line L, column C: …`, naming the token: the session fixes the text and calls again |
+| `patternOf` | a string parameter can take the regex and `maxLen` of a pattern argument, of its own tool or of another tool in the same `tools.yaml`. The file's parse replaces the reference with both, so the manifest hash (eval recordings, `sessions.taint` pins) covers what is enforced; a tool parsed on its own, outside a file, keeps the reference and refuses every call that would need it |
+| Limits | `maxLength` is checked before anything else; `maxDepth` bounds the parser's recursion (calls, parentheses, unary operators); a chain of binary operators is a loop, not recursion. The check is linear in the text's length (a test times a 4 KB input, and 2 KB against 16 KB) besides the patterns' own regexes |
+| Not touched | the tool's `dataClass`, taint and output shaping apply as for any typed tool |
+
+Code: `src/core/manifests/expression.ts` (the tokenizer, parser and canonical text), `src/core/manifests/args.ts` (the schema), `src/core/manifests/schema.ts` (`patternOf` resolution), `test/expression-arg.test.ts` (accepts, refusals, a fuzz over token sequences, the timing check).
+
 ## 5. User-level data per chat
 
 | | |

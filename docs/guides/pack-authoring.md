@@ -129,8 +129,9 @@ Argument types:
 | `enum` | `values`, optional `aliases` | one of the values |
 | `repo` | | a registered repo's ID; the command gets its read path |
 | `commit` | | a full 40-character commit hash |
+| `expression` | `maxLength`, `functions`, `operators`, `numbers`, `constants`, `statements`, `maxStatements`, `maxDepth` | a small formula language, parsed and allowlisted before the command runs ([below](#expression-arguments)) |
 
-Every type also takes `description` and `optional`. An absent optional argument drops its whole argv element, or uses its `default`.
+Every type also takes `description` and `optional`. An absent optional argument drops its whole argv element, or uses its `default` (an `expression` takes none).
 
 **Enum aliases.** An enum may also take the names people use for its values, read from a YAML or JSON file of a registered repo at the commit FUSHI reads code at. `skip` lists values the file has that the tool deliberately doesn't take, so they're left out without a warning:
 
@@ -148,6 +149,72 @@ args:
 ```
 
 A call that gives `zone-b1` runs with `region-b`, and the session is told so. An alias naming two values is refused. Details: [skills §4c](../m0/walkthroughs/skills.md#4c-enum-arguments-that-take-aliases).
+
+### Expression arguments
+
+Some CLIs take a formula, such as a metrics expression: function calls, arithmetic, comparisons and variables. A `pattern` can't describe that within its limits, and a `string` would let a session pass anything to the CLI. An `expression` argument declares the language instead. fushid parses the session's text, refuses anything outside the language, and builds the argv only from what it parsed.
+
+```yaml
+args:
+  expr:
+    type: expression
+    maxLength: 4000              # characters of the session's text (up to 16384)
+    maxDepth: 8                  # nesting of calls, parentheses and unary operators (default 8)
+    statements: true             # `$name = …` lines before the result
+    maxStatements: 16            # the result included
+    numbers: true                # 2, 0.5, 1e-9
+    constants: ["true", "false"] # bare names taken as values
+    operators: ["+", "-", "*", "/", "()", "-x", ">", "&&"]
+    functions:
+      q:                         # q("<query>", "<window>", "<step>")
+        params:
+          - { type: string, patternOf: series_read.query }        # another tool's pattern argument
+          - { type: string, pattern: "[1-9][0-9]{0,3}[smhd]", maxLen: 8 }
+          - { type: string, pattern: "(?:[1-9][0-9]{0,3}[smhd])?" }  # "" too; maxLen 256
+      sum: { params: [expr] }
+      nv: { params: [expr, number] }
+      max: { params: [expr], maxArgs: 4 }                         # max(a, b, c, d)
+    description: The expression, its result last.
+command: [acme-metrics, eval, "{expr}"]
+```
+
+A session that calls the tool with
+
+```
+$errors = nv(sum(q("sum:http.errors{}{svc=api}", "30m", "1m")), 0); $total = sum(q("sum:http.requests{}{svc=api}", "30m", "1m"))
+$rate = $errors / $total
+$rate > 0.05 && true
+```
+
+runs `acme-metrics eval` with one argument, four lines long:
+
+```
+$errors = nv(sum(q("sum:http.errors{}{svc=api}", "30m", "1m")), 0)
+$total = sum(q("sum:http.requests{}{svc=api}", "30m", "1m"))
+$rate = ($errors / $total)
+$rate > 0.05 && true
+```
+
+| Field | Rule |
+|---|---|
+| `functions` | up to 64, by name: `params` in order, each `expr` (a nested expression), `number` (a number literal, `-1` too) or `{ type: string, pattern, maxLen }` (a double-quoted string, or a `$variable` holding one, at most `maxLen` characters, 256 when not given, then matched whole against the regex). A call takes as many arguments as `params` lists, or `minArgs` to `maxArgs`; arguments past the list take the last one's kind |
+| `patternOf` | in place of `pattern` and `maxLen`: a pattern argument whose regex and `maxLen` the string takes. `<arg>` names one of the same tool; `<tool>.<arg>` one of another tool in the same `tools.yaml`, so a `q()` reuses the strict query pattern a pack already has. Resolved when the file loads, as if written inline: the tool's [manifest hash](#data-class-and-taint) covers both, and a change to that argument changes this tool's hash too |
+| `strings` | what a string may hold: `ascii` (the default), printable ASCII; `unicode`, any character but control, format (zero-width, bidi, tags), surrogate, private-use and unassigned ones, checked by code point. Never `"`, `\` or `$`. Keep `ascii` unless the CLI needs more: a CLI may treat lines with other scripts differently, and a regex's `[a-z]` can match more than ASCII |
+| `operators` | any of binary `+ - * / %`, `== != < <= > >=`, `&&`, `\|\|`; `()` for grouping; `-x` (unary minus) and `!x` (not). Default none. Precedence, lowest first: `\|\|`, `&&`, comparisons, `+ -`, `* / %`, then unary |
+| `numbers` | number literals as values (`2`, `0.5`, `.5`, `1e-9`; never a leading `0` before a digit, which an evaluator may read as octal); a `number` parameter takes one either way |
+| `constants` | bare names taken as values, such as `true` (none by default) |
+| `statements` | `$name = <expression>` or `$name = "<string>"` lines, one per line or separated by `;`, then the result: an expression on its own. Off by default (one expression). A variable is assigned before it is used; a string variable goes only into string parameters, is checked against each one's pattern, and must be used: an unused string is refused, so every string in the text has met a pattern |
+| `maxLength`, `maxDepth`, `maxStatements` | the most characters (checked first); the deepest nesting, an assignment's right-hand side counting as one level; the most statements |
+
+What the command gets is the **canonical text**: one statement per line (a `;` becomes a line break), a space on each side of a binary operator and between two unary ones (`- -1`), `, ` between arguments, strings, numbers and names as written, nothing else: no comments, no other whitespace. An assignment's compound right-hand side is put in parentheses (`$rate = ($errors / $total)`), and one the session wrote in them keeps them: an evaluator that expands `$rate` as text, as some do, still reads `$rate * 100` as `($errors / $total) * 100`. It is one argv element like any other placeholder's value, and the audit row records it. The argument must be the last placeholder in its element, and an element it opens can't start with `-` (write `(-x)`). The session's schema offers it as text up to `maxLength`, described with the language: each function's parameter kinds, the operators, whether statements are taken.
+
+Refused, each with the line and column for the session to fix:
+- **Outside the grammar:** an unknown character, function or name; an operator the pack didn't list; `#` comments; single-quoted or backtick strings; control and format characters anywhere (zero-width, bidi); a line break in a string (strings end on their line). A line break inside parentheses is only layout.
+- **In a string:** `\`; `$`, which an evaluator may expand as a variable even there; with `strings: ascii`, anything outside printable ASCII.
+- **Shapes:** a wrong number of arguments; a string longer than its `maxLen` (checked before the regex runs) or that doesn't match its pattern; a string where an expression goes, or the reverse; unbalanced parentheses; an unterminated string; a malformed number (`1.2.3`, `0x10`, `010`).
+- **Limits and statements:** too long, too deep, too many statements; a variable used before it is assigned; an assignment to a bare name (`warn = …`); a bare expression before the last statement, or an assignment as the last one; a string variable no function uses.
+
+The check is linear in the text's length, besides the patterns' own regexes, which never run on more than a parameter's `maxLen`: as with `pattern`, keep them simple. The tool's `dataClass` applies as usual. Details: [skills §4d](../m0/walkthroughs/skills.md#4d-expression-arguments).
 
 ### Time series output
 

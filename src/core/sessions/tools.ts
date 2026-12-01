@@ -10,6 +10,7 @@ import { z } from "zod";
 import { SEND_IMAGE_SVG_MAX_BYTES } from "../adapter/svg.ts";
 import type { AskOwnerInput, AskResult } from "../approvals/desk.ts";
 import { aliasSource } from "../manifests/aliases.ts";
+import { expressionSummary } from "../manifests/expression.ts";
 import { globalsOf } from "../manifests/passthrough.ts";
 import type { ToolResult } from "../manifests/run.ts";
 import type { ArgSpec, ToolSpec } from "../manifests/schema.ts";
@@ -1409,7 +1410,8 @@ function shapeOf(spec: ToolSpec): Record<string, z.ZodType> {
   const shape: Record<string, z.ZodType> = {};
   for (const [name, arg] of Object.entries(spec.args)) {
     let t: z.ZodType = argType(arg);
-    if (arg.description && !(arg.type === "enum" && arg.aliases)) t = t.describe(arg.description);
+    if (arg.description && !(arg.type === "enum" && arg.aliases) && arg.type !== "expression")
+      t = t.describe(arg.description);
     shape[name] = arg.optional || ("default" in arg && arg.default !== undefined) ? t.optional() : t;
   }
   return shape;
@@ -1440,6 +1442,13 @@ function argType(arg: ArgSpec): z.ZodType {
       return z.enum(arg.values as [string, ...string[]]);
     case "int":
       return z.int().min(arg.min).max(arg.max);
+    case "expression":
+      // What the runner's parser takes, so the session writes it right the first time.
+      return z
+        .string()
+        .min(1)
+        .max(arg.maxLength)
+        .describe(`${arg.description ? `${arg.description} ` : ""}${expressionSummary(arg)}`);
     default:
       return z.string();
   }

@@ -5,7 +5,7 @@ import { parse } from "yaml";
 import { z } from "zod";
 import { PACK_FILE, readVersion, SchemaVersionError } from "../config/version.ts";
 import { hostPatternList } from "../network/hosts.ts";
-import { ArgSpec, type ArgType } from "./args.ts";
+import { ARG_NAME_RE, ArgSpec, type ArgType, PATTERN_REF, TOOL_NAME_RE } from "./args.ts";
 import { gitCommandProblems, isGitAlias, isGitProgram } from "./git.ts";
 import { hasControlChar, PassthroughSpec } from "./passthrough.ts";
 import { checkValue, durationSeconds } from "./values.ts";
@@ -73,12 +73,12 @@ export const FORBIDDEN_PROGRAMS: ReadonlySet<string> = new Set([
   "osascript",
 ]);
 
-const NAME = /^[a-z][a-z0-9_]{0,63}$/;
+const NAME = TOOL_NAME_RE;
 /** A tool's name: lower_snake_case, starting with a letter. */
 export const TOOL_NAME = NAME;
 /** A pack's name: lowercase letters, digits and dashes, starting with a letter. */
 export const PACK_NAME = /^[a-z][a-z0-9-]{0,63}$/;
-const ARG_NAME = /^[a-zA-Z][a-zA-Z0-9]{0,31}$/;
+const ARG_NAME = ARG_NAME_RE;
 const ENV_VAR = /^[A-Z_][A-Z0-9_]{0,127}$/;
 /** A `writable` folder: absolute or `~/`, without quotes or backslashes (a Seatbelt string would need them escaped). */
 const WRITABLE_DIR = /^(?:~\/|\/)[^"\\]*$/;
@@ -88,7 +88,7 @@ export const PASSTHROUGH_DATA_CLASSES: ReadonlySet<DataClass> = new Set(["user-l
 const FORBIDDEN_ENV =
   /^(?:LD_|DYLD_)|^(?:NODE_OPTIONS|PYTHONSTARTUP|PYTHONPATH|PERL5OPT|RUBYOPT|BASH_ENV|ENV)$/;
 
-export { ArgSpec, type ArgType, EnumAliases, type EnumArgSpec } from "./args.ts";
+export { ArgSpec, type ArgType, EnumAliases, type EnumArgSpec, type ExpressionArgSpec } from "./args.ts";
 
 /**
  * Types whose values have a fixed shape with no separators; only these, and a separator-free pattern
@@ -709,6 +709,67 @@ export const ToolSpec = z
   });
 export type ToolSpec = z.infer<typeof ToolSpec>;
 
+/** Each `patternOf` of an expression argument's string parameters, where it is (for issues) and its text. */
+function* patternRefs(tool: ToolSpec): Generator<{ path: (string | number)[]; ref: string }> {
+  for (const [name, spec] of Object.entries(tool.args)) {
+    if (spec.type !== "expression") continue;
+    for (const [fn, f] of Object.entries(spec.functions))
+      for (const [j, p] of f.params.entries())
+        if (typeof p !== "string" && p.patternOf !== undefined)
+          yield { path: ["args", name, "functions", fn, "params", j, "patternOf"], ref: p.patternOf };
+  }
+}
+
+/**
+ * The pattern argument a `patternOf` names: `<arg>` of `tool`, or `<tool>.<arg>` of another tool of the
+ * file. Its regex and its `maxLen` both bound the string.
+ */
+function patternTarget(
+  tools: readonly ToolSpec[],
+  tool: ToolSpec,
+  ref: string,
+): { regex: string; maxLen: number } | string {
+  const m = PATTERN_REF.exec(ref);
+  if (!m?.[2]) return `${ref} isn't <arg> or <tool>.<arg>`;
+  const owner = m[1] === undefined ? tool : tools.find((t) => t.name === m[1]);
+  if (!owner) return `patternOf ${ref}: no tool ${m[1]} in this file`;
+  const target = Object.hasOwn(owner.args, m[2]) ? owner.args[m[2]] : undefined;
+  if (target?.type !== "pattern") return `patternOf ${ref}: ${owner.name} has no pattern argument ${m[2]}`;
+  return { regex: target.regex, maxLen: target.maxLen };
+}
+
+/**
+ * The tools with every `patternOf` replaced by the regex and `maxLen` it names, as if written inline: the
+ * manifest hash then covers both, and a change to the named argument changes this tool's hash too.
+ */
+function resolvePatternRefs(tools: ToolSpec[]): ToolSpec[] {
+  return tools.map((tool) => {
+    if (patternRefs(tool).next().done) return tool;
+    const args = Object.fromEntries(
+      Object.entries(tool.args).map(([name, spec]) => {
+        if (spec.type !== "expression") return [name, spec];
+        const functions = Object.fromEntries(
+          Object.entries(spec.functions).map(([fn, f]) => [
+            fn,
+            {
+              ...f,
+              params: f.params.map((p) => {
+                if (typeof p === "string" || p.patternOf === undefined) return p;
+                const target = patternTarget(tools, tool, p.patternOf);
+                return typeof target === "string"
+                  ? p
+                  : { type: "string" as const, pattern: target.regex, maxLen: target.maxLen };
+              }),
+            },
+          ]),
+        );
+        return [name, { ...spec, functions }];
+      }),
+    );
+    return { ...tool, args };
+  });
+}
+
 export const ToolsFile = z
   .object({
     tools: z
@@ -716,7 +777,16 @@ export const ToolsFile = z
       .min(1)
       .refine((t) => new Set(t.map((x) => x.name)).size === t.length, "tool names must be unique"),
   })
-  .strict();
+  .strict()
+  .superRefine((file, ctx) => {
+    for (const [i, tool] of file.tools.entries())
+      for (const { path, ref } of patternRefs(tool)) {
+        const target = patternTarget(file.tools, tool, ref);
+        if (typeof target === "string")
+          ctx.addIssue({ code: "custom", message: target, path: ["tools", i, ...path] });
+      }
+  })
+  .transform((file) => ({ tools: resolvePatternRefs(file.tools) }));
 export type ToolsFile = z.infer<typeof ToolsFile>;
 
 /** A program as a tool's `command[0]` names it: a bare name, or an absolute path. */
