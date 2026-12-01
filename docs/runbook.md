@@ -397,3 +397,5 @@ A `repos.yaml` entry with only `gitDir` reads your checkout's `.git` and gets no
 ## Sleep
 
 The Mac sleeps as usual. On wake the chat connection comes back within seconds, missed job slots catch up once, messages sent meanwhile are read back and listed to you, and every repo clone is fetched once.
+
+A read back often fails right after a wake (the Mac fell asleep again mid-read, or the network or VPN is still coming back). FUSHI reads that chat again after 5 s, 15 s, 1 min and 3 min, then every 5 min and at every reconnect, from where the failed read began. You hear of it only if the chat still can't be read after about four minutes of retries while the Mac is awake: one line per outage, saying when the platform doesn't answer at all (the network or a VPN may be down), and a "Caught up on …" line once it's read. A failed read within 30 seconds of the chat's last good one is retried but never told.

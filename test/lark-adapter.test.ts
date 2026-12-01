@@ -718,6 +718,15 @@ describe("Lark connection and reconnect", () => {
       assert.equal(platform.connections.length, 2);
     });
 
+    it("answers the core's reachability question (a catch-up read that keeps failing) with the same check", async () => {
+      const { adapter, platform } = await started();
+      platform.reachable = false;
+      assert.equal(await adapter.reachable(), false);
+      platform.reachable = true;
+      assert.equal(await adapter.reachable(), true);
+      assert.equal(platform.reachableChecks, 2);
+    });
+
     it("the reachability check: any HTTP answer is reachable, a refused connection is not", {
       skip: NO_LOOPBACK,
     }, async () => {

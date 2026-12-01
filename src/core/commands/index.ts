@@ -410,6 +410,35 @@ export class OwnerCommandHandler implements OwnerCommands {
     void this.#serial(() => this.#arrived(summary));
   }
 
+  /**
+   * Chats whose catch-up reads have kept failing (src/core/adapter/backfill.ts tells each gap once):
+   * whether the line reached the owner.
+   */
+  historyUnread(n: { chatIds: readonly string[]; unreachable: boolean }): Promise<boolean> {
+    let sent = false;
+    return this.#serial(async () => {
+      const names = (await Promise.all(n.chatIds.map((c) => this.#place(c)))).join(", ");
+      const r = await this.#say(
+        n.unreachable
+          ? `I can't reach the chat platform from this machine, so I still can't read back what was sent in ${names} while I was away: the network or a VPN may be down. I'll keep trying and tell you when I've caught up.`
+          : `I still can't read back what was sent in ${names} while I was away, so anything there may be missed. I'll keep trying and tell you when I've caught up.`,
+      );
+      sent = r.ok;
+    }).then(() => sent);
+  }
+
+  /** Chats the owner was told couldn't be read back were read at last; `read` missed messages were found. */
+  historyCaughtUp(n: { chatIds: readonly string[]; read: number }): void {
+    void this.#serial(async () => {
+      const names = (await Promise.all(n.chatIds.map((c) => this.#place(c)))).join(", ");
+      await this.#say(
+        n.read === 0
+          ? `Caught up on ${names}: nothing was missed.`
+          : `Caught up on ${names}: ${plural(n.read, "missed message")} read back.`,
+      );
+    });
+  }
+
   /** At each connection: groups FUSHI is in that nothing records get a setup card (first setup). */
   connected(): Promise<void> {
     return this.#serial(() => this.#discoverGroups());
@@ -1120,13 +1149,6 @@ export class OwnerCommandHandler implements OwnerCommands {
   // ─── the arrived-while-away list ───────────────────────────────────────────
 
   async #arrived(s: AwaySummary): Promise<void> {
-    const unread = s.chats.filter((c) => c.error !== undefined);
-    if (unread.length > 0) {
-      const names = await Promise.all(unread.map((c) => this.#place(c.chatId)));
-      await this.#say(
-        `I couldn't read back what was sent in ${names.join(", ")} while I was away; anything there may be missed.`,
-      );
-    }
     if (s.queued === 0) return;
     if (s.stopped) {
       await this.#say(

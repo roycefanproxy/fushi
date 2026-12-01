@@ -253,6 +253,10 @@ export class FakeAdapter implements ChatAdapter {
   /** Chats whose history read fails. */
   readonly failHistory = new Set<string>();
   readonly historyReads: Array<{ chat: string } & HistoryOptions> = [];
+  /** What `reachable` answers. */
+  reachableAnswer = true;
+  /** `reachable` calls. */
+  reachableChecks = 0;
   /** `readMessage` calls, in platform IDs. */
   readonly messageReads: Array<{ chat: string; messageId: string }> = [];
   /** `readMessage` fails. */
@@ -713,6 +717,11 @@ export class FakeAdapter implements ChatAdapter {
     return [...this.chats.entries()]
       .filter(([, c]) => c.kind === "group" && c.botIsMember)
       .map(([id, c]) => ({ chatId: this.toInternal(id), name: c.name }));
+  }
+
+  async reachable(): Promise<boolean> {
+    this.reachableChecks++;
+    return this.reachableAnswer;
   }
 
   async readHistory(chatId: string, options: HistoryOptions): Promise<HistoryRead> {

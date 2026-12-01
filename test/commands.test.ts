@@ -966,6 +966,31 @@ describe("owner commands: d. the arrived-while-away list", () => {
     assert.equal(s.routed.length, 0);
   });
 
+  it("a chat still unreadable after the retries: one line, the network's state in it; caught up later", async () => {
+    const s = setup();
+    assert.equal(await s.cmd.historyUnread({ chatIds: [DM, f("team")], unreachable: false }), true);
+    assert.equal(await s.cmd.historyUnread({ chatIds: [DM], unreachable: true }), true);
+    s.cmd.historyCaughtUp({ chatIds: [DM], read: 0 });
+    s.cmd.historyCaughtUp({ chatIds: [f("team")], read: 2 });
+    await s.cmd.idle();
+    assert.deepEqual(s.said(), [
+      `I still can't read back what was sent in our DM, "Checkout team" while I was away, so anything there may be missed. I'll keep trying and tell you when I've caught up.`,
+      "I can't reach the chat platform from this machine, so I still can't read back what was sent in our DM while I was away: the network or a VPN may be down. I'll keep trying and tell you when I've caught up.",
+      "Caught up on our DM: nothing was missed.",
+      'Caught up on "Checkout team": 2 missed messages read back.',
+    ]);
+  });
+
+  it("the away notice says nothing of a chat whose read failed: the retries decide when the owner hears", async () => {
+    const s = setup();
+    s.cmd.arrivedWhileAway({
+      ...summary(0),
+      chats: [{ chatId: DM, read: 0, live: 0, queued: 0, alerts: 0, more: false, error: "timed out" }],
+    });
+    await s.cmd.idle();
+    assert.deepEqual(s.said(), []);
+  });
+
   it("4: late redeliveries get a follow-up with their numbers", async () => {
     const s = setup();
     five(s);

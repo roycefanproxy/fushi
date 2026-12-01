@@ -822,6 +822,12 @@ export interface ChatAdapter {
    */
   readHistory(chatId: string, options: HistoryOptions): Promise<HistoryRead>;
   /**
+   * Whether the platform's endpoint answers at all (any answer means the network and a VPN work), within a
+   * few seconds; never throws. When a chat's history keeps failing to read, the owner's notice says the
+   * network or a VPN may be down if it doesn't (./backfill.ts). Absent: unknown, the notice doesn't say.
+   */
+  reachable?(): Promise<boolean>;
+  /**
    * One message of `chatId` by its ID (capability `historyRead`): undefined when it isn't in that chat (the
    * platform says it belongs to another), was deleted, or its sender can't be mapped. Throws AdapterError
    * on failure or without the capability. Never reads another chat's message.

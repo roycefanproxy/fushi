@@ -1215,6 +1215,15 @@ export class LarkAdapter implements ChatAdapter {
     return ids;
   }
 
+  /** The reconnect watch's check: a HEAD request to the platform's base URL answers (true without one). */
+  async reachable(): Promise<boolean> {
+    try {
+      return this.#o.sdk.reachable ? await this.#o.sdk.reachable() : true;
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * The newest `limit` messages sent in the chat between `since` and `until`, oldest first, normalised like
    * live ones (FUSHI's own left out). The list names people by open_id; one unknown is looked up by reading

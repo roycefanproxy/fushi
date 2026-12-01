@@ -931,7 +931,8 @@ export function compose(o: ComposeOptions): Fushid {
   });
   // A platform may not reliably redeliver what was sent while nobody was connected: read it when the adapter
   // first connects and after each drop; each message younger than the chat window is handled live, older
-  // ones go to the away list.
+  // ones go to the away list. A chat whose read fails is retried; the owner hears only of one that keeps
+  // failing for minutes (owner decision, 2026-12-01).
   const history = startBackfill({
     ...(o.now ? { now: o.now } : {}),
     db,
@@ -948,6 +949,15 @@ export function compose(o: ComposeOptions): Fushid {
     notify: (summary) => {
       log(`away list: ${awayLine(summary)}`);
       commands.arrivedWhileAway(summary);
+    },
+    gapNotices: {
+      unread: (n) => {
+        log(
+          `history: telling the owner ${n.chatIds.join(", ")} can't be read${n.unreachable ? " (unreachable)" : ""}`,
+        );
+        return commands.historyUnread(n);
+      },
+      caughtUp: (n) => commands.historyCaughtUp(n),
     },
     after: () => consoleSide.reporter.sync(),
   });

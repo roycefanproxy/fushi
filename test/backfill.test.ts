@@ -13,6 +13,9 @@ import {
   awayLine,
   BACKFILL_OVERLAP_MS,
   backfill,
+  GAP_RETRY_MS,
+  HISTORY_GAP_KIND,
+  openHistoryGaps,
   startBackfill,
 } from "../src/core/adapter/backfill.ts";
 import type { AdapterEvent } from "../src/core/adapter/contract.ts";
@@ -184,7 +187,15 @@ describe("history read at start", () => {
     const summary = await s.run();
     assert.deepEqual(
       summary?.chats.find((c) => c.chatId === f("team")),
-      { chatId: f("team"), read: 2, live: 0, queued: 1, alerts: 0, more: false },
+      {
+        chatId: f("team"),
+        read: 2,
+        live: 0,
+        queued: 1,
+        alerts: 0,
+        more: false,
+        since: ago(HOUR + BACKFILL_OVERLAP_MS).toISOString(),
+      },
     );
     assert.deepEqual(s.queued(), [[f("team"), "new", "arrived_while_down", false]]);
     // A second read (another start) queues nothing again.
@@ -761,5 +772,281 @@ describe("missed messages by their own age", () => {
     trigger.connected();
     await trigger.idle();
     assert.equal(s.adapter.historyReads.length, reads);
+  });
+});
+
+describe("a catch-up read that fails (owner decision 2026-12-01)", () => {
+  const SEC = 1000;
+  const MIN = 60_000;
+  const at = (ms: number) => new Date(NOW.getTime() + ms);
+  const team = (id: string, sentAt: Date) => ({
+    id,
+    text: id,
+    chat: "team",
+    sender: "bob",
+    tenant: HOME,
+    mentionsBot: true,
+    sentAt,
+  });
+
+  /** A trigger on fake timers; `said` holds the owner's lines in the order they go out. */
+  function world() {
+    const s = setup();
+    let now = NOW;
+    const clock = () => now;
+    let timers: Array<{ id: number; fn: () => void; ms: number }> = [];
+    let ids = 0;
+    let delivers = true;
+    const said: string[] = [];
+    const unread: Array<{ chatIds: string[]; unreachable: boolean }> = [];
+    const make = () =>
+      startBackfill({
+        db: s.db,
+        acl: () => acl,
+        adapter: () => s.adapter,
+        intake: s.intake,
+        config: { lookBackMs: 24 * HOUR, maxPerChat: 200 },
+        liveWindowMs: () => 30 * MIN,
+        audit: new AuditLog(s.db, { now: clock }),
+        now: clock,
+        notify: (summary) => {
+          said.push(`away ${summary.queued}`);
+          s.commands.arrivedWhileAway(summary);
+        },
+        gapNotices: {
+          unread: async (n) => {
+            unread.push(n);
+            if (delivers) said.push(`unread ${n.chatIds.join(", ")}${n.unreachable ? " (unreachable)" : ""}`);
+            return delivers;
+          },
+          caughtUp: (n) => {
+            said.push(`caught up ${n.chatIds.join(", ")}: ${n.read}`);
+          },
+        },
+        setTimer: (fn, ms) => {
+          ids++;
+          timers.push({ id: ids, fn, ms });
+          return ids;
+        },
+        clearTimer: (id) => {
+          timers = timers.filter((t) => t.id !== id);
+        },
+      });
+    const w = {
+      s,
+      said,
+      unread,
+      trigger: make(),
+      setNow(d: Date) {
+        now = d;
+        s.setNow(d);
+      },
+      /** The armed retry's wait (one at most). */
+      armed: () => timers.map((t) => t.ms),
+      /** Fires the armed retry `lateMs` after it was due (late: the machine slept through it), and waits for it. */
+      async retry(lateMs = 0): Promise<number> {
+        const t = timers.shift();
+        assert.ok(t, "a retry is armed");
+        w.setNow(new Date(now.getTime() + t.ms + lateMs));
+        t.fn();
+        await w.trigger.idle();
+        return t.ms;
+      },
+      /** A drop now, and the connection back `downMs` later. */
+      async reconnect(downMs: number) {
+        w.trigger.disconnected();
+        w.setNow(new Date(now.getTime() + downMs));
+        w.trigger.connected();
+        await w.trigger.idle();
+      },
+      /** A new fushid process on the same registry. */
+      restart() {
+        s.restart({});
+        timers = [];
+        w.trigger = make();
+      },
+      deliver(on: boolean) {
+        delivers = on;
+      },
+      gapRows: () =>
+        (
+          s.db
+            .prepare("SELECT decision FROM audit WHERE kind = ? ORDER BY audit_id")
+            .all(HISTORY_GAP_KIND) as Array<{ decision: string }>
+        ).map((r) => r.decision),
+      teamReads: () => s.adapter.historyReads.filter((r) => r.chat === "team"),
+    };
+    return w;
+  }
+
+  /**
+   * The start read; a live message moves the team cursor to +30 s; a drop at +1 min misses "early" (+2 min,
+   * older than the live window by the reconnect) and "late" (+35 min); back at +40 min, the team read fails.
+   */
+  async function failedAfterDrop() {
+    const w = world();
+    w.trigger.connected();
+    await w.trigger.done;
+    w.setNow(at(30 * SEC));
+    w.s.adapter.deliverMessage(team("a", at(30 * SEC)));
+    await w.s.live();
+    w.setNow(at(MIN));
+    w.s.down(team("early", at(2 * MIN)));
+    w.s.down(team("late", at(35 * MIN)));
+    w.s.adapter.failHistory.add("team");
+    await w.reconnect(39 * MIN);
+    return w;
+  }
+
+  it("works on the first retry: nothing told, the missed messages handled as usual from where the failed read began", async () => {
+    const w = await failedAfterDrop();
+    assert.deepEqual(w.trigger.gaps(), [{ chatId: f("team"), told: false }]);
+    assert.deepEqual(w.said, []);
+    assert.deepEqual(w.armed(), [5 * SEC]);
+    const failedSince = w.teamReads().at(-1)?.since.toISOString();
+    assert.equal(failedSince, at(30 * SEC - BACKFILL_OVERLAP_MS).toISOString());
+    // A live message after the reconnect moves the cursor past the gap; the retry still reads all of it.
+    w.s.adapter.deliverMessage(team("now", at(40 * MIN + SEC)));
+    await w.s.live();
+    w.s.adapter.failHistory.delete("team");
+    await w.retry();
+    assert.equal(w.teamReads().at(-1)?.since.toISOString(), failedSince);
+    assert.deepEqual(
+      w.s.routed.map((m) => m.event.text),
+      ["a", "now", "late"],
+    );
+    assert.deepEqual(
+      w.s.queued().map((q) => [q[1], q[2]]),
+      [["early", "arrived_while_down"]],
+    );
+    assert.deepEqual(w.said, ["away 1"]);
+    assert.deepEqual(w.unread, []);
+    assert.deepEqual(w.trigger.gaps(), []);
+    assert.deepEqual(w.armed(), [], "nothing left to retry");
+    assert.deepEqual(w.gapRows(), ["open", "closed"]);
+  });
+
+  it("the live case: a read cut by sleep fails, the wake's reconnect reads the gap fine: nothing told", async () => {
+    const w = await failedAfterDrop();
+    w.s.adapter.failHistory.delete("team");
+    await w.reconnect(15 * MIN);
+    assert.deepEqual(w.trigger.gaps(), []);
+    assert.deepEqual(w.armed(), []);
+    assert.deepEqual(w.unread, []);
+    assert.deepEqual(
+      w.s.routed.map((m) => m.event.text),
+      ["a", "late"],
+    );
+    assert.deepEqual(w.said, ["away 1"]);
+  });
+
+  it("still failing after about 4 min of retries awake: one notice, saying when the platform doesn't answer", async () => {
+    const w = await failedAfterDrop();
+    w.s.adapter.reachableAnswer = false;
+    const waits: number[] = [];
+    for (let i = 0; i < 3; i++) waits.push(await w.retry());
+    assert.deepEqual(w.unread, [], "not after 80 s of retries");
+    waits.push(await w.retry());
+    assert.deepEqual(waits, GAP_RETRY_MS.slice(0, 4));
+    assert.deepEqual(w.said, [`unread ${f("team")} (unreachable)`]);
+    assert.deepEqual(w.trigger.gaps(), [{ chatId: f("team"), told: true }]);
+    // The retries go on every 5 min; the gap isn't told again.
+    assert.equal(await w.retry(), 300 * SEC);
+    assert.equal(await w.retry(), 300 * SEC);
+    assert.equal(w.unread.length, 1);
+    assert.deepEqual(w.gapRows(), ["open", "told"]);
+  });
+
+  it("one notice per gap: reconnects in the same outage tell nothing more, and each reads the gap again", async () => {
+    const w = await failedAfterDrop();
+    for (let i = 0; i < 4; i++) await w.retry();
+    assert.equal(w.unread.length, 1);
+    const reads = w.teamReads().length;
+    for (let i = 0; i < 3; i++) {
+      await w.reconnect(5 * SEC);
+      assert.deepEqual(w.armed(), [5 * SEC], "a connection starts the retries over");
+      await w.retry();
+    }
+    // A reconnect with no drop reported reads the gap too.
+    w.trigger.connected();
+    await w.trigger.idle();
+    assert.equal(w.teamReads().length, reads + 7);
+    assert.equal(w.unread.length, 1);
+    assert.deepEqual(w.said, [`unread ${f("team")}`]);
+  });
+
+  it("a notice that doesn't reach the owner is tried again after the next failed read", async () => {
+    const w = await failedAfterDrop();
+    w.deliver(false);
+    for (let i = 0; i < 4; i++) await w.retry();
+    assert.equal(w.unread.length, 1);
+    assert.deepEqual(w.trigger.gaps(), [{ chatId: f("team"), told: false }]);
+    w.deliver(true);
+    await w.retry();
+    assert.equal(w.unread.length, 2);
+    await w.retry();
+    assert.equal(w.unread.length, 2);
+    assert.deepEqual(w.said, [`unread ${f("team")}`]);
+  });
+
+  it("retries the machine slept through don't count: brief wakes overnight tell nothing", async () => {
+    const w = await failedAfterDrop();
+    // Asleep, the Mac wakes for a moment every 15 min; each retry fires that late and fails.
+    for (let i = 0; i < 12; i++) await w.retry(15 * MIN);
+    assert.deepEqual(w.unread, []);
+    // Awake for good and the reads still fail: told after a 5-min wait spent awake.
+    await w.retry();
+    assert.equal(w.unread.length, 1);
+  });
+
+  it("a gap within 30 s of the chat's last good read is retried, never told", async () => {
+    const w = world();
+    w.trigger.connected();
+    await w.trigger.done;
+    w.s.adapter.failHistory.add("team");
+    w.setNow(at(5 * SEC));
+    await w.reconnect(5 * SEC);
+    for (let i = 0; i < 8; i++) await w.retry();
+    assert.deepEqual(w.unread, []);
+    assert.deepEqual(w.trigger.gaps(), [{ chatId: f("team"), told: false }]);
+    w.s.adapter.failHistory.delete("team");
+    await w.retry();
+    assert.deepEqual(w.trigger.gaps(), []);
+    assert.deepEqual(w.said, []);
+  });
+
+  it("after a notice, the read that works says caught up, before the away list", async () => {
+    const w = await failedAfterDrop();
+    for (let i = 0; i < 4; i++) await w.retry();
+    w.s.adapter.failHistory.delete("team");
+    await w.retry();
+    assert.deepEqual(w.said, [`unread ${f("team")}`, `caught up ${f("team")}: 2`, "away 1"]);
+    assert.deepEqual(w.gapRows(), ["open", "told", "closed"]);
+  });
+
+  it("a restart keeps the gap: the start read covers it past a moved cursor, and a told gap isn't told again", async () => {
+    const w = await failedAfterDrop();
+    w.s.adapter.deliverMessage(team("now", at(40 * MIN + SEC)));
+    await w.s.live();
+    for (let i = 0; i < 4; i++) await w.retry();
+    assert.equal(w.unread.length, 1);
+    assert.deepEqual(
+      openHistoryGaps(w.s.db).map((g) => [g.chatId, g.told]),
+      [[f("team"), true]],
+    );
+    const since = w.teamReads().at(-1)?.since.toISOString();
+    w.restart();
+    w.trigger.connected();
+    await w.trigger.done;
+    await w.trigger.idle();
+    assert.equal(w.teamReads().at(-1)?.since.toISOString(), since, "not from the moved cursor");
+    assert.deepEqual(w.trigger.gaps(), [{ chatId: f("team"), told: true }]);
+    for (let i = 0; i < 6; i++) await w.retry();
+    assert.equal(w.unread.length, 1, "told once, across the restart");
+    w.s.adapter.failHistory.delete("team");
+    await w.retry();
+    assert.deepEqual(w.said.slice(0, 2), [`unread ${f("team")}`, `caught up ${f("team")}: 2`]);
+    assert.deepEqual(w.trigger.gaps(), []);
+    assert.deepEqual(openHistoryGaps(w.s.db), []);
   });
 });
