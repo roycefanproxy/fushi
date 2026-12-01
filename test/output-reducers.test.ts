@@ -793,18 +793,47 @@ describe("output.errorPath: a failed call's error", () => {
       }
     });
 
-    it("a project tool with errorPath passes the fields instead of its text and stderr; without, as before", async () => {
-      const out = JSON.stringify({ error: { message: "rate limited" }, data: { id: 7 } });
-      const r = await runTool(tool("{ project: [data], errorPath: error.message }", out), {}, opts);
+    const projected = JSON.stringify({ error: { message: "rate limited" }, data: { id: 7 } });
+
+    it("a project tool with errorPath passes the fields instead of its text and stderr", async () => {
+      const r = await runTool(tool("{ project: [data], errorPath: error.message }", projected), {}, opts);
       assert.equal(r.text, "");
       assert.equal(r.reason, "exited with code 1: error.message: rate limited");
-      // What a project tool did before stays: its projected text, and stderr in the reason.
-      const before = await runTool(tool("{ project: [data] }", out), {}, opts);
-      assert.match(before.text, /"id": 7/);
-      assert.equal(before.reason, "exited with code 1: stderr raw 7301234567890123");
-      // errorPath finding nothing reads the same as without it.
-      const none = await runTool(tool("{ project: [data], errorPath: error.code }", out), {}, opts);
-      assert.equal(none.reason, "exited with code 1: stderr raw 7301234567890123");
+    });
+
+    // Declaring errorPath says only those fields may describe a failure: when they hold nothing, a tool
+    // without a reducer falls back to the summary alone, never to its text or stderr (a crash's raw lines).
+    it("a project tool with errorPath and output that isn't JSON: the summary only, no stderr", async () => {
+      const r = await runTool(
+        tool("{ project: [data], errorPath: error.message }", "panic: user 7301234567890123\n"),
+        {},
+        opts,
+      );
+      assert.equal(r.outcome, "failed");
+      assert.equal(r.text, "");
+      assert.equal(r.reason, "exited with code 1");
+      assert.equal(lastAudit().reason, "exited with code 1");
+      assert.equal(records.at(-1)?.result.reason, "exited with code 1");
+    });
+
+    it("a project tool with errorPath and JSON that holds none of the paths: the summary only, no text", async () => {
+      const r = await runTool(
+        tool(`{ project: [data], errorPath: [error.code, "errors[*].reason"] }`, projected),
+        {},
+        opts,
+      );
+      assert.equal(r.outcome, "failed");
+      assert.equal(r.text, "", "not the projected data either");
+      assert.equal(r.reason, "exited with code 1");
+    });
+
+    it("a project tool without errorPath fails as before: its projected text, and stderr in the reason", async () => {
+      const json = await runTool(tool("{ project: [data] }", projected), {}, opts);
+      assert.match(json.text, /"id": 7/);
+      assert.equal(json.reason, "exited with code 1: stderr raw 7301234567890123");
+      const raw = await runTool(tool("{ project: [data] }", "panic: not JSON\n"), {}, opts);
+      assert.equal(raw.text, "");
+      assert.equal(raw.reason, "exited with code 1: stderr raw 7301234567890123");
     });
   });
 });

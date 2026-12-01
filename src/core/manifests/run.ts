@@ -42,8 +42,9 @@ export interface ToolResult {
   exitCode: number | null;
   timedOut: boolean;
   /**
-   * Why it was refused or failed, written for the model: for a failure, with the start of stderr, or, for a
-   * tool with `output.errorPath`, only those fields of its JSON output (a reducer's: nothing else).
+   * Why it was refused or failed, written for the model: for a failure, with the start of stderr; for a tool
+   * with `output.errorPath`, only those fields of its JSON output, or nothing else when they hold none; for a
+   * reducer's without it, nothing else.
    */
   reason?: string;
   /**
@@ -286,14 +287,17 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
   if (summary !== undefined) {
     result.outcome = run?.timedOut ? "timedOut" : "failed";
     // `errorPath` (owner decision 2026-12-01): only the named fields of the JSON output, as the reason; no
-    // text, no stderr. Without it, or when it finds nothing, a reducer's failure passes nothing on.
+    // text, no stderr. When they hold nothing (output that isn't JSON, no value at the paths), the summary
+    // alone, with or without a reducer: the pack author said only those fields may describe a failure.
+    // Without `errorPath`, a reducer's failure passes nothing on, any other tool's its text and stderr.
+    const fieldsOnly = call.output?.errorPath !== undefined || call.output?.reduce !== undefined;
     const fields =
       run && !run.stdout.truncated && call.output?.errorPath !== undefined
         ? errorFields(run.stdout.text, call.output)
         : undefined;
-    if (call.output?.reduce || fields !== undefined) result.text = "";
+    if (fieldsOnly) result.text = "";
     const detail =
-      fields ?? (call.output?.reduce ? "" : (run?.stderr.text.trim().slice(0, REASON_STDERR_CHARS) ?? ""));
+      fields ?? (fieldsOnly ? "" : (run?.stderr.text.trim().slice(0, REASON_STDERR_CHARS) ?? ""));
     result.reason = detail === "" ? summary : `${summary}: ${detail}`;
     if (denied.length === 0 && DIRECT_BLOCKED.test(detail))
       result.reason +=

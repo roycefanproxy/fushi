@@ -198,9 +198,10 @@ A reducer passes nothing of a failed call on: its output and its stderr may hold
 
 A bad query then reads `exited with code 1: error.message: unknown metric "http.erors"; error.code: 400`.
 
-- **Only those fields:** when the call fails (an exit code not in `okExitCodes`, or output the reducer can't read), fushid parses the output as JSON (after `jsonStart`; `project` and `drop` don't apply) and passes on the values at those paths as the failure's reason, nothing else: no output text, no stderr. Each value is flattened to one line without control characters and cut at 300 characters; a path through a list gives its values joined by commas.
-- **Otherwise as before:** output that isn't JSON, or no path holding a value, reads as without `errorPath`. A reducer's failure then passes nothing on, so a `log_signatures` tool without it stays blank.
-- **Any shaping:** with either reducer, `project`, `drop` or `jsonStart`. On a tool without a reducer, the fields replace the failure's projected text and stderr.
+- **Only those fields:** when the call fails (an exit code not in `okExitCodes`, or output its shaping can't read), fushid parses the output as JSON (after `jsonStart`; `project` and `drop` don't apply) and passes on the values at those paths as the failure's reason, nothing else: no output text, no stderr. Each value is flattened to one line without control characters and cut at 300 characters; a path through a list gives its values joined by commas.
+- **Nothing found, the summary alone:** when the output isn't JSON (a crash, a stack trace) or no path holds a value, the reason is only the summary, such as `exited with code 1` or `timed out after 30000 ms and was killed`, with or without a reducer. Declaring `errorPath` says only those fields may describe a failure, so neither the output text nor stderr, which may hold raw log lines, falls through.
+- **Without `errorPath`, as before:** a reducer's failure passes nothing on, so a `log_signatures` tool stays blank; a tool without a reducer passes its projected text, and the start of stderr in the reason.
+- **Any shaping:** with either reducer, `project`, `drop` or `jsonStart`. On a tool without a reducer, the fields (or the summary alone) replace the failure's projected text and stderr.
 - **Your responsibility:** as with `project`, name fields that hold no user data. An error message that echoes a query's values or a log line passes them on.
 - **Records:** the audit row keeps the summary only (`exited with code 1`), as for every failure; an eval recording keeps the reason the session got.
 

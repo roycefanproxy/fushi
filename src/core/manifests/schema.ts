@@ -279,9 +279,9 @@ export const OutputSpec = z
      * (after `jsonStart`; `project` and `drop` don't apply). When the call fails and its output is JSON, only
      * the values at these paths reach the session, as the failure's reason: each flattened to one line,
      * without control characters, at most ERROR_FIELD_MAX characters (./reduce.ts). Nothing else of the
-     * output or of stderr does. When the output isn't JSON or no path holds a value, the failure reads as it
-     * would without it: a reducer's passes nothing on. Like `project`, the pack author names fields that
-     * hold no user data.
+     * output or of stderr does. When the output isn't JSON or no path holds a value, the reason is the
+     * summary alone (`exited with code 1`), with or without a reducer: declaring it says only these fields
+     * may describe a failure. Like `project`, the pack author names fields that hold no user data.
      */
     errorPath: z.union([JsonPath, z.array(JsonPath).min(1).max(8)]).optional(),
   })
