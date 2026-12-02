@@ -123,17 +123,38 @@ export function writeSecret(dir: string, file: string, name: string, value: stri
  * every variable whose value contains a secret value, and anything with the FUSHI_SECRET_ prefix.
  */
 export function childEnv(base: NodeJS.ProcessEnv, secrets: Secrets): Record<string, string> {
-  const names = new Set([...secrets.keys()].map((k) => k.toUpperCase()));
-  const values = [...secrets.values()].filter((v) => v !== "");
+  const drops = dropRule(secrets);
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(base)) {
-    if (value === undefined) continue;
-    const upper = key.toUpperCase();
-    if (names.has(upper) || upper.startsWith("FUSHI_SECRET_")) continue;
-    if (values.some((v) => value.includes(v))) continue;
+    if (value === undefined || drops(key, value) !== undefined) continue;
     env[key] = value;
   }
   return env;
+}
+
+/** The variables of `env` that `childEnv` would drop with these secrets loaded, each with why. */
+export function childEnvDrops(
+  env: Readonly<Record<string, string>>,
+  secrets: Secrets,
+): Array<{ name: string; by: "name" | "value" }> {
+  const drops = dropRule(secrets);
+  const out: Array<{ name: string; by: "name" | "value" }> = [];
+  for (const [key, value] of Object.entries(env)) {
+    const by = drops(key, value);
+    if (by) out.push({ name: key, by });
+  }
+  return out;
+}
+
+/** Why `childEnv` drops a variable: its name is a secret's (or FUSHI_SECRET_*), or its value holds one. */
+function dropRule(secrets: Secrets): (key: string, value: string) => "name" | "value" | undefined {
+  const names = new Set([...secrets.keys()].map((k) => k.toUpperCase()));
+  const values = [...secrets.values()].filter((v) => v !== "");
+  return (key, value) => {
+    const upper = key.toUpperCase();
+    if (names.has(upper) || upper.startsWith("FUSHI_SECRET_")) return "name";
+    return values.some((v) => value.includes(v)) ? "value" : undefined;
+  };
 }
 
 function lstatOf(path: string): Stats | undefined {

@@ -20,8 +20,10 @@ import {
   type ProgramSpec,
   parsePackFile,
   parseToolsYaml,
+  programBase,
   type ToolSpec,
 } from "../manifests/schema.ts";
+import { secretValueReason } from "../process/envshape.ts";
 import { Policy, PolicyFile, usesOldRoomsKey } from "./policy.ts";
 import { type SnapshotInfo, snapshotFile } from "./sources.ts";
 
@@ -170,8 +172,13 @@ interface Staged {
   index?: { lines: string[] };
 }
 
+/** The options as a load uses them: the secret values read into a list. */
+type Loading = LoadPacksOptions & { secrets: string[] };
+
 /** Loads the listed packs. Never throws for a bad pack: it is refused and reported. */
-export function loadPacks(o: LoadPacksOptions): PackLoad {
+export function loadPacks(options: LoadPacksOptions): PackLoad {
+  // The secret values, read once: staging checks a program's fixed environment against them, docs after.
+  const o: Loading = { ...options, secrets: [...options.secrets] };
   const refused: PackLoad["refused"] = [];
   const staged: Staged[] = [];
   const tools = new Map<string, string>();
@@ -211,7 +218,7 @@ export function loadPacks(o: LoadPacksOptions): PackLoad {
   );
   const identifiers = [...o.identifiers, ...policy.personPatterns()];
   const today = (o.now?.() ?? new Date()).toISOString().slice(0, 10);
-  const secrets = [...o.secrets];
+  const secrets = o.secrets;
   const docs: Doc[] = [];
   const indexes: PackIndex[] = [];
   const refusedDocs: DocProblem[] = [];
@@ -286,7 +293,7 @@ export function loadPacks(o: LoadPacksOptions): PackLoad {
   };
 }
 
-function stagePack(name: string, o: LoadPacksOptions): Staged {
+function stagePack(name: string, o: Loading): Staged {
   if (name === REPO_DOCS_PACK)
     throw new PackRefused(`the name \`${REPO_DOCS_PACK}\` is reserved for repos' own knowledge docs`);
   const bundled = BUNDLED_PACKS.has(name);
@@ -358,11 +365,59 @@ function stagePack(name: string, o: LoadPacksOptions): Staged {
     skills.push({ name: s, dir: join(dir, "skills", s) });
   }
 
-  // CLI version drift: a pack says how to read the versions of programs its own tools run, nothing else.
+  // CLI version drift: a pack says how to read the versions of programs its own tools run, nothing else. Its
+  // version settings name the program as the tools spell it; `env` alone, by its file name.
   const programs = meta.programs ?? {};
-  for (const program of Object.keys(programs))
-    if (!tools.some((t) => t.command[0] === program))
+  for (const [program, spec] of Object.entries(programs)) {
+    const versioned =
+      spec.versionArgs !== undefined || spec.versionPattern !== undefined || spec.expect !== undefined;
+    const runs = versioned
+      ? tools.some((t) => t.command[0] === program)
+      : tools.some((t) => programBase(t.command[0] ?? "") === programBase(program));
+    if (!runs)
       throw new PackRefused(`pack.yaml: programs.${program}: no tool of this pack runs it (command[0])`);
+  }
+  // A program's fixed environment goes onto each of this pack's tools that runs it, matched by file name
+  // (case folded), so the manifest hash covers it. Refused: a value that holds or looks like a secret; tools
+  // that run the program under different spellings; a name a tool also passes from fushid's environment.
+  const envKeys = new Map<string, string>();
+  for (const [program, spec] of Object.entries(programs)) {
+    if (Object.keys(spec.env ?? {}).length === 0) continue;
+    const other = envKeys.get(programBase(program));
+    if (other !== undefined)
+      throw new PackRefused(
+        `pack.yaml: programs.${other} and programs.${program} both set env for ${programBase(program)}: set it under one key`,
+      );
+    envKeys.set(programBase(program), program);
+  }
+  for (const [program, spec] of Object.entries(programs)) {
+    const env = spec.env ?? {};
+    const names = Object.keys(env);
+    if (names.length === 0) continue;
+    for (const [name, value] of Object.entries(env)) {
+      const reason = secretValueReason(value, o.secrets);
+      if (reason)
+        throw new PackRefused(
+          `pack.yaml: programs.${program}.env.${name}: ${reason}: a pack's files hold no secret`,
+        );
+    }
+    const base = programBase(program);
+    const mine = tools.filter((t) => programBase(t.command[0] ?? "") === base);
+    const spellings = [...new Set(mine.map((t) => t.command[0] ?? ""))].sort();
+    if (spellings.length > 1)
+      throw new PackRefused(
+        `pack.yaml: programs.${program}.env: the pack's tools run ${base} as ${spellings.join(", ")}: spell it one way`,
+      );
+    for (const [i, t] of tools.entries()) {
+      if (programBase(t.command[0] ?? "") !== base) continue;
+      const both = names.filter((n) => t.env.includes(n));
+      if (both.length > 0)
+        throw new PackRefused(
+          `pack.yaml: programs.${program}.env sets ${both.join(", ")}, which tool ${t.name} also passes from fushid's environment (env): set it in one place`,
+        );
+      tools[i] = { ...t, programEnv: { ...env } };
+    }
+  }
 
   let policy: PolicyFile | undefined;
   if (has("policy.yaml")) {

@@ -49,6 +49,8 @@ export interface BuiltCall {
   dataClass: DataClass;
   /** Environment variable names the tool declares, passed from `fushid`'s environment on top of the basics. */
   env: string[];
+  /** Fixed values from its pack's `programs.<program>.env`, set on top of those, under the runner's own. */
+  setEnv?: Record<string, string>;
   /** Exit codes that mean success. */
   okExitCodes: number[];
   /** Host patterns the runner's sandbox lets the command reach. */
@@ -165,6 +167,7 @@ export function buildCall(tool: ToolSpec, rawArgs: unknown, ctx: BuildContext): 
     cap: tool.cap,
     dataClass: tool.dataClass,
     env: tool.env,
+    ...(tool.programEnv ? { setEnv: { ...tool.programEnv } } : {}),
     okExitCodes: tool.okExitCodes,
     hosts: tool.hosts,
     args: audit,
@@ -238,6 +241,7 @@ function buildPassthrough(tool: ToolSpec, input: Record<string, unknown>): Built
     cap: tool.cap,
     dataClass: tool.dataClass,
     env: tool.env,
+    ...(tool.programEnv ? { setEnv: { ...tool.programEnv } } : {}),
     okExitCodes: tool.okExitCodes,
     hosts: tool.hosts,
     args: { argv: JSON.stringify(checked.argv) },

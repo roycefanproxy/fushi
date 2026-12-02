@@ -43,7 +43,7 @@ description: Read-only tools and docs for Acme's services.
 | `name` | lowercase letters, digits and dashes, starting with a letter (up to 64); the folder's name. `repo` is reserved |
 | `version` | a semantic version, `1.4.0` |
 | `description` | one line, up to 500 characters |
-| `programs` | optional: how fushid reads the version of a program the pack's tools run, and the versions they expect ([below](#programs-and-their-versions)) |
+| `programs` | optional: how fushid reads the version of a program the pack's tools run, the versions they expect, and fixed environment values for it ([below](#programs-and-their-versions)) |
 
 ### Programs and their versions
 
@@ -59,6 +59,9 @@ programs:
     versionArgs: [version, --short]   # the probe's arguments; default [--version]
     versionPattern: '^metrics-cli (\S+)$'  # optional: pins how its output is read
     expect: ">=2.3 <3"                # the versions the tools were written for
+    env:                              # fixed values for every tool of this pack that runs it
+      METRICS_CLI_POLICY: read-only   # names start with METRICS_CLI_
+      METRICS_CLI_STRICT: "true"      # quote numbers and booleans
 ```
 
 | Field | Rule |
@@ -66,8 +69,15 @@ programs:
 | `versionArgs` | 1 to 8 fixed arguments after the program, no placeholders. For a CLI whose `--version` isn't one, or prints too much |
 | `versionPattern` | a regex with exactly one capture group, the version, matched against the probe's output with the `m` and `u` flags (`^` and `$` match at each line). For output the default reading gets wrong. Output it doesn't match reads no version: the last one recorded stays, and nothing is told |
 | `expect` | a version range: comparators joined by spaces, all of which must hold (`>=2.3 <3`), `^1.4.0` (below 2), `~2.3` (2.3.x), `2.3` (any 2.3.x), alternatives with `\|\|`. A version outside it is a `fushi doctor` warning, never a block |
+| `env` | fixed environment values for every tool of this pack that runs the program: settings it reads from its own variables, such as a local command policy or a config profile's name. Each name starts with the program's prefix: its file name, upper case, with every character but a letter or digit as `_`, then `_` (`metrics-cli` → `METRICS_CLI_…`). Values are strings of printable ASCII (U+0020 to U+007E): quote numbers and booleans (`METRICS_CLI_ENABLED: "true"`). Up to 16 variables, each value up to 8192 characters and all of them up to 16384 |
 
-Set at least one of the three. A key no tool of the pack runs refuses the pack. When two packs set `versionArgs` or `versionPattern` for one program, the first in load order wins; every pack's `expect` is checked.
+Set at least one of the four. A key no tool of the pack runs refuses the pack. When two packs set `versionArgs` or `versionPattern` for one program, the first in load order wins; every pack's `expect` is checked.
+
+**How `env` applies.** A key with version settings names the program as the tools spell it; `env` matches the tools by the program's file name, case folded, so `programs.metrics-cli` also reaches a tool that runs `/usr/local/bin/metrics-cli`. When a key has `env`, the pack's tools must spell that program one way, or the pack is refused. The values are set on top of the allowlisted environment (the basics and the tool's own `env` names), and under the runner's own variables, which always win: its temp folder, its proxy and git's settings. The version probe runs without them. The pack loader puts the values on each tool that runs the program, so they are part of its manifest hash: changing one re-pins the tool (a `clean` override in `sessions.taint.tools` stops applying until you review the new hash, and the eval suite sees the tool changed). Each call's audit row names the variables it set, never their values.
+
+Why the prefix: a program reads its own variables, and every other name belongs to something that can change what it loads, runs or trusts: a runtime (`PYTHONUSERBASE` with a `.pth` file runs code, `NODE_OPTIONS`, `GOFLAGS=-toolexec`), a library (`OPENSSL_CONF`, `SSLKEYLOGFILE`), the platform (`XDG_CONFIG_HOME`, `LOGNAME`) or a pager the CLI starts. For the same reason a program whose prefix is, or starts with, a runtime's, a package manager's, a shell's or a tool's own namespace gets no `env` at all, version digits included: interpreters (`node`, `deno`, `bun`, `python*`, `ruby`, `perl`, `php`, `lua`, `java`, `erl`, `elixir`, `iex`, `dotnet`, `R`, `Rscript`, `julia`, `go`, …), package managers and build tools (`npm`, `yarn`, `pnpm`, `gem`, `bundle`, `pip`, `uv`, `cargo`, `rustup`, `mvn`, `gradle`, …), shells, and `openssl`, `ssl`, `curl`, `git`, `xdg`, `lc`, `dyld`, `ld` and `fushi`; so `git-config` (`GIT_CONFIG_PARAMETERS`) and `node-extra` (`NODE_EXTRA_CA_CERTS`) get none either. Also refused: a program whose file name has no letter or digit, the proxy's variables (the runner sets them), and a name shaped like a credential (`*TOKEN*`, `*SECRET*`, `*_KEY`, `*SESSION*`, `*AUTH*`, `AWS_*`, …). Two `programs` keys for one program (`metrics-cli` and `/usr/local/bin/metrics-cli`) that both set `env` refuse the pack: set it under one key. A program's own variable can still name a program, a config or a plugin folder: review it like the command.
+
+No secret goes in `env`: a pack's files are read by whoever reads the pack. A value that holds one of FUSHI's loaded secrets, or looks like a secret (a JWT, a bearer token, a PEM block, credentials in a URL, a long random token), refuses the pack. A tool that needs a secret passes it from fushid's environment with its own `env` list; a name that a tool of that program also passes that way refuses the pack too, so one place sets each. And if a value would still be dropped at run time (a secret loaded later that it holds, or a name that is a secret's), the call is refused before it starts, never run without it: a policy the values carry never silently goes.
 
 **The format promise.** A FUSHI reads its own pack version and the one before it. Within a version, changes are additive: new optional files and fields, whose meaning never changes. A safety check may be added at any time and may refuse a pack that loaded before; the release notes say so.
 

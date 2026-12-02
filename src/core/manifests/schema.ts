@@ -5,6 +5,7 @@ import { parse } from "yaml";
 import { z } from "zod";
 import { PACK_FILE, readVersion, SchemaVersionError } from "../config/version.ts";
 import { hostPatternList } from "../network/hosts.ts";
+import { CREDENTIAL_NAMES } from "../process/envshape.ts";
 import { ARG_NAME_RE, ArgSpec, type ArgType, PATTERN_REF, TOOL_NAME_RE } from "./args.ts";
 import { gitCommandProblems, isGitAlias, isGitProgram } from "./git.ts";
 import { hasControlChar, PassthroughSpec } from "./passthrough.ts";
@@ -707,7 +708,11 @@ export const ToolSpec = z
       }
     }
   });
-export type ToolSpec = z.infer<typeof ToolSpec>;
+/**
+ * A tool as loaded. `programEnv`: its pack's `programs.<command[0]>.env`, resolved onto it by the pack loader
+ * (src/core/packs/load.ts), never written in tools.yaml; part of the spec, so the manifest hash covers it.
+ */
+export type ToolSpec = z.infer<typeof ToolSpec> & { programEnv?: Readonly<Record<string, string>> };
 
 /** Each `patternOf` of an expression argument's string parameters, where it is (for issues) and its text. */
 function* patternRefs(tool: ToolSpec): Generator<{ path: (string | number)[]; ref: string }> {
@@ -837,13 +842,200 @@ export const ProgramSpec = z
         if ("problem" in parsed) ctx.addIssue({ code: "custom", message: parsed.problem });
       })
       .optional(),
+    /**
+     * Fixed environment values for every tool of this pack that runs the program: non-secret settings the
+     * program reads from its own variables (a local command policy, a config profile's name). Each name
+     * starts with the program's prefix (`programEnvPrefix`); the pack format checks the names
+     * (`programEnvNameProblem`), the pack loader the values against secrets. Set on top of the allowlisted
+     * environment, under the runner's own variables; folded into each such tool's manifest hash by the pack
+     * loader, so a change re-pins its `clean` override. The version probe runs without them.
+     */
+    env: z
+      .record(
+        z.string().regex(ENV_VAR, "environment variable name, upper case"),
+        z.string({ error: 'a string: quote numbers and booleans ("true", "30")' }),
+      )
+      .superRefine((env, ctx) => {
+        const names = Object.keys(env);
+        if (names.length > PROGRAM_ENV_MAX)
+          ctx.addIssue({ code: "custom", message: `at most ${PROGRAM_ENV_MAX} variables` });
+        let total = 0;
+        for (const [name, value] of Object.entries(env)) {
+          if (!PRINTABLE_ASCII.test(value))
+            ctx.addIssue({
+              code: "custom",
+              message: `${name}: printable ASCII only (U+0020 to U+007E)`,
+              path: [name],
+            });
+          if (value.length > PROGRAM_ENV_VALUE_MAX)
+            ctx.addIssue({
+              code: "custom",
+              message: `${name}: at most ${PROGRAM_ENV_VALUE_MAX} characters`,
+              path: [name],
+            });
+          total += name.length + value.length;
+        }
+        if (total > PROGRAM_ENV_TOTAL_MAX)
+          ctx.addIssue({
+            code: "custom",
+            message: `names and values add up to at most ${PROGRAM_ENV_TOTAL_MAX} characters`,
+          });
+      })
+      .optional(),
   })
   .strict()
   .refine(
-    (p) => p.versionArgs !== undefined || p.versionPattern !== undefined || p.expect !== undefined,
-    "set at least one of versionArgs, versionPattern, expect",
+    (p) =>
+      p.versionArgs !== undefined ||
+      p.versionPattern !== undefined ||
+      p.expect !== undefined ||
+      (p.env !== undefined && Object.keys(p.env).length > 0),
+    "set at least one of versionArgs, versionPattern, expect, env",
   );
 export type ProgramSpec = z.infer<typeof ProgramSpec>;
+
+/** `programs.<program>.env`: at most this many variables, each value this long, all of them this long. */
+export const PROGRAM_ENV_MAX = 16;
+export const PROGRAM_ENV_VALUE_MAX = 8192;
+export const PROGRAM_ENV_TOTAL_MAX = 16_384;
+const PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
+
+/**
+ * Programs whose own variables are a runtime's, a package manager's, a shell's or a tool's that change how
+ * it loads and runs code (a module path, startup options, a config home, a trust store, a dynamic loader): a
+ * pack fixes none for them. Matched as the start of a prefix (`programEnvPrefix`), with any version digits
+ * (`python3.12`, `ruby3.2`, `node22`), so `git-config` (`GIT_CONFIG_PARAMETERS`) or `node-extra`
+ * (`NODE_EXTRA_CA_CERTS`) gets none either.
+ */
+const RUNTIME_PREFIXES = new RegExp(
+  `^(?:PYTHON[A-Z0-9_]*|(?:${[
+    // Runtimes and interpreters.
+    "NODE",
+    "DENO",
+    "BUN",
+    "BUNX",
+    "TS_NODE",
+    "TSX",
+    "PYTHON",
+    "RUBY",
+    "PERL",
+    "PHP",
+    "LUA",
+    "LUAJIT",
+    "JAVA",
+    "KOTLIN",
+    "SCALA",
+    "GROOVY",
+    "CLOJURE",
+    "CLJ",
+    "ERL",
+    "ERLC",
+    "ESCRIPT",
+    "ELIXIR",
+    "IEX",
+    "MIX",
+    "DOTNET",
+    "R",
+    "RSCRIPT",
+    "JULIA",
+    "GO",
+    "SWIFT",
+    "DART",
+    "GHC",
+    "GHCI",
+    "RUNGHC",
+    "OCAML",
+    "RAKU",
+    "TCLSH",
+    "WISH",
+    "OSASCRIPT",
+    "PWSH",
+    "POWERSHELL",
+    // Package managers and build tools.
+    "NPM",
+    "NPX",
+    "YARN",
+    "PNPM",
+    "COREPACK",
+    "GEM",
+    "BUNDLE",
+    "PIP",
+    "PIPX",
+    "UV",
+    "UVX",
+    "POETRY",
+    "CONDA",
+    "MAMBA",
+    "CARGO",
+    "RUSTUP",
+    "RUSTC",
+    "MVN",
+    "MAVEN",
+    "GRADLE",
+    "SBT",
+    "ANT",
+    "LEIN",
+    "CABAL",
+    "STACK",
+    "OPAM",
+    // Shells.
+    "SH",
+    "BASH",
+    "ZSH",
+    "FISH",
+    "DASH",
+    "KSH",
+    "CSH",
+    "TCSH",
+    // Libraries, the platform, the loader, FUSHI.
+    "OPENSSL",
+    "SSL",
+    "CURL",
+    "GIT",
+    "XDG",
+    "LC",
+    "DYLD",
+    "LD",
+    "FUSHI",
+  ].join("|")})[0-9]*)_`,
+);
+
+/** A program as the loader compares it: its file name, lower case (`/usr/local/bin/Acme` → `acme`). */
+export function programBase(program: string): string {
+  return (program.split("/").at(-1) ?? "").toLowerCase();
+}
+
+/**
+ * The prefix every name a pack fixes for a program starts with: its file name, upper case, each character
+ * but a letter or digit as `_`, then `_` (`metrics-cli` → `METRICS_CLI_`). A program reads its own variables;
+ * any other name (a runtime's, a library's, the shell's, the platform's) could change what it loads or trusts.
+ */
+export function programEnvPrefix(program: string): string {
+  return `${programBase(program)
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, "_")}_`;
+}
+
+/**
+ * Why a pack may not fix `name` for `program`, or undefined: the program's file name is empty; the program
+ * is a runtime or a tool whose own variables change how it loads code; the name isn't the program's own
+ * (`programEnvPrefix`: so no basic, loader or runtime variable, none of which starts with another program's
+ * prefix); it is the proxy's, which the runner sets; or it is named like a credential
+ * (src/core/process/envshape.ts): a pack's files are read by whoever reads the pack, so what it fixes is no
+ * secret.
+ */
+export function programEnvNameProblem(program: string, name: string): string | undefined {
+  if (!/[a-z0-9]/.test(programBase(program))) return "the program's file name has no letter or digit";
+  const prefix = programEnvPrefix(program);
+  if (RUNTIME_PREFIXES.test(prefix))
+    return `${prefix}* are a runtime's or a tool's own variables, which change how it loads and runs code: a pack fixes none for it`;
+  if (!name.startsWith(prefix) || name.length === prefix.length)
+    return `not the program's own variable: a name starts with ${prefix}`;
+  if (/^(?:HTTPS?|ALL|NO)_PROXY$/.test(name)) return "the runner's sandbox sets it";
+  if (CREDENTIAL_NAMES.some((re) => re.test(name)))
+    return "named like a credential: a pack's files hold no secret (pass one from fushid's environment with a tool's `env`)";
+  return undefined;
+}
 
 export const PackFile = z
   .object({
@@ -863,6 +1055,14 @@ export const PackFile = z
     programs: z
       .record(z.string().regex(PROGRAM_KEY, "a program as command[0] names it"), ProgramSpec)
       .refine((p) => Object.keys(p).length <= 32, "at most 32 programs")
+      .superRefine((programs, ctx) => {
+        for (const [program, spec] of Object.entries(programs))
+          for (const name of Object.keys(spec.env ?? {})) {
+            const problem = programEnvNameProblem(program, name);
+            if (problem)
+              ctx.addIssue({ code: "custom", message: `${name}: ${problem}`, path: [program, "env", name] });
+          }
+      })
       .optional(),
   })
   .strict();

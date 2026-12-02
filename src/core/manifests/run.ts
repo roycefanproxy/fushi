@@ -18,7 +18,7 @@ import type { AuditLog } from "../audit/index.ts";
 import { type HostReachability, NETWORK_FAILURE, unreachableHint } from "../network/reachability.ts";
 import { hardenGit } from "../process/git-safe.ts";
 import { type CapturedStream, type SpawnResult, spawnProcess } from "../process/spawn.ts";
-import type { Secrets } from "../secrets/file.ts";
+import { childEnvDrops, type Secrets } from "../secrets/file.ts";
 import { grantRefusal } from "../sessions/writescope.ts";
 import { type ArgAliases, hasAliases } from "./aliases.ts";
 import { aliasNote, type BuiltCall, buildCall, capOutput, type RepoSet, selectLines } from "./build.ts";
@@ -184,8 +184,17 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
   const spawned = hardenGit(call.argv, call.hosts);
   let prepared: Awaited<ReturnType<RunnerSandbox["prepare"]>>;
   let scope: { tmp: string; dirs: string[] } | undefined;
+  // A fixed value the child's environment would drop (its name is a loaded secret's, or it holds one's
+  // value): the call is refused, not run without it, so a policy it carries never silently goes.
+  const lost = call.setEnv ? childEnvDrops(call.setEnv, options.secrets) : [];
   try {
-    if (call.writes) {
+    if (lost.length > 0)
+      prepared = {
+        refused: `its pack's fixed ${lost
+          .map((l) => `${l.name} (${l.by === "name" ? "a loaded secret's name" : "holds a loaded secret"})`)
+          .join(", ")} would be dropped, so it doesn't run without ${lost.length === 1 ? "it" : "them"}`,
+      };
+    else if (call.writes) {
       const s = writeScope(call.writes.dirs, options);
       if ("refused" in s) prepared = { refused: s.refused };
       else if (!sandbox.writeScopes) {
@@ -224,12 +233,24 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
       reason: prepared.refused,
     };
   }
+  const runnerEnv: Record<string, string> = {
+    ...spawned.env,
+    ...prepared.env,
+    ...(scope ? { TMPDIR: scope.tmp } : {}),
+  };
+  // The pack's fixed variables the child got: those the runner's own don't replace.
+  const fixedSet = call.setEnv
+    ? Object.keys(call.setEnv)
+        .filter((n) => !(n in runnerEnv))
+        .sort()
+    : [];
   let run: SpawnResult | undefined;
   let startError: string | undefined;
   try {
     run = await spawnProcess(prepared.argv, {
       env: { kind: "allowlist", extra: call.env },
-      set: { ...spawned.env, ...prepared.env, ...(scope ? { TMPDIR: scope.tmp } : {}) },
+      // The pack's fixed values first: the runner's own (git's, the proxy's, TMPDIR) always win.
+      set: { ...call.setEnv, ...runnerEnv },
       secrets: options.secrets,
       ...(options.baseEnv ? { baseEnv: options.baseEnv } : {}),
       cwd: scope?.tmp ?? options.cwd ?? tmpdir(),
@@ -341,6 +362,7 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
       args: call.args,
       ...(call.aliased ? { aliased: call.aliased } : {}),
       env: call.env,
+      ...(fixedSet.length > 0 ? { setEnv: fixedSet } : {}),
       exitCode: result.exitCode,
       timedOut: result.timedOut,
       truncated: result.truncated,
