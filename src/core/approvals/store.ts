@@ -36,6 +36,8 @@ export interface ToolCallAction {
 
 /** A publish card's text: its title, what is published, and the Approve button's word. */
 export interface PublishShown {
+  /** The approval's kind where it is listed (default `publish`), e.g. `skills_request` for a skills change. */
+  kind?: string;
   title: string;
   /** One line: what goes where. */
   summary: string;
@@ -562,7 +564,11 @@ export function describe(
     });
   }
   if (action.publish)
-    return shown({ kind: "publish", summary: action.publish.summary, detail: action.publish.detail });
+    return shown({
+      kind: action.publish.kind ?? "publish",
+      summary: action.publish.summary,
+      detail: action.publish.detail,
+    });
   const input = (typeof action.input === "object" && action.input !== null ? action.input : {}) as Record<
     string,
     unknown

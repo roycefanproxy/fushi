@@ -168,6 +168,10 @@ export const FUSHI_RESULTS: Readonly<Record<string, "local" | "self" | "outside"
   workspace_request: "outside",
   workspace: "self",
   workspace_fetch: "outside",
+  // FUSHI's own state: the lock, the pins, and skills' descriptions from the pinned snapshots, the loaded
+  // packs and the registered repos, the same text their sessions load as instructions.
+  skills_list: "local",
+  skills_request: "local",
   job_draft: "local",
   follow_up: "local",
   follow_up_cancel: "local",

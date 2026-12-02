@@ -77,6 +77,7 @@ import {
   realSourceGit,
   repoSnapshotDir,
   SkillManager,
+  SkillRequests,
   SkillSets,
   SkillSources,
   type SnapshotInfo,
@@ -1323,6 +1324,23 @@ function sessionsAndRouting(
     // Its write re-reads the lock, whose change reloads the packs (LockSource's onChange): nothing more.
     exclusive: (fn) => skillSources.exclusive(fn),
   });
+  // Skills, through FUSHI (2026-12-02): an owner DM session's `skills_list` reads what the skills command's
+  // read verbs answer; its `skills_request` plans a change with the manager's own checks, and only the
+  // owner's tap applies it through the same enable/disable. `check` raises a source's update card.
+  const skillsWiring: SkillsWiring = { skillManager, skillSources, packs, repos };
+  const skillRequests = new SkillRequests({
+    manager: skillManager,
+    // The read verbs only, and no source's fetch error (git's words, which may quote the remote).
+    read: async (args) => (await skillsRead(skillsWiring, args, { errors: false })) ?? SKILLS_USAGE,
+    // As the scheduled check: a head touching none of the watched paths is skipped, never forced.
+    check: async (source) => {
+      const ids = source ? [source] : skillSources.configured();
+      const lines: string[] = [];
+      for (const id of ids) lines.push(await skillSources.check(id));
+      return lines.join("\n");
+    },
+    configured: () => skillSources.configured(),
+  });
   // A session's typed tool that timed out or failed on the network: fushid checks whether its declared
   // hosts answer at all (each answer kept a minute), and `fushi doctor` checks every loaded tool's.
   const reachability = new HostReachability();
@@ -1969,6 +1987,7 @@ function sessionsAndRouting(
     hostBlocked: (blocked) => void hosts.blocked(blocked),
     writeGrants,
     workspace,
+    skillRequests,
     groupAsks: desk,
     // T12: coding sessions' `draft_mr`, close hook, card lines, live web hosts and the repo's own settings.
     coding: {
@@ -2238,10 +2257,16 @@ function sessionsAndRouting(
   };
 }
 
-type Wired = ReturnType<typeof sessionsAndRouting>;
+/** What the skills command reads and writes: the owner's `/fushi skills …`, and an owner session's requests. */
+interface SkillsWiring {
+  skillManager: SkillManager;
+  skillSources: SkillSources;
+  packs: ReturnType<typeof installedPacks>;
+  repos: RepoSource;
+}
 
 /** Skills and packs: what `/fushi skills` and `fushi skills` show. */
-async function skillsOf(s: Wired) {
+async function skillsOf(s: SkillsWiring) {
   const off = await s.skillManager.offCounts().catch(() => undefined);
   return skillsStatus({
     ...(off ? { off } : {}),
@@ -2267,19 +2292,14 @@ const SKILLS_CHUNK_LINES = 60;
  * `/fushi skills [available [<source>] | enable <kind> <skill> | disable <kind> <skill> | show <skill> |
  * pin <source> <commit> | check [<source>]]`.
  */
-async function skillsCommand(s: Wired, args: readonly string[], by: string): Promise<string | string[]> {
+async function skillsCommand(
+  s: SkillsWiring,
+  args: readonly string[],
+  by: string,
+): Promise<string | string[]> {
   const [verb, ...rest] = args;
-  if (verb === undefined) return skillsLines(await skillsOf(s), s.skillSources.sourceLines()).join("\n");
-  if (verb === "available" && rest.length <= 1) {
-    const r = await s.skillManager.available(rest[0]);
-    if (!r.ok) return r.text ?? "No such source.";
-    const watching = rest[0] ? await s.skillSources.watching(rest[0]) : undefined;
-    const lines = [...catalogueLines(r.catalogue), ...(watching ? [watching] : [])];
-    const out: string[] = [];
-    for (let i = 0; i < lines.length; i += SKILLS_CHUNK_LINES)
-      out.push(lines.slice(i, i + SKILLS_CHUNK_LINES).join("\n"));
-    return out.length === 1 ? (out[0] as string) : out;
-  }
+  const read = await skillsRead(s, args, { errors: true });
+  if (read !== undefined) return read;
   if ((verb === "enable" || verb === "disable") && rest.length === 2) {
     const [kind, skill] = rest as [string, string];
     const r =
@@ -2287,10 +2307,6 @@ async function skillsCommand(s: Wired, args: readonly string[], by: string): Pro
         ? await s.skillManager.enable(kind, skill, by)
         : await s.skillManager.disable(kind, skill, by);
     return r.text;
-  }
-  if (verb === "show" && rest.length === 1) {
-    const r = await s.skillManager.show(rest[0] as string);
-    return r.ok ? showLines(r).join("\n") : r.text;
   }
   if (verb === "pin" && rest.length === 2)
     return s.skillSources.pin(rest[0] as string, rest[1] as string, by);
@@ -2303,6 +2319,36 @@ async function skillsCommand(s: Wired, args: readonly string[], by: string): Pro
     return lines.join("\n");
   }
   return SKILLS_USAGE;
+}
+
+/**
+ * The skills command's read verbs (`/fushi skills`, `available [<source>]`, `show <skill>`), for the owner
+ * and for an owner session's `skills_list`; undefined for any other argv. `errors`: a source's last failed
+ * check shows git's error (the owner's view), or only that it failed (a session's).
+ */
+async function skillsRead(
+  s: SkillsWiring,
+  args: readonly string[],
+  o: { errors: boolean },
+): Promise<string | string[] | undefined> {
+  const [verb, ...rest] = args;
+  if (verb === undefined)
+    return skillsLines(await skillsOf(s), s.skillSources.sourceLines({ errors: o.errors })).join("\n");
+  if (verb === "available" && rest.length <= 1) {
+    const r = await s.skillManager.available(rest[0]);
+    if (!r.ok) return r.text ?? "No such source.";
+    const watching = rest[0] ? await s.skillSources.watching(rest[0]) : undefined;
+    const lines = [...catalogueLines(r.catalogue), ...(watching ? [watching] : [])];
+    const out: string[] = [];
+    for (let i = 0; i < lines.length; i += SKILLS_CHUNK_LINES)
+      out.push(lines.slice(i, i + SKILLS_CHUNK_LINES).join("\n"));
+    return out.length === 1 ? (out[0] as string) : out;
+  }
+  if (verb === "show" && rest.length === 1) {
+    const r = await s.skillManager.show(rest[0] as string);
+    return r.ok ? showLines(r).join("\n") : r.text;
+  }
+  return undefined;
 }
 
 const SKILLS_USAGE =

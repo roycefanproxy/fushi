@@ -969,6 +969,8 @@ Integrations reach FUSHI as **packs**: tool manifests, which declare the typed t
 
 > **Being redesigned, separately:** skills come from pinned sources selected per session kind, and packs hold tools, policy and knowledge. The rest of this section describes what M0 runs today.
 
+The owner turns each kind's skills on and off with `/fushi skills …`, or by asking FUSHI in the DM: `skills_list` reads, and `skills_request` changes nothing before the owner's tap on a card that names each skill, where it comes from and what it does. Skill sources stay the owner's own config change.
+
 Claude Code loads skills from the session's working directory (`.claude/skills/`), the user's `~/.claude/skills/` and enabled plugins; subagents come from `.claude/agents/` or the SDK's agents option. FUSHI owner sessions run in their persona's directory, so they see repo skills only if they are put there.
 
 | Option | How | Good | Bad |

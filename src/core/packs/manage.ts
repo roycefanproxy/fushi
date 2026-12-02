@@ -8,6 +8,7 @@
 // Names, as the lock reads them: `<source>:<skill>` is a pinned source's skill; a bare name is a loaded
 // pack's skill (owner) or the repo's own (coding/<repo>, at each session's base commit). A bare name no pack
 // (or the repo) has is taken as the one pinned source that has it; two such sources make it ambiguous.
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join, posix } from "node:path";
 import { parse } from "yaml";
@@ -109,7 +110,68 @@ interface RepoSkills {
   descriptions: Record<string, string>;
 }
 
+/** What `#check` found: why not, nothing to change, or the change to write. */
+type Checked =
+  | { refusal: string }
+  | { noop: string; entry: string }
+  | { go: { kind: SkillKind; entry: string; list: string[]; lock: Lock; where: Where | undefined } };
+
+/** `preview`: why not; nothing would change; or the entry, its kind, where it comes from and what it does. */
+export type Preview =
+  | { ok: false; text: string }
+  | { ok: true; noop: true; entry: string; text: string }
+  | {
+      ok: true;
+      noop: false;
+      kind: SkillKind;
+      entry: string;
+      /** Where it comes from, for the card (`team at 1a2b3c4d5e6f (skills/beta)`, `pack acme`). */
+      from: string;
+      /** Where it comes from, exactly (a source's full pinned commit, a repo's read commit): a tap's check. */
+      place: string;
+      description?: string;
+    };
+
 const short = (c: string | undefined) => (c ? c.slice(0, 12) : "none");
+/** A description, on a change's card. */
+export const PREVIEW_DESCRIPTION_CHARS = 160;
+
+/** Where an entry comes from: the card's words, and the exact place a tap checks again. */
+function placeOf(
+  where: Where | undefined,
+  entry: string,
+  ref: { source?: string | undefined; name: string },
+  kind: SkillKind,
+  lock: Lock,
+  content?: string,
+): { from: string; place: string } {
+  switch (where?.from) {
+    case "source":
+      return {
+        from: `${where.id} at ${short(where.commit)} (${where.folder})`,
+        place: `source ${where.id}@${where.commit} ${where.folder}`,
+      };
+    case "pack":
+      return { from: `pack ${where.pack}`, place: `pack ${where.pack} ${ref.name}` };
+    case "repo":
+      // By the folder's content, not the read commit: an unrelated fetch keeps the card good.
+      return {
+        from: `${where.repo.id}'s own (read at each session's base commit)`,
+        place: `repo ${where.repo.id} ${where.folder} ${content ?? `@${where.commit}`}`,
+      };
+    default: {
+      const pin = ref.source ? lock.pins.get(ref.source) : undefined;
+      return {
+        from: ref.source
+          ? `${ref.source} at ${short(pin)}`
+          : kind === "owner"
+            ? "a pack's (not loaded now)"
+            : `${kind.slice("coding/".length)}'s own (not found now)`,
+        place: `lock ${entry}${pin ? `@${pin}` : ""}`,
+      };
+    }
+  }
+}
 const KIND = /^coding\/(.+)$/;
 
 export class SkillManager {
@@ -297,58 +359,106 @@ export class SkillManager {
 
   #write(op: "add" | "remove", rawKind: string, raw: string, by: string): Promise<Reply> {
     const run = async (): Promise<Reply> => {
-      const verb = op === "add" ? "enable" : "disable";
-      const refuse = (text: string, refs: Record<string, unknown> = {}): Reply => {
+      const c = await this.#check(op, rawKind, raw);
+      if ("refusal" in c) {
         this.#o.audit.write({
           actor: by,
-          kind: `skills.${verb}`,
+          kind: `skills.${op === "add" ? "enable" : "disable"}`,
           decision: "refused",
-          reason: text.slice(0, 300),
-          refs: { kind: rawKind.slice(0, 80), entry: raw.slice(0, 120), ...refs },
+          reason: c.refusal.slice(0, 300),
+          refs: { kind: rawKind.slice(0, 80), entry: raw.slice(0, 120) },
         });
-        return { ok: false, changed: false, text };
-      };
-      const lock = this.#o.lock.current();
-      const k = this.#kind(rawKind, lock, op);
-      if ("refusal" in k) return refuse(k.refusal);
-      const kind = k.kind;
-      if (!SKILL_ENTRY.test(raw))
-        return refuse(
-          `\`${raw.slice(0, 80)}\` isn't a skill name: \`<source>:<skill>\` (a pinned source's), or a bare name (a pack's, or the repo's own for coding sessions).`,
-        );
-      const packNames = this.#o.packSkills().map((p) => p.name);
-      const list = skillsFor(lock, kind, packNames);
-      const who = kind === "owner" ? "owner sessions" : `${kind} sessions`;
-      if (op === "remove") {
-        const ref = parseSkillEntry(raw);
-        const entry =
-          list.find((e) => e === raw) ??
-          (ref.source === undefined ? list.find((e) => parseSkillEntry(e).name === ref.name) : undefined);
-        if (!entry)
-          return { ok: true, changed: false, text: `\`${raw}\` is already off for ${who}: nothing changed.` };
-        return this.#commit(op, kind, entry, list, lock, by, undefined);
+        return { ok: false, changed: false, text: c.refusal };
       }
-      const r = await this.#resolve(kind, raw, lock);
-      if ("refusal" in r) return refuse(r.refusal);
-      if (list.includes(r.entry))
-        return {
-          ok: true,
-          changed: false,
-          text: `\`${r.entry}\` is already on for ${who}: nothing changed.`,
-        };
-      const name = parseSkillEntry(r.entry).name;
-      const clash = list.find((e) => parseSkillEntry(e).name === name);
-      if (clash)
-        return refuse(
-          `${kind === "owner" ? "Owner" : kind} sessions already have a skill named ${name} (\`${clash}\`): two skills of one name can't both load. \`/fushi skills disable ${kind} ${clash}\` first.`,
-        );
-      if (list.length >= 200)
-        return refuse(
-          `${kind === "owner" ? "Owner" : kind} sessions have 200 skills already, the most the lock holds.`,
-        );
-      return this.#commit(op, kind, r.entry, list, lock, by, r.where);
+      if ("noop" in c) return { ok: true, changed: false, text: c.noop };
+      const g = c.go;
+      return this.#commit(op, g.kind, g.entry, g.list, g.lock, by, g.where);
     };
     return this.#o.exclusive ? this.#o.exclusive(run) : run();
+  }
+
+  /**
+   * What `enable` or `disable` would do, read-only and unaudited (the caller decides what a refusal means):
+   * the lock entry and where it comes from, `noop` when nothing would change, or why not.
+   */
+  async preview(op: "enable" | "disable", rawKind: string, raw: string): Promise<Preview> {
+    const c = await this.#check(op === "enable" ? "add" : "remove", rawKind, raw);
+    if ("refusal" in c) return { ok: false, text: c.refusal };
+    if ("noop" in c) return { ok: true, noop: true, entry: c.entry, text: c.noop };
+    const { kind, entry, lock } = c.go;
+    // A disable names a lock entry: where it reads from now, when it still resolves to itself.
+    let where = c.go.where;
+    if (where === undefined) {
+      const r = await this.#resolve(kind, entry, lock).catch(() => undefined);
+      if (r && !("refusal" in r) && r.entry === entry) where = r.where;
+    }
+    const ref = parseSkillEntry(entry);
+    const content =
+      where?.from === "repo" ? await this.#folderContent(where).catch(() => undefined) : undefined;
+    const at = placeOf(where, entry, ref, kind, lock, content);
+    const description = where ? await this.#describe(where, ref.name) : undefined;
+    return { ok: true, noop: false, kind, entry, ...at, ...(description ? { description } : {}) };
+  }
+
+  /**
+   * A repo's own skill's folder, by content: its files' modes, blob IDs and paths at the read commit, hashed.
+   * A fetch that leaves the folder alone keeps it; a change to the skill changes it.
+   */
+  async #folderContent(where: Extract<Where, { from: "repo" }>): Promise<string | undefined> {
+    const git = this.#o.repoGit;
+    if (!git) return undefined;
+    const dir = [(where.repo.skillsDir ?? "").replace(/\/+$/, ""), where.folder]
+      .filter((x) => x !== "")
+      .join("/");
+    const lines = (await git.lsTree(where.repo.gitDir, where.commit, [dir]))
+      .filter((e) => e.path.startsWith(`${dir}/`))
+      .map((e) => `${e.mode} ${e.sha} ${e.path.slice(dir.length + 1)}`)
+      .sort();
+    return createHash("sha256").update(lines.join("\n")).digest("hex").slice(0, 16);
+  }
+
+  /** The description of the skill exactly where it resolved: its own SKILL.md, never another of its name. */
+  async #describe(where: Where, name: string): Promise<string | undefined> {
+    if (where.from !== "repo") return skillDescription(readText(where.file), PREVIEW_DESCRIPTION_CHARS);
+    return (await this.#repoSkills(where.repo)).descriptions[name];
+  }
+
+  /** The checks `enable` and `disable` make before writing: the kind, the name, what's on now. */
+  async #check(op: "add" | "remove", rawKind: string, raw: string): Promise<Checked> {
+    const lock = this.#o.lock.current();
+    const k = this.#kind(rawKind, lock, op);
+    if ("refusal" in k) return { refusal: k.refusal };
+    const kind = k.kind;
+    if (!SKILL_ENTRY.test(raw))
+      return {
+        refusal: `\`${raw.slice(0, 80)}\` isn't a skill name: \`<source>:<skill>\` (a pinned source's), or a bare name (a pack's, or the repo's own for coding sessions).`,
+      };
+    const packNames = this.#o.packSkills().map((p) => p.name);
+    const list = skillsFor(lock, kind, packNames);
+    const who = kind === "owner" ? "owner sessions" : `${kind} sessions`;
+    if (op === "remove") {
+      const ref = parseSkillEntry(raw);
+      const entry =
+        list.find((e) => e === raw) ??
+        (ref.source === undefined ? list.find((e) => parseSkillEntry(e).name === ref.name) : undefined);
+      if (!entry) return { noop: `\`${raw}\` is already off for ${who}: nothing changed.`, entry: raw };
+      return { go: { kind, entry, list, lock, where: undefined } };
+    }
+    const r = await this.#resolve(kind, raw, lock);
+    if ("refusal" in r) return { refusal: r.refusal };
+    if (list.includes(r.entry))
+      return { noop: `\`${r.entry}\` is already on for ${who}: nothing changed.`, entry: r.entry };
+    const name = parseSkillEntry(r.entry).name;
+    const clash = list.find((e) => parseSkillEntry(e).name === name);
+    if (clash)
+      return {
+        refusal: `${kind === "owner" ? "Owner" : kind} sessions already have a skill named ${name} (\`${clash}\`): two skills of one name can't both load. \`/fushi skills disable ${kind} ${clash}\` first.`,
+      };
+    if (list.length >= 200)
+      return {
+        refusal: `${kind === "owner" ? "Owner" : kind} sessions have 200 skills already, the most the lock holds.`,
+      };
+    return { go: { kind, entry: r.entry, list, lock, where: r.where } };
   }
 
   #commit(
@@ -643,7 +753,7 @@ function readText(file: string): string | undefined {
 }
 
 /** A SKILL.md's front matter `description`, on one line, cut short; undefined when it has none. */
-export function skillDescription(text: string | undefined): string | undefined {
+export function skillDescription(text: string | undefined, max = DESCRIPTION_CHARS): string | undefined {
   if (!text) return undefined;
   const m = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
   if (!m) return undefined;
@@ -656,7 +766,7 @@ export function skillDescription(text: string | undefined): string | undefined {
   if (typeof d !== "string") return undefined;
   const one = d.replace(/\s+/g, " ").trim();
   if (one === "") return undefined;
-  return one.length > DESCRIPTION_CHARS ? `${one.slice(0, DESCRIPTION_CHARS - 1).trimEnd()}…` : one;
+  return one.length > max ? `${one.slice(0, max - 1).trimEnd()}…` : one;
 }
 
 /** `text` cut to at most `max` characters at a line end. */

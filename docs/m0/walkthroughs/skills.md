@@ -239,6 +239,27 @@ The owner's DM and the terminal take the same verbs. At the terminal they go thr
 
 `/fushi skills pin` and `/fushi skills check` stay in the DM.
 
+## 6c. Through FUSHI (owner decision 2026-12-02)
+
+The owner can also ask FUSHI in the DM ("turn off the team's metrics skills"). An owner DM session has two tools for it, on the same code as the commands above:
+
+| Tool | What it does |
+|---|---|
+| `skills_list` | read-only: `status`, `available [source]` or `show <skill>`, exactly what `/fushi skills` answers (a source's failed check shows as `(failed)`, without git's error), cut at 12,000 characters |
+| `skills_request` | `enable` or `disable` up to 8 skills for one kind (`owner` or `coding/<repo>`), behind a card; or `check [source]`, once a turn, which looks for an update as the scheduled check does (a head touching none of the watched paths is skipped, never forced) and whose card's Pin is the tap |
+
+- **Refused before any card,** each with one line (audited `guard.refused` or `guard.request`):
+  - a turn that isn't the owner's own message in the DM: an alert, someone else's message, a scheduled run (job runs aren't offered either tool);
+  - a session that read outside content: skills change only from a clean conversation, so the reply says to send `/fushi new` and ask again;
+  - an action other than enable, disable or check;
+  - what `enable` and `disable` would refuse (an unknown kind or skill, kind `group`, a name clash), a request with nothing to change, more than 8;
+  - one skill named twice by any of its names (`beta` and `team:beta`), or two skills of one name (`aaa:dup` and `bbb:dup`), which can't both load.
+- **The card** names each skill, where it resolved (`<source> at <commit> (<folder>)`, a pack, the repo's own) and that skill's own description; what's already so; that lock.yaml is backed up first; and what happens to running conversations. Approve is the action's own word (Enable, Disable).
+- **What the tap runs is pinned:** the guard stores the card's text and the input fushid planned (each skill's lock entry and exactly where it resolved: a source's full pinned commit, a pack and skill name, a repo's own skill by its folder's content) with the approval, as a publish card's, listed as kind `skills_request`. On the tap exactly that input runs, once. fushid plans those entries again first: for an enable, if any now resolves elsewhere (the pin moved, a repo gained a skill of that name, the repo's skill itself changed; an unrelated fetch doesn't count), nothing is applied and the reply says to ask again. A disable only needs each entry still on the list.
+- **Applied** through the same `enable`/`disable`, with the approval named as who did it (`skills.enable`/`skills.disable` with actor `owner (<approval>)`), plus one `skills.request` row from the session (`done`, `unchanged`, `refused`, or for a check `done`/`failed`). A replay of the approved call asks again. Decline or expiry changes nothing.
+- **After an owner change,** the asking session's process restarts after its turn and resumes the conversation with the new set. Other conversations keep theirs until `/fushi new`.
+- **Not here:** adding, removing or editing a skill source (`skills.sources` in config.yaml) stays the owner's own config change, because it brings new code onto the machine.
+
 ## 6b. Which updates get a card: `paths`
 
 An update card for a source is offered only when the change from the pin to the branch's head touches a file under the source's watched paths, or a script a loaded pack's tool runs (`{source:<id>}/…`, §3). The snapshot still holds the whole tree.

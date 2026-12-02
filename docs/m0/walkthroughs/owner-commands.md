@@ -139,6 +139,7 @@ Unanswered, they're skipped at 09:15 tomorrow.
 | 6 | `/fushi voice off` / `on` | persona config `voice.on`, written like `sessions.internalHosts` (validated, atomic, comments kept); the session header and reply path read it | "Voice off: plain replies, only ✅/👀 reactions." |
 | 7 | `/fushi stickers off` / `on` | persona config `voice.stickers` | "Stickers off." |
 | 8 | `/fushi sticker` as a reply to a sticker in the DM | the sticker label card (built separately) | its label and explanation card |
+| 9 | `/fushi skills …`, or asking FUSHI ("turn off the team's metrics skills") | skills management ([skills walkthrough §6a](skills.md)); asked in words, the owner session's `skills_list` and `skills_request` ([§6c](skills.md)): a change waits for the owner's tap on a card naming each skill | the lock's lists, or the card, then "Disabled `team:querying-metrics` for owner sessions …" |
 
 ### h. Input that isn't a command
 

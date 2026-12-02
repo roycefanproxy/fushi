@@ -661,7 +661,7 @@ export class ApprovalDesk {
       form: "approval",
       title: redact(p.title),
       summary: [
-        `**Asked by** session ${a.sessionId}${label ? ` (${label})` : ""} in ${where}${a.requestedBy ? `, for ${a.requestedBy}` : ""}`,
+        `**Asked by** session ${a.sessionId}${label ? ` (${label})` : ""} in ${where}${a.requestedBy ? `, for ${a.requestedBy}` : ""}${p.kind === "skills_request" ? ", on your own message" : ""}`,
         `**Expires** ${shortTime(a.expiresAt)} (then it's denied) · ${a.approvalId}`,
       ].join("\n"),
       action: a.action.detail,

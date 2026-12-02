@@ -50,6 +50,15 @@ import {
 } from "./manager-requests.ts";
 import { cleanCard, questionKey, research, researchState } from "./manager-research.ts";
 import {
+  CHECK_FAILED,
+  SKILLS_REQUEST,
+  skillsKey,
+  skillsList,
+  skillsPinned,
+  skillsRefusal,
+  skillsRequest,
+} from "./manager-skills.ts";
+import {
   builtinsFor,
   groupAsk,
   ownerTurn,
@@ -325,6 +334,31 @@ export function fushiToolsFor(
       ? {
           workspaceRequest: (a: Record<string, unknown> & { action: string; command?: string | undefined }) =>
             workspaceRequest(o, live(), a, installContext(build, row), o.brew, o.packageTool),
+        }
+      : {}),
+    // 2026-12-02: its skills, read; a change held for the owner's tap, or a source's update card.
+    ...(o.skillRequests && !job
+      ? {
+          ...(has("skills_list")
+            ? {
+                skillsList: (a: {
+                  view?: "status" | "available" | "show" | undefined;
+                  source?: string | undefined;
+                  skill?: string | undefined;
+                }) => skillsList(o, a),
+              }
+            : {}),
+          ...(has("skills_request")
+            ? {
+                skillsRequest: async (a: Record<string, unknown> & { action: string }) => {
+                  const r = await skillsRequest(o, live(), a);
+                  // FUSHI's own state, but a failed check's error line is git's, which may quote the remote.
+                  if (a.action === "check" && r.ok && CHECK_FAILED.test(r.text))
+                    markCarried(o, live(), ["a git error from a skills source's remote"]);
+                  return r;
+                },
+              }
+            : {}),
         }
       : {}),
     // 2026-11-18: the workspace's live facts, scoped by profile, and a fetch of FUSHI's clone.
@@ -727,13 +761,15 @@ export function guardFor(
           },
         }
       : {}),
-    // `workspace_request`'s own refusals.
-    ...(has("workspace_request")
+    // `workspace_request`'s and `skills_request`'s own refusals.
+    ...(has("workspace_request") || has("skills_request")
       ? {
           refuse: (tool: string, input: Record<string, unknown>) =>
-            tool === WORKSPACE_REQUEST
+            tool === WORKSPACE_REQUEST && has("workspace_request")
               ? workspaceRefusal(o, live(), row, input, installContext(build, row))
-              : undefined,
+              : tool === SKILLS_REQUEST && has("skills_request")
+                ? skillsRefusal(o, live(), row, input)
+                : undefined,
         }
       : {}),
     // The owner's tap: a `workspace_request` action, and a post after owner-only or restricted knowledge (T14).
@@ -754,6 +790,13 @@ export function guardFor(
           },
         }
       : {}),
+    // A `skills_request` change: its card and the input it pins (each skill's entry and place), as publish.
+    ...(has("skills_request") && o.skillRequests
+      ? {
+          pinned: (tool: string, input: Record<string, unknown>) =>
+            tool === SKILLS_REQUEST ? skillsPinned(o, input) : undefined,
+        }
+      : {}),
     // Safeguards §2.3: only a coding session whose reads aren't restricted gets publish cards. Synchronous for
     // every other tool: the guard's decision stays in the same tick.
     ...((offers(profile, "push_branch") || offers(profile, "draft_mr")) && publishNeedsCard(coding)
@@ -767,6 +810,11 @@ export function guardFor(
       if (tool === WORKSPACE_REQUEST) {
         l.approvedRequests ??= new Map();
         l.approvedRequests.set(requestKey(input), approvalId);
+        return;
+      }
+      if (tool === SKILLS_REQUEST) {
+        l.approvedRequests ??= new Map();
+        l.approvedRequests.set(skillsKey(input), approvalId);
         return;
       }
       if (tool === mcpName("post_to_group")) {

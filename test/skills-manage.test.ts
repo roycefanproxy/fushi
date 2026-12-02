@@ -5,7 +5,7 @@
 // skipped quietly; one touching an enabled skill, a shared folder its code imports or a pack script gets a
 // card; explicit `paths` override the default; `/fushi skills check` forces one).
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -533,6 +533,18 @@ async function updates(o: { paths?: string[]; scripts?: Array<{ tool: string; pa
   await sources.ensurePinned();
   return { root, repo, c1, db, lock, lockFile, fake, sources };
 }
+
+describe("skills management: a failed check, as the owner and a session see it", () => {
+  it("the owner's status shows git's error; a session's shows only that it failed", async () => {
+    const u = await updates();
+    rmSync(u.repo.dir, { recursive: true, force: true });
+    assert.match(await u.sources.check("team"), /^team: the fetch failed \(/);
+    assert.match(u.sources.sourceLines()[0] ?? "", /\(failed: .+\)/);
+    const session = u.sources.sourceLines({ errors: false })[0] ?? "";
+    assert.match(session, / \(failed\), /);
+    assert.doesNotMatch(session, /failed: /);
+  });
+});
 
 describe("skills management: update cards only for what you use", () => {
   it("a change touching only unrelated paths is skipped quietly, recorded and shown; a forced check offers it", async () => {

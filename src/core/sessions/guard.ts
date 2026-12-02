@@ -169,6 +169,15 @@ export interface GuardOptions {
     tool: string,
     input: Record<string, unknown>,
   ): PublishHold | undefined | Promise<PublishHold | undefined>;
+  /**
+   * An owner session's request whose input fushid pins and whose card it writes (`skills_request`): like
+   * `publish`, for such a tool the input that runs on approval and the card's text, or why it is refused
+   * without a card; undefined for any other tool (or a call that needs no card).
+   */
+  pinned?(
+    tool: string,
+    input: Record<string, unknown>,
+  ): PublishHold | undefined | Promise<PublishHold | undefined>;
   /** An approved call was released with its recorded input (the post path checks it was approved). */
   approvedCall?(tool: string, input: Record<string, unknown>, approvalId: string): void;
   /**
@@ -509,7 +518,27 @@ export class Guard implements ToolHooks {
         this.#audit("guard.publish", "deny", pub.refused.slice(0, 300), { tool, ...who });
         return deny(pub.refused);
       }
-      return this.#askPublish(tool, pub, toolUseId, sent, signal, who, again0);
+      return this.#askShown(
+        tool,
+        pub,
+        [PUBLISH_REASON],
+        "guard.publish",
+        toolUseId,
+        sent,
+        signal,
+        who,
+        again0,
+      );
+    }
+    // An owner session's request with fushid's pinned input and card (`skills_request`). Every round too.
+    const pin0 = this.#o.pinned?.(tool, input);
+    const pin = pin0 instanceof Promise ? await pin0 : pin0;
+    if (pin !== undefined) {
+      if ("refused" in pin) {
+        this.#audit("guard.request", "deny", pin.refused.slice(0, 300), { tool, ...who });
+        return deny(pin.refused);
+      }
+      return this.#askShown(tool, pin, [], "guard.request", toolUseId, sent, signal, who, again0);
     }
     const verdict0 = (this.#o.classify ?? classify)({ tool, input }, this.#o.risk());
     const held = verdict0.floor ? [] : (this.#o.holdFor?.(tool, input) ?? []);
@@ -563,13 +592,16 @@ export class Guard implements ToolHooks {
   }
 
   /**
-   * A publish call (safeguards §2.3): an unrestricted coding session's push or MR. The recorded input is the
-   * one fushid pinned (`PublishHold.input`: the commit a push sends), and the card shows `shown`; on
-   * approval exactly that input runs.
+   * A call whose input fushid pinned and whose card it wrote: a publish call (safeguards §2.3: an
+   * unrestricted coding session's push or MR; `lead` its reason) or an owner session's request
+   * (`skills_request`). The recorded input is the one fushid pinned (`PublishHold.input`: the commit a push
+   * sends, the skills' entries and places), and the card shows `shown`; on approval exactly that input runs.
    */
-  #askPublish(
+  #askShown(
     tool: string,
     hold: Extract<PublishHold, { input: Record<string, unknown> }>,
+    lead: readonly string[],
+    auditKind: "guard.publish" | "guard.request",
     toolUseId: string,
     sent: Record<string, unknown>,
     signal: AbortSignal,
@@ -578,18 +610,18 @@ export class Guard implements ToolHooks {
   ): ToolDeny | ToolWait {
     const s = this.#o.session;
     if (s.noApprovals !== undefined) {
-      this.#audit("guard.publish", "deny", "job_run", { tool, ...who });
+      this.#audit(auditKind, "deny", "job_run", { tool, ...who });
       return deny(s.noApprovals);
     }
     const requestedBy = s.requestedBy?.();
-    const reasons = [PUBLISH_REASON, ...hold.reasons];
-    this.#audit("guard.publish", "ask", hold.shown.summary.slice(0, 300), { tool, ...who });
+    const reasons = [...lead, ...hold.reasons];
+    this.#audit(auditKind, "ask", hold.shown.summary.slice(0, 300), { tool, ...who });
     const { approval, outcome: decided } = this.#o.approvals.request({
       kind: "risky_action",
       sessionId: s.sessionId,
       chatId: s.chatId,
       ...(requestedBy ? { requestedBy } : {}),
-      reason: hold.reasons[0] ?? PUBLISH_REASON,
+      reason: hold.reasons[0] ?? lead[0] ?? hold.shown.summary,
       action: { kind: "tool_call", tool, input: hold.input, publish: hold.shown },
       riskReasons: reasons,
       outsideContent: s.outside(),

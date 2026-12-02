@@ -578,8 +578,11 @@ export class SkillSources {
     });
   }
 
-  /** `/fushi skills`: the sources, their pins and snapshots kept, and the updates waiting or skipped. */
-  sourceLines(): string[] {
+  /**
+   * `/fushi skills`: the sources, their pins and snapshots kept, and the updates waiting or skipped. A failed
+   * check shows git's error unless `errors` is false (a session's view: git's words may quote the remote).
+   */
+  sourceLines(o: { errors?: boolean } = {}): string[] {
     const lock = this.#o.lock.current();
     const ids = [...new Set([...Object.keys(this.#o.config().sources), ...lock.pins.keys()])].sort();
     const lines: string[] = [];
@@ -595,7 +598,7 @@ export class SkillSources {
       lines.push(
         `- ${id}: pinned ${short(pin)}${check?.head && check.head !== pin ? `, upstream at ${short(check.head)}${skipped}` : ""}` +
           `${check ? `, checked ${check.checkedAt.slice(0, 16).replace("T", " ")}` : ", never checked"}` +
-          `${check?.error ? ` (failed: ${check.error.slice(0, 80)})` : ""}, ${kept} snapshot${kept === 1 ? "" : "s"} kept`,
+          `${check?.error ? (o.errors === false ? " (failed)" : ` (failed: ${check.error.slice(0, 80)})`) : ""}, ${kept} snapshot${kept === 1 ? "" : "s"} kept`,
       );
     }
     return lines;

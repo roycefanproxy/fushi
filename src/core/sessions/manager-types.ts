@@ -20,6 +20,7 @@ import type { ArgAliases } from "../manifests/aliases.ts";
 import type { RunRecord, runTool } from "../manifests/run.ts";
 import type { ToolSpec } from "../manifests/schema.ts";
 import type { HostReachability } from "../network/reachability.ts";
+import type { SkillRequests } from "../packs/requests.ts";
 import type { SkillSet } from "../packs/skillsets.ts";
 import type { PeopleAccess } from "../people/index.ts";
 import type { StreamingChild } from "../process/spawn.ts";
@@ -307,6 +308,12 @@ export interface SessionManagerOptions {
    * `workspace_request` actions besides `install`. Without it those tools aren't offered.
    */
   workspace?: Pick<Workspace, "view" | "fetch" | "plan" | "planClose" | "card" | "run">;
+  /**
+   * Skills, through FUSHI (src/core/packs/requests.ts): an owner DM session's `skills_list`, and its
+   * `skills_request` (a change on the owner's own message and tap; `check` for a source's update card).
+   * Without it those tools aren't offered.
+   */
+  skillRequests?: Pick<SkillRequests, "list" | "plan" | "run">;
   /** Homebrew's absolute path for the install action (tests); found in its usual places by default. */
   brew?: () => string | undefined;
   /** npm's or pnpm's absolute path for the install action (tests); found on the owner's PATH by default. */
@@ -649,7 +656,10 @@ export interface Live {
    * restricted), by `publishKey`, each used once.
    */
   approvedPublish?: Set<string>;
-  /** `workspace_request` calls the owner approved (their input's key → the approval), each run once. */
+  /**
+   * `workspace_request` and `skills_request` calls the owner approved (their input's key, by tool → the
+   * approval), each run once.
+   */
   approvedRequests?: Map<string, string>;
   /** The running process (the runtime's session). */
   agent?: RuntimeSession;

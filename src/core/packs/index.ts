@@ -8,6 +8,7 @@ export * from "./lock.ts";
 export * from "./manage.ts";
 export * from "./persons.ts";
 export * from "./policy.ts";
+export * from "./requests.ts";
 export * from "./skills.ts";
 export * from "./skillsets.ts";
 export * from "./sources.ts";

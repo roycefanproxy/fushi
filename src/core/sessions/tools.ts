@@ -209,6 +209,19 @@ export interface FushiToolsOptions {
   workspaceView?(): Promise<string>;
   /** `workspace_fetch`: fetch FUSHI's clone of a repo now and say its new tip. */
   workspaceFetch?(args: { repo: string }): Promise<{ ok: boolean; text: string }>;
+  /** Skills, through FUSHI (2026-12-02): `skills_list`, what the skills command reads, bounded. */
+  skillsList?(args: {
+    view?: "status" | "available" | "show" | undefined;
+    source?: string | undefined;
+    skill?: string | undefined;
+  }): Promise<{ ok: boolean; text: string }>;
+  /**
+   * `skills_request`: a skill change on the owner's own message and the owner's tap (the guard holds the
+   * call), or `check` for a source's update card.
+   */
+  skillsRequest?(
+    args: Record<string, unknown> & { action: string },
+  ): Promise<{ ok: true; text: string } | { ok: false; reason: string }>;
   /** Manifest tools whose `profiles` include this session's profile. */
   manifest: readonly ToolSpec[];
   /**
@@ -1132,6 +1145,65 @@ export function buildFushiServer(o: FushiToolsOptions): FushiServer {
       ),
     );
   }
+  if (own.has("skills_list") && o.skillsList) {
+    const list = o.skillsList;
+    tools.push(
+      tool(
+        "skills_list",
+        "Your skills, read-only, as the owner's `/fushi skills` shows them: `status` (each session kind's skills, the sources and their pins, updates waiting), `available` (every skill that can be turned on, on or off per kind, with its description; `source` narrows it to one source) or `show` (one skill's SKILL.md and where it comes from).",
+        {
+          view: z.enum(["status", "available", "show"]).optional().describe("What to read (default status)."),
+          source: z.string().max(64).optional().describe("For `available`: one source's skills."),
+          skill: z
+            .string()
+            .max(120)
+            .optional()
+            .describe(
+              "For `show`: a skill as `available` names it (`<source>:<skill>`, or a pack's bare name).",
+            ),
+        },
+        async (args) => {
+          const r = await list(args);
+          return text(r.text, !r.ok);
+        },
+        extras,
+      ),
+    );
+  }
+  if (own.has("skills_request") && o.skillsRequest) {
+    const request = o.skillsRequest;
+    tools.push(
+      tool(
+        "skills_request",
+        "Turn skills on or off for a kind of session, on the owner's own request in this turn only: the owner gets a card showing each skill, where it comes from and what it does, and nothing changes before their tap. Name skills as `skills_list` `available` does. `check` looks for a source's update and puts it on its own card for the owner to pin. Adding or removing a skill source is the owner's config change, not this.",
+        {
+          action: z.enum(["enable", "disable", "check"]).describe("What to do."),
+          kind: z
+            .string()
+            .max(120)
+            .optional()
+            .describe("For `enable` and `disable`: `owner` (your DM sessions) or `coding/<repo>`."),
+          skills: z
+            .array(z.string().max(120))
+            .min(1)
+            .max(8)
+            .optional()
+            .describe("For `enable` and `disable`: the skills, at most 8."),
+          source: z.string().max(64).optional().describe("For `check`: one source (default every source)."),
+          planned: z
+            .array(z.object({ entry: z.string().max(200), place: z.string().max(1000) }))
+            .max(8)
+            .optional()
+            .describe("fushid's own: set on the card the owner approved. Leave it out."),
+        },
+        async (args) => {
+          const r = await request(args);
+          return r.ok ? text(r.text) : text(`not done: ${r.reason}`, true);
+        },
+        extras,
+      ),
+    );
+  }
   if (own.has("job_draft") && o.jobDraft) {
     const draft = o.jobDraft;
     tools.push(
@@ -1335,6 +1407,8 @@ export function buildFushiServer(o: FushiToolsOptions): FushiServer {
     workspace_request: o.workspaceRequest,
     workspace: o.workspaceView,
     workspace_fetch: o.workspaceFetch,
+    skills_list: o.skillsList,
+    skills_request: o.skillsRequest,
     follow_up: o.followUp,
     follow_up_cancel: o.followUpCancel,
     job_result: o.jobResult,
