@@ -371,6 +371,25 @@ export function errorFields(stdout: string, spec: OutputSpec): string | undefine
   return fields.length > 0 ? fields.join("; ") : undefined;
 }
 
+/**
+ * The text, number and boolean values at `paths` of a failed call's JSON output (from its first `{` or `[`
+ * line with `jsonStart`), for `errorTokens` to look in; none when it isn't JSON. Never passed on. Pure.
+ */
+export function failureValues(stdout: string, paths: readonly string[], jsonStart: boolean): string[] {
+  const start = jsonStart ? stdout.search(/^[[{]/m) : 0;
+  let root: Json;
+  try {
+    root = JSON.parse(start > 0 ? stdout.slice(start) : stdout) as Json;
+  } catch {
+    return [];
+  }
+  return paths
+    .flatMap((p) => getAll(root, pathSegments(p)).slice(0, ERROR_VALUES_MAX))
+    .flatMap((v) =>
+      typeof v === "string" ? [v] : typeof v === "number" || typeof v === "boolean" ? [String(v)] : [],
+    );
+}
+
 // ---- timeseries_summary (owner decision 2026-12-01) ----
 //
 // A metric tool's raw JSON is a list of series, each with tags (or a metric name and tags) and its points

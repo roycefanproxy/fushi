@@ -126,6 +126,7 @@ tools:
 | `writable` | the tool's own data and cache folders, the only places besides a per-call temp folder it may write. Recommended for every typed tool ([skills §4b](../m0/walkthroughs/skills.md#4b-writable-on-typed-tools)) |
 | `output` | shaping fushid applies to JSON output before the session sees it: `reduce: log_signatures` (log lines become counted signatures, never raw lines), `reduce: timeseries_summary` (metric series become one table, [below](#time-series-output)), `project` or `drop` (keep or remove paths), `jsonStart`, `errorPath` (a failed call's error, [below](#a-failed-calls-error)) ([skills §4](../m0/walkthroughs/skills.md#4-output-reducers)) |
 | `okExitCodes`, `selectLines`, `fresh`, `window`, `replay` | exit codes that mean success (`[0, 1]` for grep); a line range from two int arguments; how fresh a repo's fetch must be; which arguments are the call's time window (for evals); how evals replay it, `live` (recorded) or `fixture` |
+| `errorTokens`, `retry`, `idempotent` | name a failure's error type by token, looked for in named fields of its output or its stderr; try again after a growing random wait when it names one of `retry.on`, within `timeoutMs`. `retry` needs `idempotent: true`, your promise that running it twice is harmless ([below](#retry-and-error-tokens)) |
 | `role` | `change_open_draft` or `change_status`: a code-host tool fushid runs itself for coding sessions' draft changes, with fixed arguments ([coding walkthrough](../m0/walkthroughs/coding.md)) |
 
 Argument types:
@@ -281,6 +282,40 @@ A bad query then reads `exited with code 1: error.message: unknown metric "http.
 - **Any shaping:** with either reducer, `project`, `drop` or `jsonStart`. On a tool without a reducer, the fields (or the summary alone) replace the failure's projected text and stderr.
 - **Your responsibility:** as with `project`, name fields that hold no user data. An error message that echoes a query's values or a log line passes them on.
 - **Records:** the audit row keeps the summary only (`exited with code 1`), as for every failure; an eval recording keeps the reason the session got.
+
+### Retry and error tokens
+
+Some backends rate-limit each account and document the answer: wait a little, then try again, waiting longer each time. `errorTokens` lets the session tell such a failure from another without seeing the output, and `retry` waits and tries again in the runner:
+
+```yaml
+    output:
+      reduce: log_signatures
+      errorPath: error.message
+    errorTokens:
+      from: [error.code]                 # where to look: JSON fields of a failure, or stderr
+      tokens: [RateLimited, TooManyRequests, QuotaExceeded]
+    idempotent: true                     # your promise: running it twice is harmless
+    retry:
+      on: [RateLimited, TooManyRequests] # tokens of errorTokens that mean "slow down"
+      attempts: 2                        # more tries after the first (1 to 4; default 2)
+      firstWaitSeconds: [5, 30]          # each wait random in [min, max] (default [5, 30]) ...
+      factor: 2                          # ... times factor for each retry before it (1 to 4; default 2)
+```
+
+- **Where tokens are looked for (`from`):** named JSON fields of the failed call's output, their text, number and boolean values only, or `stderr`. The fields' own values reach the session only if `errorPath` names them too.
+- **The JSON:** the failed call's whole stdout is parsed as JSON. With `output.jsonStart` or `errorTokens.jsonStart`, from its first line that starts with `{` or `[`, so log lines a CLI prints before its JSON are skipped. Output that doesn't parse, or that the capture cut short, matches nothing.
+- **A tool that shapes its output** (`output`, `selectLines`) keeps its output from the session, so it looks only in named fields, never stderr, and only under a root its `output.errorPath` names. With `errorPath: [status, error.code]` the roots are `status` and `error`: `from: [error.message]` is allowed, matching error codes inside a message that must not be passed on because it can quote log lines, but `rows[*].flag` is refused. Without `errorPath`, such a tool can't use `errorTokens`.
+- **Pick error codes, never data values:** a token found in a free-text field is a yes or no about that field each call. Error codes reveal next to nothing that way; a name, a country or a role would reveal whose records the output held.
+- **Whole words of the token alphabet:** a token matches only with no letter, digit, `_`, `-` or `.` right before it, none of the first four right after it, and no `.` followed by one of them. So `429` doesn't match `row 14290`, `1.429`, `2024-429` or `429-retries`, but does match the end of `throttled: 429.`
+- **Only real failures:** an exit code outside `okExitCodes`. Never a timeout, a program that couldn't start, a signal or a stop, whose output may be partial.
+- **`errorTokens` alone:** a failure's reason ends with the tokens found, such as `[matched: RateLimited]`, so the session knows the backend asked it to slow down even when `errorPath` or a reducer keeps every other word from it. A success, or a failure without a token, adds nothing.
+- **When `retry` runs again:** when a failure names one of `on`, which must be tokens of `errorTokens`. Each wait is drawn afresh, random in `firstWaitSeconds` times `factor` for each retry before it, so callers never retry in step.
+- **Within `timeoutMs`:** the whole call, tries and waits together, stays within the tool's `timeoutMs`, counted in wall-clock time (a Mac that sleeps during a wait uses up the budget, and a clock set back counts as the budget used up). A retry is made only when its wait leaves at least a second, a try starts only with a second or more left, and it runs only for the time left. Set `timeoutMs` to cover the tries you want.
+- **Waiting retries are limited:** across all sessions and jobs, at most 2 retries of one tool wait at once, and at most 1 for each session. Past either, a call fails straight away with `[not retried: the tool is busy]`, which doesn't say whose waits they are.
+- **`idempotent: true` is required, and it's your promise:** running the command twice is harmless. It reads, or what it writes (a CLI refreshing its token cache in its `writable` folder) comes out the same however often it runs. A `risky` tool (each call waits for your tap), a `role` tool (fushid runs it once and reads its answer) or a passthrough tool (its argv is the session's) can't retry.
+- **What the session reads:** a success that took more than one try says so in its note (`succeeded on try 2 (retried after RateLimited)`); a failure says how many tries it took (`[tried 3 times, retrying after RateLimited]`). Stopping the session stops a wait, and a try that never started isn't counted.
+- **Tokens, never text:** each token is 2 to 64 ASCII letters, digits, `_`, `-` or `.`, at most 8 in `on` and 16 in `errorTokens`. The text they're matched in still goes nowhere: not to the session, not to the audit row.
+- **Records:** the call still writes one audit row. It lists each retry (the try that followed, the failed try's exit code, the token and the wait) and `matched` for the error tokens. All three settings are part of the tool's manifest hash. The pack card lists them, and a tool that newly retries, or retries more, gets the warning line "runs again on its own up to N times", ending "and writes `<folder>` on each try" when it has `writable` folders.
 
 ### Passthrough tools
 

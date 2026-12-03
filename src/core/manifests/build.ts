@@ -7,10 +7,12 @@ import { checkPassthrough } from "./passthrough.ts";
 import type { ShapeArgs } from "./reduce.ts";
 import {
   type DataClass,
+  type ErrorTokensSpec,
   guardHolds,
   type OutputSpec,
   type Part,
   parseElement,
+  type RetrySpec,
   reduceUnlessParts,
   type ToolSpec,
 } from "./schema.ts";
@@ -71,6 +73,10 @@ export interface BuiltCall {
    * tool has one when it declares `writable`.
    */
   writes?: { dirs: string[] };
+  /** Retry with backoff on named errors (schema `RetrySpec`); typed read-only tools only. */
+  retry?: RetrySpec;
+  /** Where a failure is looked at and the tokens looked for, named in its reason (`[matched: …]`). */
+  errorTokens?: ErrorTokensSpec;
 }
 
 export interface Refusal {
@@ -176,6 +182,8 @@ export function buildCall(tool: ToolSpec, rawArgs: unknown, ctx: BuildContext): 
     ...(tool.output ? shapingOf(tool.output, values) : {}),
     // Its declared folders, as a passthrough tool's (without them, the runner's default sandbox).
     ...(tool.writable ? { writes: { dirs: [...tool.writable] } } : {}),
+    ...(tool.retry ? { retry: tool.retry } : {}),
+    ...(tool.errorTokens ? { errorTokens: tool.errorTokens } : {}),
   };
   if (tool.selectLines) {
     const from = values.get(tool.selectLines.from);
@@ -247,6 +255,7 @@ function buildPassthrough(tool: ToolSpec, input: Record<string, unknown>): Built
     args: { argv: JSON.stringify(checked.argv) },
     ...(tool.output ? { output: tool.output } : {}),
     writes: { dirs: [...(tool.writable ?? [])] },
+    ...(tool.errorTokens ? { errorTokens: tool.errorTokens } : {}),
   };
 }
 

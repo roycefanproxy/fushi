@@ -11,9 +11,13 @@
 // that timed out, or exited non-zero with stderr that reads like a network failure, gets fushid's check of
 // its declared hosts when the caller passes `reachability` (sessions do): when none answers, its `hint`
 // says so, added after the audit row and the recording, so neither holds it.
+// `retry` (schema `RetrySpec`): a failed call whose `errorTokens` scope names one of its tokens runs again
+// after a random, growing wait, within the tool's `timeoutMs`; still one audit row, listing each retry (no
+// output). `errorTokens`: a failure's reason names which tokens its scope held, whole words, never the text.
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { AuditLog } from "../audit/index.ts";
 import { type HostReachability, NETWORK_FAILURE, unreachableHint } from "../network/reachability.ts";
 import { hardenGit } from "../process/git-safe.ts";
@@ -22,7 +26,7 @@ import { childEnvDrops, type Secrets } from "../secrets/file.ts";
 import { grantRefusal } from "../sessions/writescope.ts";
 import { type ArgAliases, hasAliases } from "./aliases.ts";
 import { aliasNote, type BuiltCall, buildCall, capOutput, type RepoSet, selectLines } from "./build.ts";
-import { errorFields, shapeOutput } from "./reduce.ts";
+import { errorFields, failureValues, shapeOutput } from "./reduce.ts";
 import { platformSandbox, type RunnerSandbox } from "./sandbox.ts";
 import type { DataClass, ToolSpec } from "./schema.ts";
 
@@ -52,6 +56,8 @@ export interface ToolResult {
    * hosts answered (src/core/network/reachability.ts). Served after the result, never recorded or audited.
    */
   hint?: string;
+  /** How many tries the call took, when its `retry` ran it again. */
+  attempts?: number;
 }
 
 export interface RunOptions {
@@ -96,6 +102,10 @@ export interface RunOptions {
    * check runs. Sessions pass it; the scheduler's checks, the desk and eval replays don't.
    */
   reachability?: Pick<HostReachability, "check">;
+  /** For `retry` (tests): the wait between tries, a number in [0, 1) for the random first wait, ms now. */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  random?: () => number;
+  clock?: () => number;
 }
 
 /** One call that ran, for the eval Recorder: the input, the raw output, and what the session was served. */
@@ -182,45 +192,68 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
   const sandbox = options.sandbox ?? platformSandbox();
   // A `git` command gets the read hardening (src/core/process/git-safe.ts): nothing its repo's config names runs.
   const spawned = hardenGit(call.argv, call.hosts);
-  let prepared: Awaited<ReturnType<RunnerSandbox["prepare"]>>;
-  let scope: { tmp: string; dirs: string[] } | undefined;
   // A fixed value the child's environment would drop (its name is a loaded secret's, or it holds one's
   // value): the call is refused, not run without it, so a policy it carries never silently goes.
   const lost = call.setEnv ? childEnvDrops(call.setEnv, options.secrets) : [];
-  try {
-    if (lost.length > 0)
-      prepared = {
-        refused: `its pack's fixed ${lost
-          .map((l) => `${l.name} (${l.by === "name" ? "a loaded secret's name" : "holds a loaded secret"})`)
-          .join(", ")} would be dropped, so it doesn't run without ${lost.length === 1 ? "it" : "them"}`,
-      };
-    else if (call.writes) {
-      const s = writeScope(call.writes.dirs, options);
-      if ("refused" in s) prepared = { refused: s.refused };
-      else if (!sandbox.writeScopes) {
-        rmSync(s.tmp, { recursive: true, force: true });
-        prepared = {
-          refused: `${call.tool} writes only in its own folders, which the ${sandbox.kind} sandbox can't enforce`,
-        };
-      } else {
-        scope = s;
-        prepared = await sandbox.prepare(spawned.argv, call.hosts, {
-          writes: [s.tmp, ...s.dirs],
-          denyWrites: homeWriteDeny(options, s.tmp),
-        });
-      }
-    } else prepared = await sandbox.prepare(spawned.argv, call.hosts, { denyWrites: homeWriteDeny(options) });
-  } catch (err) {
-    prepared = { refused: `the runner's sandbox could not start: ${(err as Error).message}` };
+  // `retry` (schema `RetrySpec`): a failure whose `errorTokens` scope names one of its tokens runs again after
+  // a wait, while the whole call, tries and waits included, stays within `timeoutMs` (wall-clock time: a
+  // monotonic clock stops while the Mac sleeps). A retry is recorded only when its try starts.
+  const clock = options.clock ?? (() => Date.now());
+  const started = clock();
+  const retries: RetryRow[] = [];
+  const deniedAll = new Set<string>();
+  let notRetried: string | undefined;
+  let once: Attempt;
+  let timeoutMs = call.timeoutMs;
+  for (;;) {
+    once = await attempt(call, options, sandbox, spawned, lost, timeoutMs);
+    if ("refused" in once) break;
+    for (const h of once.denied) deniedAll.add(h);
+    const failed = failureTokens(call, once.run);
+    const matched = call.retry?.on.find((t) => failed.includes(t));
+    if (!call.retry || matched === undefined || retries.length >= call.retry.attempts) break;
+    // Each wait random in [min, max], times `factor` for each retry before it: callers never retry in step.
+    const [min, max] = call.retry.firstWaitSeconds;
+    const random = options.random ?? Math.random;
+    const waitMs = Math.round((min + random() * (max - min)) * 1000 * call.retry.factor ** retries.length);
+    // A clock that went back (a time change) counts as the budget used up, never as time gained.
+    const before = clock() - started;
+    if (before < 0 || before + waitMs + RETRY_MIN_RUN_MS > call.timeoutMs) break;
+    // Retries waiting at once: at most RETRY_WAITS_PER_TOOL of one tool across sessions and jobs, and one
+    // per session of it; past either, fail now. The reason doesn't say whose waits they are.
+    const mine = `${options.actor}\0${call.tool}`;
+    if ((retryWaits.get(call.tool) ?? 0) >= RETRY_WAITS_PER_TOOL || retryWaits.has(mine)) {
+      notRetried = "the tool is busy";
+      break;
+    }
+    bump(call.tool, 1);
+    bump(mine, 1);
+    try {
+      await (options.sleep ?? pause)(waitMs, options.signal);
+    } finally {
+      bump(call.tool, -1);
+      bump(mine, -1);
+    }
+    if (options.signal?.aborted) break;
+    const elapsed = clock() - started;
+    const left = Math.floor(call.timeoutMs - elapsed);
+    if (elapsed < 0 || left < RETRY_MIN_RUN_MS) break;
+    retries.push({ attempt: retries.length + 2, exitCode: once.run?.exitCode ?? null, matched, waitMs });
+    timeoutMs = Math.min(left, call.timeoutMs);
   }
-  if ("refused" in prepared && scope) rmSync(scope.tmp, { recursive: true, force: true });
-  if ("refused" in prepared) {
+  if ("refused" in once) {
     options.audit.write({
       actor: options.actor,
       kind: TOOL_AUDIT_KIND,
       decision: "refused",
-      reason: prepared.refused,
-      refs: { tool: call.tool, dataClass: call.dataClass, args: call.args, sandbox: sandbox.kind },
+      reason: once.refused,
+      refs: {
+        tool: call.tool,
+        dataClass: call.dataClass,
+        args: call.args,
+        sandbox: sandbox.kind,
+        ...(retries.length > 0 ? { retries } : {}),
+      },
     });
     return {
       tool: call.tool,
@@ -230,41 +263,12 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
       truncated: false,
       exitCode: null,
       timedOut: false,
-      reason: prepared.refused,
+      reason: once.refused,
+      ...(retries.length > 0 ? { attempts: retries.length + 1 } : {}),
     };
   }
-  const runnerEnv: Record<string, string> = {
-    ...spawned.env,
-    ...prepared.env,
-    ...(scope ? { TMPDIR: scope.tmp } : {}),
-  };
-  // The pack's fixed variables the child got: those the runner's own don't replace.
-  const fixedSet = call.setEnv
-    ? Object.keys(call.setEnv)
-        .filter((n) => !(n in runnerEnv))
-        .sort()
-    : [];
-  let run: SpawnResult | undefined;
-  let startError: string | undefined;
-  try {
-    run = await spawnProcess(prepared.argv, {
-      env: { kind: "allowlist", extra: call.env },
-      // The pack's fixed values first: the runner's own (git's, the proxy's, TMPDIR) always win.
-      set: { ...call.setEnv, ...runnerEnv },
-      secrets: options.secrets,
-      ...(options.baseEnv ? { baseEnv: options.baseEnv } : {}),
-      cwd: scope?.tmp ?? options.cwd ?? tmpdir(),
-      timeoutMs: call.timeoutMs,
-      ...(options.killGraceMs === undefined ? {} : { killGraceMs: options.killGraceMs }),
-      capture: call.lines || call.output ? { bytes: SELECT_READ_LIMIT_BYTES } : call.cap,
-      stderrCapture: STDERR_CAP,
-      ...(options.signal ? { signal: options.signal } : {}),
-    });
-  } catch (err) {
-    startError = (err as Error).message;
-  }
-  const { denied } = await prepared.finish();
-  if (scope) rmSync(scope.tmp, { recursive: true, force: true });
+  const { run, startError, scope, fixedSet } = once;
+  const denied = [...deniedAll];
 
   const result: ToolResult = {
     tool: call.tool,
@@ -294,7 +298,7 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
   let network = false;
   if (!run) summary = `could not start ${call.argv[0]}: ${startError}`;
   else if (run.timedOut) {
-    summary = `timed out after ${call.timeoutMs} ms and was killed`;
+    summary = `timed out after ${once.timeoutMs} ms and was killed`;
     network = true;
   } else if (run.error !== undefined) summary = `could not start ${call.argv[0]}: ${run.error}`;
   else if (run.aborted) summary = "stopped before it finished";
@@ -325,6 +329,20 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
         call.hosts.length === 0
           ? ` [The runner's sandbox gives ${call.tool} no network: its manifest declares no hosts.]`
           : ` [The runner's sandbox lets ${call.tool} reach only ${declared(call.hosts)}, through its proxy.]`;
+  }
+  // `errorTokens`: the error types a failure names in its scope, by token; the text itself goes nowhere.
+  const tokens = failureTokens(call, run);
+  if (tokens.length > 0) result.reason = `${result.reason ?? summary} [matched: ${tokens.join(", ")}]`;
+  if (notRetried !== undefined) result.reason = `${result.reason ?? summary} [not retried: ${notRetried}]`;
+  if (retries.length > 0) {
+    const tries = retries.length + 1;
+    result.attempts = tries;
+    const after = [...new Set(retries.map((r) => r.matched))].join(", ");
+    if (summary === undefined)
+      result.note = [result.note, `succeeded on try ${tries} (retried after ${after})`]
+        .filter((n) => n !== undefined)
+        .join("; ");
+    else result.reason = `${result.reason ?? summary} [tried ${tries} times, retrying after ${after}]`;
   }
   if (denied.length > 0) {
     // Nothing reached an undeclared host either way. A command that still succeeded (live: CLIs whose own
@@ -377,6 +395,8 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
       ...(scope ? { writable: scope.dirs } : {}),
       ...(run ? { outputBytes: run.stdout.totalBytes, durationMs: run.durationMs } : {}),
       ...(run?.signal ? { signal: run.signal } : {}),
+      ...(retries.length > 0 ? { retries } : {}),
+      ...(tokens.length > 0 ? { matched: tokens } : {}),
     },
   });
   if (options.record) {
@@ -410,6 +430,169 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
     if (hint !== undefined) result.hint = hint;
   }
   return result;
+}
+
+/** A retried try, for the audit row: which try comes next, why, and the wait before it. No output. */
+interface RetryRow {
+  /** The try that follows the wait (2 is the first retry). */
+  attempt: number;
+  exitCode: number | null;
+  /** The `retry.on` token the failed try's raw output held. */
+  matched: string;
+  waitMs: number;
+}
+
+/** One try of a call: refused before it ran, or what it did. */
+type Attempt =
+  | { refused: string }
+  | {
+      run?: SpawnResult;
+      startError?: string;
+      /** Undeclared hosts it tried (blocked). */
+      denied: string[];
+      /** Its write scope, gone by now: the declared folders, for the audit row. */
+      scope?: { tmp: string; dirs: string[] };
+      /** The pack's fixed variables the child got. */
+      fixedSet: string[];
+      /** The time it was given. */
+      timeoutMs: number;
+    };
+
+/** A retry runs only with at least this long left in the call's `timeoutMs`. */
+const RETRY_MIN_RUN_MS = 1000;
+
+/** Runs the command once in the runner's sandbox, with its write scope; `timeoutMs` for this try. */
+async function attempt(
+  call: BuiltCall,
+  options: RunOptions,
+  sandbox: RunnerSandbox,
+  spawned: ReturnType<typeof hardenGit>,
+  lost: ReturnType<typeof childEnvDrops>,
+  timeoutMs: number,
+): Promise<Attempt> {
+  let prepared: Awaited<ReturnType<RunnerSandbox["prepare"]>>;
+  let scope: { tmp: string; dirs: string[] } | undefined;
+  try {
+    if (lost.length > 0)
+      prepared = {
+        refused: `its pack's fixed ${lost
+          .map((l) => `${l.name} (${l.by === "name" ? "a loaded secret's name" : "holds a loaded secret"})`)
+          .join(", ")} would be dropped, so it doesn't run without ${lost.length === 1 ? "it" : "them"}`,
+      };
+    else if (call.writes) {
+      const s = writeScope(call.writes.dirs, options);
+      if ("refused" in s) prepared = { refused: s.refused };
+      else if (!sandbox.writeScopes) {
+        rmSync(s.tmp, { recursive: true, force: true });
+        prepared = {
+          refused: `${call.tool} writes only in its own folders, which the ${sandbox.kind} sandbox can't enforce`,
+        };
+      } else {
+        scope = s;
+        prepared = await sandbox.prepare(spawned.argv, call.hosts, {
+          writes: [s.tmp, ...s.dirs],
+          denyWrites: homeWriteDeny(options, s.tmp),
+        });
+      }
+    } else prepared = await sandbox.prepare(spawned.argv, call.hosts, { denyWrites: homeWriteDeny(options) });
+  } catch (err) {
+    prepared = { refused: `the runner's sandbox could not start: ${(err as Error).message}` };
+  }
+  if ("refused" in prepared) {
+    if (scope) rmSync(scope.tmp, { recursive: true, force: true });
+    return { refused: prepared.refused };
+  }
+  const runnerEnv: Record<string, string> = {
+    ...spawned.env,
+    ...prepared.env,
+    ...(scope ? { TMPDIR: scope.tmp } : {}),
+  };
+  // The pack's fixed variables the child got: those the runner's own don't replace.
+  const fixedSet = call.setEnv
+    ? Object.keys(call.setEnv)
+        .filter((n) => !(n in runnerEnv))
+        .sort()
+    : [];
+  let run: SpawnResult | undefined;
+  let startError: string | undefined;
+  try {
+    run = await spawnProcess(prepared.argv, {
+      env: { kind: "allowlist", extra: call.env },
+      // The pack's fixed values first: the runner's own (git's, the proxy's, TMPDIR) always win.
+      set: { ...call.setEnv, ...runnerEnv },
+      secrets: options.secrets,
+      ...(options.baseEnv ? { baseEnv: options.baseEnv } : {}),
+      cwd: scope?.tmp ?? options.cwd ?? tmpdir(),
+      timeoutMs,
+      ...(options.killGraceMs === undefined ? {} : { killGraceMs: options.killGraceMs }),
+      capture: call.lines || call.output ? { bytes: SELECT_READ_LIMIT_BYTES } : call.cap,
+      stderrCapture: STDERR_CAP,
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+  } catch (err) {
+    startError = (err as Error).message;
+  }
+  const { denied } = await prepared.finish();
+  if (scope) rmSync(scope.tmp, { recursive: true, force: true });
+  return {
+    ...(run ? { run } : {}),
+    ...(startError === undefined ? {} : { startError }),
+    denied,
+    ...(scope ? { scope } : {}),
+    fixedSet,
+    timeoutMs,
+  };
+}
+
+/**
+ * Retry waits one tool may have at once, across sessions and jobs; past it a call fails at once. One session
+ * (its actor) may have one of them.
+ */
+export const RETRY_WAITS_PER_TOOL = 2;
+/** Waiting retries by tool, and by `<actor>\0<tool>`. */
+const retryWaits = new Map<string, number>();
+const bump = (key: string, by: number) => {
+  const n = (retryWaits.get(key) ?? 0) + by;
+  if (n > 0) retryWaits.set(key, n);
+  else retryWaits.delete(key);
+};
+
+/**
+ * The `errorTokens` a failed try names, each a whole word in its scope (`from`: those JSON fields' values, or
+ * stderr). Only for an exit code outside `okExitCodes`: never a timeout, a start failure, a signal or a stop.
+ * The scope's text goes nowhere.
+ */
+function failureTokens(call: BuiltCall, run: SpawnResult | undefined): string[] {
+  const spec = call.errorTokens;
+  if (!spec || !run || run.timedOut || run.aborted || run.error !== undefined || run.signal) return [];
+  if (run.exitCode === null || call.okExitCodes.includes(run.exitCode)) return [];
+  if (run.exitCode === WRAPPER_EXEC_FAILED && WRAPPER_EXEC.test(run.stderr.text)) return [];
+  const texts =
+    spec.from === "stderr"
+      ? [run.stderr.text]
+      : run.stdout.truncated
+        ? []
+        : failureValues(
+            run.stdout.text,
+            spec.from,
+            spec.jsonStart === true || call.output?.jsonStart === true,
+          );
+  return spec.tokens.filter((t) => texts.some((x) => hasWord(x, t)));
+}
+
+/**
+ * `token` in `text` as a whole word of the token alphabet: no letter, digit, `_`, `-` or `.` right before it
+ * (`1.429`, `2024-429` and `row 14290` don't hold `429`), none of the first four right after it, and no `.`
+ * followed by one of them (a sentence's closing full stop still ends a word).
+ */
+function hasWord(text: string, token: string): boolean {
+  const escaped = token.replace(/[.*+?^${}()|[\]\\-]/g, "\\$&");
+  return new RegExp(`(?<![A-Za-z0-9_.-])${escaped}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_])`).test(text);
+}
+
+/** Waits `ms`, or less when `signal` aborts. */
+function pause(ms: number, signal?: AbortSignal): Promise<void> {
+  return delay(ms, undefined, signal ? { signal } : {}).catch(() => undefined);
 }
 
 /**

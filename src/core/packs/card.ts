@@ -73,7 +73,8 @@ export function identityFlags(command: readonly string[]): string[] {
 /**
  * A tool's fields as the card shows them, one per line, each whole: its description line by line, each
  * argument's spec, each command item, hosts, who can use it, writable folders, the identity flags in its
- * command, data class, environment, role, passthrough, risky, every other field, and its taint setting.
+ * command, data class, environment, role, passthrough, risky, retry, error tokens, every other field, and its
+ * taint setting.
  */
 export function toolLines(t: ToolSpec, taint: string | undefined): string[] {
   const {
@@ -90,6 +91,8 @@ export function toolLines(t: ToolSpec, taint: string | undefined): string[] {
     role,
     passthrough,
     risky,
+    retry,
+    errorTokens,
     packHash: _packHash,
     ...other
   } = t;
@@ -110,6 +113,17 @@ export function toolLines(t: ToolSpec, taint: string | undefined): string[] {
     ...(role ? [`role: ${role}`] : []),
     ...(passthrough ? [`passthrough: ${JSON.stringify(passthrough)}`] : []),
     ...(risky ? ["risky: yes (each call asks you)"] : []),
+    ...(retry
+      ? [
+          `retry: runs again on its own up to ${retry.attempts} times when a failure names ${retry.on.join(", ")}; first wait ` +
+            `${retry.firstWaitSeconds[0]}-${retry.firstWaitSeconds[1]} s, then ×${retry.factor}; within ${t.timeoutMs} ms`,
+        ]
+      : []),
+    ...(errorTokens
+      ? [
+          `errorTokens: ${errorTokens.tokens.join(", ")} (whole words, in ${errorTokens.from === "stderr" ? "stderr" : errorTokens.from.join(", ")} of a failure)`,
+        ]
+      : []),
     `other: ${JSON.stringify(other)}`,
     `taint: ${taint ?? "by its data class"}`,
   ];

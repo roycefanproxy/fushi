@@ -92,6 +92,38 @@ const FORBIDDEN_ENV =
 export { ArgSpec, type ArgType, EnumAliases, type EnumArgSpec, type ExpressionArgSpec } from "./args.ts";
 
 /**
+ * A short literal a failed call's raw output may contain (`retry.on`, `errorTokens`): ASCII letters, digits,
+ * `_`, `-` and `.` only, so a token names an error type and can never carry text into a session or audit row.
+ */
+export const ERROR_TOKEN = /^[A-Za-z0-9_.-]{2,64}$/;
+const errorTokenList = (max: number) =>
+  z
+    .array(z.string().regex(ERROR_TOKEN, "2 to 64 ASCII letters, digits, _, - or ."))
+    .min(1)
+    .max(max)
+    .refine((l) => new Set(l).size === l.length, "tokens must be unique");
+
+/**
+ * `retry` (pack-authoring guide, "Retry and error tokens"): a failed call (an exit code outside `okExitCodes`)
+ * whose `errorTokens` scope names one of `on` (whole words) runs again, up to `attempts` more times. Each wait
+ * is random in `firstWaitSeconds` ([min, max]) times `factor` for each try before it. The whole call, tries
+ * and waits included, stays within the tool's `timeoutMs`: a try starts only with a second or more left,
+ * and runs only for the time left. Never on a timeout, a start failure, a signal or a stop.
+ */
+export const RetrySpec = z
+  .object({
+    on: errorTokenList(8),
+    attempts: z.int().min(1).max(4).default(2),
+    firstWaitSeconds: z
+      .tuple([z.int().min(1).max(120), z.int().min(1).max(120)])
+      .default([5, 30])
+      .refine(([min, max]) => min <= max, "firstWaitSeconds is [min, max], min first"),
+    factor: z.number().min(1).max(4).default(2),
+  })
+  .strict();
+export type RetrySpec = z.infer<typeof RetrySpec>;
+
+/**
  * Types whose values have a fixed shape with no separators; only these, and a separator-free pattern
  * (`separatorFree`), may come before another placeholder in one element.
  */
@@ -198,6 +230,27 @@ export const JsonPath = z
   .string()
   .max(200)
   .regex(JSON_PATH, "a JSON path like a.b, items[*].msg, messages[key=_msg].value or $.data.*");
+
+/** A JSON path's first field (`error` of `$.error.code`, `rows` of `rows[*].flag`), or `*`. */
+export function pathRoot(path: string): string {
+  return /^(?:\$\.)?([A-Za-z0-9_-]+|\*)/.exec(path)?.[1] ?? path;
+}
+
+/**
+ * `errorTokens` (pack-authoring guide, "Retry and error tokens"): where a failed call is looked at, and the
+ * tokens looked for there, each matched as a whole word. `from`: JSON paths in the failure's output (their
+ * text and number values only; the values aren't passed on unless `errorPath` names them too), or `stderr`
+ * for a tool that shapes nothing (its stderr already reaches the session). `jsonStart`: the JSON starts at
+ * its first `{` or `[` line, as `output.jsonStart` (which also applies).
+ */
+export const ErrorTokensSpec = z
+  .object({
+    from: z.union([z.literal("stderr"), z.array(JsonPath).min(1).max(8)]),
+    tokens: errorTokenList(16),
+    jsonStart: z.boolean().optional(),
+  })
+  .strict();
+export type ErrorTokensSpec = z.infer<typeof ErrorTokensSpec>;
 
 /** `<arg>=<value>|<value>…`: an enum argument and the values that skip a tool's reducer (`reduceUnless`). */
 const REDUCE_UNLESS = /^([a-zA-Z][a-zA-Z0-9]{0,31})=([^{}|=\s]+(?:\|[^{}|=\s]+)*)$/;
@@ -441,6 +494,21 @@ export const ToolSpec = z
      * `~/Library`, …). A passthrough tool always runs write-scoped (none declared: the temp folder only); a
      * typed tool only when it declares this (recommended), else with the runner's default sandbox.
      */
+    /**
+     * Retry with backoff on named errors (`RetrySpec`), for a backend that rate-limits and documents backoff
+     * as the answer. Needs `idempotent: true` and `errorTokens`; never with `risky`, `role` or `passthrough`.
+     */
+    retry: RetrySpec.optional(),
+    /**
+     * The pack author's promise that running the command twice is harmless: it reads, or what it writes (a
+     * CLI's own token cache in its `writable` folder) is the same however often it runs. `retry` needs it.
+     */
+    idempotent: z.boolean().optional(),
+    /**
+     * On a failure, which of these tokens its scope holds, named in the reason (`[matched: …]`), so the
+     * session can tell a rate limit from another failure without the output (`ErrorTokensSpec`).
+     */
+    errorTokens: ErrorTokensSpec.optional(),
     writable: z
       .array(
         z
@@ -520,6 +588,58 @@ export const ToolSpec = z
     }
     if (tool.output && tool.selectLines)
       issue("output shaping reads the whole JSON output: drop selectLines", ["selectLines"]);
+
+    // A retry runs the command again with no one asked: only for a read-only tool. A risky tool waits for the
+    // owner's tap per call, a role tool writes for fushid, a passthrough tool runs whatever argv it is given.
+    if (tool.retry) {
+      if (tool.risky) issue("a risky tool asks the owner each call, so it can't retry on its own", ["retry"]);
+      if (tool.role) issue("a role tool can't retry: fushid runs it once and reads its answer", ["retry"]);
+      if (tool.passthrough) issue("a passthrough tool can't retry: its argv is the session's", ["retry"]);
+      if (tool.idempotent !== true)
+        issue("retry needs idempotent: true, your promise that running the command twice is harmless", [
+          "idempotent",
+        ]);
+      if (!tool.errorTokens)
+        issue("retry.on are tokens of errorTokens, which says where a failure is looked at: declare it", [
+          "retry",
+          "on",
+        ]);
+      else
+        for (const t of tool.retry.on.filter((x) => !tool.errorTokens?.tokens.includes(x)))
+          issue(`retry.on: ${t} isn't one of errorTokens.tokens`, ["retry", "on"]);
+    }
+    // A tool that shapes its output keeps it from the session, so its tokens are looked for only in named
+    // fields of a failure, never in stderr, which may echo the lines the shaping holds back, and only under a
+    // root its `errorPath` names: the error, never its data (`rows[*].flag` would say whose record is VIP).
+    if (tool.errorTokens && (tool.output || tool.selectLines)) {
+      const from = tool.errorTokens.from;
+      if (from === "stderr")
+        issue(
+          "a tool that shapes its output looks for errorTokens in named JSON fields (from: [paths]), not stderr",
+          ["errorTokens", "from"],
+        );
+      else {
+        const errorPath = tool.output?.errorPath;
+        const roots = new Set(
+          (errorPath === undefined ? [] : typeof errorPath === "string" ? [errorPath] : errorPath).map(
+            pathRoot,
+          ),
+        );
+        if (roots.size === 0)
+          issue(
+            "a tool that shapes its output looks for errorTokens under its errorPath: declare output.errorPath",
+            ["errorTokens", "from"],
+          );
+        else
+          from.forEach((path, i) => {
+            if (!roots.has("*") && !roots.has(pathRoot(path)))
+              issue(
+                `errorTokens.from: ${path} isn't under a root output.errorPath names (${[...roots].join(", ")}): look in the error, not the data`,
+                ["errorTokens", "from", i],
+              );
+          });
+      }
+    }
 
     if (tool.passthrough) {
       const why = "a passthrough tool";

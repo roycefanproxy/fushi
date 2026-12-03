@@ -898,6 +898,12 @@ function policyOf(files: ReadonlyMap<string, Buffer>): PolicyFile | undefined {
   }
 }
 
+/** A retrying tool's `writable` folders, as its retry warning ends: it writes them on each try. */
+function retryWrites(t: ToolSpec): string {
+  const w = t.writable ?? [];
+  return w.length > 0 ? `, and writes ${w.map(code).join(", ")} on each try` : "";
+}
+
 /** A new tool in one warning line: what it runs and as whom, where it reaches, who uses it, what it gets. */
 function newToolLine(t: ToolSpec): string {
   const identity = identityFlags(t.command);
@@ -913,6 +919,11 @@ function newToolLine(t: ToolSpec): string {
     ...(t.role ? [`serves the role ${code(t.role)}`] : []),
     ...(t.passthrough ? ["a passthrough tool (the session passes its arguments)"] : []),
     ...(t.risky ? ["asks you before each call"] : []),
+    ...(t.retry
+      ? [
+          `runs again on its own up to ${t.retry.attempts} times when a failure names ${t.retry.on.map(code).join(", ")}${retryWrites(t)}`,
+        ]
+      : []),
     `${t.dataClass} data`,
   ].join(", ");
 }
@@ -962,6 +973,17 @@ function toolWarnings(n: string, a: ToolSpec, b: ToolSpec, widens: string[], war
       );
     else warns.push(`Tool ${code(n)} is no longer a passthrough tool.`);
   }
+  if (
+    b.retry &&
+    (!a.retry || b.retry.attempts > a.retry.attempts || b.retry.on.some((t) => !a.retry?.on.includes(t)))
+  )
+    widens.push(
+      `Tool ${code(n)} runs again on its own up to ${b.retry.attempts} times when a failure names ${b.retry.on.map(code).join(", ")}${retryWrites(b)}${a.retry ? ` (was up to ${a.retry.attempts}, on ${a.retry.on.map(code).join(", ")})` : ""}.`,
+    );
+  if (!isDeepStrictEqual(a.errorTokens?.from, b.errorTokens?.from) && b.errorTokens)
+    warns.push(
+      `Tool ${code(n)} looks for its error tokens in ${b.errorTokens.from === "stderr" ? "stderr" : b.errorTokens.from.map(code).join(", ")} of a failure.`,
+    );
   if (a.risky && !b.risky)
     widens.push(`Tool ${code(n)} no longer asks you before each call (risky dropped).`);
   if (!a.risky && b.risky) warns.push(`Tool ${code(n)} now asks you before each call (risky).`);
