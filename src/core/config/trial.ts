@@ -14,8 +14,9 @@
 // the trial without a rollback. Every ended record stays until the next start with the chat connected has
 // told the owner; the record and the audit hold key paths, never values.
 import { createHash, randomBytes } from "node:crypto";
-import { copyFileSync, readFileSync, statSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { basename, join } from "node:path";
+import { packDirHash } from "../packs/load.ts";
 import { AwakeClock } from "../upgrade/awake.ts";
 import { writeFileAtomic } from "./write.ts";
 
@@ -23,20 +24,25 @@ export const CONFIG_TRIAL_CONFIRM_MS = 60_000;
 export const CONFIG_TRIAL_GIVE_UP_MS = 3 * 60_000;
 
 export type ConfigTarget = "config" | "repos";
+/** What a change wrote: config.yaml, repos.yaml, or a pack's folder (pack install, `pack_request`). */
+export type ChangeTarget = ConfigTarget | "pack";
 
-export type ChangeState = "applied" | "rolled_back" | "not_written" | "edited";
+/** `rollback_failed`: the trial ended and the old version couldn't be put back (`failed` says what is where). */
+export type ChangeState = "applied" | "rolled_back" | "not_written" | "edited" | "rollback_failed";
 
 /** A config change written on the owner's tap, until it is confirmed or ended and reported. */
 export interface ConfigChangeRecord {
   id: string;
-  target: ConfigTarget;
-  /** The file written, absolute. */
+  target: ChangeTarget;
+  /** The file written, absolute; for a pack, its folder (`~/.fushi/packs/<name>`). */
   file: string;
-  /** Its backup beside it; null when there was no file (a rollback removes it). */
+  /** Its backup (a file beside it, a pack's old folder); null when there was none (a rollback removes it). */
   backup: string | null;
-  /** sha256 of the file before and after. */
+  /** sha256 of the file before and after; for a pack, of its files as the loader hashes them. */
   base: string;
   after: string;
+  /** For a pack: the folder a rejected version is kept in (its backups' folder). */
+  keep?: string;
   /** What changed, by key path only (`add sessions.docHosts`): never a value. */
   summary: string;
   approvalId: string;
@@ -49,6 +55,17 @@ export interface ConfigChangeRecord {
   reason?: string;
   /** Where the rolled-back file was kept, beside the original. */
   rejected?: string;
+  /** State `rollback_failed`: why the old version isn't back, and what is in place instead. */
+  failed?: string;
+}
+
+/** What a change wrote, as the owner calls it: `config.yaml`, `repos.yaml`, `pack company`. */
+export function changeLabel(r: Pick<ConfigChangeRecord, "target" | "file">): string {
+  return r.target === "config"
+    ? "config.yaml"
+    : r.target === "repos"
+      ? "repos.yaml"
+      : `pack ${basename(r.file)}`;
 }
 
 /** `personas/<persona>/config-change.json`. */
@@ -75,7 +92,13 @@ export function readText(file: string): string | undefined {
 }
 
 const HEX64 = /^[0-9a-f]{64}$/;
-const STATES: ReadonlySet<string> = new Set(["applied", "rolled_back", "not_written", "edited"]);
+const STATES: ReadonlySet<string> = new Set([
+  "applied",
+  "rolled_back",
+  "not_written",
+  "edited",
+  "rollback_failed",
+]);
 
 /** The record, or undefined: none, or one this code can't read (left in place for the owner). */
 export function readChangeRecord(file: string): ConfigChangeRecord | undefined {
@@ -94,7 +117,7 @@ export function readChangeRecord(file: string): ConfigChangeRecord | undefined {
   }
   if (
     typeof r.id !== "string" ||
-    (r.target !== "config" && r.target !== "repos") ||
+    (r.target !== "config" && r.target !== "repos" && r.target !== "pack") ||
     typeof r.file !== "string" ||
     !(r.backup === null || typeof r.backup === "string") ||
     !HEX64.test(r.base ?? "") ||
@@ -138,11 +161,16 @@ function stamp(now: Date): string {
     .replace(/[-:]/g, "");
 }
 
+/** The hash of what the change wrote, as it is now (a file's text, a pack folder's files). */
+function hashNow(r: Pick<ConfigChangeRecord, "target" | "file">): string {
+  return r.target === "pack" ? packDirHash(r.file) : sha256(readText(r.file) ?? "");
+}
+
 /** The file now against the change: "after" (it is the change's), "base" (never written), or "other". */
 export function fileState(r: ConfigChangeRecord): "after" | "base" | "other" {
   let h: string;
   try {
-    h = sha256(readText(r.file) ?? "");
+    h = hashNow(r);
   } catch {
     return "other";
   }
@@ -161,6 +189,7 @@ export function rollbackChange(
   reason: string,
   now: Date,
 ): ConfigChangeRecord {
+  if (r.target === "pack") return rollbackPack(recordFile, r, reason, now);
   const current = readText(r.file);
   if (sha256(current ?? "") === r.base) {
     const out: ConfigChangeRecord = { ...r, state: "not_written", reason };
@@ -187,6 +216,107 @@ export function rollbackChange(
 }
 
 /**
+ * A pack's rollback: the folder as it is now moves to its backups' folder (`rejected-<time>`), then the old
+ * folder moves back (none, for a first install). Renames within FUSHI's home: each one atomic. The folder
+ * must then hash as the old version (or be gone, for a first install) before it is recorded `rolled_back`;
+ * otherwise, or when a rename fails, it is recorded `rollback_failed` with what is where, and never throws.
+ */
+function rollbackPack(
+  recordFile: string,
+  r: ConfigChangeRecord,
+  reason: string,
+  now: Date,
+): ConfigChangeRecord {
+  let h: string | undefined;
+  try {
+    h = hashNow(r);
+  } catch {}
+  if (h === r.base) {
+    const out: ConfigChangeRecord = { ...r, state: "not_written", reason };
+    writeChangeRecord(recordFile, out);
+    return out;
+  }
+  let rejected: string | undefined;
+  let error: string | undefined;
+  try {
+    if (existsSync(r.file)) {
+      const keep = r.keep ?? `${r.file}.rejected`;
+      mkdirSync(keep, { recursive: true, mode: 0o700 });
+      rejected = join(keep, `rejected-${stamp(now)}`);
+      renameSync(r.file, rejected);
+    }
+    if (r.backup !== null) {
+      if (!existsSync(r.backup)) throw new Error(`the old version's folder ${r.backup} is gone`);
+      renameSync(r.backup, r.file);
+    }
+  } catch (err) {
+    error = (err as Error).message;
+  }
+  let restored: string | undefined;
+  try {
+    restored = r.backup === null ? (existsSync(r.file) ? "present" : undefined) : packDirHash(r.file);
+  } catch (err) {
+    error ??= (err as Error).message;
+  }
+  const back = r.backup === null ? restored === undefined : restored === r.base;
+  const out: ConfigChangeRecord =
+    error === undefined && back
+      ? { ...r, state: "rolled_back", reason, ...(rejected ? { rejected } : {}) }
+      : {
+          ...r,
+          state: "rollback_failed",
+          reason,
+          ...(rejected ? { rejected } : {}),
+          failed: packRestoreProblem(r, error, rejected),
+        };
+  writeChangeRecord(recordFile, out);
+  return out;
+}
+
+/** What a failed pack rollback left where, in the owner's words. */
+function packRestoreProblem(
+  r: ConfigChangeRecord,
+  error: string | undefined,
+  rejected: string | undefined,
+): string {
+  let now: string;
+  try {
+    const h = existsSync(r.file) ? packDirHash(r.file) : undefined;
+    now =
+      h === undefined
+        ? "no folder"
+        : h === r.after
+          ? "the new version"
+          : h === r.base
+            ? "the old version"
+            : "neither version";
+  } catch {
+    now = "a folder that can't be read";
+  }
+  return [
+    error ? `the restore failed (${error.slice(0, 200)})` : "the folder doesn't hash as the old version",
+    `${r.file} now holds ${now}`,
+    r.backup !== null
+      ? `the old version is at ${existsSync(r.backup) ? r.backup : `${r.backup} (gone)`}`
+      : "",
+    rejected ? `the rejected version is at ${rejected}` : "",
+  ]
+    .filter((x) => x !== "")
+    .join("; ");
+}
+
+/**
+ * A pack swap cut off between its two renames (fushid stopped after the old folder moved to the backups and
+ * before the new one moved in): no folder, the old one in the backups. The next start puts it back.
+ */
+export function interruptedSwap(r: ConfigChangeRecord): boolean {
+  return r.target === "pack" && r.backup !== null && !existsSync(r.file) && existsSync(r.backup);
+}
+
+const INTERRUPTED =
+  "the swap to the new version was cut off (FUSHI stopped after the old folder moved out and before the new one moved in)";
+
+/**
  * At the very start, before anything is loaded: counts this start against the change on trial. The first
  * start with it runs its trial; a second one (the first crashed, was stopped, or the Mac restarted before
  * it confirmed) puts the backup back first. Nothing happens while another fushid runs (`otherRunning`: its
@@ -201,6 +331,7 @@ export function countStart(
   const file = changeRecordFile(personaDir);
   const r = changeOnTrial(file);
   if (!r) return undefined;
+  if (interruptedSwap(r)) return rollbackChange(file, r, INTERRUPTED, o.now ?? new Date());
   if ((r.starts ?? 0) >= 1)
     return rollbackChange(
       file,
@@ -279,10 +410,16 @@ export class ConfigTrial {
   start(): ConfigChangeRecord | undefined {
     const r = changeOnTrial(this.#o.recordFile);
     if (!r) return undefined;
+    // A swap cut off between its renames (countStart puts it back first; this start may not have counted).
+    if (interruptedSwap(r)) {
+      this.#record = r;
+      this.#giveUp(INTERRUPTED);
+      return undefined;
+    }
     if (!this.#fileIsTheChange(r)) return undefined;
     this.#record = r;
     this.#o.log?.(
-      `config: ${r.target === "config" ? "config.yaml" : "repos.yaml"} change ${r.id} on trial; it holds after ${(this.#o.confirmMs ?? CONFIG_TRIAL_CONFIRM_MS) / 1000} s connected`,
+      `config: ${changeLabel(r)} change ${r.id} on trial; it holds after ${(this.#o.confirmMs ?? CONFIG_TRIAL_CONFIRM_MS) / 1000} s connected`,
     );
     this.#clock.start();
     return r;
@@ -360,7 +497,15 @@ export class ConfigTrial {
       rolled = rollbackChange(this.#o.recordFile, r, reason, this.#now());
     } catch (err) {
       this.#o.log?.(`config: rolling back ${r.id} failed: ${(err as Error).message}`);
-      rolled = { ...r, state: "rolled_back", reason: `the rollback failed: ${(err as Error).message}` };
+      rolled = {
+        ...r,
+        state: "rollback_failed",
+        reason,
+        failed: `the restore failed (${(err as Error).message.slice(0, 200)}); ${r.backup ? `the backup is at ${r.backup}` : "there was no backup"}`,
+      };
+      try {
+        writeChangeRecord(this.#o.recordFile, rolled);
+      } catch {}
     }
     this.#o.gaveUp(rolled);
   }

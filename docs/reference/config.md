@@ -33,6 +33,10 @@ People, chats, bots and tenants are named `<adapter>:<platform id>`, such as `la
 | `schemaVersion` | `1` |  | The file's format: `1`. Absent reads as 1 (`fushi config migrate` writes it). A newer one is refused, naming the version it needs. |
 | `adapter` | text |  | The chat adapter this persona runs on: one of this build's adapters (`fushi init` lists them). Absent: the build's default. Read at start. The first start records it, and a later start with another adapter is refused: the IDs already stored would no longer resolve. |
 | `packs` | list of texts (up to 20) | `[git, knowledge]` | The packs loaded at start, in this order: the bundled ones (`git`, `knowledge`) from the install, any other from `~/.fushi/packs/<name>/`. A pack in that folder loads only when listed here. A change is picked up live. |
+| `packSources` | map of names to objects |  | Where each pack's new version comes from, by pack name: a folder on this machine (`dir`), or a folder (`path`) in a skills source at the commit the lock pins (`source`). FUSHI installs or updates a pack only from here, on your tap on a card that lists every tool it adds, changes or removes; never a bundled pack. |
+| `packSources.<name>.dir` | text (up to 500 characters) | required | A folder on this machine holding the pack (its `pack.yaml` at the top), one FUSHI's sessions and tools can't write: never the home folder itself, FUSHI's home, a temp or shared folder, `~/Downloads` or `~/Desktop`, or a folder a session or a loaded tool may write. A shared repo checkout brings other people's commits with each `git pull`: each card shows them. |
+| `packSources.<name>.source` | text | required | A skills source (`skills.sources`), read at the commit the lock pins. |
+| `packSources.<name>.path` | text (up to 200 characters) | required | The pack's folder in the source's tree. |
 
 ### `skills`
 

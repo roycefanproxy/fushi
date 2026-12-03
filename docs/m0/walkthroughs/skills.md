@@ -43,7 +43,7 @@ command: [python3, -I, "{source:team_skills}/skills/querying-metrics/scripts/que
 |---|---|
 | Where | only at the start of an element after `command[0]`, followed by a fixed `/path`; no placeholders in that element |
 | Resolved | by the pack loader, to the lock's pinned snapshot (`<snapshot>/tree/<path>`), which must hold it as a regular file (not through a link); otherwise the pack is refused |
-| `command[0]` | never a source path, never a program inside a pack or `~/.fushi/sources`: always an interpreter or CLI on PATH (`python3 -I` keeps the script's folder and `PYTHONPATH` off `sys.path`) |
+| `command[0]` | never a source path, never a program inside a pack or `~/.fushi/sources`: always an interpreter or CLI on PATH (`python3 -I` keeps the script's folder and `PYTHONPATH` off `sys.path`). No other item names a path in a pack, the packs folder or `~/.fushi/sources` either: a script is named only as `{source:<id>}/…` |
 | Recorded | each tool's scripts (`ScriptRef`), so an update card names the typed tools a changed script backs |
 
 ## 4. Output reducers

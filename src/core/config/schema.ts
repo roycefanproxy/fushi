@@ -254,6 +254,46 @@ export const PersonaConfig = z
       .describe(
         "The packs loaded at start, in this order: the bundled ones (`git`, `knowledge`) from the install, any other from `~/.fushi/packs/<name>/`. A pack in that folder loads only when listed here. A change is picked up live.",
       ),
+    // Pack install through FUSHI (config-requests walkthrough §3): where a pack's new version comes from.
+    packSources: z
+      .record(
+        z.string().regex(/^[a-z][a-z0-9-]{0,63}$/, "a pack name: lowercase letters, digits and dashes"),
+        z.union([
+          z
+            .object({
+              dir: z
+                .string()
+                .min(2)
+                .max(500)
+                .regex(/^(?:~\/|\/)[^\0]*$/, "an absolute or ~/ folder")
+                .refine((d) => !d.split("/").includes(".."), "no .. in the folder")
+                .describe(
+                  "A folder on this machine holding the pack (its `pack.yaml` at the top), one FUSHI's sessions and tools can't write: never the home folder itself, FUSHI's home, a temp or shared folder, `~/Downloads` or `~/Desktop`, or a folder a session or a loaded tool may write. A shared repo checkout brings other people's commits with each `git pull`: each card shows them.",
+                ),
+            })
+            .strict(),
+          z
+            .object({
+              source: z
+                .string()
+                .regex(SOURCE_ID, "a skills source id")
+                .describe("A skills source (`skills.sources`), read at the commit the lock pins."),
+              path: z
+                .string()
+                .min(1)
+                .max(200)
+                .regex(/^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/, "a folder in the source")
+                .refine((q) => !q.split("/").some((x) => x === "." || x === ".."), "no . or .. in the path")
+                .describe("The pack's folder in the source's tree."),
+            })
+            .strict(),
+        ]),
+      )
+      .refine((m) => Object.keys(m).length <= 20, "at most 20 pack sources")
+      .default({})
+      .describe(
+        "Where each pack's new version comes from, by pack name: a folder on this machine (`dir`), or a folder (`path`) in a skills source at the commit the lock pins (`source`). FUSHI installs or updates a pack only from here, on your tap on a card that lists every tool it adds, changes or removes; never a bundled pack.",
+      ),
     skills: z
       .object({
         sources: z

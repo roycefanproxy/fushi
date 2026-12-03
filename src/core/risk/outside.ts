@@ -174,6 +174,8 @@ export const FUSHI_RESULTS: Readonly<Record<string, "local" | "self" | "outside"
   skills_request: "local",
   // FUSHI's own config.yaml and repos.yaml, the owner's files.
   config_request: "local",
+  // The registered pack sources against what is installed; a card's text about the owner's own sources.
+  pack_request: "local",
   job_draft: "local",
   follow_up: "local",
   follow_up_cancel: "local",

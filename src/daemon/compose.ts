@@ -47,6 +47,7 @@ import { type Acl, internalHostsKey, type ResolvedRepo, renamedConfigKeys } from
 import {
   type ConfigChangeRecord,
   ConfigTrial,
+  changeLabel,
   changeOnTrial,
   changeRecordFile,
   clearChangeRecord,
@@ -99,6 +100,8 @@ import {
   taintReport,
   unversionedPackLine,
 } from "../core/packs/index.ts";
+import { PackRequests } from "../core/packs/install.ts";
+import { sourceLimits } from "../core/packs/source-dir.ts";
 import { PeopleAccess, PeopleNotes } from "../core/people/index.ts";
 import { ShellEnv } from "../core/process/shellenv.ts";
 import { EventHub } from "../core/protocol/hub.ts";
@@ -464,7 +467,7 @@ export function compose(o: ComposeOptions): Fushid {
   // A config change on trial (config-requests walkthrough §2.4): it holds after a minute connected, else the
   // old file goes back and fushid restarts. A rolled-back change is told to the owner once the chat is up.
   const changeFile = changeRecordFile(o.paths.personaDir);
-  const configFileName = (r: ConfigChangeRecord) => (r.target === "config" ? "config.yaml" : "repos.yaml");
+  const configFileName = (r: ConfigChangeRecord) => changeLabel(r);
   const configTrial = new ConfigTrial({
     recordFile: changeFile,
     ...(o.now ? { now: o.now } : {}),
@@ -484,7 +487,7 @@ export function compose(o: ComposeOptions): Fushid {
       audit.write({
         actor: "fushid",
         kind: "config.request",
-        decision: "rolled_back",
+        decision: r.state,
         refs: { id: r.id, file: r.target, approvalId: r.approvalId },
       });
       void stopper.begin("config", { restart: true, refs: { id: r.id } });
@@ -512,12 +515,15 @@ export function compose(o: ComposeOptions): Fushid {
     if (r === undefined || r.state === "applied") return;
     endTold = true;
     const name = configFileName(r);
+    const pack = r.target === "pack";
     const text =
-      r.state === "rolled_back"
-        ? `Your ${name} change (${r.summary}) was rolled back: ${r.reason ?? "FUSHI didn't come back healthy with it"}. The file is as it was before the change.${r.rejected ? ` Anything written to it during the trial, the change included, went with it: that version is kept as ${r.rejected}.` : ""}`
-        : r.state === "not_written"
-          ? `Your ${name} change (${r.summary}) never took effect: the file is still the one before it (${r.reason ?? "it was never written"}). Ask again if you still want it.`
-          : `Your ${name} change (${r.summary}) ended its trial without a check: ${r.reason ?? "the file was changed again meanwhile"}.`;
+      r.state === "rollback_failed"
+        ? `Your ${name} change (${r.summary}) ended its trial (${r.reason ?? "FUSHI didn't come back healthy with it"}), and the old version could NOT be put back: ${r.failed ?? "the restore failed"}. Put it back by hand, then restart FUSHI.`
+        : r.state === "rolled_back"
+          ? `Your ${name} change (${r.summary}) was rolled back: ${r.reason ?? "FUSHI didn't come back healthy with it"}. ${pack ? "The pack's folder holds the old version again (checked by its hash)." : "The file is as it was before the change."}${r.rejected ? ` ${pack ? "The rejected version" : "Anything written to it during the trial, the change included, went with it: that version"} is kept as ${r.rejected}.` : ""}`
+          : r.state === "not_written"
+            ? `Your ${name} change (${r.summary}) never took effect: the file is still the one before it (${r.reason ?? "it was never written"}). Ask again if you still want it.`
+            : `Your ${name} change (${r.summary}) ended its trial without a check: ${r.reason ?? "the file was changed again meanwhile"}.`;
     audit.write({
       actor: "fushid",
       kind: "config.request",
@@ -1471,6 +1477,40 @@ function sessionsAndRouting(
     restart: (r) => configHooks.restart?.(r),
     ...(b.now ? { now: b.now } : {}),
   });
+  // Packs, through FUSHI (2026-12-03): an owner DM session's `pack_request` lists the registered pack sources
+  // and plans an install from one with the live loader; only the owner's tap swaps it in, and fushid
+  // restarts to run it on trial. None while an upgrade or another change is on trial.
+  const packRequests = new PackRequests({
+    homeDir: packs.homeDir,
+    backupsDir: join(paths.backupsDir, "packs"),
+    personaDir: paths.personaDir,
+    config: () => personaLive.current(),
+    snapshot: (id) => {
+      const pin = packs.lock.current().pins.get(id);
+      return pin ? packs.sets.snapshot(id, pin) : undefined;
+    },
+    load: (name, dir) => packs.loadOne(name, dir),
+    live: () => packs.load,
+    // A source folder FUSHI's sessions and tools can't write: not FUSHI's home, a temp or shared folder, or
+    // one a session or a loaded tool may write (write grants, repos' writable folders and coding trees, the
+    // loaded tools' `writable` folders).
+    sourceLimits: () =>
+      sourceLimits(homedir(), paths.home, [
+        ...writeGrants.list().map((l) => l.grant.folder),
+        ...[
+          ...repos.current().flatMap((r) => [r.worktreeDir, ...(r.writable ?? [])]),
+          ...packs.load.tools.flatMap((t) => t.writable ?? []),
+        ].map((d) => (d.startsWith("~/") ? join(homedir(), d.slice(2)) : d)),
+      ]),
+    watch: packs.hold,
+    blocked: () =>
+      configHooks.upgradeBusy?.() ??
+      (changeOnTrial(changeRecordFile(paths.personaDir))
+        ? "an earlier change is still on trial: ask again once it holds (about a minute after FUSHI is back)"
+        : undefined),
+    restart: (r) => configHooks.restart?.(r),
+    ...(b.now ? { now: b.now } : {}),
+  });
   // A session's typed tool that timed out or failed on the network: fushid checks whether its declared
   // hosts answer at all (each answer kept a minute), and `fushi doctor` checks every loaded tool's.
   const reachability = new HostReachability();
@@ -2119,6 +2159,7 @@ function sessionsAndRouting(
     workspace,
     skillRequests,
     configRequests,
+    packRequests,
     groupAsks: desk,
     // T12: coding sessions' `draft_mr`, close hook, card lines, live web hosts and the repo's own settings.
     coding: {
@@ -2565,11 +2606,16 @@ function installedPacks(
       return [];
     }
   };
-  const doLoad = (override?: { id: string; snap: SnapshotInfo }): PackLoad =>
-    loadPacks({
-      names: b.personaLive.current().packs,
+  const doLoad = (
+    override?: { id: string; snap: SnapshotInfo },
+    stageAt?: { name: string; dir: string },
+  ): PackLoad => {
+    const names = b.personaLive.current().packs;
+    return loadPacks({
+      names: stageAt && !names.includes(stageAt.name) ? [...names, stageAt.name] : names,
       bundledDir: bundled,
       homeDir: homePacks,
+      ...(stageAt ? { stageAt } : {}),
       reservedTools: new Set(Object.values(FUSHI_TOOLS).flat()),
       handles: new Set(acl().chats.flatMap((c) => (c.handle ? [c.handle] : []))),
       secrets: secretValues(),
@@ -2586,6 +2632,7 @@ function installedPacks(
         },
       },
     });
+  };
   const persons = new AlertPersons();
   const isAlertSource = (sender: string, chatId: string) =>
     acl().alertSources.some((a) => a.id === sender && (a.chats === "all" || a.chats.includes(chatId)));
@@ -2731,20 +2778,28 @@ function installedPacks(
   };
   apply(doLoad(), true);
   state.stamp = stampNow();
+  // A pack install holds the live reload from its swap until the restart (config-requests §3.3): the new
+  // version's tools and policy go live only on its trial, never in the seconds before.
+  let held = false;
   const reload = () => {
+    if (held) {
+      log("packs: reload held: a pack install restarts FUSHI shortly");
+      return;
+    }
     state.stamp = stampNow();
     apply(doLoad(), false);
   };
   let queued = false;
   reloadSoon = () => {
-    if (queued) return;
+    if (queued || held) return;
     queued = true;
     queueMicrotask(() => {
       queued = false;
-      if (stampNow() !== state.stamp) reload();
+      if (!held && stampNow() !== state.stamp) reload();
     });
   };
   const watch = () => {
+    if (held) return;
     try {
       if (stampNow() !== state.stamp) reload();
     } catch (err) {
@@ -2794,6 +2849,18 @@ function installedPacks(
   return {
     get load() {
       return state.load;
+    },
+    /** The live load with pack `name` read from the folder `dir` (a pack install's plan). */
+    loadOne: (name: string, dir: string) => doLoad(undefined, { name, dir }),
+    homeDir: homePacks,
+    /** The live reload, held by a pack install from its swap until the restart. */
+    hold: {
+      pause: () => {
+        held = true;
+      },
+      resume: () => {
+        held = false;
+      },
     },
     packOf,
     /** `daemon.status`: the overrides against the packs loaded now; undefined with none configured. */

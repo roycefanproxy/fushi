@@ -8,12 +8,14 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readlinkSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { CARD_TEXT_MAX, cardText } from "../src/adapters/lark/cardtext.ts";
 import {
@@ -215,6 +217,67 @@ describe("pack loader: journey a", () => {
       ),
     );
     assert.match(prog.refused[0]?.reason ?? "", /runs a program from inside a pack/);
+
+    // Packs are data: no command item names a file in a pack, the packs folder or the bundled packs, in
+    // any spelling (a script there would change without its tool's manifest hash changing).
+    const item = (element: (home: string) => string) => {
+      const home = tempPacks();
+      const files = acmeFiles();
+      files["skills/metrics/tools.yaml"] = (files["skills/metrics/tools.yaml"] ?? "").replace(
+        "[metrics-cli, query,",
+        `[python3, "${element(home)}",`,
+      );
+      files["bin/run.py"] = "print(1)\n";
+      writePack(home, "acme", files);
+      return loadPacks(opts(home)).refused.find((r) => r.name === "acme")?.reason ?? "";
+    };
+    const intoPack =
+      /acme_stats: its command's item 1 \(.*\) names a path in a pack, the packs folder or the sources folder/;
+    assert.match(
+      item((h) => `${h}/acme/bin/run.py`),
+      intoPack,
+    );
+    assert.match(
+      item((h) => `--script=${h}/acme/bin/run.py`),
+      intoPack,
+    );
+    assert.match(
+      item((h) => `${h}/other/../acme/bin/run.py`),
+      intoPack,
+    );
+    assert.match(
+      item((h) => `${h.toUpperCase()}/ACME/bin/run.py`),
+      intoPack,
+      "case folded",
+    );
+    assert.match(
+      item(() => `${BUNDLED}/git/tools.yaml`),
+      intoPack,
+    );
+    assert.match(
+      item((h) => `-c exec(open('${h}/acme/bin/run.py').read())`),
+      intoPack,
+    );
+    // The reviewer's spellings (round 2): repeated slashes, compatibility case folding (`ſ`, the Kelvin
+    // sign), a link to the folder, `@file`, a percent-encoded file URL.
+    const spellings: Record<string, (h: string) => string> = {
+      doubleSlash: (h) => `${dirname(h)}//${basename(h)}/acme/bin/run.py`,
+      longS: (h) => `${dirname(h)}/${basename(h).replace("packs", "pack\u017F")}/acme/bin/run.py`,
+      kelvin: (h) => `${dirname(h)}/${basename(h).replace("packs", "pac\u212As")}/acme/bin/run.py`,
+      atFile: (h) => `@${h}/acme/bin/run.py`,
+      fileUrl: (h) => `file://${dirname(h)}/${basename(h).replace("packs", "%70acks")}/acme/bin/run.mjs`,
+      link: (h) => {
+        const via = mkdtempSync(join(tmpdir(), "fushi-via-"));
+        symlinkSync(h, join(via, "lnk"));
+        return `${via}/lnk/acme/bin/run.py`;
+      },
+    };
+    for (const [name, spell] of Object.entries(spellings)) assert.match(item(spell), intoPack, name);
+    assert.equal(
+      item((h) => `${h}-other/run.py`),
+      "",
+      "a sibling folder whose name starts the same is fine",
+    );
 
     const ks = loadPacks(
       opts(

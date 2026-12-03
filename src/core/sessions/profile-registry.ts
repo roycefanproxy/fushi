@@ -305,6 +305,8 @@ const OWNER: ProfileDef = {
       "skills_request",
       // 2026-12-03: its own config.yaml and repos.yaml, read; a change on the owner's words and tap.
       "config_request",
+      // 2026-12-03: its packs, from registered sources; an install on the owner's words and tap.
+      "pack_request",
       // Safeguards §5: the quarantined researcher, its web for the owner's own words and questions it wrote
       // (once it read outside content, those on the owner's card).
       "research",

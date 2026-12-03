@@ -43,6 +43,7 @@ export const JOB_RUN_EXCLUDED: ReadonlySet<string> = new Set([
   "skills_request",
   // FUSHI's config, through FUSHI: a change only on the owner's own message in the DM.
   "config_request",
+  "pack_request",
   "follow_up",
   "follow_up_cancel",
   "post_to_group",

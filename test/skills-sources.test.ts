@@ -20,7 +20,7 @@ import type { OutboundMessage } from "../src/core/adapter/contract.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
 import { PersonaConfig } from "../src/core/config/schema.ts";
 import { buildCall } from "../src/core/manifests/build.ts";
-import { manifestHash } from "../src/core/manifests/hash.ts";
+import { taintHash } from "../src/core/manifests/hash.ts";
 import { parseToolsYaml } from "../src/core/manifests/schema.ts";
 import { ToolFingerprints } from "../src/core/packs/fingerprints.ts";
 import { realSourceGit } from "../src/core/packs/git.ts";
@@ -365,7 +365,7 @@ describe("skills and packs 6: {source:<id>} in tool manifests", () => {
   it("a new pinned commit changes the tool's manifest hash, so a `clean` pin (sessions.taint) stops applying", async () => {
     const { h, o, repo } = await setup('[python3, -I, "{source:team}/skills/alpha/scripts/run.py", --json]');
     const before = loadPacks(o);
-    const hash1 = manifestHash(before.tools[0] as never);
+    const hash1 = taintHash(before.tools[0] as never);
     const pin = { "acme/run_alpha": { mode: "clean" as const, hash: hash1 } };
     assert.equal(toolTaint(pin, "acme", before.tools[0] as never, "owner")?.mode, "clean");
     // The source moves on and the lock pins its new commit: same tools.yaml, a new resolved path.
@@ -373,7 +373,7 @@ describe("skills and packs 6: {source:<id>} in tool manifests", () => {
     const info2 = await snapshotOf(h, repo, c2);
     const after = loadPacks({ ...o, sources: { dir: h.sourcesDir, resolve: () => info2 } });
     assert.deepEqual(after.refused, []);
-    const hash2 = manifestHash(after.tools[0] as never);
+    const hash2 = taintHash(after.tools[0] as never);
     assert.notEqual(hash2, hash1);
     assert.equal(toolTaint(pin, "acme", after.tools[0] as never, "owner"), undefined);
     const report = taintReport(pin, after);

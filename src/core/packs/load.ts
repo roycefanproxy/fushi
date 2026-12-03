@@ -5,7 +5,18 @@
 // `policy.yaml` and knowledge docs. A pack that fails a check is refused as a whole and fushid starts
 // without it; a doc that fails is left out. Reads files only; runs nothing.
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readSync,
+  realpathSync,
+} from "node:fs";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
@@ -32,6 +43,15 @@ export const BUNDLED_PACKS: ReadonlySet<string> = new Set(["git", "knowledge"]);
 const KNOWLEDGE_SKILL = "knowledge";
 const SKILL_NAME = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const MAX_FILES = 5000;
+/** The most a pack's files may hold together, as the loader reads them. */
+const MAX_BYTES = 256 * 1024 * 1024;
+
+/** The most a pack folder read may hold: files (and, separately, folders) and bytes in all. */
+export interface WalkLimits {
+  files: number;
+  bytes: number;
+}
+const LOADER_LIMITS: WalkLimits = { files: MAX_FILES, bytes: MAX_BYTES };
 
 /** The install's `packs/` folder: next to the package's `package.json`, from `src/` and from `dist/` alike. */
 export function bundledPacksDir(from: string = fileURLToPath(import.meta.url)): string {
@@ -66,6 +86,11 @@ export interface LoadPacksOptions {
    * and `~/.fushi/sources` (no `command[0]` may point into it).
    */
   sources?: { dir: string; resolve: (id: string) => SnapshotInfo | undefined };
+  /**
+   * One pack read from another folder: a pack install's plan (./install.ts) loads the candidate version
+   * from a scratch copy, in the live load, while every check still uses the real `homeDir` and `bundledDir`.
+   */
+  stageAt?: { name: string; dir: string };
 }
 
 /** A typed tool's script in a source snapshot (the update check names the tools a changed script backs). */
@@ -297,7 +322,8 @@ function stagePack(name: string, o: Loading): Staged {
   if (name === REPO_DOCS_PACK)
     throw new PackRefused(`the name \`${REPO_DOCS_PACK}\` is reserved for repos' own knowledge docs`);
   const bundled = BUNDLED_PACKS.has(name);
-  const dir = resolve(bundled ? o.bundledDir : o.homeDir, name);
+  const dir =
+    o.stageAt?.name === name ? resolve(o.stageAt.dir) : resolve(bundled ? o.bundledDir : o.homeDir, name);
   const top = lstatOf(dir);
   if (!top) throw new PackRefused(`${dir} doesn't exist`);
   if (top.isSymbolicLink()) throw new PackRefused(`${dir} is a symlink`);
@@ -321,6 +347,8 @@ function stagePack(name: string, o: Loading): Staged {
   const scripts: ScriptRef[] = [];
   const renamed: RenamedName[] = [];
   const noProgramIn = [dir, o.bundledDir, o.homeDir, ...(o.sources ? [o.sources.dir] : [])];
+  // Every spelling of those folders an argument could use (as resolved, real, `~/`), for the data rule below.
+  const noPathTo = pathForms(noProgramIn);
   const addTools = (path: string) => {
     let parsed: ToolSpec[];
     const oldRoles: OldRoleUse[] = [];
@@ -341,6 +369,14 @@ function stagePack(name: string, o: Loading): Staged {
       if (program.includes("/") && (!isAbsolute(program) || inside(resolve(program), noProgramIn)))
         throw new PackRefused(
           `${path}: ${t.name} runs a program from inside a pack or a source (run a script with an interpreter: python3 -I {source:<id>}/…)`,
+        );
+      // Packs are data: no argument names a file in a pack, the packs folder or the sources folder (a
+      // script there would change without its tool's manifest hash changing). A script runs from a pinned
+      // source, `{source:<id>}/…`, resolved below.
+      const into = t.command.findIndex((a, i) => i > 0 && pointsInto(a, noPathTo));
+      if (into > 0)
+        throw new PackRefused(
+          `${path}: ${t.name}: its command's item ${into} (${clip(t.command[into] as string, 120)}) names a path in a pack, the packs folder or the sources folder: a pack's files are data, never run or read by its tools (a script runs from a skills source: python3 -I {source:<id>}/…)`,
         );
       if (tools.some((x) => x.name === t.name))
         throw new PackRefused(`${path}: tool name \`${t.name}\` twice`);
@@ -449,8 +485,9 @@ function stagePack(name: string, o: Loading): Staged {
     index = { lines };
   } else if (docFiles.length > 0) throw new PackRefused("knowledge/ has docs but no index.md");
 
-  const hash = createHash("sha256");
-  for (const p of [...files.keys()].sort()) hash.update(p).update("\0").update(read(p)).update("\0");
+  // Each tool carries its pack's files hash: a clean taint pin covers it (../manifests/hash.ts `taintHash`),
+  // so a change to any file of the pack, one a command could read included, lapses the pin.
+  const hash = filesHash(files);
   return {
     pack: {
       name,
@@ -458,8 +495,8 @@ function stagePack(name: string, o: Loading): Staged {
       description: meta.description,
       dir,
       bundled,
-      hash: hash.digest("hex"),
-      tools,
+      hash,
+      tools: tools.map((t) => ({ ...t, packHash: hash })),
       skills,
       docs: 0,
       groupSafeDocs: 0,
@@ -503,24 +540,156 @@ function resolveSources(t: ToolSpec, file: string, o: LoadPacksOptions, scripts:
 }
 
 /** Every regular file under `dir` by relative path (`/`-separated); dotfiles skipped; a symlink refuses. */
-function walk(dir: string): Map<string, Buffer> {
+/** sha256 over a pack's files (relative path and content, sorted): `LoadedPack.hash`. */
+export function filesHash(files: ReadonlyMap<string, Buffer>): string {
+  const hash = createHash("sha256");
+  for (const p of [...files.keys()].sort())
+    hash
+      .update(p)
+      .update("\0")
+      .update(files.get(p) as Buffer)
+      .update("\0");
+  return hash.digest("hex");
+}
+
+/**
+ * A pack folder's files as the loader reads them (dot-files left out; a symlink, or more files, folders or
+ * bytes than `limits` (default the loader's), throws before reading past it), relative path → content.
+ */
+export function readPackDir(dir: string, limits: WalkLimits = LOADER_LIMITS): Map<string, Buffer> {
+  return walk(dir, limits);
+}
+
+/** A pack folder's hash as the loader computes it; sha256 of nothing when there is no folder. */
+export function packDirHash(dir: string): string {
+  if (!lstatOf(dir)?.isDirectory()) return createHash("sha256").update("").digest("hex");
+  return filesHash(walk(dir));
+}
+
+/**
+ * Every regular file under `dir`: each entry lstat-ed before anything is read, the running file and folder
+ * counts and byte total checked against `limits` before each read, and each read bounded by what is left.
+ */
+function walk(dir: string, limits: WalkLimits = LOADER_LIMITS): Map<string, Buffer> {
   const out = new Map<string, Buffer>();
+  let bytes = 0;
+  let folders = 0;
   const visit = (abs: string, rel: string) => {
-    for (const e of readdirSync(abs, { withFileTypes: true })) {
-      if (e.name.startsWith(".")) continue;
-      const a = join(abs, e.name);
-      const r = rel ? `${rel}/${e.name}` : e.name;
-      if (e.isSymbolicLink()) throw new PackRefused(`${r} is a symlink (a pack holds regular files only)`);
-      if (e.isDirectory()) visit(a, r);
-      else if (e.isFile()) {
-        if (out.size >= MAX_FILES) throw new PackRefused(`more than ${MAX_FILES} files`);
-        out.set(r, readFileSync(a));
+    for (const name of readdirSync(abs).sort()) {
+      if (name.startsWith(".")) continue;
+      const a = join(abs, name);
+      const r = rel ? `${rel}/${name}` : name;
+      const st = lstatSync(a);
+      if (st.isSymbolicLink()) throw new PackRefused(`${r} is a symlink (a pack holds regular files only)`);
+      if (st.isDirectory()) {
+        if (++folders > limits.files) throw new PackRefused(`more than ${limits.files} folders`);
+        visit(a, r);
+      } else if (st.isFile()) {
+        if (out.size >= limits.files) throw new PackRefused(`more than ${limits.files} files`);
+        if (bytes + st.size > limits.bytes) throw new PackRefused(overBytes(limits));
+        const buf = readBounded(a, limits.bytes - bytes);
+        if (buf === undefined) throw new PackRefused(overBytes(limits));
+        bytes += buf.length;
+        out.set(r, buf);
       }
     }
   };
   visit(dir, "");
   return out;
 }
+
+const overBytes = (limits: WalkLimits) => `its files come to over ${limits.bytes / 1024 / 1024} MiB`;
+
+/** A regular file's content, never following a link, or undefined when it holds more than `max` bytes. */
+function readBounded(path: string, max: number): Buffer | undefined {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    if (!fstatSync(fd).isFile()) throw new PackRefused(`${path} isn't a regular file`);
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, max + 1 - total));
+      const n = readSync(fd, chunk, 0, chunk.length, null);
+      if (n === 0) break;
+      chunks.push(chunk.subarray(0, n));
+      total += n;
+      if (total > max) return undefined;
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** A folder as an argument could spell it: resolved, its real path, and `~/…` under the home folder. */
+function pathForms(dirs: readonly string[]): string[] {
+  const home = homedir();
+  const out = new Set<string>();
+  for (const d of dirs) {
+    const forms = [resolve(d)];
+    try {
+      forms.push(realpathSync(d));
+    } catch {}
+    for (const f of forms) {
+      out.add(f);
+      if (f.startsWith(`${home}/`)) out.add(`~/${f.slice(home.length + 1)}`);
+    }
+  }
+  return [...out];
+}
+
+/**
+ * Whether a command item names a path in one of `forms`: the folder itself or anything under it, anywhere in
+ * the item (`--config=…`, `@…`, `-c …open('…')`, a percent-encoded `file://` URL), compared case folded and
+ * compatibility-normalised (as macOS folders match: `ſ` is `s`, the Kelvin sign `k`) with repeated slashes
+ * as one; and any absolute or `~/` path in it resolved first (`.` and `..` segments, links). A fast, early
+ * refusal only: a path a command builds at run time is beyond it, and a clean taint pin covers the whole
+ * pack anyway (../manifests/hash.ts `taintHash`).
+ */
+function pointsInto(item: string, forms: readonly string[]): boolean {
+  const fold = (t: string) =>
+    t
+      .normalize("NFKC")
+      .toLowerCase()
+      .replace(/\/{2,}/g, "/");
+  const folded = forms.map(fold);
+  const hit = (text: string) =>
+    folded.some((l) => {
+      for (let i = text.indexOf(l); i >= 0; i = text.indexOf(l, i + 1)) {
+        const next = text[i + l.length];
+        if (next === undefined || !/[a-z0-9._-]/.test(next)) return true;
+      }
+      return false;
+    });
+  let decoded = item;
+  try {
+    decoded = decodeURIComponent(item);
+  } catch {}
+  for (const text of new Set([item, decoded])) {
+    if (hit(fold(text))) return true;
+    for (const m of text
+      .normalize("NFKC")
+      .replace(/\/{2,}/g, "/")
+      .matchAll(/(?:~\/|\/)[^\s'"`,;:=()@]*/g)) {
+      const p = m[0];
+      const abs = p.startsWith("~/") ? join(homedir(), p.slice(2)) : resolve(p);
+      if (hit(`${fold(realish(abs))}/`)) return true;
+    }
+  }
+  return false;
+}
+
+/** A path's real path, or its nearest existing parent's with the rest appended. */
+function realish(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    const parent = dirname(p);
+    return parent === p ? p : join(realish(parent), p.slice(parent.length).replace(/^\//, ""));
+  }
+}
+
+const clip = (s: string, n: number) => (s.length <= n ? s : `${s.slice(0, n - 1)}…`);
 
 function* executables(dir: string, paths: Iterable<string>): Generator<string> {
   for (const p of paths) if (((lstatOf(join(dir, p))?.mode ?? 0) & 0o111) !== 0) yield p;

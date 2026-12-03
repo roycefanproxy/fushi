@@ -1,0 +1,386 @@
+// The pack card's parts (./install.ts): a tool's fields line by line, a line diff, policy.yaml's changes
+// field by field, and the files a version adds, changes or removes. Every value is shown whole: a long line
+// wraps onto `↪ ` continuation lines, never cut. Pure.
+import { isDeepStrictEqual } from "node:util";
+import type { ToolSpec } from "../manifests/schema.ts";
+import type { PolicyFile } from "./policy.ts";
+
+/** The longest line the card shows; a longer one wraps. */
+export const PACK_LINE_MAX = 400;
+
+/**
+ * Characters a card can't show as they are: format characters (zero-width ones, bidi controls, tag
+ * characters), controls other than tab, LF and CR, private-use characters, line and paragraph separators,
+ * and the supplementary variation selectors. A model reads them; an owner doesn't see them.
+ */
+const INVISIBLE = /[\p{Cf}\p{Co}\p{Zl}\p{Zp}]|[\u{E0100}-\u{E01EF}]|(?![\t\n\r])\p{Cc}/u;
+const INVISIBLE_ALL = new RegExp(INVISIBLE.source, "gu");
+
+/** The first invisible character in `text`: its line (1-based) and code point; undefined when none. */
+export function invisibleIn(text: string): { line: number; code: string } | undefined {
+  const m = INVISIBLE.exec(text);
+  if (!m) return undefined;
+  return {
+    line: text.slice(0, m.index).split("\n").length,
+    code: `U+${(m[0].codePointAt(0) as number).toString(16).toUpperCase().padStart(4, "0")}`,
+  };
+}
+
+/** Text with every invisible character written out as `\u{…}`. */
+export function visible(text: string): string {
+  return text.replace(
+    INVISIBLE_ALL,
+    (c) => `\\u{${(c.codePointAt(0) as number).toString(16).toUpperCase()}}`,
+  );
+}
+
+/** Flags in a command that pick whose identity or which account the program acts as. */
+const IDENTITY_FLAG = /^--?(?:profile|as|user|account|identity|role|context|tenant|login)(?:=|$)/i;
+
+/** A line as the card shows it: whole, wrapped at a space (or hard) onto `↪ ` lines past `width`. */
+export function wrap(line: string, width = PACK_LINE_MAX): string[] {
+  if (line.length <= width) return [line];
+  const out: string[] = [];
+  let rest = line;
+  for (let first = true; rest.length > 0; first = false) {
+    const room = first ? width : width - 2;
+    if (rest.length <= room) {
+      out.push(first ? rest : `↪ ${rest}`);
+      break;
+    }
+    let cut = rest.lastIndexOf(" ", room);
+    if (cut < room / 2) cut = room;
+    // Never between the halves of a surrogate pair.
+    const c = rest.charCodeAt(cut - 1);
+    if (c >= 0xd800 && c <= 0xdbff) cut--;
+    out.push(first ? rest.slice(0, cut) : `↪ ${rest.slice(0, cut)}`);
+    rest = rest.slice(cut);
+  }
+  return out;
+}
+
+/** The identity flags in a command (an `{if:}` guard looked through), each with its value. */
+export function identityFlags(command: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const [i, raw] of command.entries()) {
+    const a = raw.replace(/^(?:\{if:[^}]*\})+/, "");
+    if (!IDENTITY_FLAG.test(a)) continue;
+    out.push(a.includes("=") ? raw : `${raw} ${command[i + 1] ?? ""}`.trim());
+  }
+  return out;
+}
+
+/**
+ * A tool's fields as the card shows them, one per line, each whole: its description line by line, each
+ * argument's spec, each command item, hosts, who can use it, writable folders, the identity flags in its
+ * command, data class, environment, role, passthrough, risky, every other field, and its taint setting.
+ */
+export function toolLines(t: ToolSpec, taint: string | undefined): string[] {
+  const {
+    name: _name,
+    description,
+    args,
+    command,
+    hosts,
+    profiles,
+    writable,
+    dataClass,
+    env,
+    programEnv,
+    role,
+    passthrough,
+    risky,
+    packHash: _packHash,
+    ...other
+  } = t;
+  const identity = identityFlags(command);
+  const lines = [
+    ...description.split(/\r?\n/).map((l) => `description: ${l}`),
+    ...(Object.keys(args).length === 0
+      ? ["args: none"]
+      : Object.entries(args).map(([k, v]) => `arg ${k}: ${JSON.stringify(v)}`)),
+    ...command.map((c) => `command: ${c}`),
+    `hosts: ${hosts.length > 0 ? hosts.join(", ") : "none"}`,
+    `profiles: ${profiles.join(", ")}`,
+    `writable: ${(writable ?? []).length > 0 ? (writable ?? []).join(", ") : "none"}`,
+    `identity: ${identity.length > 0 ? identity.join(" ") : "none in its command"}`,
+    `dataClass: ${dataClass}`,
+    `env: ${env.length > 0 ? env.join(", ") : "none"}`,
+    `program env: ${programEnvNames(programEnv) ?? "none"}`,
+    ...(role ? [`role: ${role}`] : []),
+    ...(passthrough ? [`passthrough: ${JSON.stringify(passthrough)}`] : []),
+    ...(risky ? ["risky: yes (each call asks you)"] : []),
+    `other: ${JSON.stringify(other)}`,
+    `taint: ${taint ?? "by its data class"}`,
+  ];
+  return lines.flatMap((l) => wrap(l));
+}
+
+/**
+ * A tool's fixed program environment by name: the values are pack.yaml's (`programs.<program>.env`), shown
+ * once where they change, under pack.yaml (the manifest hash covers them on each tool).
+ */
+export function programEnvNames(env: Readonly<Record<string, string>> | undefined): string | undefined {
+  const k = Object.keys(env ?? {});
+  return k.length > 0 ? `${k.join(", ")} (values under pack.yaml)` : undefined;
+}
+
+/**
+ * Two values' differences, leaf by leaf (objects by key, arrays and scalars whole): `+ path: v`, `- path:
+ * v`, `~ path: a → b`, each line wrapped whole.
+ */
+export function leafDiff(prefix: string, a: unknown, b: unknown): string[] {
+  const out: string[] = [];
+  const isObj = (v: unknown): v is Record<string, unknown> =>
+    typeof v === "object" && v !== null && !Array.isArray(v);
+  const walk = (path: string, x: unknown, y: unknown) => {
+    if (isDeepStrictEqual(x, y)) return;
+    if (isObj(x) && isObj(y)) {
+      for (const k of [...new Set([...Object.keys(x), ...Object.keys(y)])].sort())
+        walk(`${path}.${k}`, x[k], y[k]);
+      return;
+    }
+    if (x === undefined) out.push(...wrap(`+ ${path}: ${JSON.stringify(y)}`));
+    else if (y === undefined) out.push(...wrap(`- ${path}: ${JSON.stringify(x)}`));
+    else out.push(...wrap(`~ ${path}: ${JSON.stringify(x)} → ${JSON.stringify(y)}`));
+  };
+  walk(prefix, a, b);
+  return out;
+}
+
+type Op = { op: " " | "-" | "+"; text: string; at: number };
+
+/**
+ * How an argument's new spec accepts more than its old one: a new argument, a type change, a changed
+ * pattern, a bigger length or range, more enum values, newlines allowed, changed functions. Empty: no
+ * looser.
+ */
+export function argLoosening(a: unknown, b: unknown): string[] {
+  if (a === undefined) return ["new"];
+  const A = a as Record<string, unknown>;
+  const B = b as Record<string, unknown>;
+  if (A.type !== B.type) return [`type ${String(A.type)} → ${String(B.type)}`];
+  const out: string[] = [];
+  for (const k of ["regex", "pattern", "patternOf"])
+    if (B[k] !== undefined && B[k] !== A[k])
+      out.push(`${k} ${JSON.stringify(A[k])} → ${JSON.stringify(B[k])}`);
+  for (const k of ["maxLen", "max"])
+    if (typeof B[k] === "number" && !(typeof A[k] === "number" && B[k] <= A[k]))
+      out.push(`${k} ${String(A[k])} → ${String(B[k])}`);
+    else if (typeof B[k] === "string" && B[k] !== A[k]) out.push(`${k} ${String(A[k])} → ${String(B[k])}`);
+  if (typeof B.min === "number" && typeof A.min === "number" && B.min < A.min)
+    out.push(`min ${A.min} → ${B.min}`);
+  if (Array.isArray(B.values)) {
+    const more = B.values.filter((v) => !(Array.isArray(A.values) && A.values.includes(v)));
+    if (more.length > 0) out.push(`values + ${more.map((v) => JSON.stringify(v)).join(", ")}`);
+  }
+  if (A.noNewlines === true && B.noNewlines === false) out.push("newlines allowed");
+  if (B.functions !== undefined && !isDeepStrictEqual(A.functions, B.functions))
+    out.push("functions changed");
+  return out;
+}
+
+/**
+ * The edit script from `a` to `b`: common lines kept, the rest removed or added (an LCS over the lines
+ * between the common head and tail; past 4M cells, the middle is all removed, then all added). `at` is the
+ * 1-based line in `b` (in `a`, for a removed line).
+ */
+export function editScript(a: readonly string[], b: readonly string[]): Op[] {
+  let pre = 0;
+  while (pre < a.length && pre < b.length && a[pre] === b[pre]) pre++;
+  let suf = 0;
+  while (suf < a.length - pre && suf < b.length - pre && a[a.length - 1 - suf] === b[b.length - 1 - suf])
+    suf++;
+  const am = a.slice(pre, a.length - suf);
+  const bm = b.slice(pre, b.length - suf);
+  const out: Op[] = [];
+  for (let k = 0; k < pre; k++) out.push({ op: " ", text: a[k] as string, at: k + 1 });
+  const n = am.length;
+  const m = bm.length;
+  let i = 0;
+  let j = 0;
+  if (n * m <= 4_000_000) {
+    const w = m + 1;
+    const dp = new Uint32Array((n + 1) * w);
+    for (let x = n - 1; x >= 0; x--)
+      for (let y = m - 1; y >= 0; y--)
+        dp[x * w + y] =
+          am[x] === bm[y]
+            ? (dp[(x + 1) * w + y + 1] as number) + 1
+            : Math.max(dp[(x + 1) * w + y] as number, dp[x * w + y + 1] as number);
+    while (i < n && j < m) {
+      if (am[i] === bm[j]) {
+        out.push({ op: " ", text: am[i] as string, at: pre + j + 1 });
+        i++;
+        j++;
+      } else if ((dp[(i + 1) * w + j] as number) >= (dp[i * w + j + 1] as number)) {
+        out.push({ op: "-", text: am[i] as string, at: pre + i + 1 });
+        i++;
+      } else {
+        out.push({ op: "+", text: bm[j] as string, at: pre + j + 1 });
+        j++;
+      }
+    }
+  }
+  for (; i < n; i++) out.push({ op: "-", text: am[i] as string, at: pre + i + 1 });
+  for (; j < m; j++) out.push({ op: "+", text: bm[j] as string, at: pre + j + 1 });
+  for (let k = suf; k > 0; k--) out.push({ op: " ", text: a[a.length - k] as string, at: b.length - k + 1 });
+  return out;
+}
+
+/**
+ * Changed lines only, `- old` / `+ new`, each whole (a tool's fields before and after): within each run of
+ * changes, a removed line is followed by the added line of the same field, when there is one.
+ */
+export function changedLines(before: readonly string[], after: readonly string[]): string[] {
+  const out: string[] = [];
+  const label = (t: string) => t.slice(0, Math.max(0, t.indexOf(":")));
+  let run: Op[] = [];
+  const flush = () => {
+    const minus = run.filter((o) => o.op === "-");
+    const plus = run.filter((o) => o.op === "+");
+    const used = new Set<number>();
+    for (const m of minus) {
+      out.push(`- ${m.text}`);
+      const k = plus.findIndex((x, i) => !used.has(i) && label(x.text) === label(m.text));
+      if (k >= 0) {
+        used.add(k);
+        out.push(`+ ${(plus[k] as Op).text}`);
+      }
+    }
+    plus.forEach((x, i) => {
+      if (!used.has(i)) out.push(`+ ${x.text}`);
+    });
+    run = [];
+  };
+  for (const o of editScript(before, after)) {
+    if (o.op === " ") flush();
+    else run.push(o);
+  }
+  flush();
+  return out;
+}
+
+/**
+ * A text file's changes: `@@ line N` before each run of changes, `-`/`+` lines wrapped whole; the counts.
+ * Trailing whitespace never counts as a change; with `loose` (markdown), no whitespace does: runs of it
+ * compare as one space, and blank lines are left out, so a reflowed or re-indented file shows only what
+ * its words change.
+ */
+export function textDiff(
+  a: string | undefined,
+  b: string | undefined,
+  o: { loose?: boolean } = {},
+): { lines: string[]; plus: number; minus: number } {
+  const keyed = (t: string | undefined) => {
+    const out = { keys: [] as string[], text: [] as string[], line: [] as number[] };
+    if (t === undefined || t === "") return out;
+    const ls = t.split(/\r?\n/);
+    if (ls.at(-1) === "") ls.pop();
+    ls.forEach((l, i) => {
+      const k = o.loose ? l.replace(/\s+/g, " ").trim() : l.trimEnd();
+      if (o.loose && k === "") return;
+      out.keys.push(k);
+      out.text.push(l);
+      out.line.push(i + 1);
+    });
+    return out;
+  };
+  const A = keyed(a);
+  const B = keyed(b);
+  const lines: string[] = [];
+  let plus = 0;
+  let minus = 0;
+  let inRun = false;
+  for (const op of editScript(A.keys, B.keys)) {
+    if (op.op === " ") {
+      inRun = false;
+      continue;
+    }
+    const side = op.op === "-" ? A : B;
+    if (!inRun) lines.push(`@@ line ${side.line[op.at - 1]}`);
+    inRun = true;
+    if (op.op === "+") plus++;
+    else minus++;
+    lines.push(...wrap(`${op.op}${side.text[op.at - 1]}`));
+  }
+  return { lines, plus, minus };
+}
+
+/** A size in the owner's units. */
+export function size(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+/** A file's text when it is UTF-8 text (no NUL, decodes cleanly), else undefined. */
+export function textOf(b: Buffer | undefined): string | undefined {
+  if (b === undefined) return undefined;
+  if (b.includes(0)) return undefined;
+  const t = b.toString("utf8");
+  return Buffer.from(t, "utf8").equals(b) ? t : undefined;
+}
+
+/** policy.yaml's changes, entry by entry, with the warnings: what narrows the checks or widens sharing. */
+export function policyChanges(
+  a: PolicyFile | undefined,
+  b: PolicyFile | undefined,
+): { lines: string[]; widens: string[]; warns: string[] } {
+  const lines: string[] = [];
+  const widens: string[] = [];
+  const warns: string[] = [];
+  const named = <T extends { name: string }>(key: string, xa: readonly T[], xb: readonly T[]) => {
+    const A = new Map(xa.map((x) => [x.name, x]));
+    const B = new Map(xb.map((x) => [x.name, x]));
+    const out = { removed: [] as T[], changed: [] as Array<[T, T]>, added: [] as T[] };
+    const body = (x: T) => {
+      const { name: _n, ...rest } = x;
+      return JSON.stringify(rest);
+    };
+    for (const [n, x] of B) {
+      const was = A.get(n);
+      if (was === undefined) {
+        lines.push(...wrap(`+ ${key} ${JSON.stringify(n)}: ${body(x)}`));
+        out.added.push(x);
+      } else if (!isDeepStrictEqual(was, x)) {
+        lines.push(...wrap(`- ${key} ${JSON.stringify(n)}: ${body(was)}`));
+        lines.push(...wrap(`+ ${key} ${JSON.stringify(n)}: ${body(x)}`));
+        out.changed.push([was, x]);
+      }
+    }
+    for (const [n, x] of A)
+      if (!B.has(n)) {
+        lines.push(...wrap(`- ${key} ${JSON.stringify(n)}: ${body(x)}`));
+        out.removed.push(x);
+      }
+    return out;
+  };
+  named("id_patterns", a?.id_patterns ?? [], b?.id_patterns ?? []);
+  const persons = named("person_patterns", a?.person_patterns ?? [], b?.person_patterns ?? []);
+  const narrowed = [...persons.removed, ...persons.changed.map(([x]) => x)].map((x) =>
+    JSON.stringify(x.name),
+  );
+  if (narrowed.length > 0)
+    warns.push(
+      `policy.yaml drops or changes person pattern${narrowed.length > 1 ? "s" : ""} ${narrowed.join(", ")}: the reply checks and the docs' checks may catch fewer person identifiers.`,
+    );
+  const sources = named("alert_sources", a?.alert_sources ?? [], b?.alert_sources ?? []);
+  for (const [was, now] of sources.changed) {
+    const dropped = was.person_fields.filter((f) => !now.person_fields.includes(f));
+    if (dropped.length > 0)
+      warns.push(
+        `policy.yaml: alert source ${JSON.stringify(now.name)} no longer treats ${dropped.map((f) => JSON.stringify(f)).join(", ")} as people's fields.`,
+      );
+  }
+  const rooms = (p: PolicyFile | undefined) => (p?.incident_rooms ?? []).map((r) => JSON.stringify(r));
+  const ra = rooms(a);
+  const rb = rooms(b);
+  for (const r of rb)
+    if (!ra.includes(r)) {
+      lines.push(...wrap(`+ incident_rooms: ${r}`));
+      widens.push(`policy.yaml: groups whose names match ${r} count as incident rooms.`);
+    }
+  for (const r of ra) if (!rb.includes(r)) lines.push(...wrap(`- incident_rooms: ${r}`));
+  return { lines, widens, warns };
+}

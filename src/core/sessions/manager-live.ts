@@ -41,6 +41,7 @@ import {
   writeGrantsOf,
 } from "./manager-env.ts";
 import { postKey } from "./manager-helpers.ts";
+import { PACK_REQUEST, packKey, packPinned, packRefusal, packRequest } from "./manager-packs.ts";
 import {
   type InstallContext,
   requestKey,
@@ -361,6 +362,10 @@ export function fushiToolsFor(
               }
             : {}),
         }
+      : {}),
+    // 2026-12-03: its packs, from registered sources; an install held for the owner's tap.
+    ...(o.packRequests && !job && has("pack_request")
+      ? { packRequest: async (a: Record<string, unknown>) => packRequest(o, live(), a) }
       : {}),
     // 2026-12-03: its own config, read; a change held for the owner's tap.
     ...(o.configRequests && !job && has("config_request")
@@ -767,7 +772,7 @@ export function guardFor(
         }
       : {}),
     // `workspace_request`'s, `skills_request`'s and `config_request`'s own refusals.
-    ...(has("workspace_request") || has("skills_request") || has("config_request")
+    ...(has("workspace_request") || has("skills_request") || has("config_request") || has("pack_request")
       ? {
           refuse: (tool: string, input: Record<string, unknown>) =>
             tool === WORKSPACE_REQUEST && has("workspace_request")
@@ -776,7 +781,9 @@ export function guardFor(
                 ? skillsRefusal(o, live(), row, input)
                 : tool === CONFIG_REQUEST && has("config_request")
                   ? configRefusal(o, live(), row, input)
-                  : undefined,
+                  : tool === PACK_REQUEST && has("pack_request")
+                    ? packRefusal(o, live(), row, input)
+                    : undefined,
         }
       : {}),
     // The owner's tap: a `workspace_request` action, and a post after owner-only or restricted knowledge (T14).
@@ -798,14 +805,18 @@ export function guardFor(
         }
       : {}),
     // A `skills_request` or `config_request` change: its card and the input it pins, as publish.
-    ...((has("skills_request") && o.skillRequests) || (has("config_request") && o.configRequests)
+    ...((has("skills_request") && o.skillRequests) ||
+    (has("config_request") && o.configRequests) ||
+    (has("pack_request") && o.packRequests)
       ? {
           pinned: (tool: string, input: Record<string, unknown>) =>
             tool === SKILLS_REQUEST && has("skills_request") && o.skillRequests
               ? skillsPinned(o, input)
               : tool === CONFIG_REQUEST && has("config_request") && o.configRequests
                 ? configPinned(o, input)
-                : undefined,
+                : tool === PACK_REQUEST && has("pack_request") && o.packRequests
+                  ? packPinned(o, input)
+                  : undefined,
         }
       : {}),
     // Safeguards §2.3: only a coding session whose reads aren't restricted gets publish cards. Synchronous for
@@ -831,6 +842,11 @@ export function guardFor(
       if (tool === CONFIG_REQUEST) {
         l.approvedRequests ??= new Map();
         l.approvedRequests.set(configKey(input), approvalId);
+        return;
+      }
+      if (tool === PACK_REQUEST) {
+        l.approvedRequests ??= new Map();
+        l.approvedRequests.set(packKey(input), approvalId);
         return;
       }
       if (tool === mcpName("post_to_group")) {

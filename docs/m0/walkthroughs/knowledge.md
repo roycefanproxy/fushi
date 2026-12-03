@@ -188,7 +188,7 @@ The P0 alarms group (an oncall group, `active`) has the alert bot as an alert so
 
 | Rule | |
 |---|---|
-| Data, not code | fushid runs nothing from a pack. A manifest's `command[0]` that resolves inside a pack folder is refused; executable files are listed in the load audit row |
+| Data, not code | fushid runs nothing from a pack. A manifest's `command[0]` that resolves inside a pack folder is refused, and so is any command item naming a path in a pack, the packs folder or the sources folder; executable files are listed in the load audit row |
 | Files | regular files only; a symlink anywhere in a pack refuses the pack (no path out of it); other files are ignored |
 | Names | tool names unique across loaded packs and never one of fushid's own (`FUSHI_TOOLS`, `knowledge_search`, `knowledge_read`); skill folder names and shape names unique; only the bundled `knowledge` pack may carry a skill named `knowledge` |
 | Where | bundled packs (`git`, `knowledge`) in the install's `packs/`; every other pack at `~/.fushi/packs/<name>/`, a reviewed copy the owner puts there by hand in M0 (packs sync is M1) |

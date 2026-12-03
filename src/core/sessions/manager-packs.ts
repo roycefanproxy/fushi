@@ -1,0 +1,81 @@
+// Packs, through FUSHI (owner decision 2026-12-03; src/core/packs/install.ts): an owner DM session's
+// `pack_request`. `show` lists the registered pack sources against what is installed, with no card. An
+// `install` is refused before any card unless it is on the owner's own message in the DM, from a session
+// that read no outside content (`packRefusal`); one the plan won't ask for (no registered source, a bundled
+// pack, a source that doesn't load, the installed version already) is refused there too. Otherwise the
+// guard holds it on a card whose text fushid wrote, with the input fushid pinned (`packPinned`: the
+// source's hash and the installed folder's), stored with the approval. Only that approved input runs
+// (`packRequest`), once: the new version swapped in, then fushid restarts to run it on trial.
+import { asPackRequest, packRequestKey } from "../packs/install.ts";
+import type { SessionRow } from "../registry/index.ts";
+import type { PublishHold } from "./guard.ts";
+import { ownerTurn } from "./manager-tools.ts";
+import type { Live, SessionManagerOptions } from "./manager-types.ts";
+import { mcpName } from "./profiles.ts";
+
+export const PACK_REQUEST = mcpName("pack_request");
+
+type PackOptions = Pick<SessionManagerOptions, "packRequests" | "audit">;
+
+/** The key an approved `pack_request` is remembered by: its parsed input, canonical. */
+export function packKey(input: Record<string, unknown>): string {
+  return packRequestKey(input);
+}
+
+/** Why the guard refuses this `pack_request` before any card, or undefined (`show` needs none). */
+export function packRefusal(
+  o: PackOptions,
+  live: Live,
+  row: SessionRow,
+  input: Record<string, unknown>,
+): string | undefined {
+  if (live.job) return "job runs don't install packs";
+  if (!o.packRequests) return "packs can't be read or installed here";
+  const r = asPackRequest(input);
+  if ("refused" in r) return `not asked: ${r.refused}`;
+  if (r.action === "show") return undefined;
+  if (!ownerTurn(live, row).ownerInDm)
+    return "only on the owner's own message in this turn, in the DM: ask the owner to say it themselves";
+  if (live.integrity.outside)
+    return "this conversation read outside content (messages from others, alerts, logs or web pages): packs are installed only from a clean one. Ask the owner to send `/fushi new`, then ask again";
+  return undefined;
+}
+
+/** An install's card and pinned input, or why it isn't asked; undefined for `show` (no card). */
+export function packPinned(o: PackOptions, input: Record<string, unknown>): PublishHold | undefined {
+  const r = asPackRequest(input);
+  if ("refused" in r) return { refused: `not asked: ${r.refused}` };
+  if (r.action === "show") return undefined;
+  if (!o.packRequests) return { refused: "packs can't be installed here" };
+  const p = o.packRequests.plan(r);
+  if (!p.ok) return { refused: `not asked: ${p.reason}` };
+  return { input: { ...p.plan.input }, shown: p.plan.shown, reasons: p.plan.reasons };
+}
+
+/** The tool: `show` as asked; an install only once the owner approved its card, exactly as pinned, once. */
+export function packRequest(
+  o: PackOptions,
+  live: Live,
+  args: Record<string, unknown>,
+): { ok: true; text: string } | { ok: false; reason: string } {
+  const requests = o.packRequests;
+  if (!requests) return { ok: false, reason: "packs can't be read or installed here" };
+  const input = asPackRequest(args);
+  if ("refused" in input) return { ok: false, reason: input.refused };
+  if (input.action === "show") {
+    const r = requests.show();
+    return r.ok ? { ok: true, text: r.text } : { ok: false, reason: r.text };
+  }
+  const key = packKey(args);
+  const approval = live.approvedRequests?.get(key);
+  if (approval === undefined) return { ok: false, reason: "this needs the owner's tap on its card" };
+  live.approvedRequests?.delete(key);
+  const r = requests.run(input, { approvalId: approval, sessionId: live.sessionId });
+  o.audit.write({
+    actor: live.sessionId,
+    kind: "pack.request",
+    decision: r.changed ? "installed" : "not_installed",
+    refs: { pack: input.pack ?? null, approvalId: approval, changed: r.changed },
+  });
+  return r.ok ? { ok: true, text: r.text } : { ok: false, reason: r.text };
+}

@@ -711,8 +711,13 @@ export const ToolSpec = z
 /**
  * A tool as loaded. `programEnv`: its pack's `programs.<command[0]>.env`, resolved onto it by the pack loader
  * (src/core/packs/load.ts), never written in tools.yaml; part of the spec, so the manifest hash covers it.
+ * `packHash`: its pack's files hash (`LoadedPack.hash`), set by the loader; never part of the manifest hash,
+ * but a clean taint pin covers it (../manifests/hash.ts `taintHash`).
  */
-export type ToolSpec = z.infer<typeof ToolSpec> & { programEnv?: Readonly<Record<string, string>> };
+export type ToolSpec = z.infer<typeof ToolSpec> & {
+  programEnv?: Readonly<Record<string, string>>;
+  packHash?: string;
+};
 
 /** Each `patternOf` of an expression argument's string parameters, where it is (for issues) and its text. */
 function* patternRefs(tool: ToolSpec): Generator<{ path: (string | number)[]; ref: string }> {

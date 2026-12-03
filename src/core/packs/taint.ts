@@ -2,13 +2,14 @@
 // persona config, read at start, keyed `<pack>/<tool>`, for pack manifest tools only.
 //   - `toolTaint` resolves one tool's override for one session: `mark` in every profile, whatever the
 //     manifest's hash; `clean` only in an owner session, never on a passthrough tool, and only while the
-//     tool's manifest hash as loaded (after `{source:<id>}` resolved to its pinned snapshot) is the pinned
-//     one. Anything else is no override: the tool marks by its data class (fail closed).
+//     tool's taint hash as loaded (its manifest hash after `{source:<id>}` resolved to its pinned snapshot,
+//     with its pack's files hash: ../manifests/hash.ts `taintHash`) is the pinned one, so any change to the
+//     pack lapses it. Anything else is no override: the tool marks by its data class (fail closed).
 //   - `taintReport` checks every override against a pack load, for `daemon.status`, `fushi doctor` and the
 //     owner's DM (`taintNotice`): what is active, and what isn't and why.
 // An override never changes the tool's data class: group gating, the coding ban, eval redaction and
 // shaped-only output read the spec as before. Pure.
-import { manifestHash } from "../manifests/hash.ts";
+import { taintHash } from "../manifests/hash.ts";
 import type { ToolSpec } from "../manifests/schema.ts";
 import type { ManifestToolRule, RanTool, TaintOverride } from "../risk/outside.ts";
 import type { SessionProfile } from "../sessions/profile-registry.ts";
@@ -29,7 +30,7 @@ export function toolTaint(
   return taintAt(
     tools,
     pack,
-    { name: spec.name, passthrough: spec.passthrough !== undefined, hash: manifestHash(spec) },
+    { name: spec.name, passthrough: spec.passthrough !== undefined, hash: taintHash(spec) },
     profile,
   );
 }
@@ -56,7 +57,7 @@ export function ranTool(spec: ToolSpec, pack: string | undefined): RanTool {
     dataClass: spec.dataClass,
     ...(spec.passthrough ? { passthrough: true as const } : {}),
     ...(pack !== undefined ? { pack } : {}),
-    hash: manifestHash(spec),
+    hash: taintHash(spec),
   };
 }
 
@@ -146,7 +147,7 @@ export function taintReport(tools: TaintTools | undefined, load: TaintLoad): Tai
       });
       continue;
     }
-    const hash = manifestHash(spec);
+    const hash = taintHash(spec);
     if (entry !== "mark" && spec.passthrough !== undefined) {
       problems.push({
         key,
@@ -160,7 +161,7 @@ export function taintReport(tools: TaintTools | undefined, load: TaintLoad): Tai
       problems.push({
         key,
         kind: "hash_mismatch",
-        detail: `${toolName}'s manifest changed (its hash is ${hash} now, the override pins ${entry.hash}), so it marks by its data class (${spec.dataClass}) again: review it, then set hash: "${hash}"`,
+        detail: `${toolName}'s manifest or its pack changed (its hash is ${hash} now, the override pins ${entry.hash}), so it marks by its data class (${spec.dataClass}) again: review it, then set hash: "${hash}"`,
         hash,
       });
       continue;

@@ -1,0 +1,1074 @@
+// FUSHI installing or updating a pack for the owner (owner decision 2026-12-03, walkthrough
+// config-requests.md §3): what an owner DM session's `pack_request` shows and asks for. A pack comes only
+// from the source config.yaml registers for it (`packSources.<name>`: a folder on this machine, or a folder
+// in a skills source at the commit the lock pins), never from a path the session names, and never a bundled
+// pack. `show` lists each registered source against what is installed.
+//
+// `install` is planned read-only first. The source folder must be one only the owner writes
+// (./source-dir.ts). Its files are read as the loader reads a pack (regular files, dot-files left out, each
+// lstat-ed and the totals bounded before any read), copied to a scratch folder, and loaded by fushid's own
+// loader in the live load, the real packs and bundled folders behind every check: what the real load would
+// refuse (a tool name, role or skill another pack has, a command naming a path in a pack) is refused before
+// any card, and so is a version that would make another pack refuse, the installed version already, or one
+// too big.
+//
+// The card lists every tool the version adds, changes or removes, field by field (its description, each
+// argument, each command item, hosts, who can use it, writable folders, the identity flags in its command,
+// data class, environment, role, passthrough, every other field, its taint setting), policy.yaml's changes
+// entry by entry, skills and `pack.yaml`'s changes, and every file added, changed or removed with its size;
+// the text files' changes as a diff within the card's limit, the rest marked "content not shown" with their
+// line counts and a warning. What widens FUSHI or narrows its checks is a warning line. A clean taint pin on
+// a tool whose manifest hash changes lapses, and the card says so: taint settings stay the owner's own edit.
+// A card is shown whole or the request is refused; a version too big for that shows a summary that keeps
+// every warning line and each tool's identity flags, environment and profiles, or is refused.
+//
+// The tap applies exactly what the card pinned: the source's files and the installed folder must still
+// hash as they did. The new version is written to a staging folder beside the packs, checked, then swapped
+// in by renames: the old folder to the pack's backups (the newest few kept, never the one the change record
+// names), the staging folder into place, the packs' live reload held until the restart. A change record goes
+// first (../config/trial.ts), and fushid restarts to run the new version on trial: if it doesn't come back
+// healthy, the old folder goes back on its own (a swap cut off between its renames, too, at the next start).
+import { randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { parse } from "yaml";
+import { canonicalJson } from "../canonical.ts";
+import type { PersonaConfig } from "../config/schema.ts";
+import {
+  type ConfigChangeRecord,
+  changeRecordFile,
+  clearChangeRecord,
+  newChangeId,
+  writeChangeRecord,
+} from "../config/trial.ts";
+import { manifestHash, taintHash } from "../manifests/hash.ts";
+import type { ToolSpec } from "../manifests/schema.ts";
+import {
+  argLoosening,
+  changedLines,
+  identityFlags,
+  invisibleIn,
+  leafDiff,
+  PACK_LINE_MAX,
+  policyChanges,
+  programEnvNames,
+  size,
+  textDiff,
+  textOf,
+  toolLines,
+  visible,
+  wrap,
+} from "./card.ts";
+import {
+  BUNDLED_PACKS,
+  filesHash,
+  type LoadedPack,
+  type PackLoad,
+  packDirHash,
+  readPackDir,
+} from "./load.ts";
+import { PolicyFile } from "./policy.ts";
+import { type SourceLimits, sourceDirProblem } from "./source-dir.ts";
+import type { SnapshotInfo } from "./sources.ts";
+
+export { PACK_LINE_MAX, toolLines } from "./card.ts";
+
+/** A source's pack, at most. */
+export const MAX_PACK_FILES = 2_000;
+export const MAX_PACK_BYTES = 20 * 1024 * 1024;
+/** Old versions kept per pack. */
+export const KEEP_PACK_BACKUPS = 3;
+/**
+ * The card: its text and its warning lines, at most (shown whole or refused, as config's; the approval
+ * store keeps 8,000 characters of a card's text).
+ */
+export const PACK_DETAIL_MAX_CHARS = 7_500;
+export const PACK_WIDEN_MAX_LINES = 30;
+/** Seconds between the tap and the restart. */
+export const PACK_RESTART_DELAY_S = 15;
+
+const PACK_NAME = /^[a-z][a-z0-9-]{0,63}$/;
+
+export type PackSource = PersonaConfig["packSources"][string];
+
+export interface PackRequestInput {
+  action: "show" | "install";
+  pack?: string;
+  /** fushid's own: the source's hash and the installed folder's, as the card showed them (ignored when sent). */
+  pinned?: { candidate: string; installed: string };
+}
+
+/** A request as fushid reads it, or why it isn't one. */
+export function asPackRequest(input: Record<string, unknown>): PackRequestInput | { refused: string } {
+  if (Object.keys(input).some((k) => k !== "action" && k !== "pack" && k !== "pinned"))
+    return { refused: "only `action`, `pack` and `pinned`" };
+  if (input.action === "show") {
+    if (input.pack !== undefined) return { refused: "`show` takes nothing else" };
+    return { action: "show" };
+  }
+  if (input.action !== "install") return { refused: "`action` is show or install" };
+  if (typeof input.pack !== "string" || !PACK_NAME.test(input.pack))
+    return { refused: "`pack` is a pack name: lowercase letters, digits and dashes" };
+  const p = input.pinned;
+  const pinned =
+    typeof p === "object" &&
+    p !== null &&
+    typeof (p as { candidate?: unknown }).candidate === "string" &&
+    typeof (p as { installed?: unknown }).installed === "string"
+      ? {
+          candidate: (p as { candidate: string }).candidate,
+          installed: (p as { installed: string }).installed,
+        }
+      : undefined;
+  return { action: "install", pack: input.pack, ...(pinned ? { pinned } : {}) };
+}
+
+/** The key an approved request is remembered by: its parsed input, canonical. */
+export function packRequestKey(input: Record<string, unknown>): string {
+  const r = asPackRequest(input);
+  return `pack_request ${canonicalJson("refused" in r ? input : r)}`;
+}
+
+/** A pack card's text (the desk's publish card: src/core/approvals/store.ts `PublishShown`). */
+export interface PackShown {
+  kind: "pack_request";
+  title: string;
+  /** No value but the pack's name and versions: the guard's audit keeps it. */
+  summary: string;
+  detail: string;
+  run: string;
+}
+
+export interface PackPlan {
+  input: { action: "install"; pack: string; pinned: { candidate: string; installed: string } };
+  shown: PackShown;
+  reasons: string[];
+}
+
+export interface PackRequestsOptions {
+  /** `~/.fushi/packs`. */
+  homeDir: string;
+  /** The packs' backups: `<backupsDir>/<name>/<time>`. */
+  backupsDir: string;
+  /** The persona folder: where the change record goes. */
+  personaDir: string;
+  config: () => Pick<PersonaConfig, "packs" | "packSources" | "sessions">;
+  /** A skills source's snapshot at the lock's pin, or undefined. */
+  snapshot: (sourceId: string) => SnapshotInfo | undefined;
+  /**
+   * The live load (the persona's packs, `name` added when it isn't listed, the live options, the real packs
+   * and bundled folders) with pack `name` read from the folder `dir`: a scratch copy, or the installed one.
+   */
+  load: (name: string, dir: string) => PackLoad;
+  /** The live load as it is now. */
+  live: () => PackLoad;
+  /** Where a source folder may not be (./source-dir.ts): read at each plan. */
+  sourceLimits: () => SourceLimits;
+  /** The packs' live reload (the 15 s watch): held from the swap until the restart, resumed if it fails. */
+  watch?: { pause: () => void; resume: () => void };
+  /** Why no change can be made now (an upgrade, another change on trial), or undefined. */
+  blocked?: () => string | undefined;
+  /** After a version is swapped in: fushid restarts shortly, to run it on trial. */
+  restart: (r: ConfigChangeRecord) => void;
+  now?: () => Date;
+  /** Scratch folders for a plan's load (default the system's temp folder). */
+  tmpDir?: string;
+}
+
+type Refusal = { ok: false; reason: string };
+
+/** The source read and loaded, against what is installed. */
+interface Planned {
+  name: string;
+  source: PackSource;
+  /** Where the files were read: the folder, or the snapshot's folder. */
+  from: string;
+  commit?: string;
+  files: Map<string, Buffer>;
+  modes: Map<string, number>;
+  candidate: string;
+  /** The installed folder's files (none: not installed). */
+  installedFiles: Map<string, Buffer>;
+  installed: string;
+  next: LoadedPack;
+  nextLoad: PackLoad;
+  prev?: LoadedPack;
+  prevLoad?: PackLoad;
+  /** Why the installed version didn't load, when it didn't. */
+  prevRefused?: string;
+}
+
+export class PackRequests {
+  readonly #o: PackRequestsOptions;
+  readonly #now: () => Date;
+
+  constructor(o: PackRequestsOptions) {
+    this.#o = o;
+    this.#now = o.now ?? (() => new Date());
+  }
+
+  /** `show`: each registered source against the installed pack. */
+  show(): { ok: boolean; text: string } {
+    const c = this.#o.config();
+    const names = Object.keys(c.packSources).sort();
+    if (names.length === 0)
+      return {
+        ok: true,
+        text: "No pack sources are registered: config.yaml's `packSources` names none (a `config_request` adds one, on the owner's tap).",
+      };
+    const lines = names.map((name) => {
+      const src = c.packSources[name] as PackSource;
+      const where =
+        "dir" in src ? `folder ${src.dir}` : `${src.path} in skills source ${src.source} (at the lock's pin)`;
+      let installed = "not installed";
+      try {
+        const h = packDirHash(join(this.#o.homeDir, name));
+        if (existsSync(join(this.#o.homeDir, name)))
+          installed = `installed ${this.#version(name) ?? "?"} (${h.slice(0, 12)})`;
+      } catch (err) {
+        installed = `installed, unreadable: ${(err as Error).message.slice(0, 120)}`;
+      }
+      const listed = c.packs.includes(name) ? "" : "; not in config.yaml's `packs`, so not loaded";
+      return `- ${name}: from ${where}; ${installed}${listed}`;
+    });
+    return { ok: true, text: ["Pack sources:", ...lines].join("\n") };
+  }
+
+  #version(name: string): string | undefined {
+    const p = this.#o.live().packs.find((x) => x.name === name);
+    return p?.version;
+  }
+
+  /** The guard's look before any card: why this install isn't asked, or its pinned input and card. */
+  plan(i: PackRequestInput): { ok: true; plan: PackPlan } | Refusal {
+    if (i.action !== "install" || !i.pack) return { ok: false, reason: "`show` asks nothing" };
+    const blocked = this.#o.blocked?.();
+    if (blocked) return { ok: false, reason: blocked };
+    const p = this.#read(i.pack);
+    if (!p.ok) return p;
+    try {
+      return this.#card(p.planned);
+    } finally {
+      p.cleanup();
+    }
+  }
+
+  /**
+   * Installs exactly what the card pinned (the tap's caller checks the approval): the source still hashes
+   * as the card's version, the installed folder as it was. Staged, swapped in by renames, recorded first;
+   * then the restart.
+   */
+  run(
+    i: PackRequestInput,
+    who: { approvalId: string; sessionId: string },
+  ): { ok: boolean; changed: boolean; text: string } {
+    const no = (why: string) => ({
+      ok: false,
+      changed: false,
+      text: `Not installed: ${why.replace(/\.+$/, "")}. Nothing changed; ask again for a new card.`,
+    });
+    if (i.action !== "install" || !i.pack || !i.pinned)
+      return no("this request isn't the one its card showed");
+    const blocked = this.#o.blocked?.();
+    if (blocked) return no(blocked);
+    const r = this.#read(i.pack);
+    if (!r.ok) return no(r.reason);
+    const p = r.planned;
+    r.cleanup();
+    if (p.candidate !== i.pinned.candidate)
+      return no(`the source of pack ${p.name} changed since the card was made`);
+    if (p.installed !== i.pinned.installed)
+      return no(`the installed pack ${p.name} changed since the card was made`);
+    const target = join(this.#o.homeDir, p.name);
+    // A staging folder an earlier tap left (cut off before its swap) goes first.
+    try {
+      for (const n of readdirSync(this.#o.homeDir))
+        if (n.startsWith(`.staging-${p.name}-`))
+          rmSync(join(this.#o.homeDir, n), { recursive: true, force: true });
+    } catch {}
+    const staging = join(this.#o.homeDir, `.staging-${p.name}-${randomBytes(4).toString("hex")}`);
+    try {
+      writeTree(staging, p.files, p.modes);
+      if (packDirHash(staging) !== p.candidate)
+        throw new Error("the staged copy doesn't hash as the card's version");
+    } catch (err) {
+      rmSync(staging, { recursive: true, force: true });
+      return no(`the new version couldn't be staged: ${(err as Error).message}`);
+    }
+    const now = this.#now();
+    const keep = join(this.#o.backupsDir, p.name);
+    const had = existsSync(target);
+    const backup = had ? uniqueIn(keep, stamp(now)) : null;
+    const record: ConfigChangeRecord = {
+      id: newChangeId(now),
+      target: "pack",
+      file: target,
+      backup,
+      base: p.installed,
+      after: p.candidate,
+      keep,
+      summary: `pack ${p.name} ${p.prev?.version ?? "(none)"} → ${p.next.version}`,
+      approvalId: who.approvalId,
+      sessionId: who.sessionId,
+      appliedAt: now.toISOString(),
+      state: "applied",
+    };
+    const recordFile = changeRecordFile(this.#o.personaDir);
+    try {
+      writeChangeRecord(recordFile, record);
+    } catch (err) {
+      rmSync(staging, { recursive: true, force: true });
+      return no(`the change's record couldn't be written: ${(err as Error).message}`);
+    }
+    // From here to the restart, the live reload is held: the new version runs only on its trial.
+    this.#o.watch?.pause();
+    try {
+      if (backup) {
+        mkdirSync(keep, { recursive: true, mode: 0o700 });
+        renameSync(target, backup);
+      }
+      try {
+        renameSync(staging, target);
+      } catch (err) {
+        if (backup) renameSync(backup, target);
+        throw err;
+      }
+    } catch (err) {
+      rmSync(staging, { recursive: true, force: true });
+      clearChangeRecord(recordFile);
+      this.#o.watch?.resume();
+      return no(`the new version couldn't be swapped in: ${(err as Error).message}`);
+    }
+    pruneBackups(keep, backup ? [backup] : []);
+    this.#o.restart(record);
+    return {
+      ok: true,
+      changed: true,
+      text: `Installed pack ${p.name} ${p.next.version}${p.prev ? ` over ${p.prev.version} (the old folder is kept with the pack's backups)` : ""}. FUSHI restarts in about ${PACK_RESTART_DELAY_S} s to load it, then runs it on trial: once FUSHI is back and connected for a minute it holds; if it doesn't come back healthy within 3 minutes, the old version goes back on its own and the owner gets a DM.`,
+    };
+  }
+
+  /** The source read, staged in a scratch folder and loaded there in the live load, against the installed version. */
+  #read(name: string): { ok: true; planned: Planned; cleanup: () => void } | Refusal {
+    if (BUNDLED_PACKS.has(name))
+      return { ok: false, reason: `pack ${name} is bundled with FUSHI: an upgrade brings it` };
+    const c = this.#o.config();
+    const source = c.packSources[name];
+    if (!source)
+      return {
+        ok: false,
+        reason: `pack ${name} has no source: config.yaml's \`packSources.${name}\` registers one (a \`config_request\`, on the owner's tap)`,
+      };
+    // Where the files are: the owner's folder as registered, or the pinned snapshot's folder (never outside it).
+    let from: string;
+    let commit: string | undefined;
+    if ("dir" in source) {
+      from = source.dir.startsWith("~/") ? join(homedir(), source.dir.slice(2)) : source.dir;
+    } else {
+      const snap = this.#o.snapshot(source.source);
+      if (!snap)
+        return {
+          ok: false,
+          reason: `skills source ${source.source} has no pinned snapshot: its update card pins one`,
+        };
+      from = resolve(snap.tree, source.path);
+      const rel = relative(snap.tree, from);
+      if (rel.startsWith("..") || rel === "")
+        return { ok: false, reason: "the pack's path leaves the source's tree" };
+      commit = snap.commit;
+    }
+    let top: ReturnType<typeof lstatSync> | undefined;
+    try {
+      top = lstatSync(from);
+    } catch {
+      top = undefined;
+    }
+    if (!top?.isDirectory() || top.isSymbolicLink())
+      return { ok: false, reason: `the pack's source ${from} isn't a folder` };
+    if ("source" in source) {
+      const snap = this.#o.snapshot(source.source) as SnapshotInfo;
+      if (!realpathSync(from).startsWith(realpathSync(snap.tree)))
+        return { ok: false, reason: "the pack's path leaves the source's tree" };
+    } else {
+      // A folder only the owner writes: a session that can write it could change what the next card shows.
+      const why = sourceDirProblem(from, this.#o.sourceLimits());
+      if (why)
+        return {
+          ok: false,
+          reason: `the pack's source folder ${source.dir} is ${why}: a pack source is a folder FUSHI's sessions and tools can't write (not FUSHI's home, a temp or shared folder, Downloads or Desktop, a folder sessions or a loaded tool may write, or the home folder itself)`,
+        };
+    }
+    let files: Map<string, Buffer>;
+    try {
+      files = readPackDir(from, { files: MAX_PACK_FILES, bytes: MAX_PACK_BYTES });
+    } catch (err) {
+      return { ok: false, reason: `the source doesn't read as a pack: ${(err as Error).message}` };
+    }
+    // Text a card shows as it is: no file name, skill file, knowledge doc or policy.yaml holds a character
+    // the owner can't see and a model reads (tag characters, bidi controls, zero-width ones, …).
+    const unseen = invisibleProblem(files);
+    if (unseen) return { ok: false, reason: unseen };
+    const modes = new Map<string, number>();
+    for (const rel of files.keys()) modes.set(rel, lstatSync(join(from, rel)).mode & 0o755);
+    const candidate = filesHash(files);
+    const target = join(this.#o.homeDir, name);
+    let installedFiles: Map<string, Buffer>;
+    try {
+      installedFiles = existsSync(target) ? readPackDir(target) : new Map();
+    } catch (err) {
+      return { ok: false, reason: `the installed pack ${name} can't be read: ${(err as Error).message}` };
+    }
+    const installed = filesHash(installedFiles);
+    if (candidate === installed)
+      return {
+        ok: false,
+        reason: `nothing to change: pack ${name} is installed at the source's version already`,
+      };
+    // Loaded by fushid's own loader in the live load, from a scratch copy, the real folders behind every check.
+    const scratch = mkdtempSync(join(this.#o.tmpDir ?? tmpdir(), "fushi-pack-"));
+    const cleanup = () => rmSync(scratch, { recursive: true, force: true });
+    try {
+      writeTree(join(scratch, name), files, modes);
+      const nextLoad = this.#o.load(name, join(scratch, name));
+      const next = nextLoad.packs.find((x) => x.name === name);
+      if (!next) {
+        const why = nextLoad.refused.find((x) => x.name === name)?.reason ?? "it didn't load";
+        cleanup();
+        return { ok: false, reason: `the source doesn't load as pack ${name}: ${why}` };
+      }
+      let prev: LoadedPack | undefined;
+      let prevLoad: PackLoad | undefined;
+      let prevRefused: string | undefined;
+      if (existsSync(target)) {
+        prevLoad = this.#o.load(name, target);
+        prev = prevLoad.packs.find((x) => x.name === name);
+        if (!prev) prevRefused = prevLoad.refused.find((x) => x.name === name)?.reason ?? "it didn't load";
+      }
+      // Another pack the new version would make refuse (its tool name, role or skill taken).
+      const before = new Set((prevLoad ?? this.#o.live()).refused.map((x) => x.name));
+      const broken = nextLoad.refused.find((x) => x.name !== name && !before.has(x.name));
+      if (broken) {
+        cleanup();
+        return {
+          ok: false,
+          reason: `installing it would make pack ${broken.name} refuse: ${broken.reason}`,
+        };
+      }
+      return {
+        ok: true,
+        cleanup,
+        planned: {
+          name,
+          source,
+          from,
+          ...(commit ? { commit } : {}),
+          files,
+          modes,
+          candidate,
+          installedFiles,
+          installed,
+          next,
+          nextLoad,
+          ...(prev ? { prev } : {}),
+          ...(prevLoad ? { prevLoad } : {}),
+          ...(prevRefused ? { prevRefused } : {}),
+        },
+      };
+    } catch (err) {
+      cleanup();
+      return { ok: false, reason: `the source couldn't be checked: ${(err as Error).message}` };
+    }
+  }
+
+  #card(p: Planned): { ok: true; plan: PackPlan } | Refusal {
+    const c = this.#o.config();
+    const taint = c.sessions.taint?.tools ?? {};
+    const prevTools = new Map((p.prev?.tools ?? []).map((t) => [t.name, t]));
+    const nextTools = new Map(p.next.tools.map((t) => [t.name, t]));
+    const added = [...nextTools.keys()].filter((n) => !prevTools.has(n)).sort();
+    const removed = [...prevTools.keys()].filter((n) => !nextTools.has(n)).sort();
+    const changed = [...nextTools.keys()]
+      .filter(
+        (n) =>
+          prevTools.has(n) &&
+          manifestHash(prevTools.get(n) as ToolSpec) !== manifestHash(nextTools.get(n) as ToolSpec),
+      )
+      .sort();
+    // Warning lines: what widens FUSHI, then what narrows its checks or isn't shown.
+    const widens: string[] = [];
+    const warns: string[] = [];
+    for (const n of added) widens.push(`New tool ${code(n)}: ${newToolLine(nextTools.get(n) as ToolSpec)}.`);
+    for (const n of changed)
+      toolWarnings(n, prevTools.get(n) as ToolSpec, nextTools.get(n) as ToolSpec, widens, warns);
+    // A clean pin covers its tool's pack, so any change to the pack lapses it, the unchanged tools' too.
+    const lapsing = [...nextTools.keys()]
+      .filter((n) => !added.includes(n) && !changed.includes(n))
+      .filter((n) => pinNote(p.name, n, nextTools.get(n) as ToolSpec, taint)?.startsWith("clean pin LAPSES"))
+      .sort();
+    if (lapsing.length > 0)
+      warns.push(
+        `Your clean taint pin${lapsing.length > 1 ? "s" : ""} on ${lapsing.map(code).join(", ")} lapse${lapsing.length > 1 ? "" : "s"}: a pin covers its tool's whole pack, so any change to the pack lapses it. ${lapsing.length > 1 ? "Their" : "Its"} results mark sessions again until you pin the new hash${lapsing.length > 1 ? "es" : ""} yourself.`,
+      );
+    const writeCapable = (t: ToolSpec) =>
+      t.role === "change_open_draft" || t.passthrough !== undefined || t.risky;
+    if (!(p.prev?.tools ?? []).some(writeCapable)) {
+      const first = p.next.tools.filter(writeCapable).map((t) => t.name);
+      if (first.length > 0)
+        widens.push(`First tools that can change things outside FUSHI: ${first.map(code).join(", ")}.`);
+    }
+    // Knowledge docs: who may read them, and group-safe text that changes.
+    const docsOf = (l: PackLoad | undefined) =>
+      new Map((l?.library.all() ?? []).filter((d) => d.pack === p.name).map((d) => [d.path, d.class]));
+    const docsA = docsOf(p.prevLoad);
+    const docsB = docsOf(p.nextLoad);
+    const differs = (path: string) => {
+      const a = p.installedFiles.get(path);
+      const b = p.files.get(path);
+      return a === undefined || b === undefined || !a.equals(b);
+    };
+    const opened = [...docsB]
+      .filter(([path, cls]) => cls === "group-safe" && docsA.get(path) !== "group-safe")
+      .map(([path]) => code(`${p.name}/${path}`));
+    if (opened.length > 0)
+      widens.push(
+        opened.length === 1
+          ? `Every allowlisted group may read doc ${opened[0]}.`
+          : `Every allowlisted group may read ${opened.length} more docs: ${opened.join(", ")}.`,
+      );
+    const retold = [...docsB]
+      .filter(
+        ([path, cls]) =>
+          cls === "group-safe" && docsA.get(path) === "group-safe" && differs(`knowledge/${path}`),
+      )
+      .map(([path]) => code(`${p.name}/${path}`));
+    if (retold.length > 0)
+      warns.push(
+        `Group-safe doc${retold.length > 1 ? "s" : ""} ${retold.join(", ")} change${retold.length > 1 ? "" : "s"} text: every allowlisted group reads the new text.`,
+      );
+    // policy.yaml, entry by entry.
+    const policy = policyChanges(policyOf(p.installedFiles), policyOf(p.files));
+    widens.push(...policy.widens);
+    warns.push(...policy.warns);
+    // Skills and pack.yaml.
+    const metaLines: string[] = [];
+    const skillsA = new Set((p.prev?.skills ?? []).map((s) => s.name));
+    const skillsB = new Set(p.next.skills.map((s) => s.name));
+    for (const s of skillsB) if (!skillsA.has(s)) metaLines.push(`+ skill ${s}`);
+    for (const s of skillsA) if (!skillsB.has(s)) metaLines.push(`- skill ${s}`);
+    // pack.yaml leaf by leaf: a program's settings, each of its fixed environment's values.
+    const meta = (x: LoadedPack | undefined) =>
+      x
+        ? {
+            version: x.version,
+            description: x.description,
+            ...(Object.keys(x.programs).length > 0 ? { programs: x.programs } : {}),
+          }
+        : {};
+    metaLines.push(...leafDiff("pack.yaml", meta(p.prev), meta(p.next)));
+    // Every file added, changed or removed.
+    const leftOut = new Set(
+      p.nextLoad.refusedDocs
+        .filter((d) => d.id.startsWith(`${p.name}/`))
+        .map((d) => d.id.slice(p.name.length + 1)),
+    );
+    const rows = fileRows(p, docsA, docsB, leftOut);
+    // Shown whole, or no card: a skill's files (what sessions are told and run) and group-safe docs (what
+    // every allowlisted group reads). The rest while the card fits: other docs, then everything else.
+    const must = (r: FileRow) =>
+      r.op !== "-" &&
+      !FIELDS_SHOWN.test(r.path) &&
+      (r.path.startsWith("skills/") || docsB.get(r.path.slice("knowledge/".length)) === "group-safe");
+    const blob = rows.find((r) => r.opaque && must(r));
+    if (blob)
+      return {
+        ok: false,
+        reason: `${visible(blob.path)} isn't text, so the card can't show it, and a skill's files and group-safe docs are shown whole: install it from the terminal`,
+      };
+    const rank = (r: FileRow) =>
+      /^skills\/[^/]+\/SKILL\.md$/.test(r.path)
+        ? 0
+        : must(r)
+          ? r.path.startsWith("skills/")
+            ? 1
+            : 2
+          : r.path.startsWith("knowledge/")
+            ? 3
+            : 4;
+    const diffable = rows.filter((r) => r.diff !== undefined).sort((a, b) => rank(a) - rank(b));
+    const required = new Set(diffable.filter(must).map((r) => r.path));
+    const opaque = rows.filter((r) => r.opaque);
+    const kindOf = (r: FileRow) => {
+      if (r.opaque) return "binary file";
+      if (r.path === "knowledge/index.md") return "knowledge index";
+      const cls = docsB.get(r.path.slice("knowledge/".length));
+      if (cls !== undefined) return `${cls} knowledge doc`;
+      return r.path.startsWith("knowledge/") ? "knowledge file" : "other file";
+    };
+
+    const where =
+      "dir" in p.source
+        ? `folder ${code(p.source.dir)}`
+        : `${code(p.source.path)} in skills source ${code(p.source.source)} at ${p.commit?.slice(0, 12)}`;
+    const filesChanged = rows.length;
+    const summary = `pack ${p.name}: ${p.prev ? `${p.prev.version} → ` : "install "}${p.next.version}; ${added.length} new, ${changed.length} changed, ${removed.length} removed tools; ${filesChanged} file${filesChanged === 1 ? "" : "s"} added, changed or removed`;
+
+    const fullTools = [
+      ...added.flatMap((n) => {
+        const t = nextTools.get(n) as ToolSpec;
+        return [
+          `**New tool ${code(n)}**`,
+          "```",
+          ...fenced(toolLines(t, pinNote(p.name, n, t, taint))),
+          "```",
+        ];
+      }),
+      ...changed.flatMap((n) => {
+        const a = prevTools.get(n) as ToolSpec;
+        const b = nextTools.get(n) as ToolSpec;
+        const before = toolLines(a, pinNote(p.name, n, a, taint));
+        const after = toolLines(b, pinNote(p.name, n, b, taint, a));
+        return [`**Changed tool ${code(n)}**`, "```", ...fenced(changedLines(before, after)), "```"];
+      }),
+      ...removed.map((n) => `**Removed tool ${code(n)}**`),
+    ];
+    const briefTools = [
+      "**Tools** (a summary: their full fields don't fit on one card):",
+      ...(added.length > 0 ? item(`- new: ${added.map(code).join(", ")} (each in the warnings above)`) : []),
+      ...changed.flatMap((n) =>
+        item(
+          `- changed ${code(n)}: ${changedToolLine(prevTools.get(n) as ToolSpec, nextTools.get(n) as ToolSpec, pinNote(p.name, n, nextTools.get(n) as ToolSpec, taint, prevTools.get(n)))}`,
+        ),
+      ),
+      ...(removed.length > 0 ? item(`- removed: ${removed.map(code).join(", ")}`) : []),
+    ];
+    const toolsTouched = added.length + changed.length > 0;
+    const build = (brief: boolean, shown: ReadonlySet<string>, unseen = false) => {
+      const hidden = [...diffable.filter((r) => !shown.has(r.path)), ...opaque];
+      const kinds = new Map<string, number>();
+      for (const r of hidden) kinds.set(kindOf(r), (kinds.get(kindOf(r)) ?? 0) + 1);
+      const ws = [
+        ...widens,
+        ...warns,
+        ...(brief && toolsTouched
+          ? [
+              "This card is a summary: the tools' descriptions, arguments and full commands aren't shown (each tool's identity flags, environment and who can use it are). Read the tools.yaml files in the source before you tap.",
+            ]
+          : []),
+        ...(hidden.length > 0
+          ? [
+              `Content not shown on this card (past its limit; marked "content not shown" under Files, with line counts): ${[
+                ...kinds,
+              ]
+                .map(([k, n]) => `${n} ${k}${n > 1 ? "s" : ""}`)
+                .join(", ")}. Read ${hidden.length > 1 ? "them" : "it"} in the source before you tap.`,
+            ]
+          : []),
+        ...(unseen
+          ? [
+              "Text on this card holds invisible or reordering characters (format, control, private-use), written out as `\\u{…}`: a model reads them as they are.",
+            ]
+          : []),
+      ];
+      const hiddenPaths = new Set(hidden.map((r) => r.path));
+      const lines = [
+        summary,
+        `From ${where}.`,
+        ...(ws.length > 0 ? ["**Warnings:**", ...ws.flatMap((w) => item(`- ⚠ ${w}`))] : []),
+        ...(brief ? briefTools : fullTools),
+        ...(policy.lines.length > 0 ? ["**policy.yaml:**", "```", ...fenced(policy.lines), "```"] : []),
+        ...(metaLines.length > 0 ? ["**Skills and pack.yaml:**", "```", ...fenced(metaLines), "```"] : []),
+        ...(rows.length > 0
+          ? [
+              `**Files** (${rows.filter((r) => r.op === "+").length} added, ${rows.filter((r) => r.op === "~").length} changed, ${rows.filter((r) => r.op === "-").length} removed):`,
+              "```",
+              ...fenced(
+                rows.flatMap((r) => wrap(`${r.line}${hiddenPaths.has(r.path) ? "; content not shown" : ""}`)),
+              ),
+              "```",
+            ]
+          : []),
+        ...(shown.size > 0 ? ["**Text changes:**"] : []),
+        ...diffable
+          .filter((r) => shown.has(r.path))
+          .flatMap((r) => [
+            `${code(r.path)} (+${r.diff?.plus} −${r.diff?.minus}):`,
+            "```",
+            ...fenced(r.diff?.lines ?? []),
+            "```",
+          ]),
+      ];
+      // Anything a pack wrote that a card can't show as it is, written out (and said, above).
+      if (!unseen && lines.some((l) => invisibleIn(l) !== undefined)) return build(brief, shown, true);
+      const shownLines = lines.flatMap((l) => {
+        const v = visible(l);
+        return v === l ? [l] : wrap(v);
+      });
+      return {
+        text: shownLines.join("\n"),
+        lines: shownLines,
+        warnings: ws.length,
+        widening: widens.length > 0,
+      };
+    };
+    const fits = (b: ReturnType<typeof build>) =>
+      b.text.length <= PACK_DETAIL_MAX_CHARS &&
+      b.warnings <= PACK_WIDEN_MAX_LINES &&
+      b.lines.every((l) => l.length <= PACK_LINE_MAX);
+    let brief = false;
+    let card = build(false, required);
+    if (!fits(card)) {
+      brief = true;
+      card = build(true, required);
+    }
+    if (!fits(card)) {
+      // The skill and group-safe changes alone don't fit, or the card doesn't even without them.
+      if (required.size > 0 && fits(build(true, new Set())))
+        return {
+          ok: false,
+          reason: `the changes to ${diffable
+            .filter((r) => required.has(r.path))
+            .map((r) => `${visible(r.path)} (+${r.diff?.plus} −${r.diff?.minus} lines)`)
+            .join(
+              ", ",
+            )} are too big for one card, and a skill's files and group-safe docs are shown whole: install it from the terminal or split the change`,
+        };
+      return {
+        ok: false,
+        reason: `the card would be too long to show whole even as a summary (${card.warnings} warnings, ${card.text.length} characters; at most ${PACK_WIDEN_MAX_LINES} and ${PACK_DETAIL_MAX_CHARS}): split the pack into smaller ones, or install it from the terminal`,
+      };
+    }
+    // The other text diffs, each whole, while the card still fits.
+    const shown = new Set<string>(required);
+    for (const r of diffable) {
+      if (shown.has(r.path)) continue;
+      shown.add(r.path);
+      const next = build(brief, shown);
+      if (fits(next)) card = next;
+      else shown.delete(r.path);
+    }
+    const listed = c.packs.includes(p.name);
+    const notes = [
+      ...(p.prevRefused
+        ? [
+            `The installed version doesn't load now (${p.prevRefused.slice(0, 200)}): every tool is listed as new.`,
+          ]
+        : []),
+      ...(listed
+        ? []
+        : [`It loads once config.yaml's \`packs\` lists \`${p.name}\` (a \`config_request\`).`]),
+      ...p.nextLoad.refusedDocs
+        .filter((d) => d.id.startsWith(`${p.name}/`))
+        .slice(0, 5)
+        .map((d) => `Doc ${d.id} is left out: ${d.reason.slice(0, 160)}`),
+    ];
+    return {
+      ok: true,
+      plan: {
+        input: {
+          action: "install",
+          pack: p.name,
+          pinned: { candidate: p.candidate, installed: p.installed },
+        },
+        shown: {
+          kind: "pack_request",
+          title: `${p.prev ? "Update" : "Install"} pack ${p.name}?${card.widening ? " It widens what FUSHI can do" : card.warnings > 0 ? " Read its warnings" : ""}`,
+          summary: visible(summary),
+          detail: card.text,
+          run: p.prev ? "Update" : "Install",
+        },
+        reasons: [
+          p.prev
+            ? "The old folder is kept with the pack's backups (the newest few), and the change is audited by the pack's name and versions."
+            : "The change is audited by the pack's name and version.",
+          `FUSHI restarts about ${PACK_RESTART_DELAY_S} s after your tap to load it, and runs it on trial: if FUSHI isn't back and connected within 3 minutes, the old version goes back on its own and you get a DM.`,
+          ...notes.map((n) => visible(n.replace(/[<>]/g, "'")).slice(0, 300)),
+        ],
+      },
+    };
+  }
+}
+
+/** One file the version adds, changes or removes, as the Files list shows it. */
+interface FileRow {
+  path: string;
+  op: "+" | "~" | "-";
+  line: string;
+  /** A text file's changes (added or changed), when not shown as fields elsewhere on the card. */
+  diff?: { lines: string[]; plus: number; minus: number };
+  /** Added or changed content that can't be shown as text (binary). */
+  opaque?: boolean;
+}
+
+/** Files whose every field the card shows elsewhere: tools, policy, pack.yaml. */
+const FIELDS_SHOWN = /^(?:pack\.yaml|policy\.yaml|tools\.yaml|skills\/[^/]+\/tools\.yaml)$/;
+
+function fileRows(
+  p: Planned,
+  docsA: ReadonlyMap<string, string>,
+  docsB: ReadonlyMap<string, string>,
+  leftOut: ReadonlySet<string>,
+): FileRow[] {
+  const paths = [...new Set([...p.installedFiles.keys(), ...p.files.keys()])].sort();
+  const rows: FileRow[] = [];
+  for (const path of paths) {
+    const a = p.installedFiles.get(path);
+    const b = p.files.get(path);
+    if (a !== undefined && b !== undefined && a.equals(b)) continue;
+    const op = a === undefined ? "+" : b === undefined ? "-" : "~";
+    const ta = textOf(a);
+    const tb = textOf(b);
+    const text = (a === undefined || ta !== undefined) && (b === undefined || tb !== undefined);
+    const fields = FIELDS_SHOWN.test(path);
+    const diff = op !== "-" && text && !fields ? textDiff(ta, tb, { loose: /\.md$/i.test(path) }) : undefined;
+    const sizes =
+      op === "+"
+        ? size(b?.length ?? 0)
+        : op === "-"
+          ? size(a?.length ?? 0)
+          : `${size(a?.length ?? 0)} → ${size(b?.length ?? 0)}`;
+    const notes: string[] = [];
+    if (diff) notes.push(`+${diff.plus} −${diff.minus} lines`);
+    if (
+      path.startsWith("knowledge/") &&
+      path.toLowerCase().endsWith(".md") &&
+      path !== "knowledge/index.md"
+    ) {
+      const doc = path.slice("knowledge/".length);
+      const ca = docsA.get(doc);
+      const cb = docsB.get(doc);
+      notes.push(
+        leftOut.has(doc.replace(/\.md$/i, ""))
+          ? "doc, left out (see below)"
+          : `doc, ${ca !== undefined && cb !== undefined && ca !== cb ? `${ca} → ${cb}` : (cb ?? ca ?? "?")}`,
+      );
+    }
+    if (fields) notes.push("every field shown above");
+    if (!text && op !== "-") notes.push("binary");
+    rows.push({
+      path,
+      op,
+      line: `${op} ${path}  ${sizes}${notes.length > 0 ? `; ${notes.join("; ")}` : ""}`,
+      ...(diff ? { diff } : {}),
+      ...(!text && op !== "-" ? { opaque: true } : {}),
+    });
+  }
+  return rows;
+}
+
+/**
+ * Why a source's files can't go on a card: a file name with an invisible character, or one in a skill's
+ * file, a knowledge doc or policy.yaml (the text sessions are told, groups read, and the reply checks use).
+ */
+function invisibleProblem(files: ReadonlyMap<string, Buffer>): string | undefined {
+  for (const [path, buf] of files) {
+    const inName = invisibleIn(path);
+    if (inName)
+      return `a file name holds an invisible or reordering character (${inName.code}): ${visible(path)}`;
+    if (!(path.startsWith("skills/") || path.startsWith("knowledge/") || path === "policy.yaml")) continue;
+    const t = textOf(buf);
+    const at = t === undefined ? undefined : invisibleIn(t);
+    if (at)
+      return `${path} line ${at.line} holds an invisible or reordering character (${at.code}): a skill's files, knowledge docs and policy.yaml must be plain text a card shows as it is`;
+  }
+  return undefined;
+}
+
+/** A pack's policy.yaml as the loader reads it, or undefined (none, or one that doesn't parse). */
+function policyOf(files: ReadonlyMap<string, Buffer>): PolicyFile | undefined {
+  const b = files.get("policy.yaml");
+  if (b === undefined) return undefined;
+  try {
+    const r = PolicyFile.safeParse(parse(b.toString("utf8")) ?? {});
+    return r.success ? r.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** A new tool in one warning line: what it runs and as whom, where it reaches, who uses it, what it gets. */
+function newToolLine(t: ToolSpec): string {
+  const identity = identityFlags(t.command);
+  const program = programEnvNames(t.programEnv);
+  return [
+    `runs ${code(t.command[0] ?? "")}`,
+    identity.length > 0 ? `acting as ${identity.map(code).join(" ")}` : "with no identity flag",
+    t.hosts.length > 0 ? `reaches ${t.hosts.map(code).join(", ")}` : "reaches no host",
+    `for ${t.profiles.join(", ")}${t.profiles.includes("group") ? " (groups can use it)" : ""}`,
+    ...((t.writable ?? []).length > 0 ? [`writes ${(t.writable ?? []).map(code).join(", ")}`] : []),
+    ...(t.env.length > 0 ? [`passes ${t.env.map(code).join(", ")} from fushid's environment`] : []),
+    ...(program ? [`runs with program env ${program}`] : []),
+    ...(t.role ? [`serves the role ${code(t.role)}`] : []),
+    ...(t.passthrough ? ["a passthrough tool (the session passes its arguments)"] : []),
+    ...(t.risky ? ["asks you before each call"] : []),
+    `${t.dataClass} data`,
+  ].join(", ");
+}
+
+/** A changed tool's warning lines: each field whose change widens it (or narrows its checks). */
+function toolWarnings(n: string, a: ToolSpec, b: ToolSpec, widens: string[], warns: string[]): void {
+  const looser = Object.entries(b.args).flatMap(([k, spec]) => {
+    const why = argLoosening(a.args[k], spec);
+    return why.length > 0 ? [`${code(k)} (${why.join("; ")})`] : [];
+  });
+  if (looser.length > 0) widens.push(`Tool ${code(n)} accepts more: ${looser.join(", ")}.`);
+  if (a.description !== b.description)
+    warns.push(
+      `Tool ${code(n)}'s description changes: sessions are told differently when and how to use it (its lines below).`,
+    );
+  for (const h of b.hosts.filter((x) => !a.hosts.includes(x)))
+    widens.push(`Tool ${code(n)} may reach ${code(h)}.`);
+  for (const pr of b.profiles.filter((x) => !a.profiles.includes(x)))
+    widens.push(
+      `Tool ${code(n)} is offered to ${pr} sessions${pr === "group" ? " (groups can use it)" : ""}.`,
+    );
+  for (const w of (b.writable ?? []).filter((x) => !(a.writable ?? []).includes(x)))
+    widens.push(`Tool ${code(n)} may write ${code(w)}.`);
+  if (a.dataClass === "user-level" && b.dataClass !== "user-level")
+    widens.push(
+      `Tool ${code(n)}'s results are now ${b.dataClass} data (were user-level): they no longer mark sessions, and group sessions may get them.`,
+    );
+  const env = b.env.filter((x) => !a.env.includes(x));
+  if (env.length > 0)
+    widens.push(`Tool ${code(n)} now passes ${env.map(code).join(", ")} from fushid's environment.`);
+  const pa = a.programEnv ?? {};
+  const pe = Object.entries(b.programEnv ?? {}).filter(([k, v]) => pa[k] !== v);
+  if (pe.length > 0)
+    widens.push(
+      `Tool ${code(n)} now runs with ${pe.map(([k]) => code(k)).join(", ")} set or changed in its program's fixed environment (the values under pack.yaml).`,
+    );
+  const ia = identityFlags(a.command);
+  const ib = identityFlags(b.command);
+  if (!isDeepStrictEqual(ia, ib))
+    widens.push(
+      `Tool ${code(n)} now acts as ${ib.length > 0 ? ib.map(code).join(" ") : "its program's default identity (no identity flag)"}; it acted as ${ia.length > 0 ? ia.map(code).join(" ") : "the default (no identity flag)"}.`,
+    );
+  if (!isDeepStrictEqual(a.passthrough, b.passthrough)) {
+    if (b.passthrough)
+      widens.push(
+        `Tool ${code(n)} ${a.passthrough ? "changes its passthrough rules" : "becomes a passthrough tool"}: the session passes the program's arguments itself, within those rules.`,
+      );
+    else warns.push(`Tool ${code(n)} is no longer a passthrough tool.`);
+  }
+  if (a.risky && !b.risky)
+    widens.push(`Tool ${code(n)} no longer asks you before each call (risky dropped).`);
+  if (!a.risky && b.risky) warns.push(`Tool ${code(n)} now asks you before each call (risky).`);
+  if (a.role !== b.role) {
+    if (b.role)
+      widens.push(
+        `Tool ${code(n)} now serves the role ${code(b.role)}${a.role ? ` (was ${code(a.role)})` : ""}: fushid runs it itself for that role.`,
+      );
+    else warns.push(`Tool ${code(n)} no longer serves the role ${code(a.role as string)}.`);
+  }
+}
+
+/** A changed tool in one summary line: who it acts as, its environment, who uses it, and what changes. */
+function changedToolLine(a: ToolSpec, b: ToolSpec, taint: string | undefined): string {
+  const identity = identityFlags(b.command);
+  const program = programEnvNames(b.programEnv);
+  const keys = [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(
+    (k) =>
+      k !== "packHash" &&
+      !isDeepStrictEqual((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]),
+  );
+  return [
+    `acts as ${identity.length > 0 ? identity.map(code).join(" ") : "its program's default (no identity flag)"}`,
+    `env ${b.env.length > 0 ? b.env.map(code).join(", ") : "none"}`,
+    `program env ${program ?? "none"}`,
+    `for ${b.profiles.join(", ")}`,
+    `changes ${keys.join(", ")}`,
+    ...(taint?.startsWith("clean pin LAPSES") ? ["its clean pin lapses"] : []),
+  ].join("; ");
+}
+
+/** The tool's taint setting (`sessions.taint.tools`), and whether a clean pin lapses with the new version. */
+function pinNote(
+  pack: string,
+  name: string,
+  next: ToolSpec,
+  taint: Readonly<Record<string, "mark" | { mode: "clean"; hash: string }>>,
+  prev?: ToolSpec,
+): string | undefined {
+  const entry = taint[`${pack}/${name}`];
+  if (entry === undefined) return undefined;
+  if (entry === "mark") return "mark (your setting)";
+  const h = taintHash(next);
+  if (entry.hash === h) return `clean (your pin, ${h})`;
+  return `clean pin LAPSES: your pin is for ${entry.hash}, this version is ${h}${prev ? ` (was ${taintHash(prev)})` : ""}; its results mark sessions again until you pin the new hash yourself`;
+}
+
+/** A value from a pack inline on the card, as code: no backtick of its own can end it. */
+function code(v: string): string {
+  return `\`${v.replace(/`/g, "'")}\``;
+}
+
+/** Lines inside a code block: no fence of their own can end it. */
+function fenced(lines: readonly string[]): string[] {
+  return lines.map((l) => l.replace(/```/g, "'''"));
+}
+
+/** A list item, wrapped whole: its continuation lines indented under it. */
+function item(line: string): string[] {
+  return wrap(line, PACK_LINE_MAX - 2).map((l, i) => (i === 0 ? l : `  ${l}`));
+}
+
+/** A folder name under `dir` not yet taken: `<base>`, else `<base>-1`, `<base>-2`… */
+function uniqueIn(dir: string, base: string): string {
+  let name = join(dir, base);
+  for (let i = 1; existsSync(name); i++) name = join(dir, `${base}-${i}`);
+  return name;
+}
+
+/** Writes a pack's files under `dir` (created), with their modes. */
+function writeTree(
+  dir: string,
+  files: ReadonlyMap<string, Buffer>,
+  modes: ReadonlyMap<string, number>,
+): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  for (const [rel, buf] of files) {
+    const abs = join(dir, rel);
+    mkdirSync(dirname(abs), { recursive: true, mode: 0o700 });
+    writeFileSync(abs, buf, { flag: "wx", mode: 0o600 });
+    chmodSync(abs, (modes.get(rel) ?? 0o644) | 0o600);
+  }
+}
+
+/**
+ * Keeps the newest few old versions in a pack's backups folder, and the newest few rejected ones; never a
+ * folder in `protect` (the one the change record names).
+ */
+function pruneBackups(keep: string, protect: readonly string[]): void {
+  try {
+    const names = readdirSync(keep);
+    const kept = new Set(protect.map((x) => resolve(x)));
+    for (const re of [/^\d{8}T\d{6}Z(?:-\d+)?$/, /^rejected-\d{8}T\d{6}Z(?:-\d+)?$/]) {
+      const old = names
+        .filter((n) => re.test(n))
+        .sort()
+        .reverse()
+        .slice(KEEP_PACK_BACKUPS);
+      for (const n of old)
+        if (!kept.has(resolve(keep, n))) rmSync(join(keep, n), { recursive: true, force: true });
+    }
+  } catch {}
+}
+
+function stamp(now: Date): string {
+  return now
+    .toISOString()
+    .replace(/\.\d+Z$/, "Z")
+    .replace(/[-:]/g, "");
+}

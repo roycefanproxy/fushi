@@ -21,6 +21,7 @@ import type { ArgAliases } from "../manifests/aliases.ts";
 import type { RunRecord, runTool } from "../manifests/run.ts";
 import type { ToolSpec } from "../manifests/schema.ts";
 import type { HostReachability } from "../network/reachability.ts";
+import type { PackRequests } from "../packs/install.ts";
 import type { SkillRequests } from "../packs/requests.ts";
 import type { SkillSet } from "../packs/skillsets.ts";
 import type { PeopleAccess } from "../people/index.ts";
@@ -321,6 +322,12 @@ export interface SessionManagerOptions {
    * isn't offered.
    */
   configRequests?: Pick<ConfigRequests, "show" | "plan" | "run">;
+  /**
+   * Packs, through FUSHI (src/core/packs/install.ts): an owner DM session's `pack_request` (`show`; an
+   * install or update from a registered source on the owner's own message and tap). Without it the tool
+   * isn't offered.
+   */
+  packRequests?: Pick<PackRequests, "show" | "plan" | "run">;
   /** Homebrew's absolute path for the install action (tests); found in its usual places by default. */
   brew?: () => string | undefined;
   /** npm's or pnpm's absolute path for the install action (tests); found on the owner's PATH by default. */

@@ -25,10 +25,13 @@
 // (./trial.ts), the file written atomically (if nothing wrote it meanwhile), read back, and fushid
 // restarts to load it, on trial.
 import { statSync, unlinkSync } from "node:fs";
-import { basename } from "node:path";
+import { homedir } from "node:os";
+import { basename, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { type Document, isMap, isSeq, parse, parseDocument } from "yaml";
 import { canonicalJson } from "../canonical.ts";
+import { BUNDLED_PACKS } from "../packs/load.ts";
+import { sourceDirProblem, sourceLimits } from "../packs/source-dir.ts";
 import { researchReadiness } from "../research/config.ts";
 import { ConfigError, type Paths, resolveRepo, stampOf } from "./load.ts";
 import { PersonaConfig, RepoRegistry, remoteProblem } from "./schema.ts";
@@ -83,6 +86,9 @@ const CARD_MARKUP = /[`<>]/;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 /** Keys whose strings name a place, a host or a branch: printable ASCII only (no lookalike letters). */
 const ASCII_KEYS = new Set([
+  "dir",
+  "source",
+  "path",
   "remote",
   "git",
   "ref",
@@ -137,6 +143,10 @@ const at = (p: string, as: Changeable["as"] = "value"): Changeable => ({ path: p
 /** config.yaml: what FUSHI may change (everything else is the owner's). */
 export const CONFIG_CHANGEABLE: readonly Changeable[] = [
   at("packs", "list"),
+  at("packSources.*", "entry"),
+  at("packSources.*.dir"),
+  at("packSources.*.source"),
+  at("packSources.*.path"),
   at("skills.sources.*", "entry"),
   at("skills.sources.*.git"),
   at("skills.sources.*.ref"),
@@ -587,7 +597,7 @@ export class ConfigRequests {
     if (!parsed.success) return { ok: false, reason: `${name} wouldn't load: ${issueLine(parsed.error)}` };
     const why =
       target === "config"
-        ? configProblem(was.data as PersonaConfig, parsed.data as PersonaConfig)
+        ? configProblem(was.data as PersonaConfig, parsed.data as PersonaConfig, this.#o.paths.home)
         : this.#reposProblem(was.data as RepoRegistry, parsed.data as RepoRegistry);
     if (why) return { ok: false, reason: why };
     return {
@@ -708,8 +718,23 @@ function statMode(file: string): number {
   }
 }
 
-/** config.yaml after the change: a skill source FUSHI writes is a remote git fetches safely. */
-function configProblem(before: PersonaConfig, after: PersonaConfig): string | undefined {
+/**
+ * config.yaml after the change: a skill source FUSHI writes is a remote git fetches safely; a pack source is
+ * no bundled pack's, and its folder one only the owner writes (src/core/packs/source-dir.ts; the install
+ * checks it again, with the write grants and repos' folders, at each card).
+ */
+function configProblem(before: PersonaConfig, after: PersonaConfig, fushiHome: string): string | undefined {
+  for (const [name, src] of Object.entries(after.packSources)) {
+    if (BUNDLED_PACKS.has(name)) return `pack ${name} is bundled with FUSHI: it has no source`;
+    if ("source" in src && !(src.source in after.skills.sources))
+      return `pack source ${name}: \`${src.source}\` isn't one of skills.sources`;
+    if ("dir" in src && !isDeepStrictEqual(before.packSources[name], src)) {
+      const dir = src.dir.startsWith("~/") ? join(homedir(), src.dir.slice(2)) : src.dir;
+      const why = sourceDirProblem(dir, sourceLimits(homedir(), fushiHome));
+      if (why)
+        return `pack source ${name}: the folder ${src.dir} is ${why}: a pack source is a folder FUSHI's sessions and tools can't write`;
+    }
+  }
   for (const [id, s] of Object.entries(after.skills.sources)) {
     if (before.skills.sources[id]?.git === s.git) continue;
     const why = remoteProblem(s.git);
@@ -1118,6 +1143,12 @@ const added = (a: readonly string[] | undefined, b: readonly string[] | undefine
 /** config.yaml changes that widen what FUSHI can do or reach, in the owner's words. */
 export function configWidens(a: PersonaConfig, b: PersonaConfig): string[] {
   const out: string[] = [];
+  for (const [name, src] of Object.entries(b.packSources)) {
+    if (isDeepStrictEqual(a.packSources[name], src)) continue;
+    out.push(
+      `Lets FUSHI install pack \`${name}\` from ${"dir" in src ? `your folder \`${src.dir}\` (whatever lands there, a \`git pull\` of other people's commits included, is what a card offers)` : `\`${src.path}\` in skills source \`${src.source}\` (at the commit the lock pins)`}, each time on your tap of a card that lists every tool it adds, changes or removes field by field, its policy.yaml changes, and every file it adds, changes or removes with its size, with the text changes that fit and a warning for any content it doesn't show.`,
+    );
+  }
   for (const p of added(a.packs, b.packs)) out.push(`Loads pack \`${p}\`: its tools become FUSHI's.`);
   for (const [id, s] of Object.entries(b.skills.sources)) {
     const was = a.skills.sources[id];

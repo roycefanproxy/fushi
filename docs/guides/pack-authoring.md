@@ -83,9 +83,9 @@ No secret goes in `env`: a pack's files are read by whoever reads the pack. A va
 
 ## Loading
 
-- **Where:** the bundled packs (`git`, `knowledge`) from the install; every other pack from `~/.fushi/packs/<name>/`, a copy you put there and reviewed.
+- **Where:** the bundled packs (`git`, `knowledge`) from the install; every other pack from `~/.fushi/packs/<name>/`, a reviewed copy: put there by FUSHI from the pack's registered source on your tap (below), or by you.
 - **Which:** only the packs listed in `config.yaml`'s [`packs`](../reference/config.md#configyaml), in that order. A folder that isn't listed doesn't load.
-- **When:** at start, and again within about 15 s when a listed pack, the list or the lock changes. No restart.
+- **When:** at start, and again within about 15 s when a listed pack, the list or the lock changes. No restart. While FUSHI installs a pack on your tap, this reload waits for the restart that follows.
 - **A bad pack is refused as a whole:** fushid runs without it and tells you why. A bad knowledge doc is only left out, and the rest of the pack loads.
 - **Nobody in a session writes a pack:** pack folders are write-denied in every sandbox.
 
@@ -116,7 +116,7 @@ tools:
 | `name` | lower_snake_case, unique across packs |
 | `description` | what the session reads to decide when to call it (up to 2,000 characters). Group sessions have no skills, so the how-to goes here |
 | `args` | named arguments (camelCase), each with a type below; optional ones may take a `default` |
-| `command` | the argv. `command[0]` is a literal program on `PATH` or an absolute path: never a shell or a wrapper that runs one (`sh`, `bash`, `env`, `xargs`, `sudo`, …), never a program inside a pack. `{arg}` fills part of one element, and an element ends with its last placeholder (`--service={service}`). `{arg:ago}` turns a duration into a time that long ago. `{if:arg=a\|b}` opens an element that is kept only for those values of an enum argument. `{source:<id>}/path` runs a script from a pinned skills source ([skills §3](../m0/walkthroughs/skills.md#3-tool-scripts-in-sources)) |
+| `command` | the argv. `command[0]` is a literal program on `PATH` or an absolute path: never a shell or a wrapper that runs one (`sh`, `bash`, `env`, `xargs`, `sudo`, …), never a program inside a pack. No item names a path in a pack, the packs folder or the sources folder, in any spelling (`--config=…`, `~/…`, `…/../…`): a pack's files are data, never run or read by its tools. `{arg}` fills part of one element, and an element ends with its last placeholder (`--service={service}`). `{arg:ago}` turns a duration into a time that long ago. `{if:arg=a\|b}` opens an element that is kept only for those values of an enum argument. `{source:<id>}/path` runs a script from a pinned skills source ([skills §3](../m0/walkthroughs/skills.md#3-tool-scripts-in-sources)) |
 | `timeoutMs`, `cap` | the time limit (100 ms to 10 min) and the most output a session gets (`bytes`, `lines`) |
 | `dataClass` | what the output is: `code`, `docs`, `aggregate` (counts, rates, no one's records) or `user-level` (people's records, raw log lines). It decides taint (below) and who may have the tool |
 | `profiles` | which sessions get it: `owner`, `group`, `coding`. A `user-level` tool never goes to coding sessions, and goes to a group only where you allowed user-level data |
@@ -346,3 +346,9 @@ Every regex must compile and match no empty string; a bad policy refuses the pac
 4. Ask in your DM: "what time is it in UTC?" The owner session calls `example_clock`.
 
 To change a pack, edit the copy in `~/.fushi/packs/<name>/`: the change is picked up live. Keep your packs in a repo of their own, reviewed like code, and copy a reviewed version into place.
+
+## How a new version reaches FUSHI
+
+Register where each pack's new versions come from, once: `config.yaml`'s [`packSources`](../reference/config.md#configyaml), a folder on this machine that FUSHI's sessions and tools can't write (`dir`: not FUSHI's home, a temp folder, or a folder a session or a loaded tool may write) or a folder in a skills source at the commit the lock pins (`source`, `path`). FUSHI can do it for you (`config_request`, on your tap). Then ask FUSHI in your DM to update the pack. It reads the source, loads it with its own loader in the live load, and sends you a card. The card lists every tool the new version adds, changes or removes, field by field (description, arguments, each command item, hosts, who can use it, what it writes, the identity flags in its command, data class, environment, role, passthrough, taint setting), policy.yaml's changes, its skills and pack.yaml changes, and every file added, changed or removed with its size. A skill's files and group-safe docs are always shown whole, or there is no card. Other text changes are shown while they fit, and the rest is marked "content not shown". Warning lines say what it widens or narrows. Skills, knowledge docs and `policy.yaml` are refused if they hold invisible characters (zero-width, bidi, tag or private-use characters, controls). On your tap it swaps the new version in, keeps the old one under `~/.fushi/backups/packs/<name>/`, restarts, and puts the old version back on its own if FUSHI doesn't come back healthy ([config-requests walkthrough §3](../m0/walkthroughs/config-requests.md#3-packs-through-fushi)).
+
+So write tools with that card in mind: a tool's `command`, `hosts`, `profiles`, `env` and `writable` are what the owner reviews, and small versions make cards the owner can read whole: a card is at most 7,500 characters, and a bigger version is refused (install it at the terminal). A clean taint pin covers its tool's whole pack: any change to the pack lapses it until the owner pins the new hash.

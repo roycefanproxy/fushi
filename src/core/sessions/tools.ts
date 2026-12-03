@@ -229,6 +229,13 @@ export interface FushiToolsOptions {
   configRequest?(
     args: Record<string, unknown>,
   ): Promise<{ ok: true; text: string } | { ok: false; reason: string }>;
+  /**
+   * `pack_request` (2026-12-03): `show` the registered pack sources, or an install from one on the owner's
+   * own message and the owner's tap (the guard holds the call).
+   */
+  packRequest?(
+    args: Record<string, unknown>,
+  ): Promise<{ ok: true; text: string } | { ok: false; reason: string }>;
   /** Manifest tools whose `profiles` include this session's profile. */
   manifest: readonly ToolSpec[];
   /**
@@ -1245,6 +1252,28 @@ export function buildFushiServer(o: FushiToolsOptions): FushiServer {
       ),
     );
   }
+  if (own.has("pack_request") && o.packRequest) {
+    const request = o.packRequest;
+    tools.push(
+      tool(
+        "pack_request",
+        "FUSHI's packs: `show` lists each pack source config.yaml registers (`packSources`) against the installed version; `install` asks the owner, on their own request in this turn only, to install or update one pack from its registered source (the owner's card lists every tool it adds, changes or removes, field by field, and what it widens; nothing changes before their tap; FUSHI then restarts to load it and puts the old version back on its own if it doesn't come back healthy). A pack comes only from its registered source: register one with `config_request` first.",
+        {
+          action: z.enum(["show", "install"]).describe("What to do."),
+          pack: z.string().max(64).optional().describe("For `install`: the pack's name."),
+          pinned: z
+            .object({ candidate: z.string().max(64), installed: z.string().max(64) })
+            .optional()
+            .describe("fushid's own: set on the card the owner approved. Leave it out."),
+        },
+        async (args) => {
+          const r = await request(args as Record<string, unknown>);
+          return r.ok ? text(r.text) : text(`not done: ${r.reason}`, true);
+        },
+        extras,
+      ),
+    );
+  }
   if (own.has("job_draft") && o.jobDraft) {
     const draft = o.jobDraft;
     tools.push(
@@ -1451,6 +1480,7 @@ export function buildFushiServer(o: FushiToolsOptions): FushiServer {
     skills_list: o.skillsList,
     skills_request: o.skillsRequest,
     config_request: o.configRequest,
+    pack_request: o.packRequest,
     follow_up: o.followUp,
     follow_up_cancel: o.followUpCancel,
     job_result: o.jobResult,

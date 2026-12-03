@@ -65,6 +65,7 @@ describe("loadConfig", () => {
       backfill: { lookBackHours: 24, maxMessagesPerChat: 200 },
       alerts: { pollSeconds: 60 },
       packs: ["git", "knowledge"],
+      packSources: {},
       skills: { sources: {}, checkEveryHours: 24 },
       sessions: {
         internalHosts: [],

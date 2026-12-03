@@ -20,7 +20,7 @@ import { existsSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { type Paths, resolvePaths } from "../core/config/load.ts";
-import { countStart, rollbackAtStart } from "../core/config/trial.ts";
+import { changeLabel, countStart, rollbackAtStart } from "../core/config/trial.ts";
 import { spawnProcess } from "../core/process/spawn.ts";
 import { SocketError, socketListening } from "../core/protocol/socket.ts";
 import { type OpenEvent, openRegistry, RegistryError } from "../core/registry/index.ts";
@@ -56,10 +56,7 @@ async function run(paths: Paths): Promise<number | undefined> {
   // A config change on trial gets one start: a second, before it confirmed, puts the backup back first.
   try {
     const r = countStart(paths.personaDir, { otherRunning });
-    if (r)
-      log(
-        `config: the ${r.target === "config" ? "config.yaml" : "repos.yaml"} change ${r.id} was rolled back: ${r.reason}`,
-      );
+    if (r) log(`config: the ${changeLabel(r)} change ${r.id} was rolled back: ${r.reason}`);
   } catch (err) {
     log(`config: counting this start against the change on trial failed: ${(err as Error).message}`);
   }
@@ -186,9 +183,7 @@ function configRollback(paths: Paths, why: string, log: (m: string) => void): bo
   try {
     const r = rollbackAtStart(paths.personaDir, why, { otherRunning: false });
     if (!r) return false;
-    log(
-      `config: the ${r.target === "config" ? "config.yaml" : "repos.yaml"} change ${r.id} was rolled back: ${r.reason}`,
-    );
+    log(`config: the ${changeLabel(r)} change ${r.id} was rolled back: ${r.reason}`);
     return true;
   } catch (err) {
     log(`config: rolling back the change on trial failed: ${(err as Error).message}`);

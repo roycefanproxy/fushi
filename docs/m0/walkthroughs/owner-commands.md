@@ -141,6 +141,7 @@ Unanswered, they're skipped at 09:15 tomorrow.
 | 8 | `/fushi sticker` as a reply to a sticker in the DM | the sticker label card (built separately) | its label and explanation card |
 | 9 | `/fushi skills …`, or asking FUSHI ("turn off the team's metrics skills") | skills management ([skills walkthrough §6a](skills.md)); asked in words, the owner session's `skills_list` and `skills_request` ([§6c](skills.md)): a change waits for the owner's tap on a card naming each skill | the lock's lists, or the card, then "Disabled `team:querying-metrics` for owner sessions …" |
 | 10 | asking FUSHI ("add this host as a credentialed one", "let FUSHI code in app") | the owner session's `config_request` ([config-requests walkthrough](config-requests.md)): `show` reads config.yaml or repos.yaml; a change on the allowlist waits for the owner's tap on a card saying what it widens; fushid restarts to run it on trial | the card, then "Applied to config.yaml …", and after the restart "Your config.yaml change is in effect" |
+| 11 | asking FUSHI ("update the acme pack") | the owner session's `pack_request` ([config-requests walkthrough §3](config-requests.md#3-packs-through-fushi)): an install or update from the pack's registered source, on a card listing each tool it adds, changes or removes, policy.yaml's changes and every file with its size and text changes; fushid restarts to run it on trial | the card, then "Installed pack acme …", and after the restart "Your pack acme change is in effect" |
 
 ### h. Input that isn't a command
 

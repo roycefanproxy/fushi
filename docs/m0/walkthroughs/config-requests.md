@@ -93,11 +93,62 @@ On **Apply** the session's call runs with exactly the pinned input, once (a repl
 
 No change is planned while an upgrade is under way or on trial, or while an earlier change is on trial; and `/fushi upgrade` waits while a config change is on trial. The record and the audit rows hold key paths, never values.
 
-## 3. What stays the owner's
+## 3. Packs, through FUSHI
 
-Secrets (`fushi secret set`), logins (each CLI's own), and every place in §2.1's second table. A pack's install or update, with a card listing each tool's command, hosts, profiles, writes and identity, is the design's second half, still to come.
+Code: `src/core/packs/install.ts` (the source, the plan, the swap), `src/core/packs/card.ts` (the card's parts), `src/core/packs/source-dir.ts`, `src/core/sessions/manager-packs.ts`, `src/core/config/trial.ts` (a pack folder's record and rollback). Tests: `test/pack-requests.test.ts`.
 
-## 4. Decided
+### 3.1 Where a pack comes from
+
+A pack is installed or updated only from the source config.yaml registers for it, `packSources.<name>`: a folder on this machine (`dir`), or a folder (`path`) in a skills source at the commit the lock pins (`source`). Registering one is a `config_request` (`set ["packSources", "<name>"]`), whose card says what each pack card will list. A session never names a path to install from, and the bundled packs (`git`, `knowledge`) come only with an upgrade.
+
+A `dir` source is a folder FUSHI's sessions and tools can't write. It is never the home folder itself, FUSHI's home (its worktrees, clones and scratch folders), a temp or shared folder, `~/Downloads` or `~/Desktop`, or a folder a session or a loaded tool may write (a write grant, a repo's `writable` folders or coding trees, a loaded tool's `writable` folders). Nor is it a folder that holds one of those. The config card refuses the fixed ones; each pack card checks them all again, by real path. Others may still write it: a shared repo checkout brings their commits with each `git pull`, and the config card says so. Each card shows exactly what landed.
+
+### 3.2 The tool and the guard
+
+`pack_request` is offered to owner DM sessions only. `{action: "show"}` lists each registered source against the installed version, no card. `{action: "install", pack}` is refused before any card when:
+
+1. it isn't on the owner's own message in the DM, or the session read outside content;
+2. the pack is bundled, or has no registered source (or its source folder, or the skills source's pinned snapshot, isn't there), or the source folder is one §3.1 rules out;
+3. the source isn't a pack the real load takes. Its files are read as the loader reads a pack: regular files only, dot-files left out, each entry lstat-ed and the running count and bytes checked before each read, at most 2,000 files and 20 MiB. They are copied to a scratch folder and loaded by fushid's own loader in the live load, with the real packs and bundled folders behind every check. It fails, or its `pack.yaml` names another pack, or a tool name, role or skill is another pack's, or a command item names a path in a pack, the packs folder or the sources folder. That last check catches any spelling of the path: repeated slashes, case and compatibility folding, links, `..`, `@file`, a percent-encoded file URL. It is a fast early refusal only: a path a command builds at run time is beyond it, and a clean taint pin covers the whole pack anyway (below). A script runs from a skills source, `{source:<id>}/…`;
+4. a file name, a skill's file, a knowledge doc or `policy.yaml` holds a character the owner can't see and a model reads: a format character (zero-width, bidi controls, tag characters), a control other than tab, LF and CR, a private-use character, a line or paragraph separator, or a supplementary variation selector;
+5. it would make another loaded pack refuse;
+6. it is the installed version already (the same files' hash);
+7. its card would be too long to show whole even as a summary, or a skill's file or a group-safe doc can't be shown whole (below);
+8. an upgrade is under way or on trial, or another change is on trial.
+
+### 3.3 The card
+
+> **Update pack acme? It widens what FUSHI can do** · pack acme: 2.3.0 → 2.4.0; 1 new, 1 changed, 1 removed tools; 5 files added, changed or removed · From folder `~/src/acme-pack`.
+> **Warnings:** ⚠ New tool `acme_logs`: runs `logs-cli`, with no identity flag, reaches `logs.example.com`, for owner, group (groups can use it), aggregate data. ⚠ Tool `acme_stats` now acts as `--profile=team` `--as=app`; … ⚠ Group-safe doc `acme/faq.md` changes text: … ⚠ 1 file's content isn't shown on this card …
+> **New tool `acme_logs`** (every field) · **Changed tool `acme_stats`** (the changed lines, `-` old, `+` new) · **Removed tool `acme_old`** · **policy.yaml** · **Skills and pack.yaml** · **Files** · **Text changes** · **[Update]** **[No]**
+
+Nothing a version changes is invisible:
+
+- **Tools.** Each shows its description, each argument's spec (type, pattern, enum values), each command item, hosts, the profiles that may use it, writable folders, the identity flags in its command (`--profile`, `--as`, `--user`, `--account`, …, behind an `{if:}` too), data class, the environment names it passes, its program's fixed environment by name, role, passthrough rules, `risky`, every other field, and its taint setting.
+- **policy.yaml**, entry by entry: ID and person patterns, alert sources, incident rooms.
+- **Skills and pack.yaml**, leaf by leaf; a program's fixed environment values are shown here, once.
+- **Files.** Every file added, changed or removed, with its size and, for text, its `+`/`−` line counts; a knowledge doc with its class. A skill's files (its SKILL.md first, then its scripts and references) and group-safe docs are always shown whole: what sessions are told and run, and what every allowlisted group reads. If they can't be, the request is refused ("too big for one card: install it from the terminal or split the change"). Other text files are diffed while the card fits. Any file left is marked "content not shown", and a warning line counts them by kind (owner-only knowledge doc, binary file, other file). Markdown is diffed ignoring whitespace (runs of it compare as one space, blank lines left out), so a reflowed file shows only what its words change. Other files ignore trailing whitespace only, since indentation can matter in a script.
+- **Invisible characters** anywhere else (the pack's own `tools.yaml`, other files) are written out as `\u{…}`, with a warning.
+
+Warning lines say in words what widens FUSHI or narrows its checks:
+- **Tools:** a new tool; a new host, profile (groups called out) or writable folder; an argument that accepts more (a new one, a type change, a changed pattern, a bigger length or range, more enum values, newlines allowed); a changed description ("sessions are told differently"); environment names it passes, or its program's fixed environment, added or changed; identity flags changed; a passthrough tool, or new passthrough rules; `risky` dropped (or added); a role; a user-level tool's data class lowered; the pack's first tool that can change things outside FUSHI.
+- **Docs:** docs made group-safe, or a group-safe doc's text changed.
+- **policy.yaml:** dropping or changing a person pattern or an alert source's people fields, or adding an incident room.
+- **The card itself:** content not shown; invisible characters written out; a summary card; clean pins that lapse.
+
+A clean taint pin (`sessions.taint.tools: {<pack>/<tool>: {mode: clean, hash}}`) names the tool's taint hash: its manifest hash with its pack's files hash. Any change to the pack lapses it, a file a command could read included, so a script edited behind an unchanged manifest can't keep a tool trusted. The card says "clean pin LAPSES" with both hashes, for unchanged tools too, and the tool's results mark sessions again until you pin the new hash yourself. Taint settings stay the owner's own edit.
+
+A card is shown whole or not at all, as config's: a long line wraps onto `↪` lines and is never cut; at most 7,500 characters and 30 warning lines. A version too big for the full tool fields gets a summary: every warning line (a new tool's line carries its program, identity flags, hosts, profiles, writable folders, environment, role, passthrough, `risky` and data class), then one line per changed tool with who it acts as, its environment, its profiles and which fields change, and a warning that descriptions, arguments and full commands aren't shown. One too long even as a summary is refused: split the pack, or install it at the terminal.
+
+### 3.4 The tap and the trial
+
+On the tap the pinned install runs once: the source must still hash as the card's version and the installed folder as it was; the new version is written to a staging folder beside the packs and checked (a staging folder an earlier tap left goes first); a change record goes first; the packs' live reload (the 15 s watch) is held from here until the restart, so the new tools and policy go live only on the trial; then the old folder moves to `~/.fushi/backups/packs/<name>/<time>` and the staging folder into place, both renames. The newest 3 old versions and the newest 3 rejected ones are kept, never the one the change record names. fushid restarts 15 s later and runs the new version on trial exactly as a config change (§2.4): one start, the folder checked against the card's hash, held after a minute connected; otherwise the old folder goes back (the new one kept as `rejected-<time>` beside the backups; a first install just goes away), and the owner hears why. A swap cut off between its two renames (no folder, the old one in the backups) is put back at the next start. A rollback is recorded `rolled_back` only once the folder hashes as the old version again; otherwise it is recorded `rollback_failed`, and the owner's DM says what is where and to put it back by hand.
+
+## 4. What stays the owner's
+
+Secrets (`fushi secret set`), logins (each CLI's own), every place in §2.1's second table, taint settings, and a pack too big for a card.
+
+## 5. Decided
 
 | # | Question | Decision |
 |---|---|---|
@@ -106,9 +157,11 @@ Secrets (`fushi secret set`), logins (each CLI's own), and every place in §2.1'
 | 3 | Reload or restart? | Restart, every time, then a trial: one path, a real health check, an automatic way back |
 | 4 | `show` needs the owner's message? | No: it reads the owner's own file and changes nothing |
 
-## 5. Live checks (owner, on the Mac)
+## 6. Live checks (owner, on the Mac)
 
 - [ ] "add `x.example.com` as a credentialed host" shows the Apply card; Apply writes config.yaml with its comments, FUSHI restarts and says the change is in effect.
 - [ ] "turn the voice off" after a log search in the same conversation is refused, pointing to `/fushi new`.
 - [ ] A change asked from a group or an alert gets no card.
 - [ ] A change made to fail at start (by hand, in the test home) is rolled back and the owner hears why.
+- [ ] "Update the acme pack" (with `packSources.acme` registered) shows the Update card tool by tool, with its files and text changes; Update swaps it in, FUSHI restarts and says the change is in effect; the old folder is under `~/.fushi/backups/packs/acme/`.
+- [ ] A change to a skill's SKILL.md alone shows the Update card with that file's diff, not an empty one.
