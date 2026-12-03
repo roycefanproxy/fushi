@@ -8,18 +8,22 @@
 import { randomBytes } from "node:crypto";
 import {
   closeSync,
+  existsSync,
   fchmodSync,
   fsyncSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   statSync,
   unlinkSync,
+  writeFileSync,
   writeSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { type Document, isMap, isSeq, parseDocument } from "yaml";
 import type { z } from "zod";
+import { stampOf } from "./load.ts";
 import { type Acl, type AclChat, aclSchema, CHAT_HANDLE, PersonaConfig } from "./schema.ts";
 import { ACL_FILE, CONFIG_FILE, type VersionedFile, versionProblem } from "./version.ts";
 
@@ -74,9 +78,16 @@ export function editYamlFile<T>(
 
 /**
  * Replaces `file` with `text` atomically: a temp file in the same folder, created with mode `mode` exactly,
- * fsynced, then renamed over it. A failure leaves the old file and no temp file.
+ * fsynced, then renamed over it. With `unchangedSince` (the file's stamp when it was read), a file written
+ * by anything else meanwhile refuses the rename (ConfigWriteRefused). A failure leaves the old file and no
+ * temp file.
  */
-export function writeFileAtomic(file: string, text: string, mode: number): void {
+export function writeFileAtomic(
+  file: string,
+  text: string,
+  mode: number,
+  o: { unchangedSince?: string } = {},
+): void {
   const tmp = join(dirname(file), `.${basename(file)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
   try {
     const fd = openSync(tmp, "wx", mode);
@@ -88,6 +99,8 @@ export function writeFileAtomic(file: string, text: string, mode: number): void 
     } finally {
       closeSync(fd);
     }
+    if (o.unchangedSince !== undefined && stampOf(file) !== o.unchangedSince)
+      throw new ConfigWriteRefused(`${basename(file)} changed while it was being written`);
     renameSync(tmp, file);
   } catch (err) {
     try {
@@ -97,8 +110,41 @@ export function writeFileAtomic(file: string, text: string, mode: number): void 
   }
 }
 
+/** Backups of one kind kept beside a file. */
+export const KEEP_BACKUPS = 10;
+
+/** `<file>.pre-<tag>-20261128T101500Z.bak`, beside the file. */
+export function backupName(file: string, tag: string, now: Date): string {
+  const ts = now
+    .toISOString()
+    .replace(/\.\d+Z$/, "Z")
+    .replace(/[-:]/g, "");
+  return `${file}.pre-${tag}-${ts}.bak`;
+}
+
+/**
+ * Writes `text` (the file as read) as a backup beside it with the file's mode, never over another backup
+ * (`-1`, `-2`… within one second); the oldest of this tag beyond KEEP_BACKUPS go. Returns its path.
+ */
+export function writeBackupBeside(file: string, text: string, mode: number, tag: string, now: Date): string {
+  const first = backupName(file, tag, now);
+  let backup = first;
+  for (let i = 1; existsSync(backup); i++) backup = first.replace(/\.bak$/, `-${i}.bak`);
+  writeFileSync(backup, text, { flag: "wx", mode });
+  const prefix = `${basename(file)}.pre-${tag}-`;
+  try {
+    const old = readdirSync(dirname(file))
+      .filter((n) => n.startsWith(prefix) && n.endsWith(".bak"))
+      .sort()
+      .reverse()
+      .slice(KEEP_BACKUPS);
+    for (const n of old) unlinkSync(join(dirname(file), n));
+  } catch {}
+  return backup;
+}
+
 /** `alertSources.0.chats.0: chat not in the allowlist`: the first issue, by its path. */
-function issueLine(error: z.ZodError): string {
+export function issueLine(error: z.ZodError): string {
   const i = error.issues[0];
   if (!i) return "invalid";
   return i.path.length > 0 ? `${i.path.join(".")}: ${i.message}` : i.message;
@@ -323,18 +369,31 @@ export function addInternalHostItem(
     file,
     PersonaConfig,
     (doc) => {
-      key = doc.hasIn(["sessions", "companyHosts"]) ? "companyHosts" : "internalHosts";
-      const listed = [
-        ...listItems(doc, ["sessions", "internalHosts"]),
-        ...listItems(doc, ["sessions", "companyHosts"]),
-      ];
-      if (listed.includes(host)) return false;
-      appendItem(doc, ["sessions", key], host);
-      return true;
+      const a = addInternalHost(doc, host);
+      key = a.key;
+      return a.added;
     },
     { version: CONFIG_FILE },
   );
   return { added: r.changed, key, after: r.after };
+}
+
+/**
+ * Adds a host to config.yaml's internal hosts in a parsed document, under the key the file already has (see
+ * `addInternalHostItem`); not added when either key lists it already.
+ */
+export function addInternalHost(
+  doc: Document,
+  host: string,
+): { added: boolean; key: "internalHosts" | "companyHosts" } {
+  const key = doc.hasIn(["sessions", "companyHosts"]) ? "companyHosts" : "internalHosts";
+  const listed = [
+    ...listItems(doc, ["sessions", "internalHosts"]),
+    ...listItems(doc, ["sessions", "companyHosts"]),
+  ];
+  if (listed.includes(host)) return { added: false, key };
+  appendItem(doc, ["sessions", key], host);
+  return { added: true, key };
 }
 
 function listItems(doc: Document, path: readonly string[]): unknown[] {

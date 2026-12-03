@@ -1258,6 +1258,8 @@ export type RepoEntry = z.infer<typeof RepoEntry>;
  */
 export function remoteProblem(url: string): string | undefined {
   if (/\s/.test(url)) return "a remote has no spaces";
+  // git's `<transport>::<address>` form runs a remote helper (`ext::` a command).
+  if (/^[A-Za-z][A-Za-z0-9+.-]*::/.test(url)) return "a remote names no transport helper (`<transport>::…`)";
   if (url.startsWith("/") || url.startsWith("~/"))
     return url.split("/").includes("..") ? "a local remote path has no .." : undefined;
   if (url.startsWith("https://") || url.startsWith("ssh://")) {

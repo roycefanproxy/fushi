@@ -37,16 +37,32 @@ async function removeStale(path: string): Promise<void> {
   const s = lstatOf(path);
   if (!s) return;
   if (!s.isSocket()) throw new SocketError(`refusing to start: ${path} exists and is not a socket`);
-  const live = await new Promise<boolean>((resolve) => {
+  if (await socketListening(path))
+    throw new SocketError(`refusing to start: another fushid is listening on ${path}`);
+  unlinkSync(path);
+}
+
+/**
+ * Whether something answers on the console socket at `path`: another fushid running. A missing path, a
+ * stale socket or no answer within `timeoutMs` is no.
+ */
+export function socketListening(path: string, timeoutMs = 2_000): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
     const probe = createConnection(path);
+    const timer = setTimeout(() => {
+      probe.destroy();
+      resolve(false);
+    }, timeoutMs);
     probe.once("connect", () => {
+      clearTimeout(timer);
       probe.destroy();
       resolve(true);
     });
-    probe.once("error", () => resolve(false));
+    probe.once("error", () => {
+      clearTimeout(timer);
+      resolve(false);
+    });
   });
-  if (live) throw new SocketError(`refusing to start: another fushid is listening on ${path}`);
-  unlinkSync(path);
 }
 
 export interface SocketServerOptions {

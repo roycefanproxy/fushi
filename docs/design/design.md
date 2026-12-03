@@ -971,6 +971,8 @@ Integrations reach FUSHI as **packs**: tool manifests, which declare the typed t
 
 The owner turns each kind's skills on and off with `/fushi skills …`, or by asking FUSHI in the DM: `skills_list` reads, and `skills_request` changes nothing before the owner's tap on a card that names each skill, where it comes from and what it does. Skill sources stay the owner's own config change.
 
+FUSHI looks after its own config.yaml and repos.yaml the same way ([config-requests walkthrough](../m0/walkthroughs/config-requests.md)): `config_request` shows a file and the places a change may touch, and a change, typed operations on an allowlist of places, waits for the owner's tap on a card that says what it widens and shows the change by key path. fushid then writes the file with a backup and restarts to run it on trial: if FUSHI isn't back and connected within 3 minutes, the old file goes back on its own. Secrets, logins and the safety core (the sandbox, taint, the reply checks, where upgrades come from) stay the owner's own edit.
+
 Claude Code loads skills from the session's working directory (`.claude/skills/`), the user's `~/.claude/skills/` and enabled plugins; subagents come from `.claude/agents/` or the SDK's agents option. FUSHI owner sessions run in their persona's directory, so they see repo skills only if they are put there.
 
 | Option | How | Good | Bad |

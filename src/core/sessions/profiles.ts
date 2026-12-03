@@ -41,6 +41,8 @@ export const JOB_RUN_EXCLUDED: ReadonlySet<string> = new Set([
   // Skills, through FUSHI: only on the owner's own message in the DM, which a run's turn never is.
   "skills_list",
   "skills_request",
+  // FUSHI's config, through FUSHI: a change only on the owner's own message in the DM.
+  "config_request",
   "follow_up",
   "follow_up_cancel",
   "post_to_group",

@@ -247,6 +247,8 @@ export interface UpgradesOptions {
   daemon: () => { state: string; startedAt: Date };
   /** True while this fushid is on trial. */
   onTrial: () => boolean;
+  /** Why no upgrade now because of a config change written and not yet confirmed, or undefined. */
+  configPending?: () => string | undefined;
   logDir: string;
   now?: () => Date;
   setInterval?: (fn: () => void, ms: number) => unknown;
@@ -440,6 +442,8 @@ export class Upgrades {
     if (open) return this.#alreadyOpen(open, arg);
     if (this.#o.onTrial())
       return `${this.#o.live.version} is on trial (confirming, about a minute). Try again after.`;
+    const config = this.#o.configPending?.();
+    if (config) return config;
     if (arg !== undefined && !/^v?\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(arg))
       return "Only release tags can be installed (vMAJOR.MINOR.PATCH). An urgent fix is a patch release: tools/release.sh.";
     const pin = arg === undefined ? undefined : arg.startsWith("v") ? arg : `v${arg}`;

@@ -5,6 +5,7 @@
 // atomically. If that hasn't happened within 3 min of awake time it gives up: `not_confirmed {reason}`,
 // and a clean shutdown with exit 75, so the next start runs `current`, the untouched old version. The
 // trial never touches `current` except to promote.
+import { AwakeClock } from "./awake.ts";
 import {
   linkTarget,
   listStates,
@@ -17,9 +18,6 @@ import {
 
 export const TRIAL_CONFIRM_MS = 60_000;
 export const TRIAL_GIVE_UP_MS = 3 * 60_000;
-/** The awake-time clock's tick; a gap much longer than it was a sleep, which counts for nothing. */
-const TICK_MS = 1_000;
-const SLEEP_GAP_MS = 5_000;
 
 export interface TrialOptions {
   home: string;
@@ -91,18 +89,22 @@ export function trialExitCode(code: number, onTrial: boolean, by: string | undef
 export class Trial {
   readonly #o: TrialOptions;
   readonly #now: () => Date;
+  readonly #clock: AwakeClock;
   #state: UpgradeState | undefined;
-  #timer: unknown;
-  #last = 0;
-  #awake = 0;
-  #connectedFor = 0;
-  #connected = false;
-  #firstConnectedAt: number | undefined;
   #done = false;
 
   constructor(o: TrialOptions) {
     this.#o = o;
     this.#now = o.now ?? (() => new Date());
+    this.#clock = new AwakeClock({
+      confirmMs: o.confirmMs ?? TRIAL_CONFIRM_MS,
+      giveUpMs: o.giveUpMs ?? TRIAL_GIVE_UP_MS,
+      now: this.#now,
+      ...(o.setInterval ? { setInterval: o.setInterval } : {}),
+      ...(o.clearInterval ? { clearInterval: o.clearInterval } : {}),
+      confirm: () => this.#promote(),
+      giveUp: (reason) => this.#giveUp(reason),
+    });
   }
 
   /** At start, after `reconcileAtStart`: on trial or not; when on trial the awake clock starts. */
@@ -121,11 +123,9 @@ export class Trial {
     };
     writeState(this.#o.home, this.#state);
     this.#o.log?.(
-      `trial: ${s.to.version} on trial (upgrade ${s.id}); promotes after ${this.#confirmMs() / 1000} s connected`,
+      `trial: ${s.to.version} on trial (upgrade ${s.id}); promotes after ${(this.#o.confirmMs ?? TRIAL_CONFIRM_MS) / 1000} s connected`,
     );
-    this.#last = now.getTime();
-    const every = this.#o.setInterval ?? ((fn, ms) => setInterval(fn, ms).unref());
-    this.#timer = every(() => this.tick(), TICK_MS);
+    this.#clock.start();
     return this.#state;
   }
 
@@ -139,35 +139,17 @@ export class Trial {
   }
 
   connected(): void {
-    this.#connected = true;
-    if (this.#firstConnectedAt === undefined) this.#firstConnectedAt = this.#now().getTime();
+    this.#clock.connected();
   }
 
   disconnected(): void {
-    this.#connected = false;
-    this.#connectedFor = 0;
+    this.#clock.disconnected();
   }
 
   /** One tick of the awake clock (tests call it directly). */
   tick(): void {
     if (!this.active()) return;
-    const t = this.#now().getTime();
-    const delta = t - this.#last;
-    this.#last = t;
-    if (delta > SLEEP_GAP_MS) {
-      // Asleep: neither clock counts it, and the connected count starts over after the wake.
-      this.#connectedFor = 0;
-      return;
-    }
-    this.#awake += delta;
-    if (this.#connected) this.#connectedFor += delta;
-    if (this.#connectedFor >= this.#confirmMs()) this.#promote();
-    else if (this.#awake >= this.#giveUpMs())
-      this.#giveUp(
-        this.#firstConnectedAt === undefined
-          ? `the chat didn't connect within ${Math.round(this.#giveUpMs() / 60_000)} min`
-          : `the chat didn't stay connected for ${Math.round(this.#confirmMs() / 1000)} s within ${Math.round(this.#giveUpMs() / 60_000)} min`,
-      );
+    this.#clock.tick();
   }
 
   /** The shutdown began for another reason: the clock stops; state.json stays `trial` for the next start. */
@@ -189,7 +171,7 @@ export class Trial {
     }
     const now = this.#now();
     const switched = Date.parse(s.switchedAt);
-    const up = this.#firstConnectedAt ?? now.getTime();
+    const up = this.#clock.firstConnectedAt() ?? now.getTime();
     const next: UpgradeState = {
       ...(readState(this.#o.home, s.id) ?? s),
       state: "promoted",
@@ -215,16 +197,6 @@ export class Trial {
   }
 
   #stopTimer(): void {
-    if (this.#timer === undefined) return;
-    (this.#o.clearInterval ?? ((h) => clearInterval(h as ReturnType<typeof setInterval>)))(this.#timer);
-    this.#timer = undefined;
-  }
-
-  #confirmMs(): number {
-    return this.#o.confirmMs ?? TRIAL_CONFIRM_MS;
-  }
-
-  #giveUpMs(): number {
-    return this.#o.giveUpMs ?? TRIAL_GIVE_UP_MS;
+    this.#clock.stop();
   }
 }

@@ -42,7 +42,16 @@ import { AuditLog } from "../core/audit/index.ts";
 import { auditNotices, type OnceNotices } from "../core/audit/once.ts";
 import { OwnerCommandHandler, type VoiceSettings } from "../core/commands/index.ts";
 import { type LoadedConfig, type Paths, PersonaConfigSource } from "../core/config/load.ts";
+import { ConfigRequests, RESTART_DELAY_S } from "../core/config/requests.ts";
 import { type Acl, internalHostsKey, type ResolvedRepo, renamedConfigKeys } from "../core/config/schema.ts";
+import {
+  type ConfigChangeRecord,
+  ConfigTrial,
+  changeOnTrial,
+  changeRecordFile,
+  clearChangeRecord,
+  readChangeRecord,
+} from "../core/config/trial.ts";
 import { setPersonaConfig } from "../core/config/write.ts";
 import { EvalCards, EvalStore, evalControl, Recorder } from "../core/evals/index.ts";
 import { WriteGrants } from "../core/grants/index.ts";
@@ -146,12 +155,13 @@ import { TopicLinker } from "../core/topics/index.ts";
 import type { TopicPolicy } from "../core/topics/policy.ts";
 import { readRelease, type UpgradeState } from "../core/upgrade/files.ts";
 import { Trial, trialExitCode } from "../core/upgrade/trial.ts";
-import { downForSwitch, takeShutdownWhy, Upgrades } from "../core/upgrade/upgrades.ts";
+import { downForSwitch, openUpgrade, takeShutdownWhy, Upgrades } from "../core/upgrade/upgrades.ts";
 import {
   CloneBook,
   Clones,
   CodeHost,
   CodingDesk,
+  checkRegistry,
   DiskGuard,
   gateCall,
   gateRefusal,
@@ -408,7 +418,10 @@ export function compose(o: ComposeOptions): Fushid {
 
   // 3. Sessions and routing, on the console's event hub.
   const hub = new EventHub(db, o.now ? { now: o.now } : {});
-  const s = sessionsAndRouting(base, hub, outbox, ownerDm, chatOut, ownerNotices);
+  // FUSHI's own config, through FUSHI (config-requests walkthrough): filled once the trial and the shutdown
+  // exist below.
+  const configHooks: ConfigHooks = {};
+  const s = sessionsAndRouting(base, hub, outbox, ownerDm, chatOut, ownerNotices, configHooks);
 
   // 4. The console: `daemon.status` reads the lifecycle's state; `secrets.set` asks the Daemon to reload.
   // The trial (upgrade walkthrough §2.7): a start from `next` promotes itself after a minute connected, or
@@ -448,6 +461,74 @@ export function compose(o: ComposeOptions): Fushid {
     : undefined;
   /** Filled by the upgrades (src/core/upgrade): what the trial's promotion reports. */
   const upgradeHooks: { promoted?: (st: UpgradeState) => void } = {};
+  // A config change on trial (config-requests walkthrough §2.4): it holds after a minute connected, else the
+  // old file goes back and fushid restarts. A rolled-back change is told to the owner once the chat is up.
+  const changeFile = changeRecordFile(o.paths.personaDir);
+  const configFileName = (r: ConfigChangeRecord) => (r.target === "config" ? "config.yaml" : "repos.yaml");
+  const configTrial = new ConfigTrial({
+    recordFile: changeFile,
+    ...(o.now ? { now: o.now } : {}),
+    confirmed: (r) => {
+      audit.write({
+        actor: "fushid",
+        kind: "config.request",
+        decision: "confirmed",
+        refs: { id: r.id, file: r.target, approvalId: r.approvalId },
+      });
+      void ownerDm.send({
+        form: "text",
+        text: `Your ${configFileName(r)} change is in effect (FUSHI came back healthy with it): ${r.summary}`,
+      });
+    },
+    gaveUp: (r) => {
+      audit.write({
+        actor: "fushid",
+        kind: "config.request",
+        decision: "rolled_back",
+        refs: { id: r.id, file: r.target, approvalId: r.approvalId },
+      });
+      void stopper.begin("config", { restart: true, refs: { id: r.id } });
+    },
+    // Never written, or edited meanwhile, found at the trial's start or at its confirm: the owner hears it now.
+    ended: (r) => {
+      audit.write({
+        actor: "fushid",
+        kind: "config.request",
+        decision: r.state,
+        refs: { id: r.id, file: r.target, approvalId: r.approvalId },
+      });
+      tellEnded(r);
+    },
+    log,
+  });
+  let endTold = false;
+  /**
+   * A change that ended without holding (rolled back at start or by the last fushid's trial, never written,
+   * edited meanwhile): the owner hears it once, then its record goes.
+   */
+  const tellEnded = (given?: ConfigChangeRecord) => {
+    if (endTold) return;
+    const r = given ?? readChangeRecord(changeFile);
+    if (r === undefined || r.state === "applied") return;
+    endTold = true;
+    const name = configFileName(r);
+    const text =
+      r.state === "rolled_back"
+        ? `Your ${name} change (${r.summary}) was rolled back: ${r.reason ?? "FUSHI didn't come back healthy with it"}. The file is as it was before the change.${r.rejected ? ` Anything written to it during the trial, the change included, went with it: that version is kept as ${r.rejected}.` : ""}`
+        : r.state === "not_written"
+          ? `Your ${name} change (${r.summary}) never took effect: the file is still the one before it (${r.reason ?? "it was never written"}). Ask again if you still want it.`
+          : `Your ${name} change (${r.summary}) ended its trial without a check: ${r.reason ?? "the file was changed again meanwhile"}.`;
+    audit.write({
+      actor: "fushid",
+      kind: "config.request",
+      decision: `${r.state}_told`,
+      refs: { id: r.id, file: r.target, approvalId: r.approvalId },
+    });
+    void ownerDm
+      .send({ form: "text", text })
+      .then(() => clearChangeRecord(changeFile))
+      .catch((err: unknown) => log(`config: telling the change's end failed: ${(err as Error).message}`));
+  };
   const consoleSide = wireConsole({
     paths: o.paths,
     db,
@@ -745,6 +826,10 @@ export function compose(o: ComposeOptions): Fushid {
     restart: (refs) => void stopper.begin("upgrade", { restart: true, refs }),
     daemon: () => ({ state: consoleSide.status().state, startedAt: o.startedAt }),
     onTrial: () => trial?.active() ?? false,
+    configPending: () =>
+      changeOnTrial(changeFile)
+        ? "A config change is on trial (it holds about a minute after FUSHI is back). Try the upgrade after."
+        : undefined,
     logDir: join(o.paths.logsDir, "upgrade"),
     log,
   });
@@ -1007,6 +1092,8 @@ export function compose(o: ComposeOptions): Fushid {
           connected: () => {
             link.connected();
             trial?.connected();
+            configTrial.connected();
+            tellEnded();
             history.connected();
             void card.ensure();
             // Approval cards owed while the adapter was down, and card edits that failed (T10).
@@ -1033,6 +1120,7 @@ export function compose(o: ComposeOptions): Fushid {
           },
           disconnected: (error) => {
             trial?.disconnected();
+            configTrial.disconnected();
             history.disconnected();
             link.disconnected(error);
           },
@@ -1068,6 +1156,7 @@ export function compose(o: ComposeOptions): Fushid {
           : { registry: e.registry, code: e.code, floor: e.floor },
     });
   const onTrial = trial?.start();
+  const configOnTrial = configTrial.start();
   void upgrades.atStart().catch((err: unknown) => log(`upgrade: at start: ${(err as Error).message}`));
   audit.write({
     actor: "fushid",
@@ -1076,6 +1165,7 @@ export function compose(o: ComposeOptions): Fushid {
     refs: {
       ...(o.slot ? { slot: o.slot.root, via: o.slot.via ?? "current" } : {}),
       trial: onTrial !== undefined,
+      ...(configOnTrial ? { configChange: configOnTrial.id } : {}),
       ...(onTrial ? { upgrade: onTrial.id } : {}),
     },
   });
@@ -1098,6 +1188,7 @@ export function compose(o: ComposeOptions): Fushid {
       name: "stop new work",
       run: () => {
         trial?.stop();
+        configTrial.stop();
         upgrades.close();
         // `daemon.status` says shutting_down; every other console request is refused from here on.
         consoleSide.reporter.changed();
@@ -1176,6 +1267,18 @@ export function compose(o: ComposeOptions): Fushid {
     ...(o.shutdownDeadlineMs === undefined ? {} : { deadlineMs: o.shutdownDeadlineMs }),
     ...(o.exit ? { exit: o.exit } : {}),
   });
+  // An upgrade under way or on trial holds config changes back, and a config change on trial holds an upgrade.
+  configHooks.upgradeBusy = () =>
+    trial?.active() || openUpgrade(db) !== undefined
+      ? "an upgrade is under way or on trial: ask again once it is done (about a minute after FUSHI is back)"
+      : undefined;
+  // After an approved change is written: the session's reply goes out first, then fushid restarts to load it.
+  configHooks.restart = (r) => {
+    setTimeout(
+      () => void stopper.begin("config", { restart: true, refs: { id: r.id } }),
+      RESTART_DELAY_S * 1000,
+    );
+  };
 
   return {
     daemon,
@@ -1195,6 +1298,14 @@ export function compose(o: ComposeOptions): Fushid {
  * before both: the desk shows its job cards and the sessions call its tools; it starts runs, resumes
  * follow-ups and records job approvals through questions the session manager and the desk answer.
  */
+/** What `config_request` needs from the start-up that comes after the sessions: filled there. */
+interface ConfigHooks {
+  /** Why no config change now (an upgrade under way or on trial), or undefined. */
+  upgradeBusy?: () => string | undefined;
+  /** An approved change was written: restart shortly to load it. */
+  restart?: (r: ConfigChangeRecord) => void;
+}
+
 function sessionsAndRouting(
   b: Base,
   hub: EventHub,
@@ -1202,6 +1313,7 @@ function sessionsAndRouting(
   ownerDm: OwnerDm,
   chatOut: ChatOut,
   ownerNotices: Pick<ChatOut, "edit">,
+  configHooks: ConfigHooks = {},
 ) {
   const { db, notices, audit, paths, config, lifecycle, live, acl, log } = b;
   // Taken once, before the trial or anything else rewrites state.json: an upgrade's restart is named only
@@ -1340,6 +1452,24 @@ function sessionsAndRouting(
       return lines.join("\n");
     },
     configured: () => skillSources.configured(),
+  });
+  // FUSHI's own config, through FUSHI (2026-12-03): an owner DM session's `config_request` shows config.yaml
+  // or repos.yaml, and plans a change checked as the loader checks the file; only the owner's tap writes it,
+  // and fushid restarts to load it on trial. None while an upgrade or another change is on trial.
+  const configRequests = new ConfigRequests({
+    files: { config: paths.personaConfigFile, repos: paths.reposFile },
+    paths,
+    blocked: () =>
+      configHooks.upgradeBusy?.() ??
+      (changeOnTrial(changeRecordFile(paths.personaDir))
+        ? "an earlier config change is still on trial: ask again once it holds (about a minute after FUSHI is back)"
+        : undefined),
+    reposNotes: (raw) => {
+      const r = checkRegistry(raw, paths, homedir(), (id) => cloneBook.get(id));
+      return [...r.refused.map((x) => `${x.repo}: ${x.reason}.`), ...r.notes];
+    },
+    restart: (r) => configHooks.restart?.(r),
+    ...(b.now ? { now: b.now } : {}),
   });
   // A session's typed tool that timed out or failed on the network: fushid checks whether its declared
   // hosts answer at all (each answer kept a minute), and `fushi doctor` checks every loaded tool's.
@@ -1988,6 +2118,7 @@ function sessionsAndRouting(
     writeGrants,
     workspace,
     skillRequests,
+    configRequests,
     groupAsks: desk,
     // T12: coding sessions' `draft_mr`, close hook, card lines, live web hosts and the repo's own settings.
     coding: {

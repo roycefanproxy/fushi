@@ -172,6 +172,8 @@ export const FUSHI_RESULTS: Readonly<Record<string, "local" | "self" | "outside"
   // packs and the registered repos, the same text their sessions load as instructions.
   skills_list: "local",
   skills_request: "local",
+  // FUSHI's own config.yaml and repos.yaml, the owner's files.
+  config_request: "local",
   job_draft: "local",
   follow_up: "local",
   follow_up_cancel: "local",

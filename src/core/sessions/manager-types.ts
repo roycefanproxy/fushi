@@ -11,6 +11,7 @@ import type { ApprovalDesk } from "../approvals/desk.ts";
 import type { Approvals } from "../approvals/store.ts";
 import type { AuditLog } from "../audit/index.ts";
 import type { Paths } from "../config/load.ts";
+import type { ConfigRequests } from "../config/requests.ts";
 import type { PersonaConfig, ResolvedRepo } from "../config/schema.ts";
 import type { RecordContext } from "../evals/recorder.ts";
 import type { WriteGrants } from "../grants/index.ts";
@@ -314,6 +315,12 @@ export interface SessionManagerOptions {
    * Without it those tools aren't offered.
    */
   skillRequests?: Pick<SkillRequests, "list" | "plan" | "run">;
+  /**
+   * FUSHI's own config, through FUSHI (src/core/config/requests.ts): an owner DM session's `config_request`
+   * (`show`; a change of config.yaml or repos.yaml on the owner's own message and tap). Without it the tool
+   * isn't offered.
+   */
+  configRequests?: Pick<ConfigRequests, "show" | "plan" | "run">;
   /** Homebrew's absolute path for the install action (tests); found in its usual places by default. */
   brew?: () => string | undefined;
   /** npm's or pnpm's absolute path for the install action (tests); found on the owner's PATH by default. */
@@ -657,8 +664,8 @@ export interface Live {
    */
   approvedPublish?: Set<string>;
   /**
-   * `workspace_request` and `skills_request` calls the owner approved (their input's key, by tool → the
-   * approval), each run once.
+   * `workspace_request`, `skills_request` and `config_request` calls the owner approved (their input's key,
+   * by tool → the approval), each run once.
    */
   approvedRequests?: Map<string, string>;
   /** The running process (the runtime's session). */

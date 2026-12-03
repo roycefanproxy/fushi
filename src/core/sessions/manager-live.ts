@@ -31,6 +31,7 @@ import { FETCH_ERROR_SHOWN, type WorkspaceScope } from "../workspace/workspace.t
 import { expandPaths, type FileScope } from "./fspaths.ts";
 import type { Guard, GuardOptions, PublishHold } from "./guard.ts";
 import { chatHistory, sendImage, viewImage } from "./manager-chat.ts";
+import { CONFIG_REQUEST, configKey, configPinned, configRefusal, configRequest } from "./manager-config.ts";
 import {
   bashLimit,
   fsInput,
@@ -360,6 +361,10 @@ export function fushiToolsFor(
               }
             : {}),
         }
+      : {}),
+    // 2026-12-03: its own config, read; a change held for the owner's tap.
+    ...(o.configRequests && !job && has("config_request")
+      ? { configRequest: async (a: Record<string, unknown>) => configRequest(o, live(), a) }
       : {}),
     // 2026-11-18: the workspace's live facts, scoped by profile, and a fetch of FUSHI's clone.
     ...(o.workspace
@@ -761,15 +766,17 @@ export function guardFor(
           },
         }
       : {}),
-    // `workspace_request`'s and `skills_request`'s own refusals.
-    ...(has("workspace_request") || has("skills_request")
+    // `workspace_request`'s, `skills_request`'s and `config_request`'s own refusals.
+    ...(has("workspace_request") || has("skills_request") || has("config_request")
       ? {
           refuse: (tool: string, input: Record<string, unknown>) =>
             tool === WORKSPACE_REQUEST && has("workspace_request")
               ? workspaceRefusal(o, live(), row, input, installContext(build, row))
               : tool === SKILLS_REQUEST && has("skills_request")
                 ? skillsRefusal(o, live(), row, input)
-                : undefined,
+                : tool === CONFIG_REQUEST && has("config_request")
+                  ? configRefusal(o, live(), row, input)
+                  : undefined,
         }
       : {}),
     // The owner's tap: a `workspace_request` action, and a post after owner-only or restricted knowledge (T14).
@@ -790,11 +797,15 @@ export function guardFor(
           },
         }
       : {}),
-    // A `skills_request` change: its card and the input it pins (each skill's entry and place), as publish.
-    ...(has("skills_request") && o.skillRequests
+    // A `skills_request` or `config_request` change: its card and the input it pins, as publish.
+    ...((has("skills_request") && o.skillRequests) || (has("config_request") && o.configRequests)
       ? {
           pinned: (tool: string, input: Record<string, unknown>) =>
-            tool === SKILLS_REQUEST ? skillsPinned(o, input) : undefined,
+            tool === SKILLS_REQUEST && has("skills_request") && o.skillRequests
+              ? skillsPinned(o, input)
+              : tool === CONFIG_REQUEST && has("config_request") && o.configRequests
+                ? configPinned(o, input)
+                : undefined,
         }
       : {}),
     // Safeguards §2.3: only a coding session whose reads aren't restricted gets publish cards. Synchronous for
@@ -815,6 +826,11 @@ export function guardFor(
       if (tool === SKILLS_REQUEST) {
         l.approvedRequests ??= new Map();
         l.approvedRequests.set(skillsKey(input), approvalId);
+        return;
+      }
+      if (tool === CONFIG_REQUEST) {
+        l.approvedRequests ??= new Map();
+        l.approvedRequests.set(configKey(input), approvalId);
         return;
       }
       if (tool === mcpName("post_to_group")) {

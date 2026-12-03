@@ -344,7 +344,7 @@ export class Trees {
       return { ok: false, reason: typeof r === "string" ? r : firstLine(r.stderr) };
     };
     const c = await this.#o.git(
-      [...SAFE, "clone", "--shared", "--no-checkout", "--no-tags", "--quiet", o.clone, o.tree],
+      [...SAFE, "clone", "--shared", "--no-checkout", "--no-tags", "--quiet", "--", o.clone, o.tree],
       { timeoutMs: 10 * 60_000 },
     );
     if (c.code !== 0) return fail(c);

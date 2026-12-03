@@ -20,8 +20,9 @@ import { existsSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { type Paths, resolvePaths } from "../core/config/load.ts";
+import { countStart, rollbackAtStart } from "../core/config/trial.ts";
 import { spawnProcess } from "../core/process/spawn.ts";
-import { SocketError } from "../core/protocol/socket.ts";
+import { SocketError, socketListening } from "../core/protocol/socket.ts";
 import { type OpenEvent, openRegistry, RegistryError } from "../core/registry/index.ts";
 import { SecretsError } from "../core/secrets/file.ts";
 import { recordFailedStart } from "../core/upgrade/trial.ts";
@@ -41,11 +42,27 @@ async function run(paths: Paths): Promise<number | undefined> {
   const startedAt = new Date();
   const log = (m: string) => console.error(`fushid: ${m}`);
   const { root, commit } = slotOf();
-  // A start on trial that is refused says why in state.json, for the old version's report (f 2′).
-  const refused = (why: string) => {
+  // A start on trial that is refused says why in state.json, for the old version's report (f 2′). A config
+  // change on trial that this start can't run with goes back, and fushid restarts at once on the old file;
+  // not when the refusal is another fushid already running (its socket), which runs the change itself.
+  // Another fushid already running (its console socket answers): this start is refused at the socket, and
+  // neither counts against a config change on trial nor rolls one back.
+  const otherRunning = await socketListening(paths.socketFile).catch(() => false);
+  const refused = (why: string, o: { rollback?: boolean } = {}) => {
     recordFailedStart({ home: paths.home, appDir: paths.appDir, root, commit }, "refused", why);
+    if (o.rollback !== false && !otherRunning && configRollback(paths, why, log)) return EXIT.restart;
     return refusedStart(why);
   };
+  // A config change on trial gets one start: a second, before it confirmed, puts the backup back first.
+  try {
+    const r = countStart(paths.personaDir, { otherRunning });
+    if (r)
+      log(
+        `config: the ${r.target === "config" ? "config.yaml" : "repos.yaml"} change ${r.id} was rolled back: ${r.reason}`,
+      );
+  } catch (err) {
+    log(`config: counting this start against the change on trial failed: ${(err as Error).message}`);
+  }
   const moved = movedHome(paths);
   if (moved) {
     log(moved);
@@ -125,7 +142,7 @@ async function run(paths: Paths): Promise<number | undefined> {
     db.close();
     if (!(err instanceof SecretsError) && !(err instanceof SocketError)) throw err;
     log(`refusing to start: ${err.message}`);
-    return refused(err.message);
+    return refused(err.message, { rollback: !(err instanceof SocketError) });
   }
   reportLifecycle(fushid.console, fushid.daemon);
   // Any other way out (the event loop drained) on trial: the same rule.
@@ -159,6 +176,24 @@ export function movedHome(
   if (existsSync(paths.personaDir)) return undefined;
   if (!existsSync(join(home, "fushi", "personas"))) return undefined;
   return "the runtime home is now ~/.fushi and ~/fushi hasn't been moved: run `fushi install`, which moves it once";
+}
+
+/**
+ * A config change on trial (src/core/config/trial.ts) that this start couldn't run with: its backup goes
+ * back. True when there was one.
+ */
+function configRollback(paths: Paths, why: string, log: (m: string) => void): boolean {
+  try {
+    const r = rollbackAtStart(paths.personaDir, why, { otherRunning: false });
+    if (!r) return false;
+    log(
+      `config: the ${r.target === "config" ? "config.yaml" : "repos.yaml"} change ${r.id} was rolled back: ${r.reason}`,
+    );
+    return true;
+  } catch (err) {
+    log(`config: rolling back the change on trial failed: ${(err as Error).message}`);
+    return false;
+  }
 }
 
 /** The folder fushid's code runs from (its slot) and its commit. */
@@ -234,6 +269,11 @@ if (import.meta.main) {
         "crashed",
         (err as Error).message ?? String(err),
       );
+      // A config change on trial goes back (unless another fushid runs it); launchd starts fushid again.
+      if (!(await socketListening(paths.socketFile).catch(() => false)))
+        configRollback(paths, `it crashed at start: ${(err as Error).message ?? String(err)}`, (m) =>
+          console.error(`fushid: ${m}`),
+        );
       throw err;
     }
     if (code !== undefined) {

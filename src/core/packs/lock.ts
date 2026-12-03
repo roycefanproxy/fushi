@@ -13,13 +13,12 @@
 // A missing file is the default lock: no sources, the owner gets the loaded packs' skills, nothing else.
 // The owner's `/fushi skills enable|disable` (./manage.ts) edit one kind's list in place: a backup of the file
 // beside it first (`lock.yaml.pre-skills-<time>.bak`, the newest ten kept), comments and order kept.
-import { readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { readFileSync, statSync, unlinkSync } from "node:fs";
 import { isScalar, isSeq } from "yaml";
 import { z } from "zod";
 import { parseFile, stampOf } from "../config/load.ts";
 import { REPO_ID, SOURCE_ID } from "../config/schema.ts";
-import { ConfigWriteRefused, editYamlFile } from "../config/write.ts";
+import { backupName, ConfigWriteRefused, editYamlFile, writeBackupBeside } from "../config/write.ts";
 import { REPO_PLUGIN } from "./sources.ts";
 
 const COMMIT = /^[0-9a-f]{40}$/;
@@ -192,42 +191,14 @@ export function writePin(
   return { changed: r.changed, ...(before ? { before } : {}) };
 }
 
-/** Lock backups kept beside the file. */
-const KEEP_BACKUPS = 10;
-
 /** `lock.yaml.pre-skills-20261128T101500Z.bak`, beside the file. */
 export function lockBackupName(file: string, now: Date): string {
-  const ts = now
-    .toISOString()
-    .replace(/\.\d+Z$/, "Z")
-    .replace(/[-:]/g, "");
-  return `${file}.pre-skills-${ts}.bak`;
+  return backupName(file, "skills", now);
 }
 
 /** Writes `text` (the file as read) as a backup beside it, never over another; the oldest beyond ten go. */
 function writeBackup(file: string, text: string, mode: number, now: Date): string {
-  let backup = lockBackupName(file, now);
-  for (let i = 1; exists(backup); i++) backup = lockBackupName(file, now).replace(/\.bak$/, `-${i}.bak`);
-  writeFileSync(backup, text, { flag: "wx", mode });
-  const prefix = `${basename(file)}.pre-skills-`;
-  try {
-    const old = readdirSync(dirname(file))
-      .filter((n) => n.startsWith(prefix) && n.endsWith(".bak"))
-      .sort()
-      .reverse()
-      .slice(KEEP_BACKUPS);
-    for (const n of old) unlinkSync(join(dirname(file), n));
-  } catch {}
-  return backup;
-}
-
-function exists(p: string): boolean {
-  try {
-    statSync(p);
-    return true;
-  } catch {
-    return false;
-  }
+  return writeBackupBeside(file, text, mode, "skills", now);
 }
 
 /**

@@ -98,6 +98,8 @@ export function realSourceGit(o: {
           "--quiet",
           "--no-tags",
           "--force",
+          // The URL can never read as an option (`--upload-pack=…`).
+          "--",
           url,
           `+refs/heads/${ref}:refs/heads/${ref}`,
         ],

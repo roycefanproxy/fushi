@@ -57,6 +57,8 @@ function world(
     skipped?: Assessment[];
     offline?: "kept" | "nothing";
     stale?: string;
+    /** A config change written and not yet confirmed (config-requests walkthrough §2.4). */
+    configPending?: string;
     /** What GitHub's latest Release path answers; by default a fallback to the full scan. */
     latest?: Awaited<ReturnType<Releases["latest"]>>;
   } = {},
@@ -179,6 +181,7 @@ function world(
       return prepared;
     },
     ...(o.stale ? { staleConfig: () => o.stale } : {}),
+    ...(o.configPending ? { configPending: () => o.configPending } : {}),
     sessions: {
       running: () => running,
       setStartHold: (r) => holds.push(r),
@@ -1002,5 +1005,14 @@ describe("upgrades: the reports at start (§2.7)", () => {
       "a restart of FUSHI after v0.3.0 didn't confirm (back on v0.2.0)",
     );
     assert.equal(takeShutdownWhy(w.home, new Date(T0)), undefined, "taken once");
+  });
+});
+
+describe("an upgrade while a config change is on trial", () => {
+  it("waits: no scan, no card, the reason said", async () => {
+    const w = world({ configPending: "A config change is on trial. Try the upgrade after." });
+    assert.equal(await w.ask([]), "A config change is on trial. Try the upgrade after.");
+    assert.deepEqual(w.calls, []);
+    assert.equal(w.cards().length, 0);
   });
 });

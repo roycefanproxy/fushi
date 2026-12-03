@@ -231,7 +231,9 @@ function assertCheckoutUntouched(e: Pick<Env, "calls" | "checkout">): void {
       const seed =
         c.args.includes("fetch") &&
         a === join(e.checkout, ".git") &&
-        c.args[i - 1] === "--no-write-fetch-head";
+        // The path after the options' end, so it can never read as one.
+        c.args[i - 1] === "--" &&
+        c.args[i - 2] === "--no-write-fetch-head";
       assert.ok(seed, `names the checkout: ${line}`);
     }
     for (const opt of ["core.hooksPath=/dev/null", "core.fsmonitor=false", "protocol.ext.allow=never"])
