@@ -16,6 +16,11 @@ import {
   type CardToken,
   type OutboundMessage,
 } from "../src/core/adapter/contract.ts";
+import {
+  CONTROLS_HOLD_MAX_MS,
+  CONTROLS_MIN_INTERVAL_MS,
+  ControlsCard,
+} from "../src/core/adapter/controls.ts";
 import { Intake, type RoutedMessage } from "../src/core/adapter/intake.ts";
 import { ChatOut } from "../src/core/adapter/membership.ts";
 import { OwnerDm } from "../src/core/adapter/owner.ts";
@@ -47,6 +52,7 @@ import {
   insertRun,
   insertSession,
   isStopped,
+  killSwitchState,
   markOutboxSent,
   openArrivedList,
   openArrivedListItems,
@@ -58,6 +64,7 @@ import {
 } from "../src/core/registry/index.ts";
 import { type LoginConfig, Scheduler } from "../src/core/scheduler/index.ts";
 import { daemonStatus } from "../src/daemon/status.ts";
+import { ManualClock } from "./support/clock.ts";
 import { migratedRegistry } from "./support/registry.ts";
 
 const NOW = new Date("2026-11-12T10:00:00.000Z");
@@ -94,7 +101,7 @@ interface Sent {
   message: OutboundMessage;
 }
 
-function setup(o: { logins?: LoginConfig[] } = {}) {
+function setup(o: { logins?: LoginConfig[]; controls?: boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "fushi-commands-"));
   const aclFile = join(dir, "acl.yaml");
   writeFileSync(aclFile, ACL_YAML, { mode: 0o600 });
@@ -229,6 +236,29 @@ function setup(o: { logins?: LoginConfig[] } = {}) {
   const skillsCalls: Array<[readonly string[], string]> = [];
   // Safeguards §2.5: `/fushi send`'s forwards, as the outbox would take them.
   const forwards: Array<{ chatId: string; message: unknown }> = [];
+  // The controls card as fushid wires it: handed to the owner commands, its own kill-switch listener added
+  // after theirs (src/daemon/console.ts reportControls), on a clock the test moves.
+  const controlsClock = new ManualClock();
+  const controls = o.controls
+    ? new ControlsCard({
+        db,
+        adapter: () => adapter,
+        owner: ownerDm,
+        out: chatOut,
+        acl,
+        view: () => {
+          const k = killSwitchState(db);
+          return {
+            state: k.stopped ? "stopped" : "running",
+            ...(k.stopped && k.changedAt ? { stoppedAt: k.changedAt } : {}),
+          };
+        },
+        now: clock,
+        clock: () => controlsClock.now,
+        setTimer: controlsClock.setTimer,
+        clearTimer: controlsClock.clearTimer,
+      })
+    : undefined;
   const cmd = new OwnerCommandHandler({
     db,
     audit,
@@ -238,6 +268,7 @@ function setup(o: { logins?: LoginConfig[] } = {}) {
     adapter: () => adapter,
     owner: ownerDm,
     out: chatOut,
+    ...(controls ? { controls } : {}),
     ack: (c, m) => acks.push([c, m]),
     killSwitch: ks,
     sessions,
@@ -313,6 +344,7 @@ function setup(o: { logins?: LoginConfig[] } = {}) {
     },
     now: clock,
   });
+  if (controls) ks.onChange(() => controls.changed());
   intake = new Intake({
     db,
     audit,
@@ -426,6 +458,18 @@ function setup(o: { logins?: LoginConfig[] } = {}) {
     markOutboxSent(db, r.outboxId, { messageId: f(messageId), chatId: DM }, now);
   };
   return {
+    controls,
+    controlsClock,
+    ownerDm,
+    /** Runs the owner commands' queue to the end, moving the controls card's clock while it waits. */
+    drain: async () => {
+      let over = false;
+      const done = cmd.idle().then(() => {
+        over = true;
+      });
+      while (!over) await controlsClock.advance(500);
+      await done;
+    },
     forwards,
     sessionSaid,
     dir,
@@ -676,6 +720,285 @@ describe("owner commands: b. the kill switch", () => {
     s.cmd.startAll({ by: OWNER, via: "controls_card" });
     await s.cmd.idle();
     assert.equal(isStopped(s.db), false);
+  });
+  it("a start posts a fresh controls card after the started line and before the away list; a stop posts none", async () => {
+    const s = setup({ controls: true });
+    const controls = s.controls as ControlsCard;
+    await controls.ensure();
+    /** The controls card's own sends: its form, no title (the stop confirmation has one). */
+    const controlsCards = () =>
+      s
+        .sent()
+        .filter(
+          (x) =>
+            x.op === "create" && x.message.form === "controls" && !("title" in x.message && x.message.title),
+        );
+    const [a] = controlsCards();
+    assert.ok(a);
+    await s.owner("/fushi stop all");
+    const stopCard = s.lastCard("controls");
+    assert.equal((stopCard.message as { title?: string }).title, "FUSHI stopped");
+    // The stop edits the controls card in place (Start) and posts no new one.
+    await s.controlsClock.advance(CONTROLS_MIN_INTERVAL_MS);
+    assert.deepEqual(
+      controlsCards().map((x) => x.messageId),
+      [a.messageId],
+    );
+    const stoppedEdit = s.sent().at(-1);
+    assert.ok(stoppedEdit);
+    assert.deepEqual(
+      [stoppedEdit.op, stoppedEdit.messageId, (stoppedEdit.message as { state: string }).state],
+      ["edit", a.messageId, "stopped"],
+    );
+    enqueueInbound(s.db, {
+      dedupId: f("aw1"),
+      chatId: TEAM,
+      sender: f("bob"),
+      text: "is checkout down?",
+      payload: {
+        via: "live",
+        turn: {},
+        chatKind: "group",
+        senderKind: "user",
+        tenantId: f(HOME),
+        messageId: f("aw1"),
+      },
+      reason: "arrived_while_stopped",
+      receivedAt: NOW,
+    });
+    // A minute on, the owner taps Start on the stop confirmation.
+    await s.controlsClock.advance(MIN);
+    s.setNow(new Date(NOW.getTime() + MIN));
+    const from = s.sent().length;
+    assert.equal((await s.click(stopCard, "start")).outcome, "accepted");
+    // The start's own change left no edit of the old card waiting (the owner commands held the card).
+    assert.deepEqual(s.controlsClock.pending, []);
+    const steps = s
+      .sent()
+      .slice(from)
+      .map((x) => {
+        const m = x.message as { form: string; text?: string; state?: string; title?: string };
+        const who =
+          x.messageId === a.messageId ? "old card" : x.messageId === stopCard.messageId ? "stop card" : "new";
+        return [
+          x.op,
+          who,
+          m.form === "text"
+            ? (m.text ?? "").split(/[\s:]/)[0]
+            : `${m.form}:${m.state}${m.title ? `:${m.title}` : ""}`,
+        ];
+      });
+    assert.deepEqual(steps, [
+      ["edit", "stop card", "controls:stopped:FUSHI stopped"],
+      ["create", "new", "FUSHI"],
+      ["create", "new", "controls:running"],
+      ["edit", "old card", "controls:replaced"],
+      ["create", "new", "While"],
+    ]);
+    const b = controlsCards()[1];
+    assert.ok(b);
+    assert.deepEqual(
+      (b.message as { buttons: Array<{ choice: string }> }).buttons.map((x) => x.choice),
+      ["stop"],
+    );
+    // The new card is the one held up top, and the only one whose button counts.
+    assert.deepEqual(s.adapter.pins.get("dm"), [b.messageId]);
+    assert.equal((await s.click(a, "stop")).outcome, "rejected");
+    assert.equal((await s.click(b, "stop")).outcome, "accepted");
+    assert.equal(isStopped(s.db), true);
+    await s.drain();
+    // That stop, too, posted no new controls card.
+    assert.equal(controlsCards().length, 2);
+  });
+
+  it("every start posts one fresh controls card, the console's and quick ones too", async () => {
+    const s = setup({ controls: true });
+    const controls = s.controls as ControlsCard;
+    await controls.ensure();
+    await s.controlsClock.advance(MIN);
+    const controlsCards = () =>
+      s
+        .sent()
+        .filter(
+          (x) =>
+            x.op === "create" && x.message.form === "controls" && !("title" in x.message && x.message.title),
+        );
+    // Stopped and started twice by the console before the owner commands' queue runs.
+    s.ks.stop("console");
+    s.ks.start("console");
+    s.ks.stop("console");
+    s.ks.start("console");
+    await s.drain();
+    const [a, b, c] = controlsCards();
+    assert.ok(a && b && c);
+    assert.equal(controlsCards().length, 3);
+    const replaced = s
+      .sent()
+      .filter((x) => x.op === "edit" && (x.message as { state?: string }).state === "replaced")
+      .map((x) => x.messageId);
+    assert.deepEqual(replaced, [a.messageId, b.messageId]);
+    // Each start's line comes before its card.
+    const order = s
+      .sent()
+      .filter(
+        (x) =>
+          x.op === "create" &&
+          ((x.message.form === "text" && /^FUSHI started/.test((x.message as { text: string }).text)) ||
+            controlsCards().includes(x)),
+      )
+      .map((x) => (x.message.form === "text" ? "line" : x.messageId === a.messageId ? "a" : "card"));
+    assert.deepEqual(order, ["a", "line", "card", "line", "card"]);
+    assert.deepEqual(s.adapter.pins.get("dm"), [c.messageId]);
+  });
+
+  /** The controls card's own sends (its form, no title: the stop confirmation has one). */
+  const controlsCards = (s: ReturnType<typeof setup>) =>
+    s
+      .sent()
+      .filter(
+        (x) =>
+          x.op === "create" && x.message.form === "controls" && !("title" in x.message && x.message.title),
+      );
+  /** A start's steps in the DM from `from`: the started line, controls cards posted, cards marked replaced. */
+  const startSteps = (s: ReturnType<typeof setup>, from: number, names: Record<string, string>) =>
+    s
+      .sent()
+      .slice(from)
+      .flatMap((x) => {
+        const m = x.message as { form: string; text?: string; state?: string; title?: string };
+        const who = names[x.messageId] ?? "new";
+        if (x.op === "create" && m.form === "text" && /^FUSHI started/.test(m.text ?? "")) return [["line"]];
+        if (x.op === "create" && m.form === "controls" && !m.title) return [["card", who, m.state]];
+        if (x.op === "edit" && m.form === "controls" && m.state === "replaced") return [["replaced", who]];
+        return [];
+      });
+
+  it("/fushi start all and Start on the controls card each post a fresh card after the started line", async () => {
+    const s = setup({ controls: true });
+    await (s.controls as ControlsCard).ensure();
+    await s.controlsClock.advance(MIN);
+    const [a] = controlsCards(s);
+    assert.ok(a);
+    // Stop on the controls card, then `/fushi start all`.
+    assert.equal((await s.click(a, "stop")).outcome, "accepted");
+    await s.drain();
+    await s.controlsClock.advance(MIN);
+    let from = s.sent().length;
+    await s.owner("/fushi start all");
+    await s.drain();
+    const b = controlsCards(s)[1];
+    assert.ok(b);
+    assert.deepEqual(startSteps(s, from, { [a.messageId]: "a", [b.messageId]: "b" }), [
+      ["line"],
+      ["card", "b", "running"],
+      ["replaced", "a"],
+    ]);
+    // `/fushi stop all` edits that card to Start once its interval has passed; Start on it.
+    await s.controlsClock.advance(MIN);
+    await s.owner("/fushi stop all");
+    await s.controlsClock.advance(CONTROLS_MIN_INTERVAL_MS);
+    const stopped = s
+      .sent()
+      .filter((x) => x.messageId === b.messageId)
+      .at(-1);
+    assert.ok(stopped);
+    assert.deepEqual([stopped.op, (stopped.message as { state: string }).state], ["edit", "stopped"]);
+    await s.controlsClock.advance(MIN);
+    from = s.sent().length;
+    assert.equal((await s.click(stopped, "start")).outcome, "accepted");
+    await s.drain();
+    const c = controlsCards(s)[2];
+    assert.ok(c);
+    assert.deepEqual(startSteps(s, from, { [b.messageId]: "b", [c.messageId]: "c" }), [
+      ["line"],
+      ["card", "c", "running"],
+      ["replaced", "b"],
+    ]);
+    assert.equal(isStopped(s.db), false);
+    assert.deepEqual(s.adapter.pins.get("dm"), [c.messageId]);
+    assert.equal(controlsCards(s).length, 3);
+  });
+
+  it("a start whose started line fails still posts the fresh card and ends the hold", async () => {
+    const s = setup({ controls: true });
+    await (s.controls as ControlsCard).ensure();
+    await s.controlsClock.advance(MIN);
+    s.ks.stop("console");
+    await s.drain();
+    // The started line throws (a registry write failing, say) rather than reporting a failed send.
+    const send = s.ownerDm.send.bind(s.ownerDm);
+    s.ownerDm.send = async (message, options) => {
+      if (message.form === "text" && message.text.startsWith("FUSHI started"))
+        throw new Error("registry busy");
+      return send(message, options);
+    };
+    await s.controlsClock.advance(MIN);
+    s.ks.start("console");
+    await s.drain();
+    const [a, b] = controlsCards(s);
+    assert.ok(a && b);
+    assert.equal(controlsCards(s).length, 2);
+    assert.ok(!s.said().some((t) => t.startsWith("FUSHI started")));
+    // The hold ended with the repost: nothing waits, and the next stop edits the fresh card in place.
+    assert.deepEqual(s.controlsClock.pending, []);
+    await s.controlsClock.advance(MIN);
+    s.ks.stop("console");
+    await s.controlsClock.advance(0);
+    const last = s.sent().at(-1);
+    assert.deepEqual(
+      [last?.op, last?.messageId, (last?.message as { state?: string } | undefined)?.state],
+      ["edit", b.messageId, "stopped"],
+    );
+  });
+
+  it("a start behind a busy queue: the card is edited in place after the hold's limit, and the fresh card still follows the started line", async () => {
+    const s = setup({ controls: true });
+    await (s.controls as ControlsCard).ensure();
+    const [a] = controlsCards(s);
+    assert.ok(a);
+    await s.controlsClock.advance(MIN);
+    // The platform hangs on the stop confirmation, so the owner commands' queue is busy.
+    let unblock = () => {};
+    const blocked = new Promise<void>((resolve) => {
+      unblock = resolve;
+    });
+    const send = s.adapter.send.bind(s.adapter);
+    s.adapter.send = async (target, message, options) => {
+      if (message.form === "controls" && message.title === "FUSHI stopped") await blocked;
+      return send(target, message, options);
+    };
+    const shows = () => {
+      const x = s
+        .sent()
+        .filter((y) => y.messageId === a.messageId)
+        .at(-1);
+      return [x?.op, (x?.message as { state?: string } | undefined)?.state];
+    };
+    s.ks.stop("console");
+    await s.controlsClock.advance(0);
+    assert.deepEqual(shows(), ["edit", "stopped"]);
+    // The console's start: the owner commands hold the card, but their queue doesn't reach the repost.
+    s.ks.start("console");
+    await s.controlsClock.advance(CONTROLS_HOLD_MAX_MS - 1);
+    assert.deepEqual(shows(), ["edit", "stopped"]);
+    await s.controlsClock.advance(1);
+    assert.deepEqual(shows(), ["edit", "running"]);
+    // The queue moves on: the stop card, the started line, then the fresh card, and the first one retired.
+    unblock();
+    await s.drain();
+    const b = controlsCards(s)[1];
+    assert.ok(b);
+    const line = s
+      .sent()
+      .findIndex(
+        (x) => x.op === "create" && /^FUSHI started/.test((x.message as { text?: string }).text ?? ""),
+      );
+    const fresh = s.sent().indexOf(b);
+    assert.ok(line >= 0 && fresh > line, `started line at ${line}, fresh card at ${fresh}`);
+    assert.deepEqual(shows(), ["edit", "replaced"]);
+    assert.equal(controlsCards(s).length, 2);
+    assert.deepEqual(s.adapter.pins.get("dm"), [b.messageId]);
+    assert.deepEqual(s.controlsClock.pending, []);
   });
 });
 

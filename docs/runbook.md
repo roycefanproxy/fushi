@@ -75,9 +75,11 @@ A stop ends what the session was running too: its commands, foreground and backg
 
 The kill switch survives restarts and shutdowns: a stopped FUSHI comes back stopped. A stop also halts fetching and cloning the repo clones: a first clone running is killed and starts over after the start.
 
+After a start, the DM gets a line saying FUSHI started, then a fresh controls card at the bottom (set as the top notice, or pinned where that's refused; the one before says it was replaced), then the list of what arrived while it was stopped. The old card keeps working until the fresh one is out. If the fresh card can't be sent, the old card is edited to show FUSHI running, with Stop, and FUSHI tries once more 30 s later. After a start while the chat adapter waited for its secret, these lines go out when it connects, and the fresh card comes after all of them.
+
 ## Clean shutdown and restart
 
-- `fushi shutdown` (or `launchctl bootout gui/$UID/fushi.fushid.<persona>`, or Ctrl+C when run by hand) is a clean shutdown with a 15 s deadline. New work stops, turns are interrupted and each session is saved, and unsent replies stay in the outbox (sent after the next start if under an hour old). The controls card shows Down, then fushid exits 0 and launchd leaves it down.
+- `fushi shutdown` (or `launchctl bootout gui/$UID/fushi.fushid.<persona>`, or Ctrl+C when run by hand) is a clean shutdown with a 15 s deadline. New work stops and the controls card shows Down, then turns are interrupted and each session is saved, and unsent replies stay in the outbox (sent after the next start if under an hour old). fushid exits 0 and launchd leaves it down.
 - `fushi restart` is a clean shutdown, then `launchctl kickstart`. `fushi shutdown --restart` exits 75 instead, so launchd starts it again at once.
 - Turns a clean shutdown interrupts resume after the next start, with a note of what they ran; only crashes count toward dropping a message (the second crash drops it, with a line in the DM). Job runs cut off by a shutdown aren't redone.
 - Past the deadline fushid exits 70, and launchd restarts it after 30 s. A crash restarts it the same way. A reboot starts it at login.

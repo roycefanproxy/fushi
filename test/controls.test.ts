@@ -1,8 +1,9 @@
 // The controls card (T5): one card at the top of the owner's DM with FUSHI's state and a Stop or Start
 // button, sent to the owner by ID on the first start (which records the owner's DM), posted anew at each
-// start (the card before it retired: tokens revoked, unpinned, edited to `replaced`), edited in place on a
-// state change, re-posted when it is gone or unpinned; only the owner's click counts, and it goes to the
-// kill switch hooks. Every owner notice takes the same by-ID path while the DM is unknown.
+// start, a start after the kill switch included (held until then; the card before it retired once the new
+// one is out: tokens revoked, unpinned, edited to `replaced`), edited in place on a state change, re-posted
+// when it is gone or unpinned; only the owner's click counts, and it goes to the kill switch hooks. Every
+// owner notice takes the same by-ID path while the DM is unknown.
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,8 +18,11 @@ import type {
   OutboundMessage,
 } from "../src/core/adapter/contract.ts";
 import {
+  CONTROLS_HOLD_MAX_MS,
   CONTROLS_MIN_INTERVAL_MS,
+  CONTROLS_REPOST_RETRY_MS,
   ControlsCard,
+  type ControlsHold,
   type ControlsView,
   controlsStatus,
   type SessionCounts,
@@ -59,7 +63,12 @@ const acl = aclSchema(["fake"]).parse({
 type Controls = Extract<OutboundMessage, { form: "controls" }>;
 
 function setup(
-  o: { capabilities?: Partial<Capabilities>; clock?: ManualClock; view?: () => ControlsView } = {},
+  o: {
+    capabilities?: Partial<Capabilities>;
+    clock?: ManualClock;
+    view?: () => ControlsView;
+    heldSendsOut?: () => boolean;
+  } = {},
 ) {
   const db: Db = openRegistry(
     join(mkdtempSync(join(tmpdir(), "fushi-controls-")), "registry", "fushi.sqlite"),
@@ -79,6 +88,9 @@ function setup(
   const calls: Array<[string, unknown]> = [];
   const logs: string[] = [];
   let sessions: Partial<SessionCounts> = {};
+  /** No adapter running (a limited start, or one stopped). */
+  const platform = { down: false };
+  const running = () => (platform.down ? undefined : adapter);
   const view = (): ControlsView => {
     if (o.view) return o.view();
     const ks = killSwitchState(db);
@@ -88,13 +100,13 @@ function setup(
       ...(ks.stopped && ks.changedAt ? { stoppedAt: ks.changedAt } : {}),
     };
   };
-  const out = new ChatOut({ adapter: () => adapter, acl: () => acl });
-  const owner = new OwnerDm({ db, adapter: () => adapter, out, acl: () => acl, audit, now: () => NOW });
+  const out = new ChatOut({ adapter: running, acl: () => acl });
+  const owner = new OwnerDm({ db, adapter: running, out, acl: () => acl, audit, now: () => NOW });
   /** A fushid process's controls card; a restart makes a new one over the same registry. */
   const start = () =>
     new ControlsCard({
       db,
-      adapter: () => adapter,
+      adapter: running,
       owner,
       out,
       acl: () => acl,
@@ -103,6 +115,7 @@ function setup(
       now: () => NOW,
       time: (d) => d.toISOString().slice(11, 16),
       log: (m) => logs.push(m),
+      ...(o.heldSendsOut ? { heldSendsOut: o.heldSendsOut } : {}),
       ...(o.clock
         ? { clock: () => o.clock?.now ?? 0, setTimer: o.clock.setTimer, clearTimer: o.clock.clearTimer }
         : {}),
@@ -179,6 +192,7 @@ function setup(
   return {
     db,
     adapter,
+    platform,
     owner,
     start,
     controls,
@@ -876,5 +890,606 @@ describe("controls card: a new card at each start", () => {
       unpinned: false,
       edited: false,
     });
+  });
+
+  it("audits nothing once the registry has closed (a send can outlast the shutdown's last step)", async () => {
+    const s = setup();
+    await s.start().ensure();
+    assert.ok(creates(s)[0]);
+    // The registry closes while the platform unpins the card before; the new card is out by then.
+    const unpin = s.adapter.unpin.bind(s.adapter);
+    s.adapter.unpin = async (chatId, messageId) => {
+      await unpin(chatId, messageId);
+      s.db.close();
+    };
+    await s.start().ensure();
+    assert.ok(creates(s)[1]);
+    // The retire's edit fails on the closed registry and is logged; its audit is skipped, not thrown.
+    assert.match(s.logs.join("\n"), /previous card .+: not marked replaced: /);
+    assert.deepEqual(
+      s.logs.filter((l) => l.startsWith("controls card: failed:")),
+      [],
+    );
+  });
+});
+
+describe("controls card: a fresh card at a start after the kill switch", () => {
+  const creates = (s: ReturnType<typeof setup>) => s.cards().filter((c) => c.op === "create");
+  const ops = (s: ReturnType<typeof setup>, from = 0) =>
+    s
+      .cards()
+      .slice(from)
+      .map((c) => [c.op, c.id, c.message.status, c.message.buttons.map((b) => b.choice)]);
+  const STOPPED_AT = new Date("2026-11-12T09:30:00.000Z");
+  const REPLACED = "Replaced by a newer card · 10:00";
+  /** The kill switch as fushid wires it: the flag, then the card's own listener. */
+  const stop = (s: ReturnType<typeof setup>) => {
+    setStopped(s.db, true, OWNER, STOPPED_AT);
+    s.controls.changed();
+  };
+  /** A start in fushid's order: the owner commands' hold first, then the card's own listener. */
+  const start = (s: ReturnType<typeof setup>): ControlsHold => {
+    setStopped(s.db, false, OWNER, NOW);
+    const held = s.controls.hold();
+    s.controls.changed();
+    return held;
+  };
+  /** The first card, posted at t=0, and stopped: edited at t=CONTROLS_MIN_INTERVAL_MS. */
+  const stoppedCard = async (s: ReturnType<typeof setup>, clock: ManualClock) => {
+    s.ownerDm("hi");
+    await s.live();
+    const [a] = creates(s);
+    assert.ok(a);
+    stop(s);
+    await clock.advance(CONTROLS_MIN_INTERVAL_MS);
+    assert.deepEqual(ops(s, 1), [["edit", a.id, "Stopped since 09:30", ["start"]]]);
+    return a;
+  };
+
+  it("holds the card about to be replaced, then posts a fresh one and retires it", async () => {
+    const clock = new ManualClock();
+    const s = setup({ clock, capabilities: { topNotice: true } });
+    const a = await stoppedCard(s, clock);
+    await clock.advance(60_000);
+    // The start's own change, which would edit the old card to "Running", comes after the hold: only noted.
+    // The one timer is the hold's limit.
+    const held = start(s);
+    assert.deepEqual(clock.pending, [CONTROLS_HOLD_MAX_MS]);
+    // Until the repost nothing edits, re-places or renews the old card.
+    s.setSessions(1);
+    s.controls.changed();
+    assert.deepEqual(clock.pending, [CONTROLS_HOLD_MAX_MS]);
+    await s.controls.refresh();
+    await s.controls.ensure();
+    assert.equal(s.cards().length, 2);
+    await s.controls.repost(held);
+    const b = creates(s)[1];
+    assert.ok(b);
+    assert.deepEqual(ops(s, 2), [
+      ["create", b.id, "Running · 1 working", ["stop"]],
+      ["edit", a.id, REPLACED, []],
+    ]);
+    // The fresh card shows what changed while held: no edit left waiting, and the hold's limit is gone.
+    assert.deepEqual(clock.pending, []);
+    assert.equal(s.adapter.topNotices.get("dm"), b.id);
+    assert.deepEqual([controlsCard(s.db)?.messageId, controlsCard(s.db)?.placement], [f(b.id), "top_notice"]);
+    assert.deepEqual(
+      s.audits("chat.controls_card").map((r) => r[1]),
+      ["posted", "posted", "replaced"],
+    );
+    // The old card's Start no longer counts; the fresh card's Stop does.
+    const oldClick: CardActionEvent = {
+      type: "card_action",
+      dedupId: f("old-start"),
+      receivedAt: NOW.toISOString(),
+      chatId: f(a.chat),
+      messageId: f(a.id),
+      actorId: OWNER,
+      tenantId: f(HOME),
+      value: { ...(s.cards()[1]?.message.token as Controls["token"]), choice: "start" },
+    };
+    assert.equal(await s.intake.handle(oldClick), "rejected");
+    assert.equal(
+      await s.intake.handle({
+        ...oldClick,
+        dedupId: f("fresh-stop"),
+        messageId: f(b.id),
+        value: { ...b.message.token, choice: "stop" },
+      }),
+      "accepted",
+    );
+    // After the repost the hold is over: a change edits the fresh card in place.
+    s.setSessions(2);
+    s.controls.changed();
+    await clock.advance(CONTROLS_MIN_INTERVAL_MS);
+    assert.deepEqual(ops(s).at(-1), ["edit", b.id, "Stopped since 09:30", ["start"]]);
+  });
+
+  it("waits out the adapter's edit interval before marking the card it just wrote replaced", async () => {
+    const clock = new ManualClock();
+    const s = setup({ clock });
+    const a = await stoppedCard(s, clock);
+    // A start right after the stop's edit: the fresh card goes out at once, the old card's edit a second on.
+    const done = s.controls.repost(start(s));
+    await clock.advance(0);
+    const b = creates(s)[1];
+    assert.ok(b);
+    assert.deepEqual(clock.pending, [1_000, CONTROLS_HOLD_MAX_MS]);
+    assert.equal(s.cards().at(-1)?.id, b.id);
+    await clock.advance(999);
+    assert.equal(s.cards().at(-1)?.id, b.id);
+    await clock.advance(1);
+    await done;
+    assert.deepEqual(ops(s).at(-1), ["edit", a.id, REPLACED, []]);
+    assert.deepEqual(clock.pending, []);
+  });
+
+  it("posts one fresh card per start through quick stops and starts, retiring each one before", async () => {
+    const clock = new ManualClock();
+    const s = setup({ clock });
+    s.ownerDm("hi");
+    await s.live();
+    await clock.advance(60_000);
+    // stop, start, stop, start before the card's work runs: two holds, two reposts.
+    stop(s);
+    const first = start(s);
+    stop(s);
+    const second = start(s);
+    const both = Promise.all([s.controls.repost(first), s.controls.repost(second)]);
+    // The second fresh card retires the first a second after posting it.
+    await clock.advance(1_000);
+    await both;
+    const [a, b, c] = creates(s);
+    assert.ok(a && b && c);
+    assert.equal(creates(s).length, 3);
+    const replaced = s.cards().filter((x) => x.op === "edit" && x.message.state === "replaced");
+    assert.deepEqual(
+      replaced.map((x) => x.id),
+      [a.id, b.id],
+    );
+    // No edit to "Running" or "Stopped" reached a card about to be replaced.
+    assert.deepEqual(
+      s
+        .cards()
+        .filter((x) => x.op === "edit" && x.message.state !== "replaced")
+        .map((x) => x.id),
+      [],
+    );
+    assert.equal(controlsCard(s.db)?.messageId, f(c.id));
+    assert.deepEqual(s.adapter.pins.get("dm"), [c.id]);
+    assert.deepEqual(clock.pending, []);
+  });
+
+  it("a stop just after a start's fresh card edits that card in place once its interval has passed", async () => {
+    const clock = new ManualClock();
+    const s = setup({ clock });
+    const a = await stoppedCard(s, clock);
+    await clock.advance(60_000);
+    await s.controls.repost(start(s));
+    const b = creates(s)[1];
+    assert.ok(b);
+    // Stop again a second later: no card is posted, and the fresh one shows it 5 s after its post.
+    await clock.advance(1_000);
+    stop(s);
+    assert.deepEqual(clock.pending, [CONTROLS_MIN_INTERVAL_MS - 1_000]);
+    await clock.advance(CONTROLS_MIN_INTERVAL_MS - 1_001);
+    assert.deepEqual(ops(s).at(-1), ["edit", a.id, REPLACED, []]);
+    await clock.advance(1);
+    assert.deepEqual(ops(s).at(-1), ["edit", b.id, "Stopped since 09:30", ["start"]]);
+    assert.equal(creates(s).length, 2);
+  });
+
+  it("a change while the platform takes the fresh card is edited on only after the interval since its post (A)", async () => {
+    const clock = new ManualClock();
+    const s = setup({ clock });
+    const a = await stoppedCard(s, clock);
+    await clock.advance(60_000);
+    // A session starts just as the platform takes the fresh card, before the card's post is recorded.
+    const send = s.adapter.send.bind(s.adapter);
+    s.adapter.send = async (target, message, options) => {
+      const sent = await send(target, message, options);
+      if (message.form === "controls") {
+        s.setSessions(1);
+        s.controls.changed();
+      }
+      return sent;
+    };
+    await s.controls.repost(start(s));
+    const b = creates(s)[1];
+    assert.ok(b);
+    assert.deepEqual(ops(s, 2), [
+      ["create", b.id, "Running · nothing in progress", ["stop"]],
+      ["edit", a.id, REPLACED, []],
+    ]);
+    assert.deepEqual(clock.pending, [CONTROLS_MIN_INTERVAL_MS]);
+    await clock.advance(CONTROLS_MIN_INTERVAL_MS - 1);
+    assert.equal(s.cards().length, 4);
+    await clock.advance(1);
+    assert.deepEqual(ops(s).at(-1), ["edit", b.id, "Running · 1 working", ["stop"]]);
+  });
+
+  it("a coalesced edit due just after a fresh card's post waits for that card's interval (A)", async () => {
+    const clock = new ManualClock();
+    const s = setup({ clock });
+    s.ownerDm("hi");
+    await s.live();
+    const [a] = creates(s);
+    assert.ok(a);
+    await clock.advance(60_000);
+    // A change is due now; before its edit runs, a reconnection finds the card unpinned and posts another.
+    s.setSessions(1);
+    s.controls.changed();
+    assert.deepEqual(clock.pending, [0]);
+    s.adapter.platformUnpin("dm", a.id);
+    await s.controls.ensure();
+    const b = creates(s)[1];
+    assert.ok(b);
+    // Another change before the due edit runs: it waits for the interval since the new card's post.
+    s.setSessions(2);
+    s.controls.changed();
+    await clock.advance(0);
+    assert.deepEqual(ops(s).at(-1), ["edit", a.id, REPLACED, []]);
+    assert.deepEqual(clock.pending, [CONTROLS_MIN_INTERVAL_MS]);
+    await clock.advance(CONTROLS_MIN_INTERVAL_MS);
+    assert.deepEqual(ops(s).at(-1), ["edit", b.id, "Running · 2 working", ["stop"]]);
+  });
+
+  it("a retire after a repost that couldn't post still waits out the interval since the card's last edit (B)", async () => {
+    const clock = new ManualClock();
+    const s = setup({ clock });
+    const a = await stoppedCard(s, clock);
+    // A start 100 ms after the stop's edit, with no adapter running (a limited start): nothing is posted.
+    await clock.advance(100);
+    s.platform.down = true;
+    await s.controls.repost(start(s));
+    assert.equal(s.cards().length, 2);
+    // 200 ms on the adapter is back and its connection posts the card; the old card's edit waits until a
+    // second after the stop's.
+    await clock.advance(200);
+    s.platform.down = false;
+    const ensured = s.controls.ensure();
+    await clock.advance(0);
+    const b = creates(s)[1];
+    assert.ok(b);
+    assert.deepEqual(ops(s, 2), [["create", b.id, "Running · nothing in progress", ["stop"]]]);
+    await clock.advance(699);
+    assert.equal(s.cards().length, 3);
+    await clock.advance(1);
+    await ensured;
+    assert.deepEqual(ops(s).at(-1), ["edit", a.id, REPLACED, []]);
+  });
+
+  it("a start that holds the card while a reconnection reads the pin list: only the repost posts (C)", async () => {
+    const clock = new ManualClock();
+    const s = setup({ clock });
+    s.ownerDm("hi");
+    await s.live();
+    await clock.advance(60_000);
+    // The card was unpinned on the platform, and the start comes while the reconnection reads the pin list.
+    const [a] = creates(s);
+    assert.ok(a);
+    s.adapter.platformUnpin("dm", a.id);
+    let held: ControlsHold | undefined;
+    const list = s.adapter.pinnedMessages.bind(s.adapter);
+    s.adapter.pinnedMessages = async (chatId) => {
+      const pinned = await list(chatId);
+      held ??= start(s);
+      return pinned;
+    };
+    await s.controls.ensure();
+    assert.ok(held);
+    assert.equal(creates(s).length, 1);
+    await s.controls.repost(held);
+    const b = creates(s)[1];
+    assert.ok(b);
+    assert.equal(creates(s).length, 2);
+    assert.deepEqual(s.adapter.pins.get("dm"), [b.id]);
+  });
+
+  it("when the platform fails the fresh card, shows the state on the card before and tries once more (D)", async () => {
+    const clock = new ManualClock();
+    const s = setup({ clock });
+    const a = await stoppedCard(s, clock);
+    // 100 ms after the stop's edit, a start; the platform times out on the fresh card.
+    await clock.advance(100);
+    s.adapter.failSends.add("controls");
+    const done = s.controls.repost(start(s));
+    // The card before still says Stopped, with Start: it shows FUSHI running, with Stop, once the adapter's
+    // interval since the stop's edit has passed.
+    await clock.advance(899);
+    assert.equal(s.cards().length, 2);
+    await clock.advance(1);
+    await done;
+    assert.deepEqual(ops(s, 2), [["edit", a.id, "Running · nothing in progress", ["stop"]]]);
+    assert.match(s.logs.join("\n"), /controls card: not posted: failed: send timed out/);
+    // It stays the card: recorded, its Stop the live button, and a change edits it in place.
+    assert.equal(controlsCard(s.db)?.messageId, f(a.id));
+    assert.deepEqual(clock.pending, [CONTROLS_REPOST_RETRY_MS]);
+    s.setSessions(1);
+    s.controls.changed();
+    await clock.advance(CONTROLS_MIN_INTERVAL_MS);
+    assert.deepEqual(ops(s).at(-1), ["edit", a.id, "Running · 1 working", ["stop"]]);
+    // The platform is back: the one more try posts the fresh card and retires the one before.
+    s.adapter.failSends.clear();
+    await clock.advance(CONTROLS_REPOST_RETRY_MS - CONTROLS_MIN_INTERVAL_MS);
+    const b = creates(s)[1];
+    assert.ok(b);
+    assert.deepEqual(ops(s, 4), [
+      ["create", b.id, "Running · 1 working", ["stop"]],
+      ["edit", a.id, REPLACED, []],
+    ]);
+    assert.equal(controlsCard(s.db)?.messageId, f(b.id));
+    // Exactly one fresh card for the one start; nothing more is tried.
+    await s.controls.ensure();
+    assert.equal(creates(s).length, 2);
+    assert.deepEqual(clock.pending, []);
+  });
+
+  it("when the one more try fails too, the card before stays the card, showing the state (D)", async () => {
+    const clock = new ManualClock();
+    const s = setup({ clock });
+    const a = await stoppedCard(s, clock);
+    await clock.advance(60_000);
+    s.adapter.failSends.add("controls");
+    await s.controls.repost(start(s));
+    assert.deepEqual(ops(s, 2), [["edit", a.id, "Running · nothing in progress", ["stop"]]]);
+    await clock.advance(CONTROLS_REPOST_RETRY_MS);
+    assert.equal(creates(s).length, 1);
+    assert.match(s.logs.at(-1) ?? "", /no fresh card after one more try: the card before stays/);
+    assert.deepEqual(clock.pending, []);
+    // A reconnection keeps it (still pinned) and renews it in place.
+    s.adapter.failSends.clear();
+    await s.controls.ensure();
+    assert.equal(creates(s).length, 1);
+    assert.deepEqual(ops(s).at(-1), ["edit", a.id, "Running · nothing in progress", ["stop"]]);
+  });
+
+  it("a hold its repost doesn't end in time ends by itself; the late repost ends only its own (E)", async () => {
+    const clock = new ManualClock();
+    const s = setup({ clock });
+    const a = await stoppedCard(s, clock);
+    // A start whose repost doesn't come (the owner commands' queue busy): the card shows it after the limit.
+    const first = start(s);
+    await clock.advance(CONTROLS_HOLD_MAX_MS - 1);
+    assert.equal(s.cards().length, 2);
+    await clock.advance(1);
+    assert.deepEqual(ops(s, 2), [["edit", a.id, "Running · nothing in progress", ["stop"]]]);
+    assert.match(s.logs.join("\n"), /no fresh card within the hold's limit: the card is edited in place/);
+    // Another stop and start hold it again; then the first repost comes at last.
+    stop(s);
+    const second = start(s);
+    const late = s.controls.repost(first);
+    await clock.advance(1_000);
+    await late;
+    const b = creates(s)[1];
+    assert.ok(b);
+    assert.deepEqual(ops(s, 3), [
+      ["create", b.id, "Running · nothing in progress", ["stop"]],
+      ["edit", a.id, REPLACED, []],
+    ]);
+    // The late repost ended only its own hold, which had ended already: the second start still holds.
+    s.setSessions(1);
+    s.controls.changed();
+    assert.deepEqual(clock.pending, [CONTROLS_HOLD_MAX_MS - 1_000]);
+    await clock.advance(1_000);
+    await s.controls.repost(second);
+    assert.equal(creates(s).length, 3);
+    assert.deepEqual(clock.pending, []);
+  });
+
+  it("logs the hold's limit only once no other hold is left (E)", async () => {
+    const clock = new ManualClock();
+    const s = setup({ clock });
+    const a = await stoppedCard(s, clock);
+    const limit = () => s.logs.filter((l) => l.includes("hold's limit")).length;
+    // Two starts a second apart, neither reposted.
+    start(s);
+    await clock.advance(1_000);
+    stop(s);
+    start(s);
+    // The first hold ends; the second still holds the card: nothing is edited or logged.
+    await clock.advance(CONTROLS_HOLD_MAX_MS - 1_000);
+    assert.equal(limit(), 0);
+    assert.equal(s.cards().length, 2);
+    await clock.advance(1_000);
+    assert.equal(limit(), 1);
+    assert.deepEqual(ops(s).at(-1), ["edit", a.id, "Running · nothing in progress", ["stop"]]);
+  });
+
+  it("a stop before the one more try: the try posts nothing (D)", async () => {
+    const clock = new ManualClock();
+    const s = setup({ clock });
+    const a = await stoppedCard(s, clock);
+    await clock.advance(60_000);
+    s.adapter.failSends.add("controls");
+    await s.controls.repost(start(s));
+    assert.deepEqual(ops(s, 2), [["edit", a.id, "Running · nothing in progress", ["stop"]]]);
+    // The owner stops FUSHI again 10 s on; the platform is back when the try comes.
+    await clock.advance(10_000);
+    stop(s);
+    s.adapter.failSends.clear();
+    await clock.advance(CONTROLS_REPOST_RETRY_MS);
+    assert.equal(creates(s).length, 1);
+    assert.deepEqual(ops(s).at(-1), ["edit", a.id, "Stopped since 09:30", ["start"]]);
+  });
+
+  it("a fresh card whose send ends after the shutdown began: no interval wait, and it is audited", async () => {
+    const clock = new ManualClock();
+    const s = setup({ clock });
+    await stoppedCard(s, clock);
+    // The platform is slow to take the fresh card, and the shutdown begins meanwhile.
+    let release = () => {};
+    const slow = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const send = s.adapter.send.bind(s.adapter);
+    s.adapter.send = async (target, message, options) => {
+      if (message.form === "controls") await slow;
+      return send(target, message, options);
+    };
+    const reposted = s.controls.repost(start(s));
+    await clock.advance(0);
+    const audited = s.audits("chat.controls_card").length;
+    const down = s.controls.shutdown(3_000);
+    release();
+    await clock.advance(0);
+    const b = creates(s)[1];
+    assert.ok(b);
+    // The old card's edit is skipped at once rather than after its interval. The card that landed is audited,
+    // as is the retire: the registry is still open.
+    assert.match(s.logs.join("\n"), /not marked replaced: shutting down/);
+    assert.deepEqual(s.audits("chat.controls_card").slice(audited), [
+      ["fushid", "posted", null],
+      ["fushid", "replaced", null],
+    ]);
+    // The new card is marked down once its own interval has passed.
+    await clock.advance(1_000);
+    await Promise.all([reposted, down]);
+    assert.deepEqual(ops(s).at(-1), ["edit", b.id, "Down (shutdown at 10:00)", []]);
+  });
+
+  it("a shutdown during the retire's interval wait skips that edit and marks the new card down in time (F)", async () => {
+    const clock = new ManualClock();
+    const s = setup({ clock });
+    const a = await stoppedCard(s, clock);
+    // A start right after the stop's edit: the fresh card is out, the old card's edit waits a second.
+    const reposted = s.controls.repost(start(s));
+    await clock.advance(200);
+    const b = creates(s)[1];
+    assert.ok(b);
+    // The shutdown ends that wait: the old card isn't edited after it.
+    const down = s.controls.shutdown(3_000);
+    await clock.advance(0);
+    await reposted;
+    assert.deepEqual(ops(s, 2), [["create", b.id, "Running · nothing in progress", ["stop"]]]);
+    assert.match(
+      s.logs.join("\n"),
+      new RegExp(`previous card ${f(a.id)}: not marked replaced: shutting down`),
+    );
+    // The new card is marked down once its own interval has passed, well within the deadline.
+    await clock.advance(800);
+    await down;
+    assert.deepEqual(ops(s, 3), [["edit", b.id, "Down (shutdown at 10:00)", []]]);
+    assert.deepEqual(clock.pending, []);
+  });
+
+  it("an ensure queued behind the shutdown's Down edit changes nothing: no Running edit, no new card", async () => {
+    const clock = new ManualClock();
+    const s = setup({ clock });
+    s.ownerDm("hi");
+    await s.live();
+    const [a] = creates(s);
+    assert.ok(a);
+    // The shutdown waits out the interval since the card's post; a reconnection's ensure comes meanwhile.
+    const down = s.controls.shutdown(3_000);
+    const ensured = s.controls.ensure();
+    await clock.advance(1_000);
+    await Promise.all([down, ensured]);
+    assert.deepEqual(ops(s).at(-1), ["edit", a.id, "Down (shutdown at 10:00)", []]);
+    // Nor once the card is gone from the pin list, nor on a refresh.
+    s.adapter.platformUnpin("dm", a.id);
+    await s.controls.ensure();
+    await s.controls.refresh();
+    assert.equal(creates(s).length, 1);
+    assert.deepEqual(ops(s).at(-1), ["edit", a.id, "Down (shutdown at 10:00)", []]);
+  });
+
+  it("an ensure reading the pin list when the shutdown begins stops there: no new card", async () => {
+    const clock = new ManualClock();
+    const s = setup({ clock });
+    s.ownerDm("hi");
+    await s.live();
+    await clock.advance(60_000);
+    const [a] = creates(s);
+    assert.ok(a);
+    // The card is gone from the pin list, and the shutdown begins while a reconnection reads it.
+    s.adapter.platformUnpin("dm", a.id);
+    let down: Promise<void> | undefined;
+    const list = s.adapter.pinnedMessages.bind(s.adapter);
+    s.adapter.pinnedMessages = async (chatId) => {
+      const pinned = await list(chatId);
+      down ??= s.controls.shutdown(3_000);
+      return pinned;
+    };
+    await s.controls.ensure();
+    await clock.advance(1_000);
+    await down;
+    assert.equal(creates(s).length, 1);
+    assert.deepEqual(ops(s).at(-1), ["edit", a.id, "Down (shutdown at 10:00)", []]);
+  });
+
+  it("a shutdown while held marks the card down; the repost after it posts nothing and leaves no timer", async () => {
+    const clock = new ManualClock();
+    const s = setup({ clock });
+    const a = await stoppedCard(s, clock);
+    await clock.advance(60_000);
+    const held = start(s);
+    await s.controls.shutdown(3_000);
+    assert.deepEqual(ops(s).at(-1), ["edit", a.id, "Down (shutdown at 10:00)", []]);
+    await s.controls.repost(held);
+    assert.equal(creates(s).length, 1);
+    assert.deepEqual(clock.pending, []);
+  });
+
+  it("posts no card before the sends held for the connection are out, then at the connection's ensure (G)", async () => {
+    let out = false;
+    const s = setup({ heldSendsOut: () => out });
+    s.ownerDm("hi");
+    await s.live();
+    s.controls.changed();
+    await s.controls.refresh();
+    await s.controls.repost(start(s));
+    assert.deepEqual(s.cards(), []);
+    out = true;
+    await s.controls.ensure();
+    assert.equal(creates(s).length, 1);
+  });
+
+  it("a reconnection while held posts nothing: the repost does, once", async () => {
+    const s = setup();
+    s.ownerDm("hi");
+    await s.live();
+    const held = start(s);
+    // The pinned card went missing and the adapter reconnects before the repost: no card of its own.
+    s.adapter.pins.set("dm", []);
+    await s.controls.ensure();
+    assert.equal(creates(s).length, 1);
+    await s.controls.repost(held);
+    assert.equal(creates(s).length, 2);
+    assert.deepEqual(s.adapter.pins.get("dm"), [creates(s)[1]?.id]);
+  });
+
+  it("posts nothing once shutting down", async () => {
+    const s = setup();
+    s.ownerDm("hi");
+    await s.live();
+    await s.controls.shutdown();
+    const before = s.cards().length;
+    await s.controls.repost(start(s));
+    assert.equal(s.cards().length, before);
+    assert.equal(s.cards().at(-1)?.message.state, "down");
+  });
+
+  it("posts nothing without card buttons", async () => {
+    const s = setup({ capabilities: { cardButtons: false } });
+    s.ownerDm("hi");
+    await s.live();
+    await s.controls.repost(start(s));
+    assert.deepEqual(s.cards(), []);
+  });
+
+  it("without sending by ID and the owner's DM unknown, posts the card at the owner's first DM", async () => {
+    const s = setup({ capabilities: { dmByPersonId: false } });
+    await s.controls.repost(start(s));
+    assert.deepEqual(s.cards(), []);
+    s.ownerDm("hi");
+    await s.live();
+    const [card] = s.cards();
+    assert.ok(card);
+    assert.deepEqual(
+      [card.op, card.chat, card.message.status],
+      ["create", "dm", "Running · nothing in progress"],
+    );
+    assert.equal(s.cards().length, 1);
   });
 });

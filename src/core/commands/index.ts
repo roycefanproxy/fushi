@@ -32,6 +32,7 @@ import {
   type PersonMatch,
   type SetupListRow,
 } from "../adapter/contract.ts";
+import type { ControlsCard, ControlsHold } from "../adapter/controls.ts";
 import { isRunningQuestion, OWNER_COMMAND, type OwnerCommands } from "../adapter/intake.ts";
 import type { ChatOut, SendOutcome } from "../adapter/membership.ts";
 import { outsideMembers } from "../adapter/membership.ts";
@@ -171,6 +172,12 @@ export interface OwnerCommandsOptions {
   owner: Pick<OwnerDm, "send" | "sendCard" | "chatId">;
   /** Edits FUSHI's cards (an owner notice: goes out while stopped). */
   out: Pick<ChatOut, "edit">;
+  /**
+   * The controls card (src/core/adapter/controls.ts). Every kill-switch start holds it as the start commits
+   * and posts a fresh one after the started line, as a fushid start does (owner, 2026-12-04); a hold this
+   * queue doesn't end in time ends by itself.
+   */
+  controls?: Pick<ControlsCard, "hold" | "repost">;
   /** The ✅ reaction on a command where it was given (fushid's own: out while stopped, in post_only too). */
   ack?: (chatId: string, messageId: string) => void;
   killSwitch: Pick<KillSwitch, "stop" | "start" | "state" | "onChange">;
@@ -310,9 +317,15 @@ export class OwnerCommandHandler implements OwnerCommands {
   constructor(o: OwnerCommandsOptions) {
     this.#o = o;
     this.#now = o.now ?? (() => new Date());
-    this.#offKill = o.killSwitch.onChange((_state, change) =>
-      this.#serial(() => (change.kind === "stopped" ? this.#stopped(change) : this.#started(change))),
-    );
+    this.#offKill = o.killSwitch.onChange((_state, change) => {
+      if (change.kind === "stopped") {
+        void this.#serial(() => this.#stopped(change));
+        return;
+      }
+      // Now, before the card's own listener can queue an edit of the card #started replaces.
+      const held = o.controls?.hold();
+      void this.#serial(() => this.#started(change, held));
+    });
   }
 
   /** Waits until nothing is queued, including what the queued work queued in turn (tests). */
@@ -1105,8 +1118,25 @@ export class OwnerCommandHandler implements OwnerCommands {
     this.#answered(r);
   }
 
-  /** Every start: the stop card(s) edited "Started", the owner's line, then the away list. */
-  async #started(change: Extract<KillSwitchChange, { kind: "started" }>): Promise<void> {
+  /**
+   * Every start: the stop card(s) edited "Started", the owner's line, a fresh controls card (ending `held`,
+   * the hold the start put on it, whatever failed before), then the away list.
+   */
+  async #started(
+    change: Extract<KillSwitchChange, { kind: "started" }>,
+    held: ControlsHold | undefined,
+  ): Promise<void> {
+    try {
+      await this.#startedLine(change);
+    } finally {
+      await this.#o.controls?.repost(held);
+    }
+    this.#shownUpTo = 0;
+    await this.#showAway(false);
+  }
+
+  /** The start's confirmations: the stop card(s) edited "Started", then the owner's line. */
+  async #startedLine(change: Extract<KillSwitchChange, { kind: "started" }>): Promise<void> {
     const via = this.#via;
     this.#via = undefined;
     const now = new Date(change.at);
@@ -1142,8 +1172,6 @@ export class OwnerCommandHandler implements OwnerCommands {
     const by = change.by === "console" ? " by the console" : "";
     const range = since ? ` (stopped ${this.#when(since)}–${this.#when(now)})` : "";
     await this.#say(`FUSHI started at ${this.#when(now)}${by}${range}. Nothing interrupted was resumed.`);
-    this.#shownUpTo = 0;
-    await this.#showAway(false);
   }
 
   // ─── the arrived-while-away list ───────────────────────────────────────────

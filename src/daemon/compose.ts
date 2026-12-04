@@ -182,7 +182,13 @@ import { evalRuns } from "./evals.ts";
 import { type AdapterSpec, Daemon, LifecycleState } from "./lifecycle.ts";
 import { LogRotator } from "./logs.ts";
 import { type DaemonNotices, noLifecycle } from "./notices.ts";
-import { type BeginOptions, Shutdown, type ShutdownOutcome, type ShutdownStep } from "./shutdown.ts";
+import {
+  type BeginOptions,
+  Shutdown,
+  type ShutdownOutcome,
+  type ShutdownStep,
+  sessionsDeadline,
+} from "./shutdown.ts";
 import { programCheck, toolHostCheck } from "./status.ts";
 import { GITHUB_TOKEN_SECRET, type GitHubPlace, prepareRunner, releasesFor } from "./upgrade.ts";
 
@@ -661,7 +667,11 @@ export function compose(o: ComposeOptions): Fushid {
   });
 
   // 5. The controls card (Stop/Start: the owner's verified click is the kill switch), the intake and the
-  // history read.
+  // history read. No card is posted before the sends held for the chat's first connection are out (a started
+  // line from a limited start among them), so it lands below them.
+  let heldSendsOut = false;
+  /** The first connection's `resumeAtStart()`, which every later connection waits for too. */
+  let resumed: Promise<void> | undefined;
   const card = new ControlsCard({
     ...(o.now ? { now: o.now } : {}),
     db,
@@ -682,6 +692,7 @@ export function compose(o: ComposeOptions): Fushid {
     },
     audit,
     log,
+    heldSendsOut: () => heldSendsOut,
   });
   const stopRenewing = card.renewEvery();
   // Turns starting, waiting, ending and warm processes closing change the card's counts.
@@ -871,6 +882,8 @@ export function compose(o: ComposeOptions): Fushid {
     adapter: live.current,
     owner: ownerDm,
     out: ownerNotices,
+    // A kill-switch start posts a fresh controls card after its started line, as a fushid start does.
+    controls: card,
     // ✅ on the command where it was given: fushid's own (out while stopped, and in post_only groups as
     // the answer to the owner's instruction); never taken off again by a turn's end or a stop.
     ack: (chatId, messageId) =>
@@ -1101,7 +1114,6 @@ export function compose(o: ComposeOptions): Fushid {
             configTrial.connected();
             tellEnded();
             history.connected();
-            void card.ensure();
             // Approval cards owed while the adapter was down, and card edits that failed (T10).
             void s.desk.connected();
             // The leftover card the start's sweep owes the owner (safeguards §7 step 4).
@@ -1114,8 +1126,19 @@ export function compose(o: ComposeOptions): Fushid {
             s.scheduler.connected();
             // T19: the weekly report's offer, once ever, when the owner's DM is known.
             void s.usageReports.offer().catch((err: unknown) => log(`metrics: ${(err as Error).message}`));
-            // Sends left waiting by the last fushid: under an hour old resent with their own key, older dropped.
-            void outbox.resumeAtStart().catch((err: unknown) => log(`outbox: ${(err as Error).message}`));
+            // Sends left waiting by the last fushid: under an hour old resent with their own key, older dropped;
+            // then the controls card, below the lines a start held for the connection. Every connection waits
+            // for the first one's resend, so a connection that flaps doesn't let the card go first.
+            resumed ??= outbox
+              .resumeAtStart()
+              .then(
+                () => undefined,
+                (err: unknown) => log(`outbox: ${(err as Error).message}`),
+              )
+              .then(() => {
+                heldSendsOut = true;
+              });
+            void resumed.then(() => card.ensure());
             // Messages queued for busy sessions before a restart go out once the chat is back.
             s.sessions.deliverQueued();
             // The upgrade's lines a start owes (the last switch's outcome), once the chat can take them.
@@ -1186,9 +1209,9 @@ export function compose(o: ComposeOptions): Fushid {
   // Before the start: its last change (limited → running once the adapter connected) must reach the card.
   reportControls(consoleSide, daemon, card);
 
-  // T16: the clean shutdown (design §15): stop new work, end running work keeping the sessions, keep
-  // unsent replies, the controls card marked down while the chat is still connected, then the chat and the
-  // console, then the registry. One hard deadline over all of it (./shutdown.ts).
+  // T16: the clean shutdown (design §15): stop new work and mark the controls card down, keep unsent
+  // replies, end running work keeping the sessions, then the chat and the console, then the registry. One
+  // hard deadline over all of it (./shutdown.ts).
   const shutdownSteps = (by: string, options: BeginOptions): ShutdownStep[] => [
     {
       name: "stop new work",
@@ -1221,6 +1244,17 @@ export function compose(o: ComposeOptions): Fushid {
       },
     },
     {
+      // Right after new work stops, as §15's first step says: the card's edits go through the outbox, which
+      // refuses edits once closed (the next step), and the chat is still connected. The card edits nothing
+      // after this, so session counts changing as the sessions end don't edit it either.
+      name: "controls card",
+      run: (deadline) =>
+        card.shutdown(
+          Math.max(0, Math.min(3_000, deadline.getTime() - Date.now() - 1_000)),
+          options.restart ? downForSwitch(o.paths.home) : undefined,
+        ),
+    },
+    {
       // Waiting sends stay `pending`: the next start sends those still under an hour old.
       name: "keep unsent replies",
       run: () => outbox.close(),
@@ -1235,19 +1269,10 @@ export function compose(o: ComposeOptions): Fushid {
       },
     },
     {
-      // Interrupted, tools killed, each card and SDK session ID saved; at most 10 s of the deadline.
+      // Interrupted, tools killed, each card and SDK session ID saved; 10 s of the 15 (§15), even after the
+      // card's step took its 3 s, leaving 2 s for the chat, the console and the registry.
       name: "sessions",
-      run: (deadline) =>
-        s.sessions.shutdown(new Date(Math.min(deadline.getTime() - 3_000, Date.now() + 10_000))),
-    },
-    {
-      // Before the chat connection closes: the edit needs it (a departure from §15's order).
-      name: "controls card",
-      run: (deadline) =>
-        card.shutdown(
-          Math.max(0, Math.min(3_000, deadline.getTime() - Date.now() - 1_000)),
-          options.restart ? downForSwitch(o.paths.home) : undefined,
-        ),
+      run: (deadline) => s.sessions.shutdown(sessionsDeadline(deadline)),
     },
     { name: "chat and console", run: () => daemon.stop() },
     {

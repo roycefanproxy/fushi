@@ -293,6 +293,8 @@ export class FakeAdapter implements ChatAdapter {
   failUnpin = false;
   /** Platform message IDs whose edits fail. */
   readonly failEdits = new Set<string>();
+  /** Forms whose sends fail (the platform times out): a send of one of them throws. */
+  readonly failSends = new Set<OutboundMessage["form"]>();
   /** The top notice by platform chat ID (capability `topNotice`). */
   readonly topNotices = new Map<string, string>();
   /** Chats that refuse a top notice. */
@@ -549,6 +551,7 @@ export class FakeAdapter implements ChatAdapter {
   }
 
   async #send(target: SendTarget, message: OutboundMessage): Promise<Sent> {
+    if (this.failSends.has(message.form)) throw new AdapterError("send timed out");
     if (message.form === "ack" || message.form === "react") {
       if (target.kind !== "chat") throw new SendRefused("a reaction needs the chat of the message it is on");
       this.#ensureInChat(message.on, target.chatId);

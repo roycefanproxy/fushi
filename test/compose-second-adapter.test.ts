@@ -2,7 +2,8 @@
 // a scripted runtime. Nothing of the Lark adapter is loaded: every ID is `fake2:…`, and the run goes end to
 // end through the real composition: the lifecycle makes the adapter from the map, the history read on its
 // first connection, the controls card, an owner DM and an allowlisted group message (intake, ACL, router,
-// the scripted session, reply checks, outbox, membership, send), and an approval card's click.
+// the scripted session, reply checks, outbox, membership, send), an approval card's click, and the kill
+// switch from the controls card (a start posts a fresh card after its started line, a limited start's too).
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -164,6 +165,51 @@ describe("compose with a second adapter only (no Lark)", () => {
       chat.sent.some((s) => s.chat === "dm1" && textOf(s.message) === "Installed."),
     );
 
+    // The kill switch from the DM: Stop on the controls card, then Start on the stop confirmation. The start
+    // posts a fresh controls card right after its started line, and the first card says it was replaced.
+    type SentMsg = (typeof chat.sent)[number];
+    const isControlsCard = (x: SentMsg) =>
+      x.op === "create" && x.message.form === "controls" && x.message.title === undefined;
+    const isStopCard = (x: SentMsg) =>
+      x.op === "create" && x.message.form === "controls" && x.message.title === "FUSHI stopped";
+    const tap = (messageId: string, choice: string, n: number) => {
+      // The card as last sent or edited: only that version's token counts.
+      const last = chat.sent.filter((x) => x.messageId === messageId && x.message.form === "controls").at(-1);
+      assert.ok(last && last.message.form === "controls");
+      made.options.sink({
+        type: "card_action",
+        dedupId: id(`kill-${n}`),
+        receivedAt: new Date().toISOString(),
+        chatId: id(last.chat),
+        messageId: id(messageId),
+        actorId: id("owner"),
+        tenantId: id("home"),
+        value: { ...last.message.token, choice },
+      });
+    };
+    const firstCard = chat.sent.find(isControlsCard);
+    assert.ok(firstCard);
+    tap(firstCard.messageId, "stop", 1);
+    await until("the stop confirmation", () => chat.sent.some(isStopCard));
+    const stopCard = chat.sent.find(isStopCard);
+    assert.ok(stopCard);
+    tap(stopCard.messageId, "start", 2);
+    await until("a fresh controls card", () => chat.sent.filter(isControlsCard).length === 2);
+    await until("the first card retired", () =>
+      chat.sent.some(
+        (x) =>
+          x.messageId === firstCard.messageId &&
+          x.message.form === "controls" &&
+          x.message.state === "replaced",
+      ),
+    );
+    const line = chat.sent.findIndex(
+      (x) => x.op === "create" && textOf(x.message).startsWith("FUSHI started at"),
+    );
+    const fresh = chat.sent.findIndex((x) => isControlsCard(x) && x.messageId !== firstCard.messageId);
+    assert.ok(line >= 0 && fresh > line, `started line at ${line}, fresh card at ${fresh}`);
+    assert.equal(chat.sent[fresh]?.message.form === "controls" && chat.sent[fresh]?.message.state, "running");
+
     // The command ran after the click, not before.
     const steps = runtime.runtime.sessions.flatMap((x) => x.results.flat());
     assert.equal(steps.find((r) => r.tool === "Bash")?.decision, "allow");
@@ -177,6 +223,141 @@ describe("compose with a second adapter only (no Lark)", () => {
     );
     assert.ok(ids.length > 0);
     for (const c of ids) assert.ok(c.startsWith(`${P}:`), c);
+  });
+
+  /**
+   * fushid composed over fake2, its owner's DM there from the adapter's first moment; `secret`: the bot
+   * secret is set (else a limited start).
+   */
+  const composed = (o: { secret: boolean; logs?: string[] }) => {
+    const home = mkdtempSync(join(tmpdir(), "fc2-"));
+    const paths = resolvePaths(home, "fushi");
+    mkdirSync(paths.personaDir, { recursive: true });
+    writeFileSync(paths.aclFile, ACL);
+    writeFileSync(paths.personaConfigFile, "adapter: fake2\n");
+    mkdirSync(paths.secretsDir, { recursive: true, mode: 0o700 });
+    chmodSync(paths.secretsDir, 0o700);
+    const setSecret = () =>
+      writeFileSync(paths.secretsFile, "FAKE2_BOT_TOKEN=t0ken-fake2-value\n", { mode: 0o600 });
+    if (o.secret) setSecret();
+    const fake2 = fakeAdapterModule(P, {
+      requiredSecrets: ["FAKE2_BOT_TOKEN"],
+      secretEnvPatterns: [/^FAKE2_/i],
+    });
+    const withDm: typeof fake2 = {
+      ...fake2,
+      create: (options) => {
+        const adapter = fake2.create(options) as FakeAdapter;
+        adapter.addDm("dm1", "owner", "home");
+        return adapter;
+      },
+    };
+    const fushid: Fushid = compose({
+      modules: { adapters: { [P]: withDm }, runtime: scriptedRuntimeModule(script) },
+      paths,
+      config: loadConfig(paths, { adapters: [P] }),
+      db: openRegistry(paths.registryFile),
+      notices: daemonNotices(),
+      startedAt: new Date(Date.now() - 60_000),
+      log: (m) => o.logs?.push(m),
+      exit: () => {},
+    });
+    stops.push(() => fushid.shutdown("console"));
+    return { fushid, fake2, setSecret };
+  };
+  type SentMsg = FakeAdapter["sent"][number];
+  const isControlsCard = (x: SentMsg) =>
+    x.op === "create" && x.message.form === "controls" && x.message.title === undefined;
+  const isStartedLine = (x: SentMsg) => x.op === "create" && textOf(x.message).startsWith("FUSHI started at");
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  /** Limited, stopped and started from the console, then the secret set: the lines wait for the chat. */
+  const startedWhileLimited = async () => {
+    const c = composed({ secret: false });
+    await c.fushid.daemon.start();
+    assert.equal(c.fushid.daemon.state, "limited");
+    c.fushid.console.killSwitch.stop("console");
+    c.fushid.console.killSwitch.start("console");
+    await wait(50);
+    // The secret is set: the adapter starts (the card's view sees it running), then connects.
+    c.setSecret();
+    await c.fushid.daemon.secretsChanged();
+    const chat = c.fake2.made[0]?.adapter;
+    assert.ok(chat);
+    await wait(50);
+    return chat;
+  };
+
+  /** The started line comes before the controls card, and there is one card. */
+  const lineThenCard = async (chat: FakeAdapter) => {
+    await until("the started line", () => chat.sent.some(isStartedLine));
+    await until("the controls card", () => chat.sent.some(isControlsCard));
+    const line = chat.sent.findIndex(isStartedLine);
+    const card = chat.sent.findIndex(isControlsCard);
+    assert.ok(line >= 0 && card > line, `started line at ${line}, controls card at ${card}`);
+    assert.equal(chat.sent[card]?.message.form === "controls" && chat.sent[card]?.message.state, "running");
+    assert.equal(chat.sent.filter(isControlsCard).length, 1);
+  };
+
+  it("a start while limited: at the first connection the controls card follows the started line", async () => {
+    const chat = await startedWhileLimited();
+    chat.restore();
+    await lineThenCard(chat);
+  });
+
+  it("a start while limited and a connection that flaps: the card still follows the started line", async () => {
+    const chat = await startedWhileLimited();
+    // Connected, dropped and connected again before the held lines are out.
+    chat.restore();
+    chat.drop();
+    chat.restore();
+    await lineThenCard(chat);
+  });
+
+  it("a clean shutdown marks the controls card down, through the outbox", async () => {
+    const logs: string[] = [];
+    const c = composed({ secret: true, logs });
+    await c.fushid.daemon.start();
+    const chat = c.fake2.made[0]?.adapter;
+    assert.ok(chat);
+    chat.restore();
+    await until("the controls card", () => chat.sent.some(isControlsCard));
+    const card = chat.sent.find(isControlsCard);
+    assert.ok(card);
+    await c.fushid.shutdown("console");
+    const last = chat.sent.filter((x) => x.messageId === card.messageId).at(-1);
+    assert.deepEqual([last?.op, last?.message.form === "controls" && last.message.state], ["edit", "down"]);
+    assert.deepEqual(
+      logs.filter((l) => l.startsWith("controls card:")),
+      [],
+    );
+  });
+
+  it("a reconnection during the shutdown changes nothing on the card: it ends on Down", async () => {
+    const logs: string[] = [];
+    const c = composed({ secret: true, logs });
+    await c.fushid.daemon.start();
+    const chat = c.fake2.made[0]?.adapter;
+    assert.ok(chat);
+    chat.restore();
+    await until("the controls card", () => chat.sent.some(isControlsCard));
+    const card = chat.sent.find(isControlsCard);
+    assert.ok(card);
+    // The connection comes back (again) just as the shutdown marks the card down: its `ensure()` follows.
+    const edit = chat.edit.bind(chat);
+    chat.edit = async (chatId, messageId, message) => {
+      if (message.form === "controls" && message.state === "down") chat.restore();
+      return edit(chatId, messageId, message);
+    };
+    await c.fushid.shutdown("console");
+    await wait(50);
+    const last = chat.sent.filter((x) => x.messageId === card.messageId).at(-1);
+    assert.deepEqual([last?.op, last?.message.form === "controls" && last.message.state], ["edit", "down"]);
+    assert.equal(chat.sent.filter(isControlsCard).length, 1);
+    assert.deepEqual(
+      logs.filter((l) => l.startsWith("controls card:")),
+      [],
+    );
   });
 
   it("loads nothing of the Lark adapter", async () => {

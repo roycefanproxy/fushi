@@ -8,6 +8,19 @@
 import type { ShutdownControl } from "../core/protocol/handlers.ts";
 
 export const SHUTDOWN_DEADLINE_MS = 15_000;
+/** The sessions' share of it (design §15: 10 of the 15 s). */
+export const SESSIONS_SHUTDOWN_MS = 10_000;
+/** What the steps after the sessions keep of it: the chat, the console and the registry. */
+const AFTER_SESSIONS_MS = 2_000;
+
+/**
+ * When the sessions' step must end: SESSIONS_SHUTDOWN_MS after it begins, and no later than
+ * AFTER_SESSIONS_MS before the shutdown's deadline. The controls card's step before it (at most 3 s) leaves
+ * the sessions their whole share: 3 + 10 + 2 = 15.
+ */
+export function sessionsDeadline(deadline: Date, now: number = Date.now()): Date {
+  return new Date(Math.min(deadline.getTime() - AFTER_SESSIONS_MS, now + SESSIONS_SHUTDOWN_MS));
+}
 
 /** fushid's exit codes (walkthrough launchagent.md §2). */
 export const EXIT = {
@@ -105,6 +118,11 @@ export class Shutdown implements ShutdownControl {
 
   active(): boolean {
     return this.#running !== undefined;
+  }
+
+  /** The names of the steps a shutdown by `by` runs, in order (nothing runs). */
+  stepNames(by: string, options: BeginOptions = {}): string[] {
+    return this.#o.steps(by, options).map((s) => s.name);
   }
 
   /** Who began the shutdown, once one began. */

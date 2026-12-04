@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { CONTROLS_SHUTDOWN_DEADLINE_MS } from "../src/core/adapter/controls.ts";
 import { loadConfig, resolvePaths } from "../src/core/config/load.ts";
 import { spawnProcess, spawnStreaming } from "../src/core/process/spawn.ts";
 import { HandlerError } from "../src/core/protocol/server.ts";
@@ -19,7 +20,15 @@ import { compose } from "../src/daemon/compose.ts";
 import { movedHome } from "../src/daemon/main.ts";
 import { BUILT_IN } from "../src/daemon/modules.ts";
 import { daemonNotices } from "../src/daemon/notices.ts";
-import { EXIT, runSteps, Shutdown, type ShutdownOutcome } from "../src/daemon/shutdown.ts";
+import {
+  EXIT,
+  runSteps,
+  SESSIONS_SHUTDOWN_MS,
+  SHUTDOWN_DEADLINE_MS,
+  Shutdown,
+  type ShutdownOutcome,
+  sessionsDeadline,
+} from "../src/daemon/shutdown.ts";
 import { protocolState, supervisorOf } from "../src/daemon/status.ts";
 import { LARK_ADAPTERS } from "./support/modules.ts";
 
@@ -106,6 +115,18 @@ describe("Shutdown", () => {
     await sleep(5);
     assert.deepEqual(seen, ["signal"]);
   });
+
+  it("gives the sessions their 10 s even after the controls card's step took its 3 s", () => {
+    const begun = Date.parse("2026-11-12T10:00:00.000Z");
+    const deadline = new Date(begun + SHUTDOWN_DEADLINE_MS);
+    // The card's step ended at once, or took its whole deadline: the sessions get their share either way.
+    for (const card of [0, CONTROLS_SHUTDOWN_DEADLINE_MS]) {
+      const now = begun + card;
+      assert.equal(sessionsDeadline(deadline, now).getTime() - now, SESSIONS_SHUTDOWN_MS);
+    }
+    // Later than that, they end 2 s before the deadline, for the chat, the console and the registry.
+    assert.equal(sessionsDeadline(deadline, begun + 4_000).getTime(), deadline.getTime() - 2_000);
+  });
 });
 
 describe("daemon.status while shutting down", () => {
@@ -145,6 +166,16 @@ describe("fushid's shutdown (compose)", () => {
     const before = fushid.console.status();
     assert.equal(before.state, "stopped");
     assert.equal(before.pid, process.pid);
+    // The controls card is marked down right after new work stops, while the outbox still takes its edit.
+    assert.deepEqual(fushid.stopper.stepNames("console"), [
+      "stop new work",
+      "controls card",
+      "keep unsent replies",
+      "stop routing",
+      "sessions",
+      "chat and console",
+      "registry",
+    ]);
     const outcome = await fushid.shutdown("console");
     assert.equal(outcome.ok, true, JSON.stringify(outcome));
     assert.deepEqual(exits, [0]);

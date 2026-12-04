@@ -222,6 +222,8 @@ export interface ControlsListener {
  * Before `daemon.start()`, so the change at the end of the start isn't missed: the controls card hears
  * every lifecycle change (limited, running, adapter_disconnected), every kill-switch change and every
  * `session.updated` (a session started or stopped changes the count it shows). Returns the unsubscribe.
+ * A kill-switch start's change edits nothing: the owner commands hold the card as the start commits and
+ * post a fresh one after the started line (`ControlsCard.hold`, `repost`).
  */
 export function reportControls(
   c: Pick<Console, "hub" | "killSwitch">,
