@@ -268,7 +268,7 @@ export const PersonaConfig = z
                 .regex(/^(?:~\/|\/)[^\0]*$/, "an absolute or ~/ folder")
                 .refine((d) => !d.split("/").includes(".."), "no .. in the folder")
                 .describe(
-                  "A folder on this machine holding the pack (its `pack.yaml` at the top), one FUSHI's sessions and tools can't write: never the home folder itself, FUSHI's home, a temp or shared folder, `~/Downloads` or `~/Desktop`, or a folder a session or a loaded tool may write. A shared repo checkout brings other people's commits with each `git pull`: each card shows them.",
+                  "A folder on this machine holding the pack (its `pack.yaml` at the top), one FUSHI's sessions and tools can't write: never the home folder itself, FUSHI's home, a temp or shared folder, `~/Downloads` or `~/Desktop`, or a folder a session or a loaded tool may write. A shared repo checkout brings other people's commits with each `git pull`: each card shows them. Registered through FUSHI (`config_request`), the folder is checked first: it must be there with a `pack.yaml` naming this pack, and the card shows its version.",
                 ),
             })
             .strict(),

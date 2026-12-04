@@ -1,5 +1,6 @@
 // Packs, through FUSHI (owner decision 2026-12-03; src/core/packs/install.ts): an owner DM session's
-// `pack_request`. `show` lists the registered pack sources against what is installed, with no card. An
+// `pack_request`. `show` lists the installed packs and where each came from, the registered sources with
+// what each holds now, and the change that registers a missing one (2026-12-04), with no card. An
 // `install` is refused before any card unless it is on the owner's own message in the DM, from a session
 // that read no outside content (`packRefusal`); one the plan won't ask for (no registered source, a bundled
 // pack, a source that doesn't load, the installed version already) is refused there too. Otherwise the

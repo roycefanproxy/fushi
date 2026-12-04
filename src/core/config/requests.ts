@@ -18,6 +18,13 @@
 // tool's target); any other is the owner's own. The owner's identity, the ACL, secrets, the kill switch and
 // the cards themselves live outside these files and no request reaches them.
 //
+// A pack source a change adds or changes is checked by fushid itself (src/core/packs/source-dir.ts
+// `checkPackSource`, owner decision 2026-12-04), against the live limits an install card uses (the write
+// grants and writable folders) and the pinned snapshots: a folder only the owner writes, no link a session
+// could repoint, there, with a pack.yaml at its top naming the pack. One that isn't is refused in fushid's
+// own words (naming a subfolder that holds the pack); the card says the version it held. A session never
+// needs to look into the folder itself, and nothing written in it reaches the session.
+//
 // A plan pins the request: the file's sha256 before and after, stored with the approval with the card's
 // text. The card names key paths only in its summary (which the audit keeps); values appear only in its
 // change block. The owner's tap applies exactly that: the file must still be the one the card was made
@@ -26,12 +33,18 @@
 // restarts to load it, on trial.
 import { statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { type Document, isMap, isSeq, parse, parseDocument } from "yaml";
 import { canonicalJson } from "../canonical.ts";
 import { BUNDLED_PACKS } from "../packs/load.ts";
-import { sourceDirProblem, sourceLimits } from "../packs/source-dir.ts";
+import {
+  checkPackSource,
+  type PackSource,
+  type SourceCheck,
+  sourceLimits,
+  sourceWhere,
+} from "../packs/source-dir.ts";
 import { researchReadiness } from "../research/config.ts";
 import { ConfigError, type Paths, resolveRepo, stampOf } from "./load.ts";
 import { PersonaConfig, RepoRegistry, remoteProblem } from "./schema.ts";
@@ -391,9 +404,22 @@ export interface ConfigRequestsOptions {
   blocked?: () => string | undefined;
   /** Notes on the repos as fushid would load them after the change (coding refused, and why). */
   reposNotes?: (raw: RepoRegistry) => string[];
+  /**
+   * What a pack source holds now (src/core/packs/install.ts `PackRequests.check`: the live write grants and
+   * writable folders, the pinned snapshots). Default: a folder checked against the fixed limits only; a
+   * skills source's path not checked.
+   */
+  checkPackSource?: (name: string, source: PackSource) => SourceCheck;
   /** After a change is written: fushid restarts shortly, to load it on trial. */
   restart: (r: ConfigChangeRecord) => void;
   now?: () => Date;
+}
+
+/** A pack source the change adds or changes, as fushid found it (one with a problem is refused). */
+interface CheckedSource {
+  name: string;
+  source: PackSource;
+  check: Exclude<SourceCheck, { state: "problem" }>;
 }
 
 /** The file as read and the change applied to it in memory. */
@@ -406,6 +432,8 @@ interface Computed {
   afterRaw: unknown;
   beforeParsed: unknown;
   afterParsed: unknown;
+  /** config.yaml: the pack sources it adds or changes, each checked. */
+  sources: CheckedSource[];
 }
 
 type Refusal = { ok: false; reason: string };
@@ -413,10 +441,14 @@ type Refusal = { ok: false; reason: string };
 export class ConfigRequests {
   readonly #o: ConfigRequestsOptions;
   readonly #now: () => Date;
+  readonly #checkSource: (name: string, source: PackSource) => SourceCheck;
 
   constructor(o: ConfigRequestsOptions) {
     this.#o = o;
     this.#now = o.now ?? (() => new Date());
+    this.#checkSource =
+      o.checkPackSource ??
+      ((name, source) => checkPackSource(name, source, { limits: sourceLimits(homedir(), o.paths.home) }));
   }
 
   /** `show`: the file as it is, and the places a request may change. */
@@ -595,11 +627,15 @@ export class ConfigRequests {
     }
     const parsed = schema.safeParse(afterRaw);
     if (!parsed.success) return { ok: false, reason: `${name} wouldn't load: ${issueLine(parsed.error)}` };
-    const why =
-      target === "config"
-        ? configProblem(was.data as PersonaConfig, parsed.data as PersonaConfig, this.#o.paths.home)
-        : this.#reposProblem(was.data as RepoRegistry, parsed.data as RepoRegistry);
-    if (why) return { ok: false, reason: why };
+    let sources: CheckedSource[] = [];
+    if (target === "config") {
+      const r = configProblem(was.data as PersonaConfig, parsed.data as PersonaConfig, this.#checkSource);
+      if (typeof r === "string") return { ok: false, reason: r };
+      sources = r;
+    } else {
+      const why = this.#reposProblem(was.data as RepoRegistry, parsed.data as RepoRegistry);
+      if (why) return { ok: false, reason: why };
+    }
     return {
       ok: true,
       text,
@@ -610,6 +646,7 @@ export class ConfigRequests {
       afterRaw,
       beforeParsed: was.data,
       afterParsed: parsed.data,
+      sources,
     };
   }
 
@@ -659,9 +696,16 @@ export class ConfigRequests {
     const diff = diffLines(target, c.beforeRaw, c.afterRaw);
     const summary = `${name}: ${opsPaths(target, ops)}`.slice(0, 300);
     const notes = target === "repos" ? (this.#o.reposNotes?.(c.afterParsed as RepoRegistry) ?? []) : [];
+    // What each pack source it adds or changes holds now, as fushid checked it.
+    const checked = c.sources.map(({ name: pack, source, check }) =>
+      check.state === "holds"
+        ? `- Pack source \`${pack}\`: the ${sourceWhere(source)}${check.commit ? ` at ${check.commit.slice(0, 12)}` : ""} held pack \`${pack}\` ${check.version} (its pack.yaml) when this card was made. What it holds at an install, tool by tool and file by file, is on that install's own card.`
+        : `- Pack source \`${pack}\`: not checked yet: ${check.reason}.`,
+    );
     const detail = [
       summary,
       ...(widens.length > 0 ? ["**Widens access:**", ...widens.map((w) => `- ⚠ ${w}`)] : []),
+      ...(checked.length > 0 ? ["**Checked by FUSHI:**", ...checked] : []),
       "**The change:**",
       "```",
       ...diff,
@@ -720,27 +764,31 @@ function statMode(file: string): number {
 
 /**
  * config.yaml after the change: a skill source FUSHI writes is a remote git fetches safely; a pack source is
- * no bundled pack's, and its folder one only the owner writes (src/core/packs/source-dir.ts; the install
- * checks it again, with the write grants and repos' folders, at each card).
+ * no bundled pack's, and each one the change adds or changes holds the pack now (`check`: a folder only the
+ * owner writes, there, its pack.yaml naming the pack; the install checks it all again at each card). Why
+ * not, or the sources as checked.
  */
-function configProblem(before: PersonaConfig, after: PersonaConfig, fushiHome: string): string | undefined {
+function configProblem(
+  before: PersonaConfig,
+  after: PersonaConfig,
+  check: (name: string, source: PackSource) => SourceCheck,
+): string | CheckedSource[] {
+  const checked: CheckedSource[] = [];
   for (const [name, src] of Object.entries(after.packSources)) {
     if (BUNDLED_PACKS.has(name)) return `pack ${name} is bundled with FUSHI: it has no source`;
     if ("source" in src && !(src.source in after.skills.sources))
       return `pack source ${name}: \`${src.source}\` isn't one of skills.sources`;
-    if ("dir" in src && !isDeepStrictEqual(before.packSources[name], src)) {
-      const dir = src.dir.startsWith("~/") ? join(homedir(), src.dir.slice(2)) : src.dir;
-      const why = sourceDirProblem(dir, sourceLimits(homedir(), fushiHome));
-      if (why)
-        return `pack source ${name}: the folder ${src.dir} is ${why}: a pack source is a folder FUSHI's sessions and tools can't write`;
-    }
+    if (isDeepStrictEqual(before.packSources[name], src)) continue;
+    const r = check(name, src);
+    if (r.state === "problem") return `pack source ${name}: ${r.reason}`;
+    checked.push({ name, source: src, check: r });
   }
   for (const [id, s] of Object.entries(after.skills.sources)) {
     if (before.skills.sources[id]?.git === s.git) continue;
     const why = remoteProblem(s.git);
     if (why) return `skills source ${id}: ${why}`;
   }
-  return undefined;
+  return checked;
 }
 
 /** One setup command FUSHI may write: its program, its words, and the flags it may add. */

@@ -2,7 +2,13 @@
 // config-requests.md §3): what an owner DM session's `pack_request` shows and asks for. A pack comes only
 // from the source config.yaml registers for it (`packSources.<name>`: a folder on this machine, or a folder
 // in a skills source at the commit the lock pins), never from a path the session names, and never a bundled
-// pack. `show` lists each registered source against what is installed.
+// pack.
+//
+// `show` says everything a session needs, so it never looks into a pack's folder itself (owner decision
+// 2026-12-04): each installed pack with its version, folder, whether it loads and where FUSHI installed it
+// from (a record each install writes into the pack's folder, `INSTALLED_FROM`); each registered source with
+// what it holds now (./source-dir.ts `checkPackSource`) against the installed files; and for a pack with no
+// source, the exact `config_request` change that registers one.
 //
 // `install` is planned read-only first. The source folder must be one only the owner writes
 // (./source-dir.ts). Its files are read as the loader reads a pack (regular files, dot-files left out, each
@@ -28,7 +34,7 @@
 // names), the staging folder into place, the packs' live reload held until the restart. A change record goes
 // first (../config/trial.ts), and fushid restarts to run the new version on trial: if it doesn't come back
 // healthy, the old folder goes back on its own (a swap cut off between its renames, too, at the next start).
-import { randomBytes } from "node:crypto";
+import { createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -45,8 +51,9 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parse } from "yaml";
+import { z } from "zod";
 import { canonicalJson } from "../canonical.ts";
-import type { PersonaConfig } from "../config/schema.ts";
+import { type PersonaConfig, SOURCE_ID } from "../config/schema.ts";
 import {
   type ConfigChangeRecord,
   changeRecordFile,
@@ -55,7 +62,7 @@ import {
   writeChangeRecord,
 } from "../config/trial.ts";
 import { manifestHash, taintHash } from "../manifests/hash.ts";
-import type { ToolSpec } from "../manifests/schema.ts";
+import { isPackVersion, PACK_VERSION_MAX, type ToolSpec } from "../manifests/schema.ts";
 import {
   argLoosening,
   changedLines,
@@ -78,13 +85,24 @@ import {
   type LoadedPack,
   type PackLoad,
   packDirHash,
+  readBounded,
   readPackDir,
 } from "./load.ts";
 import { PolicyFile } from "./policy.ts";
-import { type SourceLimits, sourceDirProblem } from "./source-dir.ts";
+import {
+  checkPackSource,
+  type PackSource,
+  packYamlTop,
+  type SourceCheck,
+  type SourceLimits,
+  sourceDirPath,
+  sourcePathProblem,
+  sourceWhere,
+} from "./source-dir.ts";
 import type { SnapshotInfo } from "./sources.ts";
 
 export { PACK_LINE_MAX, toolLines } from "./card.ts";
+export type { PackSource } from "./source-dir.ts";
 
 /** A source's pack, at most. */
 export const MAX_PACK_FILES = 2_000;
@@ -101,8 +119,91 @@ export const PACK_WIDEN_MAX_LINES = 30;
 export const PACK_RESTART_DELAY_S = 15;
 
 const PACK_NAME = /^[a-z][a-z0-9-]{0,63}$/;
+/** `show` lists at most this many folders of the packs folder. */
+const SHOW_MAX_PACKS = 50;
 
-export type PackSource = PersonaConfig["packSources"][string];
+/**
+ * fushid's record of where an installed version came from: a dot-file in the pack's folder, written into
+ * the staging folder before the swap. The loader and every pack hash leave dot-files out, and a source's own
+ * dot-files are never copied by an install; it moves with its folder (to the backups, back on a rollback), so
+ * it always describes the files beside it. A pack put there by hand has none.
+ *
+ * A copy by hand can bring a record, though, and the files' hash is a plain sha256 anyone can compute: so
+ * the record carries an HMAC under a key derived from the registry's own (`packRecordKey`), which no session,
+ * and no pack author who only ships files, can read. Installed pack tools can read the registry today (their
+ * sandbox denies only writes to FUSHI's home); a separate hardening change will deny that. A record that
+ * doesn't verify (another machine's,
+ * a pack author's, edited) says nothing: it reads as none.
+ */
+export const INSTALLED_FROM = ".installed-from.json";
+const RECORD_MAC_LABEL = "fushi pack install record v1";
+
+/**
+ * The key an install record is signed with: derived (HKDF) from the registry's own secret key
+ * (`daemon_state.fingerprint_key`), so it needs no new secret and can't be mistaken for that key's other use.
+ */
+export function packRecordKey(registryKey: Buffer): Buffer {
+  return Buffer.from(hkdfSync("sha256", registryKey, Buffer.alloc(0), RECORD_MAC_LABEL, 32));
+}
+
+/** A record's MAC: over its fields but `mac`, canonical. */
+function recordMac(key: Buffer, body: Omit<InstalledFrom, "mac">): string {
+  return createHmac("sha256", key).update(`${RECORD_MAC_LABEL}\0`).update(canonicalJson(body)).digest("hex");
+}
+
+/** A folder as config.yaml's `packSources.<name>.dir` takes it from FUSHI: one printable line, no markup. */
+const RECORD_DIR = z
+  .string()
+  .min(2)
+  .max(500)
+  .regex(/^(?:~\/|\/)[\x20-\x7e]*$/)
+  .refine((d) => !/[`<>]/.test(d) && !d.split("/").includes(".."));
+
+const InstalledFrom = z
+  .object({
+    pack: z.string().regex(PACK_NAME),
+    version: z.string().max(PACK_VERSION_MAX).refine(isPackVersion),
+    /** The files' hash as installed (`filesHash`): a folder changed by hand since no longer matches. */
+    hash: z.string().regex(/^[0-9a-f]{64}$/),
+    /**
+     * The source as config.yaml registered it (held to `packSources`' rules, so a record copied in by hand
+     * can't put other text in front of a session); a skills source's with the commit it was read at.
+     */
+    from: z.union([
+      z.object({ dir: RECORD_DIR }).strict(),
+      z
+        .object({
+          source: z.string().regex(SOURCE_ID),
+          path: z
+            .string()
+            .max(200)
+            .regex(/^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/)
+            .refine((q) => !q.split("/").some((x) => x === "." || x === "..")),
+          commit: z.string().regex(/^[0-9a-f]{7,64}$/),
+        })
+        .strict(),
+    ]),
+    at: z.string().regex(/^\d{4}-\d{2}-\d{2}T[0-9:.]+Z$/),
+    /** HMAC-SHA256 of the rest under `packRecordKey`: only this fushid writes one that verifies. */
+    mac: z.string().regex(/^[0-9a-f]{64}$/),
+  })
+  .strict();
+export type InstalledFrom = z.infer<typeof InstalledFrom>;
+
+/** A pack folder's install record, or undefined: none, or not one this fushid wrote (it doesn't verify). */
+export function readInstalledFrom(packDir: string, key: Buffer): InstalledFrom | undefined {
+  try {
+    const buf = readBounded(join(packDir, INSTALLED_FROM), 4096);
+    if (buf === undefined) return undefined;
+    const r = InstalledFrom.safeParse(JSON.parse(buf.toString("utf8")));
+    if (!r.success) return undefined;
+    const { mac, ...body } = r.data;
+    const want = Buffer.from(recordMac(key, body), "hex");
+    return timingSafeEqual(want, Buffer.from(mac, "hex")) ? r.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export interface PackRequestInput {
   action: "show" | "install";
@@ -165,7 +266,7 @@ export interface PackRequestsOptions {
   backupsDir: string;
   /** The persona folder: where the change record goes. */
   personaDir: string;
-  config: () => Pick<PersonaConfig, "packs" | "packSources" | "sessions">;
+  config: () => Pick<PersonaConfig, "packs" | "packSources" | "sessions" | "skills">;
   /** A skills source's snapshot at the lock's pin, or undefined. */
   snapshot: (sourceId: string) => SnapshotInfo | undefined;
   /**
@@ -177,6 +278,11 @@ export interface PackRequestsOptions {
   live: () => PackLoad;
   /** Where a source folder may not be (./source-dir.ts): read at each plan. */
   sourceLimits: () => SourceLimits;
+  /**
+   * The key install records are signed with (`packRecordKey`); undefined when it can't be had now (the
+   * registry unreadable): records then read as none, and an install writes none.
+   */
+  recordKey: () => Buffer | undefined;
   /** The packs' live reload (the 15 s watch): held from the swap until the restart, resumed if it fails. */
   watch?: { pause: () => void; resume: () => void };
   /** Why no change can be made now (an upgrade, another change on trial), or undefined. */
@@ -220,36 +326,224 @@ export class PackRequests {
     this.#now = o.now ?? (() => new Date());
   }
 
-  /** `show`: each registered source against the installed pack. */
+  /**
+   * `show` (see the header): the installed packs, the registered sources and what each holds now, and the
+   * exact change that registers a missing source. Reads only.
+   */
   show(): { ok: boolean; text: string } {
     const c = this.#o.config();
-    const names = Object.keys(c.packSources).sort();
-    if (names.length === 0)
-      return {
-        ok: true,
-        text: "No pack sources are registered: config.yaml's `packSources` names none (a `config_request` adds one, on the owner's tap).",
-      };
-    const lines = names.map((name) => {
-      const src = c.packSources[name] as PackSource;
-      const where =
-        "dir" in src ? `folder ${src.dir}` : `${src.path} in skills source ${src.source} (at the lock's pin)`;
-      let installed = "not installed";
-      try {
-        const h = packDirHash(join(this.#o.homeDir, name));
-        if (existsSync(join(this.#o.homeDir, name)))
-          installed = `installed ${this.#version(name) ?? "?"} (${h.slice(0, 12)})`;
-      } catch (err) {
-        installed = `installed, unreadable: ${(err as Error).message.slice(0, 120)}`;
+    const live = this.#o.live();
+    const home = this.#o.homeDir;
+    const out: string[] = [];
+
+    // The installed packs: the packs folder's own, then a listed pack with no folder, then the bundled ones.
+    // Every line is fushid's own wording, the pack's name and version, and the folders FUSHI chose: nothing
+    // from a pack's files, the loader's reasons or an install record but its checked fields.
+    const entries = packEntries(home);
+    const folders = entries.filter((e) => e.kind === "folder").map((e) => e.name);
+    const hashes = new Map<string, string | Error>();
+    /** An installed folder's files hash (an Error when it can't be read); undefined: not installed. */
+    const installedHash = (name: string): string | Error | undefined => {
+      if (!folders.includes(name)) return undefined;
+      if (!hashes.has(name))
+        try {
+          hashes.set(name, packDirHash(join(home, name)));
+        } catch (err) {
+          hashes.set(name, err as Error);
+        }
+      return hashes.get(name);
+    };
+    const lines: string[] = [];
+    for (const e of entries.slice(0, SHOW_MAX_PACKS)) {
+      const dir = join(home, e.name);
+      if (BUNDLED_PACKS.has(e.name)) {
+        lines.push(
+          `- ${code(tildeOf(dir))}: ignored, ${e.name} is bundled with FUSHI (the bundled one loads).`,
+        );
+        continue;
       }
-      const listed = c.packs.includes(name) ? "" : "; not in config.yaml's `packs`, so not loaded";
-      return `- ${name}: from ${where}; ${installed}${listed}`;
-    });
-    return { ok: true, text: ["Pack sources:", ...lines].join("\n") };
+      if (e.kind !== "folder") {
+        lines.push(
+          `- ${code(e.name)}: ${code(tildeOf(dir))} is ${e.kind === "link" ? "a link" : "not a folder"}, so the loader refuses it (a pack is a real folder in the packs folder)${c.packs.includes(e.name) ? "" : "; config.yaml's `packs` doesn't list it"}.`,
+        );
+        continue;
+      }
+      const hash = installedHash(e.name) as string | Error;
+      const loaded = live.packs.find((x) => x.name === e.name && !x.bundled);
+      const top = loaded ? undefined : packYamlTop(dir);
+      const version =
+        loaded && isPackVersion(loaded.version)
+          ? loaded.version
+          : typeof top === "object" && isPackVersion(top.version)
+            ? top.version
+            : "(version unknown)";
+      const status = loaded
+        ? "loaded"
+        : live.refused.some((x) => x.name === e.name)
+          ? "not loaded: the loader refuses it (FUSHI's pack notice in the owner's DM, and `fushi status`, say why)"
+          : c.packs.includes(e.name)
+            ? "not loaded"
+            : "not loaded: config.yaml's `packs` doesn't list it";
+      const rec = this.#record(e.name, hash);
+      const origin =
+        rec.state === "ok"
+          ? `installed by FUSHI from ${recordWhere(rec.rec)} on ${rec.rec.at.slice(0, 10)}`
+          : rec.state === "changed"
+            ? "its files don't match FUSHI's install record (changed since, or copied in with it), so where it came from isn't known"
+            : rec.state === "source-gone"
+              ? "installed by FUSHI from a skills source config.yaml no longer lists"
+              : "where it came from isn't recorded (put there by hand, or installed before FUSHI kept that record)";
+      const unreadable = hash instanceof Error ? `; its files can't be read: ${readProblem(hash)}` : "";
+      lines.push(`- ${code(e.name)} ${version} in ${code(tildeOf(dir))}: ${status}; ${origin}${unreadable}.`);
+    }
+    if (entries.length > SHOW_MAX_PACKS)
+      lines.push(`- … and ${entries.length - SHOW_MAX_PACKS} more, not listed.`);
+    const present = new Set(entries.map((e) => e.name));
+    for (const name of c.packs)
+      if (!BUNDLED_PACKS.has(name) && !present.has(name))
+        lines.push(
+          `- ${code(name)}: listed in config.yaml's \`packs\`, but not installed (no folder ${code(tildeOf(join(home, name)))}).`,
+        );
+    out.push(
+      ...(lines.length > 0
+        ? [`Installed packs (in ${code(tildeOf(home))}):`, ...lines]
+        : [`No packs are installed in ${code(tildeOf(home))}.`]),
+    );
+    const bundled = live.packs.filter((x) => x.bundled);
+    if (bundled.length > 0)
+      out.push(
+        `Bundled with FUSHI (an upgrade brings their new versions; they take no source): ${bundled.map((x) => `${x.name} ${x.version}`).join(", ")}.`,
+      );
+
+    // The registered sources, each checked now.
+    const sources = Object.keys(c.packSources).sort();
+    out.push("");
+    if (sources.length === 0)
+      out.push("No pack sources are registered: config.yaml's `packSources` names none.");
+    else {
+      out.push("Pack sources (config.yaml's `packSources`):");
+      for (const name of sources)
+        out.push(
+          this.#sourceLine(
+            name,
+            c.packSources[name] as PackSource,
+            entries.some((e) => e.name === name && e.kind !== "folder") ? "not-folder" : installedHash(name),
+            c.packs,
+          ),
+        );
+    }
+
+    // The exact change that registers a missing source: for each installed or listed pack with none.
+    const missing = [...new Set([...folders, ...c.packs])]
+      .filter((n) => !BUNDLED_PACKS.has(n) && !(n in c.packSources))
+      .sort();
+    if (missing.length > 0) {
+      out.push(
+        "",
+        "Packs with no registered source: propose the change shown with `config_request` to register one (fushid checks the folder itself; the owner's card shows what it holds):",
+      );
+      for (const name of missing.slice(0, SHOW_MAX_PACKS))
+        out.push(this.#registerLine(name, installedHash(name)));
+    } else if (sources.length === 0)
+      out.push(
+        "",
+        `To install a new pack, register its source first: ask the owner which folder holds the pack (its pack.yaml at the top), then propose ${code(registerChange("<pack name>", { dir: "<the folder holding its pack.yaml>" }))} with \`config_request\`.`,
+      );
+    out.push(
+      "",
+      "fushid checks a source itself when a `config_request` proposes it: the folder must be one only the owner writes, be there, and hold a pack.yaml at its top naming the pack. A refusal says what's wrong (and names a subfolder that holds the pack, if one does), and the owner's card shows the version it holds. So never look into a pack's folder or its repo yourself (Bash, git, file reads): what that reads can count as outside content, and a conversation that read outside content can't change config.yaml or install a pack.",
+    );
+    return { ok: true, text: out.join("\n") };
   }
 
-  #version(name: string): string | undefined {
-    const p = this.#o.live().packs.find((x) => x.name === name);
-    return p?.version;
+  /**
+   * An installed folder's install record, used only when it describes these files (its hash is theirs) and
+   * names a source config.yaml still has: a record copied in by hand with other files says nothing.
+   */
+  #record(
+    name: string,
+    hash: string | Error | undefined,
+  ):
+    | { state: "ok"; rec: InstalledFrom }
+    | { state: "none" }
+    | { state: "changed" }
+    | { state: "source-gone" } {
+    const key = this.#o.recordKey();
+    const rec = key ? readInstalledFrom(join(this.#o.homeDir, name), key) : undefined;
+    if (!rec || rec.pack !== name) return { state: "none" };
+    if (typeof hash !== "string" || rec.hash !== hash) return { state: "changed" };
+    if ("source" in rec.from && !(rec.from.source in this.#o.config().skills.sources))
+      return { state: "source-gone" };
+    return { state: "ok", rec };
+  }
+
+  /** What a source holds now for pack `name` (./source-dir.ts), with the live limits and the pinned snapshots. */
+  check(name: string, source: PackSource): SourceCheck {
+    return checkPackSource(name, source, { limits: this.#o.sourceLimits(), snapshot: this.#o.snapshot });
+  }
+
+  /** One registered source: what it holds now against the installed files, and what to do about it. */
+  #sourceLine(
+    name: string,
+    source: PackSource,
+    installed: string | Error | "not-folder" | undefined,
+    listed: readonly string[],
+  ): string {
+    const head = `- ${code(name)} from ${sourceWhere(source)}`;
+    if (BUNDLED_PACKS.has(name))
+      return `${head}: never used, ${name} is bundled with FUSHI (an upgrade brings it).`;
+    const r = this.check(name, source);
+    if (r.state === "unchecked") return `${head}: ${r.reason}.`;
+    if (r.state === "problem") {
+      const key = "dir" in source ? "dir" : "path";
+      const to = r.suggest ?? `<the folder holding ${name}'s pack.yaml>`;
+      return `${head}: not usable now: ${r.reason}. To point it at ${r.suggest ? "that folder" : "the right folder (ask the owner which)"}, propose ${code(JSON.stringify({ action: "change", file: "config", ops: [{ op: "set", path: ["packSources", name, key], value: to }] }))} with \`config_request\`.`;
+    }
+    const at = r.commit ? ` at ${r.commit.slice(0, 12)}` : "";
+    let state: string;
+    try {
+      const h = filesHash(readPackDir(r.from, { files: MAX_PACK_FILES, bytes: MAX_PACK_BYTES }));
+      const load = listed.includes(name)
+        ? ""
+        : `; it loads once config.yaml's \`packs\` lists ${code(name)} (a \`config_request\`)`;
+      state =
+        installed === undefined
+          ? `not installed: \`install\` (pack ${code(name)}) asks the owner to install it${load}`
+          : installed === "not-folder"
+            ? "the installed entry isn't a real folder (the loader refuses it): the owner fixes that at the terminal first"
+            : installed instanceof Error
+              ? "the installed folder can't be read, so it can't be compared"
+              : h === installed
+                ? "the same files as installed: nothing to install"
+                : `different files from the installed ones: \`install\` (pack ${code(name)}) asks the owner to update it${load}`;
+    } catch (err) {
+      state = `but it doesn't read as a pack: ${readProblem(err)}`;
+    }
+    return `${head}${at}: holds ${name} ${r.version}; ${state}.`;
+  }
+
+  /**
+   * The exact change that registers a source for installed pack `name`: from its install record when that
+   * describes these files, checked now; else with a placeholder folder.
+   */
+  #registerLine(name: string, hash: string | Error | undefined): string {
+    const r0 = this.#record(name, hash);
+    const placeholder = { dir: `<the folder holding ${name}'s pack.yaml>` };
+    const unknown = `propose ${code(registerChange(name, placeholder))} with the folder the owner names, or one you have reason to think holds it (fushid checks it and says what's wrong)`;
+    if (r0.state !== "ok")
+      return `- ${code(name)}: ${r0.state === "none" ? "where it came from isn't recorded" : "where it came from isn't known"}: ${unknown}.`;
+    const rec = r0.rec;
+    const was: PackSource =
+      "dir" in rec.from ? { dir: rec.from.dir } : { source: rec.from.source, path: rec.from.path };
+    const r = this.check(name, was);
+    const from = `FUSHI installed it from ${recordWhere(rec)}`;
+    if (r.state === "holds")
+      return `- ${code(name)}: ${code(registerChange(name, was))} (${from}; it holds ${name} ${r.version} now).`;
+    if (r.state === "unchecked")
+      return `- ${code(name)}: ${code(registerChange(name, was))} (${from}; ${r.reason}).`;
+    if (r.suggest)
+      return `- ${code(name)}: ${code(registerChange(name, "dir" in was ? { dir: r.suggest } : { source: (was as { source: string }).source, path: r.suggest }))} (${from}, but ${r.reason}).`;
+    return `- ${code(name)}: ${from}, but ${r.reason}: ask the owner which folder holds it now, then ${unknown.replace(" with the folder the owner names, or one you have reason to think holds it", " with that folder")}.`;
   }
 
   /** The guard's look before any card: why this install isn't asked, or its pinned input and card. */
@@ -300,15 +594,33 @@ export class PackRequests {
           rmSync(join(this.#o.homeDir, n), { recursive: true, force: true });
     } catch {}
     const staging = join(this.#o.homeDir, `.staging-${p.name}-${randomBytes(4).toString("hex")}`);
+    const now = this.#now();
     try {
       writeTree(staging, p.files, p.modes);
       if (packDirHash(staging) !== p.candidate)
         throw new Error("the staged copy doesn't hash as the card's version");
+      // Where this version came from, for `show`: beside the files, outside every hash, signed.
+      const body: Omit<InstalledFrom, "mac"> = {
+        pack: p.name,
+        version: p.next.version,
+        hash: p.candidate,
+        from:
+          "dir" in p.source
+            ? { dir: p.source.dir }
+            : { source: p.source.source, path: p.source.path, commit: p.commit as string },
+        at: now.toISOString(),
+      };
+      const key = this.#o.recordKey();
+      if (key)
+        writeFileSync(
+          join(staging, INSTALLED_FROM),
+          `${JSON.stringify({ ...body, mac: recordMac(key, body) } satisfies InstalledFrom, null, 2)}\n`,
+          { flag: "wx", mode: 0o600 },
+        );
     } catch (err) {
       rmSync(staging, { recursive: true, force: true });
       return no(`the new version couldn't be staged: ${(err as Error).message}`);
     }
-    const now = this.#now();
     const keep = join(this.#o.backupsDir, p.name);
     const had = existsSync(target);
     const backup = had ? uniqueIn(keep, stamp(now)) : null;
@@ -376,7 +688,12 @@ export class PackRequests {
     let from: string;
     let commit: string | undefined;
     if ("dir" in source) {
-      from = source.dir.startsWith("~/") ? join(homedir(), source.dir.slice(2)) : source.dir;
+      // Normalised (a trailing `/` or `/.` names the same folder), then checked as a registration is: its
+      // real path one only the owner writes, no link itself, no link on the way that a session could repoint.
+      // The real path the check resolved is the one read: never walked again.
+      const p = sourcePathProblem(sourceDirPath(source.dir), this.#o.sourceLimits());
+      if ("problem" in p) return { ok: false, reason: `the pack's source folder ${source.dir} ${p.problem}` };
+      from = p.real;
     } else {
       const snap = this.#o.snapshot(source.source);
       if (!snap)
@@ -400,22 +717,17 @@ export class PackRequests {
       return { ok: false, reason: `the pack's source ${from} isn't a folder` };
     if ("source" in source) {
       const snap = this.#o.snapshot(source.source) as SnapshotInfo;
-      if (!realpathSync(from).startsWith(realpathSync(snap.tree)))
+      const real = realpathSync.native(from);
+      if (!real.startsWith(`${realpathSync.native(snap.tree)}/`))
         return { ok: false, reason: "the pack's path leaves the source's tree" };
-    } else {
-      // A folder only the owner writes: a session that can write it could change what the next card shows.
-      const why = sourceDirProblem(from, this.#o.sourceLimits());
-      if (why)
-        return {
-          ok: false,
-          reason: `the pack's source folder ${source.dir} is ${why}: a pack source is a folder FUSHI's sessions and tools can't write (not FUSHI's home, a temp or shared folder, Downloads or Desktop, a folder sessions or a loaded tool may write, or the home folder itself)`,
-        };
+      from = real;
     }
     let files: Map<string, Buffer>;
     try {
       files = readPackDir(from, { files: MAX_PACK_FILES, bytes: MAX_PACK_BYTES });
     } catch (err) {
-      return { ok: false, reason: `the source doesn't read as a pack: ${(err as Error).message}` };
+      // fushid's own words: a name in the folder never reaches the session (`readProblem`).
+      return { ok: false, reason: `the source doesn't read as a pack: ${readProblem(err)}` };
     }
     // Text a card shows as it is: no file name, skill file, knowledge doc or policy.yaml holds a character
     // the owner can't see and a model reads (tag characters, bidi controls, zero-width ones, …).
@@ -429,7 +741,7 @@ export class PackRequests {
     try {
       installedFiles = existsSync(target) ? readPackDir(target) : new Map();
     } catch (err) {
-      return { ok: false, reason: `the installed pack ${name} can't be read: ${(err as Error).message}` };
+      return { ok: false, reason: `the installed pack ${name} can't be read: ${readProblem(err)}` };
     }
     const installed = filesHash(installedFiles);
     if (candidate === installed)
@@ -487,9 +799,9 @@ export class PackRequests {
           ...(prevRefused ? { prevRefused } : {}),
         },
       };
-    } catch (err) {
+    } catch {
       cleanup();
-      return { ok: false, reason: `the source couldn't be checked: ${(err as Error).message}` };
+      return { ok: false, reason: "the source couldn't be checked: loading it failed" };
     }
   }
 
@@ -1029,6 +1341,64 @@ function pinNote(
   const h = taintHash(next);
   if (entry.hash === h) return `clean (your pin, ${h})`;
   return `clean pin LAPSES: your pin is for ${entry.hash}, this version is ${h}${prev ? ` (was ${taintHash(prev)})` : ""}; its results mark sessions again until you pin the new hash yourself`;
+}
+
+/** An entry of the packs folder named as a pack: a real folder, a link, or something else. */
+interface PackEntry {
+  name: string;
+  kind: "folder" | "link" | "other";
+}
+
+/** The packs folder's entries named as a pack (a link or a file too: the loader refuses those), sorted. */
+function packEntries(home: string): PackEntry[] {
+  try {
+    return readdirSync(home, { withFileTypes: true })
+      .filter((e) => PACK_NAME.test(e.name))
+      .map(
+        (e): PackEntry => ({
+          name: e.name,
+          kind: e.isSymbolicLink() ? "link" : e.isDirectory() ? "folder" : "other",
+        }),
+      )
+      .sort((a, b) => (a.name < b.name ? -1 : 1));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Why a pack folder didn't read, in fushid's words only: the reader's message names the file, and a file's
+ * name is the folder's own text.
+ */
+function readProblem(err: unknown): string {
+  const m = err instanceof Error ? err.message : "";
+  if (/^more than \d+ (?:files|folders)$/.test(m) || /^its files come to over \d+ MiB$/.test(m)) return m;
+  if (/ is a symlink \(a pack holds regular files only\)$/.test(m))
+    return "a file in it is a link (a pack holds regular files only)";
+  if (/ isn't a regular file$/.test(m)) return "a file in it isn't a regular file";
+  return "a file in it can't be read";
+}
+
+/** An install record's source in words. */
+function recordWhere(r: InstalledFrom): string {
+  return "dir" in r.from
+    ? sourceWhere({ dir: r.from.dir })
+    : `${sourceWhere({ source: r.from.source, path: r.from.path })} at ${r.from.commit.slice(0, 12)}`;
+}
+
+/** The `config_request` input that registers `source` for pack `name`, as JSON. */
+function registerChange(name: string, source: PackSource | { dir: string }): string {
+  return JSON.stringify({
+    action: "change",
+    file: "config",
+    ops: [{ op: "set", path: ["packSources", name], value: source }],
+  });
+}
+
+/** `path` with the home folder shown as `~`. */
+function tildeOf(path: string): string {
+  const home = homedir();
+  return path === home ? "~" : path.startsWith(`${home}/`) ? `~${path.slice(home.length)}` : path;
 }
 
 /** A value from a pack inline on the card, as code: no backtick of its own can end it. */

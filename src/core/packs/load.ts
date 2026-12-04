@@ -600,8 +600,11 @@ function walk(dir: string, limits: WalkLimits = LOADER_LIMITS): Map<string, Buff
 
 const overBytes = (limits: WalkLimits) => `its files come to over ${limits.bytes / 1024 / 1024} MiB`;
 
-/** A regular file's content, never following a link, or undefined when it holds more than `max` bytes. */
-function readBounded(path: string, max: number): Buffer | undefined {
+/**
+ * A regular file's content, never following a link, or undefined when it holds more than `max` bytes; a
+ * link or anything but a regular file throws.
+ */
+export function readBounded(path: string, max: number): Buffer | undefined {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     if (!fstatSync(fd).isFile()) throw new PackRefused(`${path} isn't a regular file`);

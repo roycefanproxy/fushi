@@ -1162,6 +1162,18 @@ export function programEnvNameProblem(program: string, name: string): string | u
   return undefined;
 }
 
+/**
+ * A pack's version (pack.yaml `version`): a semantic version of at most 64 characters. Bounded because it is
+ * one of the few values from a pack that FUSHI repeats to sessions and on cards.
+ */
+export const PACK_VERSION_MAX = 64;
+export const PACK_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+
+/** Whether `v` is a pack version the loader takes. */
+export function isPackVersion(v: unknown): v is string {
+  return typeof v === "string" && v.length <= PACK_VERSION_MAX && PACK_VERSION.test(v);
+}
+
 export const PackFile = z
   .object({
     /**
@@ -1171,7 +1183,10 @@ export const PackFile = z
      */
     schemaVersion: z.literal(1).optional(),
     name: z.string().regex(PACK_NAME, "lowercase letters, digits and dashes"),
-    version: z.string().regex(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, "semantic version"),
+    version: z
+      .string()
+      .max(PACK_VERSION_MAX, `semantic version, at most ${PACK_VERSION_MAX} characters`)
+      .regex(PACK_VERSION, "semantic version"),
     description: z.string().min(1).max(500),
     /**
      * Optional, by program as the pack's tools name it in `command[0]`: how to read its version and the

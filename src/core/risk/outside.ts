@@ -172,9 +172,11 @@ export const FUSHI_RESULTS: Readonly<Record<string, "local" | "self" | "outside"
   // packs and the registered repos, the same text their sessions load as instructions.
   skills_list: "local",
   skills_request: "local",
-  // FUSHI's own config.yaml and repos.yaml, the owner's files.
+  // FUSHI's own config.yaml and repos.yaml, the owner's files; a pack source's check in fushid's own words.
   config_request: "local",
-  // The registered pack sources against what is installed; a card's text about the owner's own sources.
+  // The installed packs, their install records' checked fields and the registered sources' checks, in
+  // fushid's own words with only names, versions and the folders config.yaml names: no text from a pack's
+  // folder (src/core/packs/source-dir.ts `SourceCheck`).
   pack_request: "local",
   job_draft: "local",
   follow_up: "local",

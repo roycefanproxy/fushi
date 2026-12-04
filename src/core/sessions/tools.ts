@@ -230,8 +230,8 @@ export interface FushiToolsOptions {
     args: Record<string, unknown>,
   ): Promise<{ ok: true; text: string } | { ok: false; reason: string }>;
   /**
-   * `pack_request` (2026-12-03): `show` the registered pack sources, or an install from one on the owner's
-   * own message and the owner's tap (the guard holds the call).
+   * `pack_request` (2026-12-03): `show` the installed packs and the registered sources, or an install from
+   * one on the owner's own message and the owner's tap (the guard holds the call).
    */
   packRequest?(
     args: Record<string, unknown>,
@@ -1223,7 +1223,7 @@ export function buildFushiServer(o: FushiToolsOptions): FushiServer {
     tools.push(
       tool(
         "config_request",
-        'FUSHI\'s own config: `show` reads config.yaml or repos.yaml and lists the places a change may touch; `change` asks the owner, on their own request in this turn only, to apply typed operations to one of them (the owner\'s card shows the exact change and what it widens, and nothing changes before their tap; FUSHI then restarts to load it, and puts the old file back on its own if it doesn\'t come back healthy). Operations: `set` a key path to a value, `unset` it, `add` an item to a list or `drop` one. A path is a list of keys, e.g. ["sessions", "hostKinds", "credentialed"], or in repos.yaml ["repos", "<id>", "allow"]; a new repo is `set` ["repos", "<id>"] to its fields. Secrets, logins, the sandbox, taint and safety settings aren\'t changeable here.',
+        'FUSHI\'s own config: `show` reads config.yaml or repos.yaml and lists the places a change may touch; `change` asks the owner, on their own request in this turn only, to apply typed operations to one of them (the owner\'s card shows the exact change and what it widens, and nothing changes before their tap; FUSHI then restarts to load it, and puts the old file back on its own if it doesn\'t come back healthy). Operations: `set` a key path to a value, `unset` it, `add` an item to a list or `drop` one. A path is a list of keys, e.g. ["sessions", "hostKinds", "credentialed"], or in repos.yaml ["repos", "<id>", "allow"]; a new repo is `set` ["repos", "<id>"] to its fields. A pack source is `set` ["packSources", "<pack>"] to {"dir": "<folder>"}: fushid checks that the folder\'s pack.yaml names that pack, and refuses one that doesn\'t, saying why (`pack_request` `show` gives the exact change; don\'t open the folder yourself). Secrets, logins, the sandbox, taint and safety settings aren\'t changeable here.',
         {
           action: z.enum(["show", "change"]).describe("What to do."),
           file: z.enum(["config", "repos"]).describe("config.yaml (the persona's settings) or repos.yaml."),
@@ -1257,7 +1257,7 @@ export function buildFushiServer(o: FushiToolsOptions): FushiServer {
     tools.push(
       tool(
         "pack_request",
-        "FUSHI's packs: `show` lists each pack source config.yaml registers (`packSources`) against the installed version; `install` asks the owner, on their own request in this turn only, to install or update one pack from its registered source (the owner's card lists every tool it adds, changes or removes, field by field, and what it widens; nothing changes before their tap; FUSHI then restarts to load it and puts the old version back on its own if it doesn't come back healthy). A pack comes only from its registered source: register one with `config_request` first.",
+        "FUSHI's packs: `show` lists each installed pack (its version, folder, whether it loads, and where FUSHI installed it from), each source config.yaml registers (`packSources`) with what its folder holds now against the installed files, and for a pack with no source the exact `config_request` change that registers one; `install` asks the owner, on their own request in this turn only, to install or update one pack from its registered source (the owner's card lists every tool it adds, changes or removes, field by field, and what it widens; nothing changes before their tap; FUSHI then restarts to load it and puts the old version back on its own if it doesn't come back healthy). A pack comes only from its registered source: register one with `config_request` first. fushid checks a source folder itself (its pack.yaml, naming the pack, and its version), so never look into a pack's folder or repo with Bash, git or file reads.",
         {
           action: z.enum(["show", "install"]).describe("What to do."),
           pack: z.string().max(64).optional().describe("For `install`: the pack's name."),

@@ -43,7 +43,14 @@ import { auditNotices, type OnceNotices } from "../core/audit/once.ts";
 import { OwnerCommandHandler, type VoiceSettings } from "../core/commands/index.ts";
 import { type LoadedConfig, type Paths, PersonaConfigSource } from "../core/config/load.ts";
 import { ConfigRequests, RESTART_DELAY_S } from "../core/config/requests.ts";
-import { type Acl, internalHostsKey, type ResolvedRepo, renamedConfigKeys } from "../core/config/schema.ts";
+import {
+  type Acl,
+  internalHostsKey,
+  type PersonaConfig,
+  type RepoRegistry,
+  type ResolvedRepo,
+  renamedConfigKeys,
+} from "../core/config/schema.ts";
 import {
   type ConfigChangeRecord,
   ConfigTrial,
@@ -100,7 +107,7 @@ import {
   taintReport,
   unversionedPackLine,
 } from "../core/packs/index.ts";
-import { PackRequests } from "../core/packs/install.ts";
+import { PackRequests, packRecordKey } from "../core/packs/install.ts";
 import { sourceLimits } from "../core/packs/source-dir.ts";
 import { PeopleAccess, PeopleNotes } from "../core/people/index.ts";
 import { ShellEnv } from "../core/process/shellenv.ts";
@@ -108,6 +115,7 @@ import { EventHub } from "../core/protocol/hub.ts";
 import {
   chatMessage,
   type Db,
+  fingerprintKey,
   getGroup,
   getSession,
   isStopped,
@@ -1337,6 +1345,98 @@ interface ConfigHooks {
   restart?: (r: ConfigChangeRecord) => void;
 }
 
+/** What `pack_request` and `config_request` are built from: compose's own parts (a test gives stand-ins). */
+export interface RequestsParts {
+  paths: Paths;
+  config: () => PersonaConfig;
+  packs: {
+    /** `~/.fushi/packs`. */
+    homeDir: string;
+    /** The live load with one pack read from another folder (an install's plan). */
+    loadOne: (name: string, dir: string) => PackLoad;
+    /** The live load as it is now. */
+    readonly load: PackLoad;
+    /** A skills source's snapshot at the lock's pin. */
+    snapshot: (id: string) => SnapshotInfo | undefined;
+    /** The packs' live reload, held from an install's swap until the restart. */
+    hold: { pause: () => void; resume: () => void };
+  };
+  /** Folders sessions may write besides the loaded tools': the write grants, repos' trees and writable ones. */
+  writable: () => string[];
+  /** The registry's own secret key (`fingerprintKey`): install records are signed with a key from it. */
+  registryKey: () => Buffer;
+  reposNotes: (raw: RepoRegistry) => string[];
+  hooks: ConfigHooks;
+  now?: () => Date;
+}
+
+/**
+ * `pack_request` (src/core/packs/install.ts) and `config_request` (src/core/config/requests.ts). Packs: an
+ * owner DM session's `pack_request` lists the installed packs and the registered sources (what each holds
+ * now), and plans an install from one with the live loader; only the owner's tap swaps it in, and fushid
+ * restarts to run it on trial. Config: `config_request` shows config.yaml or repos.yaml and plans a change
+ * checked as the loader checks the file; only the owner's tap writes it, and fushid restarts to load it on
+ * trial. A pack source a change adds or changes is checked as an install card checks it (2026-12-04): the
+ * same limits, the pinned snapshots. Neither changes anything while an upgrade or another change is on trial.
+ */
+export function packAndConfigRequests(p: RequestsParts): {
+  packRequests: PackRequests;
+  configRequests: ConfigRequests;
+} {
+  // The install records' key, derived once, on first use; a registry that can't be read now gives none
+  // (records read as none, an install writes none) and is asked again next time.
+  let recordKey: Buffer | undefined;
+  const key = (): Buffer | undefined => {
+    if (recordKey === undefined)
+      try {
+        recordKey = packRecordKey(p.registryKey());
+      } catch {
+        return undefined;
+      }
+    return recordKey;
+  };
+  const onTrial = (what: string) =>
+    p.hooks.upgradeBusy?.() ??
+    (changeOnTrial(changeRecordFile(p.paths.personaDir))
+      ? `an earlier ${what}change is still on trial: ask again once it holds (about a minute after FUSHI is back)`
+      : undefined);
+  const packRequests = new PackRequests({
+    homeDir: p.packs.homeDir,
+    backupsDir: join(p.paths.backupsDir, "packs"),
+    personaDir: p.paths.personaDir,
+    config: p.config,
+    snapshot: p.packs.snapshot,
+    load: p.packs.loadOne,
+    live: () => p.packs.load,
+    // A source folder FUSHI's sessions and tools can't write: not FUSHI's home, a temp or shared folder, or
+    // one a session or a loaded tool may write (write grants, repos' writable folders and coding trees, the
+    // loaded tools' `writable` folders).
+    sourceLimits: () =>
+      sourceLimits(
+        homedir(),
+        p.paths.home,
+        [...p.writable(), ...p.packs.load.tools.flatMap((t) => t.writable ?? [])].map((d) =>
+          d.startsWith("~/") ? join(homedir(), d.slice(2)) : d,
+        ),
+      ),
+    watch: p.packs.hold,
+    recordKey: key,
+    blocked: () => onTrial(""),
+    restart: (r) => p.hooks.restart?.(r),
+    ...(p.now ? { now: p.now } : {}),
+  });
+  const configRequests = new ConfigRequests({
+    files: { config: p.paths.personaConfigFile, repos: p.paths.reposFile },
+    paths: p.paths,
+    blocked: () => onTrial("config "),
+    reposNotes: p.reposNotes,
+    checkPackSource: (name, source) => packRequests.check(name, source),
+    restart: (r) => p.hooks.restart?.(r),
+    ...(p.now ? { now: p.now } : {}),
+  });
+  return { packRequests, configRequests };
+}
+
 function sessionsAndRouting(
   b: Base,
   hub: EventHub,
@@ -1484,56 +1584,33 @@ function sessionsAndRouting(
     },
     configured: () => skillSources.configured(),
   });
-  // FUSHI's own config, through FUSHI (2026-12-03): an owner DM session's `config_request` shows config.yaml
-  // or repos.yaml, and plans a change checked as the loader checks the file; only the owner's tap writes it,
-  // and fushid restarts to load it on trial. None while an upgrade or another change is on trial.
-  const configRequests = new ConfigRequests({
-    files: { config: paths.personaConfigFile, repos: paths.reposFile },
+  // Packs and FUSHI's own config, through FUSHI (2026-12-03): `pack_request` and `config_request`, each
+  // change held for the owner's tap (`packAndConfigRequests`).
+  const { packRequests, configRequests } = packAndConfigRequests({
     paths,
-    blocked: () =>
-      configHooks.upgradeBusy?.() ??
-      (changeOnTrial(changeRecordFile(paths.personaDir))
-        ? "an earlier config change is still on trial: ask again once it holds (about a minute after FUSHI is back)"
-        : undefined),
+    config: () => personaLive.current(),
+    packs: {
+      homeDir: packs.homeDir,
+      loadOne: (name, dir) => packs.loadOne(name, dir),
+      get load() {
+        return packs.load;
+      },
+      snapshot: (id) => {
+        const pin = packs.lock.current().pins.get(id);
+        return pin ? packs.sets.snapshot(id, pin) : undefined;
+      },
+      hold: packs.hold,
+    },
+    writable: () => [
+      ...writeGrants.list().map((l) => l.grant.folder),
+      ...repos.current().flatMap((r) => [r.worktreeDir, ...(r.writable ?? [])]),
+    ],
+    registryKey: () => fingerprintKey(db),
     reposNotes: (raw) => {
       const r = checkRegistry(raw, paths, homedir(), (id) => cloneBook.get(id));
       return [...r.refused.map((x) => `${x.repo}: ${x.reason}.`), ...r.notes];
     },
-    restart: (r) => configHooks.restart?.(r),
-    ...(b.now ? { now: b.now } : {}),
-  });
-  // Packs, through FUSHI (2026-12-03): an owner DM session's `pack_request` lists the registered pack sources
-  // and plans an install from one with the live loader; only the owner's tap swaps it in, and fushid
-  // restarts to run it on trial. None while an upgrade or another change is on trial.
-  const packRequests = new PackRequests({
-    homeDir: packs.homeDir,
-    backupsDir: join(paths.backupsDir, "packs"),
-    personaDir: paths.personaDir,
-    config: () => personaLive.current(),
-    snapshot: (id) => {
-      const pin = packs.lock.current().pins.get(id);
-      return pin ? packs.sets.snapshot(id, pin) : undefined;
-    },
-    load: (name, dir) => packs.loadOne(name, dir),
-    live: () => packs.load,
-    // A source folder FUSHI's sessions and tools can't write: not FUSHI's home, a temp or shared folder, or
-    // one a session or a loaded tool may write (write grants, repos' writable folders and coding trees, the
-    // loaded tools' `writable` folders).
-    sourceLimits: () =>
-      sourceLimits(homedir(), paths.home, [
-        ...writeGrants.list().map((l) => l.grant.folder),
-        ...[
-          ...repos.current().flatMap((r) => [r.worktreeDir, ...(r.writable ?? [])]),
-          ...packs.load.tools.flatMap((t) => t.writable ?? []),
-        ].map((d) => (d.startsWith("~/") ? join(homedir(), d.slice(2)) : d)),
-      ]),
-    watch: packs.hold,
-    blocked: () =>
-      configHooks.upgradeBusy?.() ??
-      (changeOnTrial(changeRecordFile(paths.personaDir))
-        ? "an earlier change is still on trial: ask again once it holds (about a minute after FUSHI is back)"
-        : undefined),
-    restart: (r) => configHooks.restart?.(r),
+    hooks: configHooks,
     ...(b.now ? { now: b.now } : {}),
   });
   // A session's typed tool that timed out or failed on the network: fushid checks whether its declared
