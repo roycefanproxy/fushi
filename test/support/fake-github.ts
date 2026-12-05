@@ -8,9 +8,10 @@
 // hand-made tar (makeTar) instead, `redirectTo` sends the tarball elsewhere, `tarballStatus` answers the
 // tarball with that status, `huge` serves a tarball of that many bytes, `down` closes every connection.
 // `requests` lists every API request (method and path), codeload's apart; `authorized` counts those with a
-// token.
+// token. Given the test, `start` ties the servers to it (see there).
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import type { TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
 import { spawnProcess } from "../../src/core/process/spawn.ts";
 
@@ -61,11 +62,29 @@ export class FakeGitHub {
     this.repo = repo;
   }
 
-  /** Serves the git repo at `dir` as GitHub's `repo` (`owner/name`). */
-  static async start(dir: string, repo = "owner/fushi"): Promise<FakeGitHub> {
+  /**
+   * Serves the git repo at `dir` as GitHub's `repo` (`owner/name`). With `t`, the servers close when that
+   * test ends, by its `after` and its `signal`, and none starts once it has ended. A test past its timeout
+   * goes on running (node:test only marks it failed), and an `after` it adds then never runs: a server it
+   * started would keep the file's process alive until something killed it.
+   */
+  static async start(
+    dir: string,
+    repo = "owner/fushi",
+    t?: Pick<TestContext, "after" | "signal">,
+  ): Promise<FakeGitHub> {
+    t?.signal.throwIfAborted();
     const g = new FakeGitHub(dir, repo);
     g.api = await g.#listen((req, res) => g.#api(req, res));
     g.codeload = await g.#listen((req, res) => g.#codeload(req, res));
+    if (t) {
+      t.after(() => g.close());
+      if (t.signal.aborted) {
+        await g.close();
+        t.signal.throwIfAborted();
+      }
+      t.signal.addEventListener("abort", () => void g.close(), { once: true });
+    }
     return g;
   }
 

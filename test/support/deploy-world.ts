@@ -194,7 +194,7 @@ export interface Origin {
 /** A fresh origin and its fake GitHub, closed after the test `t`. Each test makes its own: tests change the
  * origin (new commits and tags, a moved tag) and its GitHub's switches, so the deploy files' tests run
  * concurrently, sharing nothing. */
-export async function makeOrigin(t?: Pick<TestContext, "after">): Promise<Origin> {
+export async function makeOrigin(t?: Pick<TestContext, "after" | "signal">): Promise<Origin> {
   const repo = await TempRepo.create("fdep-origin-");
   const d = repo.dir;
   const tag = (name: string, ...msg: string[]) =>
@@ -221,8 +221,7 @@ export async function makeOrigin(t?: Pick<TestContext, "after">): Promise<Origin
   c.side = await repo.commit({ "README.md": "side\n" }, "side");
   await tag("v9.2.0", "v9.2.0");
   await git(["checkout", "--quiet", "main"], d);
-  const gh = await FakeGitHub.start(d, "owner/fushi");
-  t?.after(() => gh.close());
+  const gh = await FakeGitHub.start(d, "owner/fushi", t);
   return { repo, c, gh };
 }
 

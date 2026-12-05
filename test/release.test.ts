@@ -230,7 +230,14 @@ const ENV = {
   GIT_COMMITTER_EMAIL: "t@example.invalid",
 };
 
-async function sh(cwd: string, argv: string[], env: Record<string, string> = {}, input?: string) {
+/** Runs `argv`; with `signal` (a test's), it is killed once that test has ended, at its timeout too. */
+async function sh(
+  cwd: string,
+  argv: string[],
+  env: Record<string, string> = {},
+  input?: string,
+  signal?: AbortSignal,
+) {
   const r = await spawnProcess(argv, {
     env: { kind: "allowlist" },
     secrets: new Map(),
@@ -238,6 +245,7 @@ async function sh(cwd: string, argv: string[], env: Record<string, string> = {},
     cwd,
     timeoutMs: 60_000,
     ...(input === undefined ? {} : { input }),
+    ...(signal ? { signal } : {}),
   });
   return { code: r.exitCode, out: r.stdout.text, err: r.stderr.text };
 }
@@ -265,9 +273,11 @@ async function git(dir: string, ...args: string[]) {
  * vocabulary check's 2 tests, the full suite's 9 passed and 1 skipped, the 3 [mac] tests in 5.
  */
 async function setup(
-  c: Pick<TestContext, "after">,
+  c: Pick<TestContext, "after" | "signal">,
   { history = false, squash = false, squashHistory = false, local = false } = {},
 ) {
+  // A test past its timeout goes on running: it starts no more worlds, and its release runs are killed (`sh`).
+  c.signal.throwIfAborted();
   const t = mkdtempSync(join(tmpdir(), "frel-"));
   const repo = join(t, "repo");
   const remote = join(t, "remote.git");
@@ -427,8 +437,7 @@ async function setup(
   gh.tested([base, prHead]);
   writeFileSync(join(state, "repo"), "owner/fushi\n");
   // GitHub, serving the bare origin; each tag's Release is the one the fake gh made, if any.
-  const github = await FakeGitHub.start(remote, "owner/fushi");
-  c.after(() => github.close());
+  const github = await FakeGitHub.start(remote, "owner/fushi", c);
   github.releaseOf = (tag): FakeRelease | null => {
     let v = "";
     try {
@@ -472,7 +481,7 @@ async function setup(
     input?: string,
     more: Record<string, string> = {},
     flags: string[] = [],
-  ) => sh(repo, ["/bin/bash", SCRIPT, version, ...flags], { ...env, ...more }, input ?? "");
+  ) => sh(repo, ["/bin/bash", SCRIPT, version, ...flags], { ...env, ...more }, input ?? "", c.signal);
   /** tools/release.sh <version> --mac-local, on a machine whose uname says `os`. */
   const releaseMacLocal = (version: string, os = "Darwin") => {
     writeFileSync(join(bin, "uname"), fakeUname(os), { mode: 0o755 });
