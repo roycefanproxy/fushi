@@ -9,6 +9,7 @@ import type { DaemonStatus, ProgramCheck, ToolHostCheck } from "../../protocol/v
 import { resolvePaths } from "../core/config/load.ts";
 import { versionProblems } from "../core/config/migrate.ts";
 import { changeWords, recentChange } from "../core/manifests/versions.ts";
+import { visibleName } from "../core/packs/visible.ts";
 import { checkSocketDir, checkSocketFile } from "../core/protocol/socketdir.ts";
 import { checkSecretsPermissions } from "../core/secrets/file.ts";
 import { linkTarget, unreportedState } from "../core/upgrade/files.ts";
@@ -102,7 +103,9 @@ export function stateCheck(st: DaemonStatus, now: Date): CheckResult[] {
   }
   if (st.approvalsPending > 0)
     warns.push(`${plural(st.approvalsPending, "approval")} waiting (fushi approvals)`);
-  for (const p of st.packsRefused ?? []) warns.push(`pack ${p.name} refused: ${p.reason}`);
+  // The loader's reason can quote the pack: written out on one line, as `fushi status` prints it.
+  for (const p of st.packsRefused ?? [])
+    warns.push(`pack ${visibleName(p.name)} refused: ${visibleName(p.reason)}`);
   // Safeguards §5: groups and marked conversations have no web while the researcher isn't offered.
   if (st.research && !st.research.offered)
     warns.push(

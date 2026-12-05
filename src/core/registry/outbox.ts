@@ -324,11 +324,15 @@ export function sessionSendsSince(db: Db, sessionId: string, since: string): Out
   ).map(rowOf);
 }
 
-/** The sent row that posted `messageId` in `chatId`. */
+/**
+ * The sent row that posted `messageId` in `chatId`. An ack or a reaction isn't one: its `sent_ref` is the
+ * message it is on (the adapters answer with that message's ID), so a session's reaction to fushid's own
+ * line would otherwise read as that session's message (`fushiLineMark`, an edit's row, `/fushi send`).
+ */
 export function outboxSentMessage(db: Db, chatId: string, messageId: string): OutboxRow | undefined {
   const r = db
     .prepare(
-      "SELECT * FROM outbox WHERE sent_chat = ? AND sent_ref = ? AND status = 'sent' ORDER BY outbox_id DESC LIMIT 1",
+      "SELECT * FROM outbox WHERE sent_chat = ? AND sent_ref = ? AND status = 'sent' AND kind NOT IN ('ack', 'react') ORDER BY outbox_id DESC LIMIT 1",
     )
     .get(chatId, messageId) as DbRow | undefined;
   return r ? rowOf(r) : undefined;

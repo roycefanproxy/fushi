@@ -44,6 +44,7 @@ import {
   snapshotsOf,
   sourceSnapshotDir,
 } from "./sources.ts";
+import { cutAt } from "./visible.ts";
 import { touched, type WatchSet, watchLine, watchSet } from "./watch.ts";
 
 export const SKILLS_CHOICES = ["pin", "not_now"] as const;
@@ -187,7 +188,7 @@ export class SkillSources {
       try {
         head = await this.#o.git.fetch(this.#mirror(id), locationOf(src.git), src.ref);
       } catch (err) {
-        const why = (err as Error).message.slice(0, 300);
+        const why = cutAt(err instanceof Error ? err.message : String(err), 300);
         recordCheck(this.#o.db, id, at, undefined, why);
         this.#o.audit.write({
           actor: "fushid",
@@ -199,61 +200,75 @@ export class SkillSources {
         return `${id}: the fetch failed (${why}).`;
       }
       recordCheck(this.#o.db, id, at, head);
-      const pin = this.#o.lock.current().pins.get(id);
-      if (pin === head) {
-        recordSkipped(this.#o.db, id, undefined);
-        this.#checked(id, head, pin, "up_to_date");
-        return `${id}: up to date (${short(head)}).`;
+      try {
+        return await this.#afterFetch(id, head, at, o);
+      } catch (err) {
+        // Anything past the fetch (the fetched commit's tree, its diff, a card) is a failed check too:
+        // git's words can quote what the fetched commit holds, so the line reads like a failed fetch's,
+        // which marks a session that reads it (src/core/sessions/manager-skills.ts `CHECK_FAILED`).
+        const why = cutAt(err instanceof Error ? err.message : String(err), 300);
+        recordCheck(this.#o.db, id, at, head, why);
+        this.#o.audit.write({
+          actor: "fushid",
+          kind: "skills.check",
+          decision: "failed",
+          reason: why,
+          refs: { source: id, head },
+        });
+        return `${id}: the check failed after the fetch (${why}).`;
       }
-      const known = offerFor(this.#o.db, id, head);
-      if (known && known.state !== "pending") {
-        this.#checked(id, head, pin, "offered_already");
-        return `${id}: ${short(head)} was offered already (${known.state}).`;
-      }
-      const diff = await this.#diff(id, pin, head);
-      const hits = pin ? touched(diff.watch, diff.files) : [];
-      const quiet = pin !== undefined && hits.length === 0 && o.force !== true;
-      if (known) {
-        // A card waiting for this head, sent before the paths rule or before the lock changed: judged again.
-        // One the owner asked for stays.
-        if (!quiet || known.summary.forced === true) {
-          this.#checked(id, head, pin, "offered_already");
-          return `${id}: ${short(head)} was offered already (pending).`;
-        }
-        decideOffer(
-          this.#o.db,
-          known.offerId,
-          "superseded",
-          "fushid",
-          at,
-          "touches none of the watched paths",
-        );
-        await this.#resolveCard(
-          known,
-          `Skipped: none of its changes touch what you use from ${id} (${watchLine(diff.watch, 4)}). \`/fushi skills check ${id}\` offers it again.`,
-        );
-      }
-      if (quiet && pin) return this.#skip(id, pin, head, diff, at);
-      recordSkipped(this.#o.db, id, undefined);
-      const summary = await this.#summary(id, pin, head, diff);
-      if (hits.length > 0) summary.touches = hits.map((h) => `${h.path} (${h.why})`);
-      else if (pin) summary.forced = true;
-      for (const old of offers(this.#o.db, { state: "pending", sourceId: id })) {
-        decideOffer(this.#o.db, old.offerId, "superseded", "fushid", at, `superseded by ${short(head)}`);
-        await this.#resolveCard(old, `Superseded: ${id} moved on to ${short(head)} (a new card).`);
-      }
-      const offer = insertOffer(this.#o.db, {
-        offerId: this.#o.newId?.() ?? `so_${randomBytes(8).toString("hex")}`,
-        sourceId: id,
-        ...(pin ? { fromCommit: pin } : {}),
-        toCommit: head,
-        summary,
-        at,
-      });
-      this.#checked(id, head, pin, "offered");
-      await this.#sendCard(offer);
-      return `${id}: ${short(head)} offered (${pin ? `pinned at ${short(pin)}` : "not pinned yet"})${summary.forced ? ": none of its changes touch what you use, offered because you asked" : ""}.`;
     });
+  }
+
+  /** `check` once the fetch gave `head`: up to date, offered already, skipped, or a new card. */
+  async #afterFetch(id: string, head: string, at: Date, o: { force?: boolean }): Promise<string> {
+    const pin = this.#o.lock.current().pins.get(id);
+    if (pin === head) {
+      recordSkipped(this.#o.db, id, undefined);
+      this.#checked(id, head, pin, "up_to_date");
+      return `${id}: up to date (${short(head)}).`;
+    }
+    const known = offerFor(this.#o.db, id, head);
+    if (known && known.state !== "pending") {
+      this.#checked(id, head, pin, "offered_already");
+      return `${id}: ${short(head)} was offered already (${known.state}).`;
+    }
+    const diff = await this.#diff(id, pin, head);
+    const hits = pin ? touched(diff.watch, diff.files) : [];
+    const quiet = pin !== undefined && hits.length === 0 && o.force !== true;
+    if (known) {
+      // A card waiting for this head, sent before the paths rule or before the lock changed: judged again.
+      // One the owner asked for stays.
+      if (!quiet || known.summary.forced === true) {
+        this.#checked(id, head, pin, "offered_already");
+        return `${id}: ${short(head)} was offered already (pending).`;
+      }
+      decideOffer(this.#o.db, known.offerId, "superseded", "fushid", at, "touches none of the watched paths");
+      await this.#resolveCard(
+        known,
+        `Skipped: none of its changes touch what you use from ${id} (${watchLine(diff.watch, 4)}). \`/fushi skills check ${id}\` offers it again.`,
+      );
+    }
+    if (quiet && pin) return this.#skip(id, pin, head, diff, at);
+    recordSkipped(this.#o.db, id, undefined);
+    const summary = await this.#summary(id, pin, head, diff);
+    if (hits.length > 0) summary.touches = hits.map((h) => `${h.path} (${h.why})`);
+    else if (pin) summary.forced = true;
+    for (const old of offers(this.#o.db, { state: "pending", sourceId: id })) {
+      decideOffer(this.#o.db, old.offerId, "superseded", "fushid", at, `superseded by ${short(head)}`);
+      await this.#resolveCard(old, `Superseded: ${id} moved on to ${short(head)} (a new card).`);
+    }
+    const offer = insertOffer(this.#o.db, {
+      offerId: this.#o.newId?.() ?? `so_${randomBytes(8).toString("hex")}`,
+      sourceId: id,
+      ...(pin ? { fromCommit: pin } : {}),
+      toCommit: head,
+      summary,
+      at,
+    });
+    this.#checked(id, head, pin, "offered");
+    await this.#sendCard(offer);
+    return `${id}: ${short(head)} offered (${pin ? `pinned at ${short(pin)}` : "not pinned yet"})${summary.forced ? ": none of its changes touch what you use, offered because you asked" : ""}.`;
   }
 
   #checked(id: string, head: string, pin: string | undefined, outcome: string): void {

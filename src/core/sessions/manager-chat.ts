@@ -144,6 +144,7 @@ export async function chatHistory(
       r.entries.map((e) => e.sender),
       row.chatId,
     ),
+    why.map((w) => w !== undefined),
   );
   const expanded = o.stickers ? await o.stickers.expand(text, row.chatId).catch(() => text) : text;
   // A sticker's description comes from the describing model, which read someone's image.

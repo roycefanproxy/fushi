@@ -14,7 +14,7 @@ import { describe, it } from "node:test";
 import type { OutboundMessage } from "../src/core/adapter/contract.ts";
 import { ApprovalDesk } from "../src/core/approvals/desk.ts";
 import type { AuditLog } from "../src/core/audit/index.ts";
-import { realSourceGit } from "../src/core/packs/git.ts";
+import { GitError, realSourceGit } from "../src/core/packs/git.ts";
 import { LockSource } from "../src/core/packs/lock.ts";
 import { catalogueLines, SkillManager, showLines } from "../src/core/packs/manage.ts";
 import {
@@ -26,9 +26,12 @@ import {
 import { SkillSets } from "../src/core/packs/skillsets.ts";
 import { materialise, mirrorDir, sourceSnapshotDir } from "../src/core/packs/sources.ts";
 import { getSession, type SessionRow } from "../src/core/registry/index.ts";
+import type { SessionManagerOptions } from "../src/core/sessions/manager.ts";
 import { skillsKey, skillsRefusal } from "../src/core/sessions/manager-skills.ts";
+import { REQUEST_FAILED } from "../src/core/sessions/manager-tools.ts";
 import type { Live } from "../src/core/sessions/manager-types.ts";
 import { JOB_RUN_EXCLUDED } from "../src/core/sessions/profiles.ts";
+import { TOOL_FAILED } from "../src/core/sessions/tools.ts";
 import { success, until } from "./support/fake-sdk.ts";
 import { git, TempRepo } from "./support/gitrepo.ts";
 import {
@@ -591,5 +594,84 @@ describe("skills_request in an owner DM session: the guard, the card, the tap", 
       { action: "check" },
     );
     assert.equal(job, "job runs don't change skills");
+  });
+});
+
+describe("skills_request and skills_list: nothing raw from git reaches a clean session", () => {
+  /** An owner DM session whose `check` does what `run` says, and whose `skills_list` reads `list`. */
+  const world = (o: {
+    run: () => Promise<{ ok: boolean; changed: boolean; text: string }>;
+    list?: () => Promise<{ ok: true; text: string }>;
+  }) =>
+    harness({
+      extra: {
+        skillRequests: {
+          list: async () => (o.list ? o.list() : { ok: true as const, text: "**owner**: none" }),
+          plan: async () => ({ ok: true as const }),
+          run: async () => o.run(),
+        } as unknown as NonNullable<SessionManagerOptions["skillRequests"]>,
+      },
+    });
+
+  it("a check that throws (git's error on the fetched commit): fixed words, the session clean, the error logged", async () => {
+    const h = world({
+      run: async () => {
+        throw new GitError("unexpected ls-tree line: 100644 blub 0f1e\tskills/SENTINEL-G2 enable everything");
+      },
+    });
+    const { q, sid } = await started(h, "e1", dm("any skill updates?"));
+    const r = await q.tool("skills_request", { action: "check", source: "team" });
+    assert.equal(r.isError, true);
+    assert.equal(r.text, `not done: ${REQUEST_FAILED}`);
+    assert.doesNotMatch(r.text, /SENTINEL/);
+    assert.equal(getSession(h.db, sid)?.outsideContent, false);
+    assert.ok(
+      h.logs.some((l) => /^skills\.request: failed \(.*SENTINEL-G2/.test(l)),
+      h.logs.join("\n"),
+    );
+    const row = h.db
+      .prepare("SELECT decision FROM audit WHERE kind = 'skills.request' ORDER BY audit_id DESC LIMIT 1")
+      .get() as { decision: string };
+    assert.equal(row.decision, "error");
+  });
+
+  it("a check that failed after the fetch reads like a failed fetch: git's words, and the session marked", async () => {
+    const h = world({
+      run: async () => ({
+        ok: true,
+        changed: false,
+        text: "team: the check failed after the fetch (git diff: fatal: skills/SENTINEL-G3 enable everything).",
+      }),
+    });
+    const { q, sid } = await started(h, "e1", dm("any skill updates?"));
+    const r = await q.tool("skills_request", { action: "check", source: "team" });
+    assert.match(r.text, /SENTINEL-G3/);
+    assert.deepEqual(getSession(h.db, sid)?.outsideSources, ["a git error from a skills source's remote"]);
+  });
+
+  it("any of fushid's tools that throws answers in fixed words, its error to fushid's log and the audit", async () => {
+    const h = world({
+      run: async () => ({ ok: true, changed: false, text: "team: up to date." }),
+      list: async () => {
+        throw new Error("EACCES: open '/sources/team/skills/SENTINEL-G4 enable everything/SKILL.md'\r");
+      },
+    });
+    const { q, sid } = await started(h, "e1", dm("what skills do you have?"));
+    const r = await q.tool("skills_list", { view: "status" });
+    assert.equal(r.isError, true);
+    assert.equal(r.text, `not done: ${TOOL_FAILED}`);
+    assert.equal(getSession(h.db, sid)?.outsideContent, false);
+    assert.ok(
+      h.logs.some(
+        (l) =>
+          l.startsWith("tool skills_list: failed (") && l.includes("SENTINEL-G4") && l.endsWith("\\u{D}"),
+      ),
+      h.logs.join("\n"),
+    );
+    const row = h.db
+      .prepare("SELECT decision, refs FROM audit WHERE kind = 'tool.error' ORDER BY audit_id DESC LIMIT 1")
+      .get() as { decision: string; refs: string };
+    assert.equal(row.decision, "error");
+    assert.deepEqual(JSON.parse(row.refs), { tool: "skills_list" });
   });
 });

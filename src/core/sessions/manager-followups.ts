@@ -8,7 +8,7 @@ import { markFollowupSeen, untakeInbound } from "../registry/index.ts";
 import { auditFollowup } from "./manager-audit.ts";
 import { unseen } from "./manager-chat.ts";
 import { clockTime, groupEligible, turnImages, turnStickers } from "./manager-helpers.ts";
-import { readTurnImages } from "./manager-intake.ts";
+import { quoteMark, readTurnImages } from "./manager-intake.ts";
 import type { Clock } from "./manager-stream.ts";
 import {
   type FollowUp,
@@ -131,8 +131,15 @@ export function gate(
 
 /** A follow-up's input: rendered at once, or once its images and stickers are read (bounded). */
 export function compose(o: FollowupOptions, live: Live, row: SessionRow, f: FollowUp): void {
+  // Rendered now, before its intake marks the session (`takeIn`, at its release): each quote that will
+  // mark is shown as data already (`quoteMark`, on copies; the mark itself is the intake's).
   const m = f.message.quoteChain
-    ? { ...f.message, quoteChain: unseen(o, live, row, f.message.quoteChain) }
+    ? {
+        ...f.message,
+        quoteChain: unseen(o, live, row, f.message.quoteChain).map((q) =>
+          quoteMark(o, f.message.chatId, q) === undefined ? { ...q } : { ...q, outside: true as const },
+        ),
+      }
     : f.message;
   f.message = m;
   const images = o.images ? turnImages([m]) : [];

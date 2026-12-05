@@ -8,31 +8,7 @@ import type { PolicyFile } from "./policy.ts";
 /** The longest line the card shows; a longer one wraps. */
 export const PACK_LINE_MAX = 400;
 
-/**
- * Characters a card can't show as they are: format characters (zero-width ones, bidi controls, tag
- * characters), controls other than tab, LF and CR, private-use characters, line and paragraph separators,
- * and the supplementary variation selectors. A model reads them; an owner doesn't see them.
- */
-const INVISIBLE = /[\p{Cf}\p{Co}\p{Zl}\p{Zp}]|[\u{E0100}-\u{E01EF}]|(?![\t\n\r])\p{Cc}/u;
-const INVISIBLE_ALL = new RegExp(INVISIBLE.source, "gu");
-
-/** The first invisible character in `text`: its line (1-based) and code point; undefined when none. */
-export function invisibleIn(text: string): { line: number; code: string } | undefined {
-  const m = INVISIBLE.exec(text);
-  if (!m) return undefined;
-  return {
-    line: text.slice(0, m.index).split("\n").length,
-    code: `U+${(m[0].codePointAt(0) as number).toString(16).toUpperCase().padStart(4, "0")}`,
-  };
-}
-
-/** Text with every invisible character written out as `\u{…}`. */
-export function visible(text: string): string {
-  return text.replace(
-    INVISIBLE_ALL,
-    (c) => `\\u{${(c.codePointAt(0) as number).toString(16).toUpperCase()}}`,
-  );
-}
+export { cutAt, invisibleIn, visible, visibleName } from "./visible.ts";
 
 /** Flags in a command that pick whose identity or which account the program acts as. */
 const IDENTITY_FLAG = /^--?(?:profile|as|user|account|identity|role|context|tenant|login)(?:=|$)/i;

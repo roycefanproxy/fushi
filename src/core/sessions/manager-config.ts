@@ -10,13 +10,13 @@
 import { asConfigRequest, configRequestKey, showPath } from "../config/requests.ts";
 import type { SessionRow } from "../registry/index.ts";
 import type { PublishHold } from "./guard.ts";
-import { ownerTurn } from "./manager-tools.ts";
+import { ownerTurn, requestFailed } from "./manager-tools.ts";
 import type { Live, SessionManagerOptions } from "./manager-types.ts";
 import { mcpName } from "./profiles.ts";
 
 export const CONFIG_REQUEST = mcpName("config_request");
 
-type ConfigOptions = Pick<SessionManagerOptions, "configRequests" | "audit">;
+type ConfigOptions = Pick<SessionManagerOptions, "configRequests" | "audit" | "log">;
 
 /** The key an approved `config_request` is remembered by: its parsed input, canonical. */
 export function configKey(input: Record<string, unknown>): string {
@@ -55,9 +55,23 @@ export function configPinned(o: ConfigOptions, input: Record<string, unknown>): 
 
 /**
  * The tool: `show` as asked; a change only once the owner approved its card, then exactly the pinned input,
- * once. fushid restarts shortly after to load it.
+ * once. fushid restarts shortly after to load it. Anything it didn't expect answers in fixed words
+ * (`requestFailed`): an error's message can name a file or quote a pack source, and this tool keeps a
+ * session clean.
  */
-export function configRequest(
+export async function configRequest(
+  o: ConfigOptions,
+  live: Live,
+  args: Record<string, unknown>,
+): Promise<{ ok: true; text: string } | { ok: false; reason: string }> {
+  try {
+    return request(o, live, args);
+  } catch (err) {
+    return requestFailed(o, live, "config.request", err);
+  }
+}
+
+function request(
   o: ConfigOptions,
   live: Live,
   args: Record<string, unknown>,

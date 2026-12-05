@@ -6,6 +6,7 @@
 import type { AskFrom, AskResult } from "../approvals/desk.ts";
 import { type RunRecord, runTool, type ToolResult } from "../manifests/run.ts";
 import type { ToolSpec } from "../manifests/schema.ts";
+import { cutAt, visibleName } from "../packs/card.ts";
 import { getSession, type SessionProfile, type SessionRow, updateSession } from "../registry/index.ts";
 import { READ_TOOLS, responseText, type SessionReads } from "../replychecks/reads.ts";
 import type { TopicToolCtx } from "../topics/linker.ts";
@@ -163,6 +164,45 @@ export function topicTools(o: ToolOptions, live: () => Live, row: SessionRow): S
     tools.relate = (a) => plain(topics.relate(ctx(), a));
   }
   return tools;
+}
+
+/**
+ * What a session hears when `config_request`, `pack_request` or `skills_request` fails in a way fushid
+ * didn't expect: fixed words. Each keeps a session clean, and an error's message can name a file or quote a
+ * pack source's or a skills source's text, so it goes to fushid's log and the audit instead (`requestFailed`).
+ */
+export const REQUEST_FAILED =
+  "FUSHI hit an unexpected error with this request. Its message stays out of this conversation (it can name a file or quote a pack's or a source's text): the owner can read it in fushid's log at the terminal. Whether an approved change was made isn't known here, so ask the owner before asking again";
+
+/** A request tool's unexpected failure: the error to fushid's log and the audit, fixed words to the session. */
+export function requestFailed(
+  o: Pick<SessionManagerOptions, "audit" | "log">,
+  live: Live,
+  kind: "config.request" | "pack.request" | "skills.request",
+  err: unknown,
+): { ok: false; reason: string } {
+  const message = err instanceof Error ? err.message : String(err);
+  o.log?.(`${kind}: failed (${live.sessionId}): ${cutAt(visibleName(message), 2000)}`);
+  o.audit.write({ actor: live.sessionId, kind, decision: "error", reason: cutAt(message, 500) });
+  return { ok: false, reason: REQUEST_FAILED };
+}
+
+/** One of fushid's tools threw: the error to fushid's log (written out) and the audit, never the session. */
+export function toolFailed(
+  o: Pick<SessionManagerOptions, "audit" | "log">,
+  live: Live,
+  tool: string,
+  err: unknown,
+): void {
+  const message = err instanceof Error ? err.message : String(err);
+  o.log?.(`tool ${tool}: failed (${live.sessionId}): ${cutAt(visibleName(message), 2000)}`);
+  o.audit.write({
+    actor: live.sessionId,
+    kind: "tool.error",
+    decision: "error",
+    reason: cutAt(message, 500),
+    refs: { tool },
+  });
 }
 
 /**

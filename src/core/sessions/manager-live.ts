@@ -67,6 +67,7 @@ import {
   postTarget,
   runManifest,
   sessionNote,
+  toolFailed,
   toolResult,
   topicTools,
 } from "./manager-tools.ts";
@@ -176,6 +177,7 @@ export function fushiToolsFor(
   const taintOf = (spec: ToolSpec) => toolTaint(taintTools, o.packOf?.(spec.name), spec, profile);
   return {
     profile,
+    toolFailed: (tool, err) => toolFailed(o, live(), tool, err),
     ...(o.packOf ? { packOf: o.packOf } : {}),
     ...(taintTools ? { taintOf } : {}),
     reply: (a) => calls.reply(live(), a),

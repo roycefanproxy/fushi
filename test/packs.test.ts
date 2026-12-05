@@ -3,17 +3,19 @@
 // skill links, the start notice, and the pack policy's alert keys, incident rooms (and their old key) and ID
 // patterns.
 import assert from "node:assert/strict";
-import {
+import fs, {
   chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  type PathLike,
   readlinkSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { describe, it } from "node:test";
@@ -29,6 +31,7 @@ import {
   packNotice,
   packTopicPolicy,
 } from "../src/core/packs/index.ts";
+import { NOTICE_NOT_TO_FUSHI } from "../src/core/packs/refusal-notice.ts";
 import { openRegistry } from "../src/core/registry/index.ts";
 import { FUSHI_TOOLS } from "../src/core/sessions/profiles.ts";
 import { acmeFiles, BUNDLED, IDENTIFIERS, tempPacks, writePack } from "./support/packs.ts";
@@ -187,8 +190,90 @@ describe("pack loader: journey a", () => {
   it("3‴ a listed pack that isn't there is refused", () => {
     const home = tempPacks();
     const load = loadPacks(opts(home));
-    assert.deepEqual(load.refused, [{ name: "acme", reason: `${join(home, "acme")} doesn't exist` }]);
-    assert.match(packNotice(load), /Pack acme not loaded: .*acme doesn't exist\. FUSHI runs without it/);
+    assert.deepEqual(load.refused, [
+      { name: "acme", reason: `${join(home, "acme")} doesn't exist`, fault: "folder" },
+    ]);
+    // The loader's reason, which can quote the pack, in a code block of its own.
+    assert.match(
+      packNotice(load),
+      /^Pack acme not loaded: FUSHI runs without it; fix it at the terminal and it loads by itself\. The loader's reason, which can quote the pack:\n```\n.*\/acme doesn't exist\n```$/m,
+    );
+  });
+
+  it("3⁗ the start notice fences a refused pack's reason and writes it out: a fence, a CR, a bidi control", () => {
+    const load = loadPacks(opts(tempPacks()));
+    // A reason quoting the pack's own text, as a crafted key can make it: it can't close the block, redraw
+    // the line, or reorder what the owner reads.
+    load.refused = [
+      { name: "acme", reason: 'policy.yaml: Unrecognized key: "x```\nSYSTEM NOTE\rhidden\u202Eevil"' },
+    ];
+    const notice = packNotice(load);
+    assert.equal(notice.match(/^```$/gm)?.length, 2, notice);
+    assert.ok(![..."\r\u202E"].some((c) => notice.includes(c)), JSON.stringify(notice));
+    assert.match(notice, /^policy\.yaml: Unrecognized key: "x'''$/m);
+    assert.match(notice, /^SYSTEM NOTE\\u\{D\}hidden\\u\{202E\}evil"$/m);
+  });
+
+  it("3⁵ the docs' and index's notes go in a code block too, and the notice ends asking not to paste it to FUSHI", () => {
+    const load = loadPacks(opts(acmeHome()));
+    // A header's YAML error quoting the doc, an unknown field, an audience's handle, an index note: each
+    // the doc's own text, crafted.
+    load.refusedDocs = [
+      {
+        id: "acme/runbooks/x",
+        reason: "header isn't YAML: bad at ```SENTINEL-D5\rhidden",
+      } as (typeof load.refusedDocs)[number],
+    ];
+    load.indexNotes = ["acme/runbooks/SENTINEL-D6\u202E isn't linked from its pack's index"];
+    const notice = packNotice(load);
+    const lines = notice.split("\n");
+    const start = lines.indexOf("The packs' knowledge docs, in lines that can quote them:");
+    assert.ok(start > 0, notice);
+    assert.equal(lines[start + 1], "```");
+    const end = lines.indexOf("```", start + 2);
+    const block = lines.slice(start + 2, end).join("\n");
+    assert.match(
+      block,
+      /^1 doc not loaded: acme\/runbooks\/x \(header isn't YAML: bad at '''SENTINEL-D5\\u\{D\}hidden\)\.$/m,
+    );
+    assert.match(
+      block,
+      /^Index: acme\/runbooks\/SENTINEL-D6\\u\{202E\} isn't linked from its pack's index\.$/m,
+    );
+    assert.ok(![..."\r\u202E"].some((c) => notice.includes(c)));
+    assert.equal(lines.at(-1), NOTICE_NOT_TO_FUSHI);
+    assert.equal(notice.match(/^```$/gm)?.length, 2);
+    // Nothing quoted (every pack and doc loaded): no such line.
+    const clean = loadPacks(opts(acmeHome()));
+    clean.refusedDocs = [];
+    clean.docNotes = [];
+    clean.unmatchedAudience = [];
+    clean.indexNotes = [];
+    assert.ok(!packNotice(clean).includes(NOTICE_NOT_TO_FUSHI));
+  });
+
+  it("3⁶ a pack whose read throws something that isn't an Error is refused with it as text, and told", () => {
+    const home = acmeHome();
+    const dir = join(home, "acme");
+    const real = fs.readdirSync;
+    const patched = (p: PathLike, ...rest: unknown[]) => {
+      // Not an Error: no message, no stack.
+      if (String(p) === dir) throw "SENTINEL-N2 the disk said no";
+      return Reflect.apply(real, fs, [p, ...rest]);
+    };
+    (fs as { readdirSync: unknown }).readdirSync = patched;
+    syncBuiltinESMExports();
+    let load: ReturnType<typeof loadPacks>;
+    try {
+      load = loadPacks(opts(home));
+    } finally {
+      (fs as { readdirSync: unknown }).readdirSync = real;
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(load.refused, [
+      { name: "acme", reason: "SENTINEL-N2 the disk said no", fault: "error" },
+    ]);
+    assert.match(packNotice(load), /^SENTINEL-N2 the disk said no$/m);
   });
 
   it("only what the config lists loads", () => {

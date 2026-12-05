@@ -108,6 +108,7 @@ import {
   unversionedPackLine,
 } from "../core/packs/index.ts";
 import { PackRequests, packRecordKey } from "../core/packs/install.ts";
+import { RefusalNotices } from "../core/packs/refusal-notice.ts";
 import { sourceLimits } from "../core/packs/source-dir.ts";
 import { PeopleAccess, PeopleNotes } from "../core/people/index.ts";
 import { ShellEnv } from "../core/process/shellenv.ts";
@@ -1367,6 +1368,12 @@ export interface RequestsParts {
   registryKey: () => Buffer;
   reposNotes: (raw: RepoRegistry) => string[];
   hooks: ConfigHooks;
+  /**
+   * A text to the owner's DM from fushid itself (OwnerDm's `send`): what an install refused, quoting the
+   * source, which the session never gets. Without it, fushid's log only.
+   */
+  ownerNotice?: (text: string) => Promise<{ ok: boolean; reason?: string }>;
+  log?: (message: string) => void;
   now?: () => Date;
 }
 
@@ -1378,6 +1385,8 @@ export interface RequestsParts {
  * checked as the loader checks the file; only the owner's tap writes it, and fushid restarts to load it on
  * trial. A pack source a change adds or changes is checked as an install card checks it (2026-12-04): the
  * same limits, the pinned snapshots. Neither changes anything while an upgrade or another change is on trial.
+ * An install's refusal tells the session the kind of problem only; what exactly is wrong, quoting the
+ * source, goes to the owner's DM from fushid (`RefusalNotices`, 2026-12-04).
  */
 export function packAndConfigRequests(p: RequestsParts): {
   packRequests: PackRequests;
@@ -1400,6 +1409,12 @@ export function packAndConfigRequests(p: RequestsParts): {
     (changeOnTrial(changeRecordFile(p.paths.personaDir))
       ? `an earlier ${what}change is still on trial: ask again once it holds (about a minute after FUSHI is back)`
       : undefined);
+  // What an install refused, quoting the source: to the owner from fushid, never to the session (2026-12-04).
+  const refusals = new RefusalNotices({
+    send: p.ownerNotice ?? (async () => ({ ok: false, reason: "no owner DM here" })),
+    log: p.log ?? (() => {}),
+    ...(p.now ? { now: p.now } : {}),
+  });
   const packRequests = new PackRequests({
     homeDir: p.packs.homeDir,
     backupsDir: join(p.paths.backupsDir, "packs"),
@@ -1423,6 +1438,7 @@ export function packAndConfigRequests(p: RequestsParts): {
     recordKey: key,
     blocked: () => onTrial(""),
     restart: (r) => p.hooks.restart?.(r),
+    tellOwner: (r) => refusals.tell(r),
     ...(p.now ? { now: p.now } : {}),
   });
   const configRequests = new ConfigRequests({
@@ -1611,6 +1627,8 @@ function sessionsAndRouting(
       return [...r.refused.map((x) => `${x.repo}: ${x.reason}.`), ...r.notes];
     },
     hooks: configHooks,
+    ownerNotice: (text) => ownerDm.send({ form: "text", text }),
+    log,
     ...(b.now ? { now: b.now } : {}),
   });
   // A session's typed tool that timed out or failed on the network: fushid checks whether its declared

@@ -265,6 +265,11 @@ export interface QuoteEntry {
   forward?: true;
   /** Its content type when it isn't plain text or a post: the owner's card or file isn't their typing. */
   contentType?: string;
+  /**
+   * Reading it marked the session (set at intake, `quoteMark`): a FUSHI line no clean session wrote (a
+   * notice quoting a pack's text, say) or the owner's untyped content. The quote is shown as data.
+   */
+  outside?: true;
 }
 
 /** Quote entries: each cut to this, all of them together to `QUOTE_TOTAL_CHARS`. */
@@ -349,10 +354,39 @@ function quoteBlock(chain: readonly QuoteEntry[], sender: string): string {
     (e) =>
       `[${e.root ? "first message of the reply chain · " : ""}${labels.of(e.from, e.sender)} · ${shortTime(e.sentAt)}] ${e.text.replace(/\n+/g, " ")}`,
   );
-  const outside = chain.some((e) => e.from === "person" || e.from === "alert");
+  const marked = chain.map((e) => e.from === "person" || e.from === "alert" || e.outside === true);
   const head = `It quote-replies (oldest first, ${chain.length === 1 ? "1 message" : `${chain.length} messages`}):`;
-  if (!outside) return `${head}\n${lines.map((l) => `> ${l}`).join("\n")}`;
-  return `${head}\n${dataBlock("quoted messages", lines.join("\n"), false)}`;
+  return `${head}\n${framedLines(lines, marked, "quoted messages", (l) => `> ${l}`).join("\n")}`;
+}
+
+/**
+ * Lines of a quote chain or a chat history read: each run of the ones that are outside content (others'
+ * and alerts' lines, and any that marked the session, FUSHI's own included) in one data block; the rest,
+ * the owner's own typed lines and FUSHI's that a clean session wrote, as they are (`plain`). With any
+ * block, no line can write a block's marker.
+ */
+export function framedLines(
+  lines: readonly string[],
+  marked: readonly boolean[],
+  label: string,
+  plain: (line: string) => string,
+): string[] {
+  if (!marked.some(Boolean)) return lines.map(plain);
+  const out: string[] = [];
+  let run: string[] = [];
+  const flush = () => {
+    if (run.length > 0) out.push(dataBlock(label, run.join("\n"), false));
+    run = [];
+  };
+  lines.forEach((l, i) => {
+    if (marked[i] === true) run.push(l);
+    else {
+      flush();
+      out.push(plain(l.replaceAll("<<<", "‹‹‹").replaceAll(">>>", "›››")));
+    }
+  });
+  flush();
+  return out;
 }
 
 export interface TurnHeader {
@@ -568,7 +602,7 @@ export function clientComposed(profile: SessionProfile, messages: readonly Compo
       !m.senderIsOwner ||
       m.alert === true ||
       (m.quoteChain
-        ? m.quoteChain.some((e) => e.from === "person" || e.from === "alert")
+        ? m.quoteChain.some((e) => e.from === "person" || e.from === "alert" || e.outside === true)
         : m.quoted !== undefined && !m.quoted.senderIsOwner),
   );
 }

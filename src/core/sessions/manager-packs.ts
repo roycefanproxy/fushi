@@ -10,13 +10,13 @@
 import { asPackRequest, packRequestKey } from "../packs/install.ts";
 import type { SessionRow } from "../registry/index.ts";
 import type { PublishHold } from "./guard.ts";
-import { ownerTurn } from "./manager-tools.ts";
+import { ownerTurn, requestFailed } from "./manager-tools.ts";
 import type { Live, SessionManagerOptions } from "./manager-types.ts";
 import { mcpName } from "./profiles.ts";
 
 export const PACK_REQUEST = mcpName("pack_request");
 
-type PackOptions = Pick<SessionManagerOptions, "packRequests" | "audit">;
+type PackOptions = Pick<SessionManagerOptions, "packRequests" | "audit" | "log">;
 
 /** The key an approved `pack_request` is remembered by: its parsed input, canonical. */
 export function packKey(input: Record<string, unknown>): string {
@@ -42,23 +42,45 @@ export function packRefusal(
   return undefined;
 }
 
-/** An install's card and pinned input, or why it isn't asked; undefined for `show` (no card). */
-export function packPinned(o: PackOptions, input: Record<string, unknown>): PublishHold | undefined {
+/**
+ * An install's card and pinned input, or why it isn't asked; undefined for `show` (no card). A refusal's
+ * detail goes to the owner first (`PackRequests.plan`), so the guard's reason says whether they have it.
+ */
+export async function packPinned(
+  o: PackOptions,
+  input: Record<string, unknown>,
+): Promise<PublishHold | undefined> {
   const r = asPackRequest(input);
   if ("refused" in r) return { refused: `not asked: ${r.refused}` };
   if (r.action === "show") return undefined;
   if (!o.packRequests) return { refused: "packs can't be installed here" };
-  const p = o.packRequests.plan(r);
+  const p = await o.packRequests.plan(r);
   if (!p.ok) return { refused: `not asked: ${p.reason}` };
   return { input: { ...p.plan.input }, shown: p.plan.shown, reasons: p.plan.reasons };
 }
 
-/** The tool: `show` as asked; an install only once the owner approved its card, exactly as pinned, once. */
-export function packRequest(
+/**
+ * The tool: `show` as asked; an install only once the owner approved its card, exactly as pinned, once.
+ * Anything it didn't expect answers in fixed words (`requestFailed`): an error's message can quote the
+ * source, and this tool keeps a session clean.
+ */
+export async function packRequest(
   o: PackOptions,
   live: Live,
   args: Record<string, unknown>,
-): { ok: true; text: string } | { ok: false; reason: string } {
+): Promise<{ ok: true; text: string } | { ok: false; reason: string }> {
+  try {
+    return await request(o, live, args);
+  } catch (err) {
+    return requestFailed(o, live, "pack.request", err);
+  }
+}
+
+async function request(
+  o: PackOptions,
+  live: Live,
+  args: Record<string, unknown>,
+): Promise<{ ok: true; text: string } | { ok: false; reason: string }> {
   const requests = o.packRequests;
   if (!requests) return { ok: false, reason: "packs can't be read or installed here" };
   const input = asPackRequest(args);
@@ -71,7 +93,7 @@ export function packRequest(
   const approval = live.approvedRequests?.get(key);
   if (approval === undefined) return { ok: false, reason: "this needs the owner's tap on its card" };
   live.approvedRequests?.delete(key);
-  const r = requests.run(input, { approvalId: approval, sessionId: live.sessionId });
+  const r = await requests.run(input, { approvalId: approval, sessionId: live.sessionId });
   o.audit.write({
     actor: live.sessionId,
     kind: "pack.request",

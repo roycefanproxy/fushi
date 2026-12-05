@@ -100,7 +100,11 @@ describe("fushid loads its packs at start", () => {
       ["git", "knowledge"],
     );
     assert.equal(st.packsRefused?.[0]?.name, "acme");
-    assert.ok(b.notices().some((t) => /^Pack acme not loaded: pack\.yaml: .*FUSHI runs without it/m.test(t)));
+    assert.ok(
+      b
+        .notices()
+        .some((t) => /^Pack acme not loaded: FUSHI runs without it[^\n]*\n```\npack\.yaml: /m.test(t)),
+    );
     assert.equal(b.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'packs.refused'").get()?.n, 1);
     await b.fushid.shutdown();
   });
@@ -402,11 +406,17 @@ describe("the packs' start report is told once per distinct content, across rest
     const root = first.root;
     const refused = await start(root, { edit: badVersion });
     assert.equal(refused.dms.length, 2, "newly refused: told, though git and knowledge are as before");
-    assert.match(refused.dms[1] ?? "", /^Pack acme not loaded: pack\.yaml: .*FUSHI runs without it/m);
+    assert.match(
+      refused.dms[1] ?? "",
+      /^Pack acme not loaded: FUSHI runs without it[^\n]*\n```\npack\.yaml: /m,
+    );
     assert.equal(refusals(await start(root, { edit: badVersion })).length, 1, "the same refusal: told once");
     const other = refusals(await start(root, { edit: misnamed }));
     assert.equal(other.length, 2, "another reason: told");
-    assert.match(other[1] ?? "", /^Pack acme not loaded: pack\.yaml names it "acme2", not "acme"\./m);
+    assert.match(
+      other[1] ?? "",
+      /^Pack acme not loaded: [^\n]*\n```\npack\.yaml names it "acme2", not "acme"$/m,
+    );
     assert.equal((await start(root)).dms.length, 4, "loaded again: told");
     assert.equal(
       refusals(await start(root, { edit: misnamed })).length,
@@ -417,7 +427,7 @@ describe("the packs' start report is told once per distinct content, across rest
     assert.equal(missing.dms.length, 6);
     assert.match(
       missing.dms[5] ?? "",
-      /^Pack gone not loaded: .*doesn't exist\./m,
+      /^Pack gone not loaded: [^\n]*\n```\n.*\/gone doesn't exist$/m,
       "a pack that isn't there: told",
     );
   });
@@ -634,7 +644,9 @@ describe("standing problems are told once per content, across restarts", () => {
     assert.ok(
       bad
         .notices()
-        .some((t) => /^Pack acme not loaded: .*aliases\.skip: region-b is a value of the argument/m.test(t)),
+        .some((t) =>
+          /^Pack acme not loaded: [^\n]*\n```\n.*aliases\.skip: region-b is a value of the argument/m.test(t),
+        ),
     );
     await bad.fushid.shutdown();
   });

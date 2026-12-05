@@ -89,7 +89,9 @@ describe("pack.yaml schemaVersion", () => {
       load.packs.map((p) => p.name),
       ["git", "knowledge"],
     );
-    assert.deepEqual(load.refused, [{ name: "acme", reason: NEWER.replaceAll("2", "3") }]);
+    assert.deepEqual(load.refused, [
+      { name: "acme", reason: NEWER.replaceAll("2", "3"), fault: "pack-version" },
+    ]);
   });
 
   it("both code-host role names load: the new ones, and the old ones read as them", () => {

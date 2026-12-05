@@ -148,6 +148,25 @@ describe("b. status", () => {
     assert.equal(st.packs.length, 1);
     await cli(w.paths, ["start"]);
   });
+
+  it("b.2 a refused pack's reason, which can quote the pack, is written out on one line: status and doctor", async () => {
+    // A CR, a line break, an escape sequence and a bidi control from a pack's own text: none reaches the
+    // terminal as itself, so none can redraw or hide what the line says.
+    const reason = 'policy.yaml: Unrecognized key: "SENTINEL-T1\rfine\nnext\u001b[2K\u202Eend"';
+    const w = await w0({
+      packs: () => ({ loaded: [], refused: [{ name: "acme", reason }] }),
+    });
+    const written = 'policy.yaml: Unrecognized key: "SENTINEL-T1\\u{D}fine\\u{A}next\\u{1B}[2K\\u{202E}end"';
+    const s = await cli(w.paths, ["status"]);
+    assert.ok(s.out.includes(`Pack refused: acme: ${written}`), s.out.join("\n"));
+    const d = await cli(w.paths, ["doctor"]);
+    assert.ok(
+      d.out.some((l) => l.includes(`pack acme refused: ${written}`)),
+      d.out.join("\n"),
+    );
+    for (const l of [...s.out, ...d.out])
+      assert.ok(![..."\r\n\u001b\u202E"].some((c) => l.includes(c)), JSON.stringify(l));
+  });
 });
 
 describe("c. sessions", () => {
@@ -559,6 +578,8 @@ describe("built only on the protocol", () => {
       /^\.\.\/core\/protocol\/socketdir\.ts$/,
       /^\.\.\/core\/process\/envreport\.ts$/,
       /^\.\.\/core\/packs\/report\.ts$/,
+      // A pack's own text written out (a refused pack's reason): a leaf module, no imports.
+      /^\.\.\/core\/packs\/visible\.ts$/,
       // The upgrade's files (next, current, state.json): a leaf module, node built-ins only.
       /^\.\.\/core\/upgrade\/files\.ts$/,
       // `fushi config migrate` and doctor's schemaVersion check: the persona's config files, read and

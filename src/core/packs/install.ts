@@ -34,6 +34,12 @@
 // names), the staging folder into place, the packs' live reload held until the restart. A change record goes
 // first (../config/trial.ts), and fushid restarts to run the new version on trial: if it doesn't come back
 // healthy, the old folder goes back on its own (a swap cut off between its renames, too, at the next start).
+//
+// A refusal tells the session only the kind of problem and the kind of file (owner decision 2026-12-04):
+// `pack_request` keeps a session clean, and a source's text (a file's name, a key in policy.yaml, a YAML
+// error's excerpt of a line, the loader's reason quoting any of them) is outside content. What exactly is
+// wrong goes to the owner from fushid itself (`tellOwner`: a notice in the owner's DM, ./refusal-notice.ts),
+// never through the session.
 import { createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   chmodSync,
@@ -77,18 +83,23 @@ import {
   textOf,
   toolLines,
   visible,
+  visibleName,
   wrap,
 } from "./card.ts";
 import {
   BUNDLED_PACKS,
   filesHash,
   type LoadedPack,
+  PACK_FAULTS,
   type PackLoad,
   packDirHash,
+  packFaultOf,
+  packFaultText,
   readBounded,
   readPackDir,
 } from "./load.ts";
 import { PolicyFile } from "./policy.ts";
+import type { RefusalDetail } from "./refusal-notice.ts";
 import {
   checkPackSource,
   type PackSource,
@@ -292,9 +303,41 @@ export interface PackRequestsOptions {
   now?: () => Date;
   /** Scratch folders for a plan's load (default the system's temp folder). */
   tmpDir?: string;
+  /** How long a refusal waits for the owner's notice to go out (default `TELL_WAIT_MS`). */
+  tellWaitMs?: number;
+  /**
+   * A refusal's detail for the owner (it quotes the source): fushid sends it to the owner itself, and
+   * answers whether the owner has it. The session is told only the refusal's fixed words, then
+   * `DETAIL_TO_OWNER` or, when the owner wasn't told, `DETAIL_NOT_SENT`.
+   */
+  tellOwner?: (r: RefusalDetail) => Promise<boolean> | boolean;
 }
 
-type Refusal = { ok: false; reason: string };
+/**
+ * A refusal: `reason`, the session's words (fixed text, the pack's name, versions and counts, FUSHI's own
+ * folders); `detail`, when there is more, what exactly is wrong, quoting the source: the owner's only.
+ * `kind` `fushi`: the failure is on FUSHI's side (its packs folder, its temp folder), not the source's.
+ */
+type Refusal = { ok: false; reason: string; detail?: string; kind?: "fushi" };
+
+/**
+ * What a session hears of a refusal's detail once fushid told the owner (owner decision 2026-12-04): never
+ * the detail itself, and not to read it back, since reading the notice marks the session and an install
+ * asked after it is then refused.
+ */
+export const DETAIL_TO_OWNER =
+  "FUSHI has sent the owner the details itself, in a notice in their DM (never to this conversation): ask them to fix it, then ask again. Don't read or quote that notice, or look into the source, yourself (`chat_history`, a quote, Bash, git, file reads): what you read there counts as outside content, and then this conversation can't install packs or change config";
+
+/** How long a refusal waits for the owner's notice to go out before the session hears `DETAIL_SENDING`. */
+export const TELL_WAIT_MS = 10_000;
+
+/** The same when the notice was still on its way after `TELL_WAIT_MS` (it may yet arrive). */
+export const DETAIL_SENDING =
+  "FUSHI is sending the owner the details itself, in a notice in their DM, but it may not have reached them yet; fushid's log has them too, for the owner to read at the terminal. Ask them to look there and fix it, then ask again. Don't read or quote that notice, the log, or the source yourself: what you read there counts as outside content, and then this conversation can't install packs or change config";
+
+/** The same when the owner wasn't told (the send failed, the hour's notices are used up, the DM isn't known). */
+export const DETAIL_NOT_SENT =
+  "FUSHI couldn't send the owner the details yet; they are in fushid's log, for the owner to read at the terminal. Ask them to look there and fix it, then ask again. Don't read the log or look into the source yourself: what you read there counts as outside content, and then this conversation can't install packs or change config";
 
 /** The source read and loaded, against what is installed. */
 interface Planned {
@@ -546,18 +589,61 @@ export class PackRequests {
     return `- ${code(name)}: ${from}, but ${r.reason}: ask the owner which folder holds it now, then ${unknown.replace(" with the folder the owner names, or one you have reason to think holds it", " with that folder")}.`;
   }
 
-  /** The guard's look before any card: why this install isn't asked, or its pinned input and card. */
-  plan(i: PackRequestInput): { ok: true; plan: PackPlan } | Refusal {
+  /**
+   * The guard's look before any card: why this install isn't asked, or its pinned input and card. A
+   * refusal's detail is told to the owner first, so the session hears whether they have it.
+   */
+  async plan(i: PackRequestInput): Promise<{ ok: true; plan: PackPlan } | Refusal> {
     if (i.action !== "install" || !i.pack) return { ok: false, reason: "`show` asks nothing" };
     const blocked = this.#o.blocked?.();
     if (blocked) return { ok: false, reason: blocked };
     const p = this.#read(i.pack);
-    if (!p.ok) return p;
+    if (!p.ok) return this.#refuse(i.pack, p);
+    let c: { ok: true; plan: PackPlan } | Refusal;
     try {
-      return this.#card(p.planned);
+      c = this.#card(p.planned);
     } finally {
       p.cleanup();
     }
+    return c.ok ? c : this.#refuse(i.pack, c);
+  }
+
+  /**
+   * A refusal as the session gets it: a detail (it quotes the source) goes to the owner from fushid, and the
+   * session hears only whether the owner has it (`DETAIL_TO_OWNER`, `DETAIL_NOT_SENT`).
+   */
+  async #refuse(pack: string, r: Refusal): Promise<Refusal> {
+    if (r.detail === undefined) return r;
+    const source = this.#o.config().packSources[pack];
+    // The guard and the tool wait for the owner's DM, but not long: a send that hangs would hold the
+    // session's call, which its stop doesn't reach. Past the wait the notice may still go out.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<"late">((resolve) => {
+      timer = setTimeout(() => resolve("late"), this.#o.tellWaitMs ?? TELL_WAIT_MS);
+      timer.unref?.();
+    });
+    let told: boolean | "late" = false;
+    try {
+      const sent = Promise.resolve(
+        this.#o.tellOwner?.({
+          pack,
+          ...(source ? { where: sourceWhere(source) } : {}),
+          detail: r.detail,
+          ...(r.kind ? { kind: r.kind } : {}),
+        }),
+      ).then(
+        (x) => x === true,
+        // A send that fails after the wait is the log's: never an unhandled rejection.
+        () => false,
+      );
+      told = await Promise.race([sent, late]);
+    } catch {
+      told = false;
+    } finally {
+      clearTimeout(timer);
+    }
+    const line = told === "late" ? DETAIL_SENDING : told ? DETAIL_TO_OWNER : DETAIL_NOT_SENT;
+    return { ...r, reason: `${r.reason}. ${line}` };
   }
 
   /**
@@ -565,10 +651,10 @@ export class PackRequests {
    * as the card's version, the installed folder as it was. Staged, swapped in by renames, recorded first;
    * then the restart.
    */
-  run(
+  async run(
     i: PackRequestInput,
     who: { approvalId: string; sessionId: string },
-  ): { ok: boolean; changed: boolean; text: string } {
+  ): Promise<{ ok: boolean; changed: boolean; text: string }> {
     const no = (why: string) => ({
       ok: false,
       changed: false,
@@ -579,7 +665,7 @@ export class PackRequests {
     const blocked = this.#o.blocked?.();
     if (blocked) return no(blocked);
     const r = this.#read(i.pack);
-    if (!r.ok) return no(r.reason);
+    if (!r.ok) return no((await this.#refuse(i.pack, r)).reason);
     const p = r.planned;
     r.cleanup();
     if (p.candidate !== i.pinned.candidate)
@@ -619,7 +705,19 @@ export class PackRequests {
         );
     } catch (err) {
       rmSync(staging, { recursive: true, force: true });
-      return no(`the new version couldn't be staged: ${(err as Error).message}`);
+      // FUSHI's own folder failed, not the source; a write's error names the file, and the file's name is
+      // the source's. The staging folder's random name stays out of the detail (the notice's repeat key).
+      const at = join(this.#o.homeDir, `.staging-${p.name}-<random>`);
+      return no(
+        (
+          await this.#refuse(p.name, {
+            ok: false,
+            reason: "the new version couldn't be staged in FUSHI's packs folder",
+            detail: `the new version couldn't be staged in FUSHI's packs folder: ${errorText(err).split(staging).join(at)}`,
+            kind: "fushi",
+          })
+        ).reason,
+      );
     }
     const keep = join(this.#o.backupsDir, p.name);
     const had = existsSync(target);
@@ -717,31 +815,53 @@ export class PackRequests {
       return { ok: false, reason: `the pack's source ${from} isn't a folder` };
     if ("source" in source) {
       const snap = this.#o.snapshot(source.source) as SnapshotInfo;
-      const real = realpathSync.native(from);
-      if (!real.startsWith(`${realpathSync.native(snap.tree)}/`))
+      let real: string;
+      let tree: string;
+      try {
+        real = realpathSync.native(from);
+        tree = realpathSync.native(snap.tree);
+      } catch {
+        // Gone since the look above (a snapshot swapped under it): FUSHI's own paths only.
+        return { ok: false, reason: `the pack's source ${from} isn't a folder` };
+      }
+      if (!real.startsWith(`${tree}/`))
         return { ok: false, reason: "the pack's path leaves the source's tree" };
       from = real;
     }
     let files: Map<string, Buffer>;
+    // Each file's mode as the read's own look at it found it: never a second look, which a file renamed or
+    // removed since would fail with its name in the error.
+    const seen = new Map<string, number>();
     try {
-      files = readPackDir(from, { files: MAX_PACK_FILES, bytes: MAX_PACK_BYTES });
+      files = readPackDir(from, { files: MAX_PACK_FILES, bytes: MAX_PACK_BYTES }, seen);
     } catch (err) {
-      // fushid's own words: a name in the folder never reaches the session (`readProblem`).
-      return { ok: false, reason: `the source doesn't read as a pack: ${readProblem(err)}` };
+      // fushid's own words: a name in the folder never reaches the session (`readProblem`); the owner's
+      // notice has it.
+      return {
+        ok: false,
+        reason: `the source doesn't read as a pack: ${readProblem(err)}`,
+        detail: `the source doesn't read as a pack: ${errorText(err)}`,
+      };
     }
     // Text a card shows as it is: no file name, skill file, knowledge doc or policy.yaml holds a character
     // the owner can't see and a model reads (tag characters, bidi controls, zero-width ones, …).
     const unseen = invisibleProblem(files);
-    if (unseen) return { ok: false, reason: unseen };
+    if (unseen) return unseen;
     const modes = new Map<string, number>();
-    for (const rel of files.keys()) modes.set(rel, lstatSync(join(from, rel)).mode & 0o755);
+    for (const rel of files.keys()) modes.set(rel, (seen.get(rel) ?? 0o644) & 0o755);
     const candidate = filesHash(files);
     const target = join(this.#o.homeDir, name);
     let installedFiles: Map<string, Buffer>;
     try {
       installedFiles = existsSync(target) ? readPackDir(target) : new Map();
     } catch (err) {
-      return { ok: false, reason: `the installed pack ${name} can't be read: ${readProblem(err)}` };
+      // FUSHI's packs folder, not the source: the owner fixes it at the terminal.
+      return {
+        ok: false,
+        reason: `the installed pack ${name} can't be read: ${readProblem(err)}`,
+        detail: `the installed pack ${name} can't be read: ${errorText(err)}`,
+        kind: "fushi",
+      };
     }
     const installed = filesHash(installedFiles);
     if (candidate === installed)
@@ -750,16 +870,24 @@ export class PackRequests {
         reason: `nothing to change: pack ${name} is installed at the source's version already`,
       };
     // Loaded by fushid's own loader in the live load, from a scratch copy, the real folders behind every check.
-    const scratch = mkdtempSync(join(this.#o.tmpDir ?? tmpdir(), "fushi-pack-"));
+    const tmp = this.#o.tmpDir ?? tmpdir();
+    const scratch = mkdtempSync(join(tmp, "fushi-pack-"));
     const cleanup = () => rmSync(scratch, { recursive: true, force: true });
+    // The scratch folder's random name stays out of a detail (the owner's notice is told once per detail).
+    const scrub = scratchScrub(scratch, join(tmp, "fushi-pack-<random>"));
     try {
       writeTree(join(scratch, name), files, modes);
       const nextLoad = this.#o.load(name, join(scratch, name));
       const next = nextLoad.packs.find((x) => x.name === name);
       if (!next) {
-        const why = nextLoad.refused.find((x) => x.name === name)?.reason ?? "it didn't load";
+        // The loader's reason quotes the source: the session hears its kind only (`packFaultText`).
+        const why = nextLoad.refused.find((x) => x.name === name);
         cleanup();
-        return { ok: false, reason: `the source doesn't load as pack ${name}: ${why}` };
+        return {
+          ok: false,
+          reason: `the source doesn't load as pack ${name}: ${packFaultText(why?.fault)}`,
+          detail: scrub(`the loader refuses it: ${why?.reason ?? "it didn't load"}`),
+        };
       }
       let prev: LoadedPack | undefined;
       let prevLoad: PackLoad | undefined;
@@ -776,7 +904,8 @@ export class PackRequests {
         cleanup();
         return {
           ok: false,
-          reason: `installing it would make pack ${broken.name} refuse: ${broken.reason}`,
+          reason: `installing it would make pack ${broken.name} refuse: ${packFaultText(broken.fault)}`,
+          detail: scrub(`installing it would make pack ${broken.name} refuse: ${broken.reason}`),
         };
       }
       return {
@@ -799,9 +928,17 @@ export class PackRequests {
           ...(prevRefused ? { prevRefused } : {}),
         },
       };
-    } catch {
+    } catch (err) {
       cleanup();
-      return { ok: false, reason: "the source couldn't be checked: loading it failed" };
+      // FUSHI's scratch copy or its loader failed, not the source's check.
+      return {
+        ok: false,
+        reason: "the source couldn't be checked: loading it failed",
+        detail: scrub(
+          `the source couldn't be checked: loading a scratch copy of it failed: ${errorText(err)}`,
+        ),
+        kind: "fushi",
+      };
     }
   }
 
@@ -907,7 +1044,8 @@ export class PackRequests {
     if (blob)
       return {
         ok: false,
-        reason: `${visible(blob.path)} isn't text, so the card can't show it, and a skill's files and group-safe docs are shown whole: install it from the terminal`,
+        reason: `${shownKind(blob.path)} isn't text, so the card can't show it, and a skill's files and group-safe docs are shown whole: install it from the terminal`,
+        detail: `${visibleName(blob.path)} isn't text, so the card can't show it`,
       };
     const rank = (r: FileRow) =>
       /^skills\/[^/]+\/SKILL\.md$/.test(r.path)
@@ -1047,16 +1185,26 @@ export class PackRequests {
     }
     if (!fits(card)) {
       // The skill and group-safe changes alone don't fit, or the card doesn't even without them.
-      if (required.size > 0 && fits(build(true, new Set())))
+      if (required.size > 0 && fits(build(true, new Set()))) {
+        const big = diffable.filter((r) => required.has(r.path));
+        const skillFiles = big.filter((r) => r.path.startsWith("skills/")).length;
+        const counted = [
+          ...(skillFiles > 0 ? [`${skillFiles} skill file${skillFiles === 1 ? "" : "s"}`] : []),
+          ...(big.length > skillFiles
+            ? [
+                `${big.length - skillFiles} group-safe knowledge doc${big.length - skillFiles === 1 ? "" : "s"}`,
+              ]
+            : []),
+        ].join(" and ");
+        const listed = big
+          .slice(0, REFUSAL_FILES_MAX)
+          .map((r) => `${visibleName(r.path)} (+${r.diff?.plus} −${r.diff?.minus} lines)`);
         return {
           ok: false,
-          reason: `the changes to ${diffable
-            .filter((r) => required.has(r.path))
-            .map((r) => `${visible(r.path)} (+${r.diff?.plus} −${r.diff?.minus} lines)`)
-            .join(
-              ", ",
-            )} are too big for one card, and a skill's files and group-safe docs are shown whole: install it from the terminal or split the change`,
+          reason: `the changes to ${counted} are too big for one card, and a skill's files and group-safe docs are shown whole: install it from the terminal or split the change`,
+          detail: `the changes to ${listed.join(", ")}${big.length > listed.length ? `, and ${big.length - listed.length} more` : ""} are too big for one card`,
         };
+      }
       return {
         ok: false,
         reason: `the card would be too long to show whole even as a summary (${card.warnings} warnings, ${card.text.length} characters; at most ${PACK_WIDEN_MAX_LINES} and ${PACK_DETAIL_MAX_CHARS}): split the pack into smaller ones, or install it from the terminal`,
@@ -1180,20 +1328,41 @@ function fileRows(
   return rows;
 }
 
+/** A refusal names at most this many of the source's files, in the owner's detail. */
+const REFUSAL_FILES_MAX = 20;
+
+/** The kind of file a path is, in a session's words: never its name. */
+function shownKind(path: string): string {
+  if (path === "policy.yaml") return "its policy.yaml";
+  if (path.startsWith("skills/")) return "a skill's file";
+  if (path.startsWith("knowledge/")) return "a knowledge doc";
+  return "a file in it";
+}
+
 /**
  * Why a source's files can't go on a card: a file name with an invisible character, or one in a skill's
  * file, a knowledge doc or policy.yaml (the text sessions are told, groups read, and the reply checks use).
+ * The session hears the kind of file; the owner's detail names it, the line and the character.
  */
-function invisibleProblem(files: ReadonlyMap<string, Buffer>): string | undefined {
+function invisibleProblem(files: ReadonlyMap<string, Buffer>): Refusal | undefined {
   for (const [path, buf] of files) {
     const inName = invisibleIn(path);
     if (inName)
-      return `a file name holds an invisible or reordering character (${inName.code}): ${visible(path)}`;
+      return {
+        ok: false,
+        reason:
+          "a file name in the source holds an invisible or reordering character: a card shows every name as it is",
+        detail: `a file name holds an invisible or reordering character (${inName.code}): ${visibleName(path)}`,
+      };
     if (!(path.startsWith("skills/") || path.startsWith("knowledge/") || path === "policy.yaml")) continue;
     const t = textOf(buf);
     const at = t === undefined ? undefined : invisibleIn(t);
     if (at)
-      return `${path} line ${at.line} holds an invisible or reordering character (${at.code}): a skill's files, knowledge docs and policy.yaml must be plain text a card shows as it is`;
+      return {
+        ok: false,
+        reason: `${shownKind(path)} holds an invisible or reordering character: a skill's files, knowledge docs and policy.yaml must be plain text a card shows as it is`,
+        detail: `${visibleName(path)} line ${at.line} holds an invisible or reordering character (${at.code})`,
+      };
   }
   return undefined;
 }
@@ -1366,17 +1535,38 @@ function packEntries(home: string): PackEntry[] {
   }
 }
 
+/** An error's message, whatever was thrown. */
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** A detail with the scratch folder's random name (as made, and as its real path) put as `as`. */
+function scratchScrub(scratch: string, as: string): (text: string) => string {
+  let real = scratch;
+  try {
+    real = realpathSync.native(scratch);
+  } catch {}
+  return (text) => text.split(real).join(as).split(scratch).join(as);
+}
+
 /**
  * Why a pack folder didn't read, in fushid's words only: the reader's message names the file, and a file's
  * name is the folder's own text.
  */
 function readProblem(err: unknown): string {
-  const m = err instanceof Error ? err.message : "";
-  if (/^more than \d+ (?:files|folders)$/.test(m) || /^its files come to over \d+ MiB$/.test(m)) return m;
-  if (/ is a symlink \(a pack holds regular files only\)$/.test(m))
-    return "a file in it is a link (a pack holds regular files only)";
-  if (/ isn't a regular file$/.test(m)) return "a file in it isn't a regular file";
-  return "a file in it can't be read";
+  // By the refusal's kind, never its words: a long path cuts the message before its end.
+  switch (packFaultOf(err)) {
+    case "files-many":
+    case "files-big":
+      // fushid's own words with only its limits: "more than 2000 files", "its files come to over 20 MiB".
+      return (err as Error).message;
+    case "files-link":
+      return PACK_FAULTS["files-link"];
+    case "files-irregular":
+      return PACK_FAULTS["files-irregular"];
+    default:
+      return "a file in it can't be read";
+  }
 }
 
 /** An install record's source in words. */

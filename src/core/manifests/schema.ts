@@ -1210,19 +1210,25 @@ export type PackFile = z.infer<typeof PackFile>;
 
 export class ManifestError extends Error {
   override name = "ManifestError";
+  /** `yaml`: the text doesn't parse; `format`: it parses, and the schema refuses it. */
+  readonly kind: "yaml" | "format";
+  constructor(message: string, kind: "yaml" | "format") {
+    super(message);
+    this.kind = kind;
+  }
 }
 
 function readYaml(text: string, what: string): unknown {
   try {
     return parse(text);
   } catch (err) {
-    throw new ManifestError(`cannot parse ${what}: ${(err as Error).message}`);
+    throw new ManifestError(`cannot parse ${what}: ${(err as Error).message}`, "yaml");
   }
 }
 
 function checked<T>(raw: unknown, schema: z.ZodType<T>, what: string): T {
   const result = schema.safeParse(raw);
-  if (!result.success) throw new ManifestError(`invalid ${what}: ${z.prettifyError(result.error)}`);
+  if (!result.success) throw new ManifestError(`invalid ${what}: ${z.prettifyError(result.error)}`, "format");
   return result.data;
 }
 

@@ -125,7 +125,10 @@ export function takeIn(
   if (m.quoteChain) {
     for (const q of m.quoteChain) {
       const why = quoteMark(o, m.chatId, q);
-      if (why !== undefined) live.integrity = markOutside(live.integrity, { kind: "carried", source: why });
+      if (why === undefined) continue;
+      live.integrity = markOutside(live.integrity, { kind: "carried", source: why });
+      // What marked is shown as data, whoever sent it (prompt.ts `quoteBlock`).
+      q.outside = true;
     }
   } else if (m.quoted && !(m.quoted.senderIsOwner && ownerContentMark({ text: m.quoted.text }) === undefined))
     live.integrity = markOutside(

@@ -12,6 +12,7 @@ import {
   type TranscriptEntry,
 } from "../../protocol/v1.ts";
 import { skillsLines } from "../core/packs/report.ts";
+import { visibleName } from "../core/packs/visible.ts";
 import { envReportLines } from "../core/process/envreport.ts";
 import type { ClientEvent } from "./client.ts";
 import { type Ctx, protocolError, WAIT_MS } from "./context.ts";
@@ -164,7 +165,10 @@ export async function status(ctx: Ctx, a: Args): Promise<number> {
     io.out(
       `Packs: ${st.packs.length > 0 ? st.packs.map((p) => `${p.name} ${p.version}`).join(", ") : "none"}`,
     );
-  for (const r of st.packsRefused ?? []) io.out(`Pack refused: ${r.name}: ${r.reason}`);
+  // The loader's reason can quote the pack (a file's name, a key, a YAML excerpt): written out on one
+  // line, so a CR or a control character in it can't redraw or hide what the terminal shows.
+  for (const r of st.packsRefused ?? [])
+    io.out(`Pack refused: ${visibleName(r.name)}: ${visibleName(r.reason)}`);
   if (st.programs && st.programs.programs.length > 0)
     io.out(
       `Programs: ${st.programs.programs.map((p) => `${p.program} ${p.problem ? `(${p.problem})` : (p.version ?? "(version unknown)")}`).join(", ")}`,

@@ -35,7 +35,9 @@ import {
   type ToolSpec,
 } from "../manifests/schema.ts";
 import { secretValueReason } from "../process/envshape.ts";
+import { cutAt, visibleName } from "./card.ts";
 import { Policy, PolicyFile, usesOldRoomsKey } from "./policy.ts";
+import { fenced, NOTICE_NOT_TO_FUSHI } from "./refusal-notice.ts";
 import { type SnapshotInfo, snapshotFile } from "./sources.ts";
 
 export const BUNDLED_PACKS: ReadonlySet<string> = new Set(["git", "knowledge"]);
@@ -138,7 +140,11 @@ export interface DocProblem {
 
 export interface PackLoad {
   packs: LoadedPack[];
-  refused: Array<{ name: string; reason: string }>;
+  /**
+   * Each refused pack: `reason`, the loader's own words, which may quote the pack (the owner's); `fault`,
+   * the kind of problem in fixed words a session may read (`packFaultText`).
+   */
+  refused: Array<{ name: string; reason: string; fault?: PackFault }>;
   tools: ToolSpec[];
   skills: Array<{ pack: string; name: string; dir: string }>;
   /** Every loaded tool's scripts in source snapshots. */
@@ -175,16 +181,72 @@ export interface RenamedName {
   now: string;
 }
 
+/**
+ * Why a pack is refused, in words a session may read (owner decision 2026-12-04): the kind of problem and
+ * the kind of file, fixed text only. The loader's own reason quotes the pack (a file's name, a key, a value,
+ * a YAML error's excerpt of the line), and a pack's text can't keep a session clean, so a session asking for
+ * an install hears only this (./install.ts); the owner gets the reason itself, from fushid.
+ */
+export const PACK_FAULTS = {
+  folder: "its folder is missing, a link or not a folder",
+  "files-link": "a file in it is a link (a pack holds regular files only)",
+  "files-irregular": "a file in it isn't a regular file",
+  "files-many": "it has more files or folders than a pack may",
+  "files-big": "its files come to more than a pack may hold",
+  "pack-missing": "it has no pack.yaml at its top",
+  "pack-yaml": "its pack.yaml isn't valid YAML",
+  "pack-format":
+    "its pack.yaml doesn't follow the pack format (a key it doesn't take, or a value missing or of the wrong kind)",
+  "pack-version": "its pack.yaml's schemaVersion isn't one this FUSHI reads",
+  "pack-name": "its pack.yaml names another pack",
+  "pack-reserved": "its name is reserved",
+  "pack-programs":
+    "its pack.yaml's programs settings break a rule (a program none of its tools runs, env set twice, under two spellings, or also passed by a tool)",
+  "pack-secret": "its pack.yaml's programs env holds a value that is, or looks like, a secret",
+  "tools-yaml": "a tools.yaml (the pack's or a skill's) isn't valid YAML",
+  "tools-format":
+    "a tools.yaml (the pack's or a skill's) doesn't follow the tool format (a key it doesn't take, or a value missing or of the wrong kind)",
+  "tools-program": "a tool in a tools.yaml runs a program from inside a pack or a source",
+  "tools-path": "a tool in a tools.yaml names a path in a pack, the packs folder or the sources folder",
+  "tools-twice": "a tools.yaml names one tool twice",
+  "tools-source": "a tool in a tools.yaml runs a script that isn't in a pinned skills source",
+  "skill-name": "a skill folder's name isn't lowercase letters, digits, - and _",
+  "skill-missing": "a skill folder has no SKILL.md",
+  "skill-reserved": "it carries the knowledge skill, which only FUSHI's bundled knowledge pack may",
+  "policy-yaml": "its policy.yaml isn't valid YAML",
+  "policy-format":
+    "its policy.yaml doesn't follow the policy format (a key it doesn't take, or a value missing or of the wrong kind)",
+  "knowledge-index": "its knowledge folder has docs but no index.md",
+  "names-fushi": "a tool takes the name of one of FUSHI's own tools",
+  "names-taken": "a tool name, role or skill name is taken already (by another pack, or twice in it)",
+  error: "the loader stopped on an error reading it",
+} as const;
+export type PackFault = keyof typeof PACK_FAULTS;
+
+/** A refusal's fault in a session's words (`error` when it has none). */
+export function packFaultText(fault: PackFault | undefined): string {
+  return PACK_FAULTS[fault ?? "error"];
+}
+
 class PackRefused extends Error {
-  constructor(message: string) {
+  readonly fault: PackFault;
+  constructor(message: string, fault: PackFault) {
     super(
-      message
-        .replace(/✖\s*/g, "")
-        .replace(/\s*\n\s*/g, " ")
-        .trim()
-        .slice(0, 500),
+      cutAt(
+        message
+          .replace(/✖\s*/g, "")
+          .replace(/\s*\n\s*/g, " ")
+          .trim(),
+        500,
+      ),
     );
+    this.fault = fault;
   }
+}
+
+/** The fault a loader or a pack folder read threw (`error` for anything but a refusal of its own). */
+export function packFaultOf(err: unknown): PackFault {
+  return err instanceof PackRefused ? err.fault : "error";
 }
 
 interface Staged {
@@ -216,25 +278,33 @@ export function loadPacks(options: LoadPacksOptions): PackLoad {
       const mine = new Set<string>();
       for (const t of s.pack.tools) {
         if (o.reservedTools.has(t.name))
-          throw new PackRefused(`tool name \`${t.name}\` is one of fushid's own`);
+          throw new PackRefused(`tool name \`${t.name}\` is one of fushid's own`, "names-fushi");
         const other = tools.get(t.name);
-        if (other) throw new PackRefused(`tool name \`${t.name}\` is already taken (pack ${other})`);
+        if (other)
+          throw new PackRefused(`tool name \`${t.name}\` is already taken (pack ${other})`, "names-taken");
         if (t.role) {
           const taken = roles.get(t.role) ?? (mine.has(t.role) ? name : undefined);
-          if (taken) throw new PackRefused(`role \`${t.role}\` is already served (pack ${taken})`);
+          if (taken)
+            throw new PackRefused(`role \`${t.role}\` is already served (pack ${taken})`, "names-taken");
           mine.add(t.role);
         }
       }
       for (const t of s.pack.tools) if (t.role) roles.set(t.role, name);
       for (const sk of s.pack.skills) {
         const other = skills.get(sk.name);
-        if (other) throw new PackRefused(`skill \`${sk.name}\` is already taken (pack ${other})`);
+        if (other)
+          throw new PackRefused(`skill \`${sk.name}\` is already taken (pack ${other})`, "names-taken");
       }
       for (const t of s.pack.tools) tools.set(t.name, name);
       for (const sk of s.pack.skills) skills.set(sk.name, name);
       staged.push(s);
     } catch (err) {
-      refused.push({ name, reason: (err as Error).message });
+      // Whatever was thrown: a non-Error has no message, and a refusal's reason is always text.
+      refused.push({
+        name,
+        reason: err instanceof Error ? err.message : String(err),
+        fault: packFaultOf(err),
+      });
     }
   }
 
@@ -320,28 +390,35 @@ export function loadPacks(options: LoadPacksOptions): PackLoad {
 
 function stagePack(name: string, o: Loading): Staged {
   if (name === REPO_DOCS_PACK)
-    throw new PackRefused(`the name \`${REPO_DOCS_PACK}\` is reserved for repos' own knowledge docs`);
+    throw new PackRefused(
+      `the name \`${REPO_DOCS_PACK}\` is reserved for repos' own knowledge docs`,
+      "pack-reserved",
+    );
   const bundled = BUNDLED_PACKS.has(name);
   const dir =
     o.stageAt?.name === name ? resolve(o.stageAt.dir) : resolve(bundled ? o.bundledDir : o.homeDir, name);
   const top = lstatOf(dir);
-  if (!top) throw new PackRefused(`${dir} doesn't exist`);
-  if (top.isSymbolicLink()) throw new PackRefused(`${dir} is a symlink`);
-  if (!top.isDirectory()) throw new PackRefused(`${dir} isn't a folder`);
+  if (!top) throw new PackRefused(`${dir} doesn't exist`, "folder");
+  if (top.isSymbolicLink()) throw new PackRefused(`${dir} is a symlink`, "folder");
+  if (!top.isDirectory()) throw new PackRefused(`${dir} isn't a folder`, "folder");
   const files = walk(dir);
   const has = (p: string) => files.has(p);
   const read = (p: string) => files.get(p) as Buffer;
-  if (!has("pack.yaml")) throw new PackRefused("no pack.yaml");
+  if (!has("pack.yaml")) throw new PackRefused("no pack.yaml", "pack-missing");
   let meta: PackFile;
   let declared: boolean;
   try {
     ({ pack: meta, declared } = parsePackFile(read("pack.yaml").toString("utf8")));
   } catch (err) {
     // A version refusal names the file itself ("pack.yaml has schemaVersion 2, …").
-    if (err instanceof SchemaVersionError) throw new PackRefused(err.message);
-    throw new PackRefused(`pack.yaml: ${(err as Error).message}`);
+    if (err instanceof SchemaVersionError) throw new PackRefused(err.message, "pack-version");
+    throw new PackRefused(
+      `pack.yaml: ${(err as Error).message}`,
+      err instanceof ManifestError && err.kind === "yaml" ? "pack-yaml" : "pack-format",
+    );
   }
-  if (meta.name !== name) throw new PackRefused(`pack.yaml names it "${meta.name}", not "${name}"`);
+  if (meta.name !== name)
+    throw new PackRefused(`pack.yaml names it "${meta.name}", not "${name}"`, "pack-name");
 
   const tools: ToolSpec[] = [];
   const scripts: ScriptRef[] = [];
@@ -355,7 +432,10 @@ function stagePack(name: string, o: Loading): Staged {
     try {
       parsed = parseToolsYaml(read(path).toString("utf8"), oldRoles).tools;
     } catch (err) {
-      throw new PackRefused(`${path}: ${err instanceof ManifestError ? err.message : String(err)}`);
+      throw new PackRefused(
+        `${path}: ${err instanceof ManifestError ? err.message : String(err)}`,
+        err instanceof ManifestError && err.kind === "yaml" ? "tools-yaml" : "tools-format",
+      );
     }
     for (const r of oldRoles)
       renamed.push({
@@ -369,6 +449,7 @@ function stagePack(name: string, o: Loading): Staged {
       if (program.includes("/") && (!isAbsolute(program) || inside(resolve(program), noProgramIn)))
         throw new PackRefused(
           `${path}: ${t.name} runs a program from inside a pack or a source (run a script with an interpreter: python3 -I {source:<id>}/…)`,
+          "tools-program",
         );
       // Packs are data: no argument names a file in a pack, the packs folder or the sources folder (a
       // script there would change without its tool's manifest hash changing). A script runs from a pinned
@@ -377,9 +458,10 @@ function stagePack(name: string, o: Loading): Staged {
       if (into > 0)
         throw new PackRefused(
           `${path}: ${t.name}: its command's item ${into} (${clip(t.command[into] as string, 120)}) names a path in a pack, the packs folder or the sources folder: a pack's files are data, never run or read by its tools (a script runs from a skills source: python3 -I {source:<id>}/…)`,
+          "tools-path",
         );
       if (tools.some((x) => x.name === t.name))
-        throw new PackRefused(`${path}: tool name \`${t.name}\` twice`);
+        throw new PackRefused(`${path}: tool name \`${t.name}\` twice`, "tools-twice");
       tools.push(resolveSources(t, path, o, scripts));
     }
   };
@@ -393,10 +475,13 @@ function stagePack(name: string, o: Loading): Staged {
   }
   for (const s of [...skillDirs].sort()) {
     if (!SKILL_NAME.test(s))
-      throw new PackRefused(`skills/${s}: a skill folder name is lowercase letters, digits, - and _`);
-    if (!has(`skills/${s}/SKILL.md`)) throw new PackRefused(`skills/${s} has no SKILL.md`);
+      throw new PackRefused(
+        `skills/${s}: a skill folder name is lowercase letters, digits, - and _`,
+        "skill-name",
+      );
+    if (!has(`skills/${s}/SKILL.md`)) throw new PackRefused(`skills/${s} has no SKILL.md`, "skill-missing");
     if (s === KNOWLEDGE_SKILL && name !== "knowledge")
-      throw new PackRefused("only the bundled knowledge pack carries the knowledge skill");
+      throw new PackRefused("only the bundled knowledge pack carries the knowledge skill", "skill-reserved");
     if (has(`skills/${s}/tools.yaml`)) addTools(`skills/${s}/tools.yaml`);
     skills.push({ name: s, dir: join(dir, "skills", s) });
   }
@@ -411,7 +496,10 @@ function stagePack(name: string, o: Loading): Staged {
       ? tools.some((t) => t.command[0] === program)
       : tools.some((t) => programBase(t.command[0] ?? "") === programBase(program));
     if (!runs)
-      throw new PackRefused(`pack.yaml: programs.${program}: no tool of this pack runs it (command[0])`);
+      throw new PackRefused(
+        `pack.yaml: programs.${program}: no tool of this pack runs it (command[0])`,
+        "pack-programs",
+      );
   }
   // A program's fixed environment goes onto each of this pack's tools that runs it, matched by file name
   // (case folded), so the manifest hash covers it. Refused: a value that holds or looks like a secret; tools
@@ -423,6 +511,7 @@ function stagePack(name: string, o: Loading): Staged {
     if (other !== undefined)
       throw new PackRefused(
         `pack.yaml: programs.${other} and programs.${program} both set env for ${programBase(program)}: set it under one key`,
+        "pack-programs",
       );
     envKeys.set(programBase(program), program);
   }
@@ -435,6 +524,7 @@ function stagePack(name: string, o: Loading): Staged {
       if (reason)
         throw new PackRefused(
           `pack.yaml: programs.${program}.env.${name}: ${reason}: a pack's files hold no secret`,
+          "pack-secret",
         );
     }
     const base = programBase(program);
@@ -443,6 +533,7 @@ function stagePack(name: string, o: Loading): Staged {
     if (spellings.length > 1)
       throw new PackRefused(
         `pack.yaml: programs.${program}.env: the pack's tools run ${base} as ${spellings.join(", ")}: spell it one way`,
+        "pack-programs",
       );
     for (const [i, t] of tools.entries()) {
       if (programBase(t.command[0] ?? "") !== base) continue;
@@ -450,6 +541,7 @@ function stagePack(name: string, o: Loading): Staged {
       if (both.length > 0)
         throw new PackRefused(
           `pack.yaml: programs.${program}.env sets ${both.join(", ")}, which tool ${t.name} also passes from fushid's environment (env): set it in one place`,
+          "pack-programs",
         );
       tools[i] = { ...t, programEnv: { ...env } };
     }
@@ -461,11 +553,17 @@ function stagePack(name: string, o: Loading): Staged {
     try {
       raw = parse(read("policy.yaml").toString("utf8"));
     } catch (err) {
-      throw new PackRefused(`policy.yaml isn't YAML: ${(err as Error).message.split("\n")[0]}`);
+      throw new PackRefused(
+        `policy.yaml isn't YAML: ${(err as Error).message.split("\n")[0]}`,
+        "policy-yaml",
+      );
     }
     const r = PolicyFile.safeParse(raw ?? {});
     if (!r.success)
-      throw new PackRefused(`policy.yaml: ${z.prettifyError(r.error).split("\n").slice(0, 3).join(" ")}`);
+      throw new PackRefused(
+        `policy.yaml: ${z.prettifyError(r.error).split("\n").slice(0, 3).join(" ")}`,
+        "policy-format",
+      );
     policy = r.data;
     if (usesOldRoomsKey(raw))
       renamed.push({ pack: name, where: "policy.yaml", old: "war_rooms", now: "incident_rooms" });
@@ -483,7 +581,8 @@ function stagePack(name: string, o: Loading): Staged {
     const lines = read("knowledge/index.md").toString("utf8").split(/\r?\n/);
     if (lines.at(-1) === "") lines.pop();
     index = { lines };
-  } else if (docFiles.length > 0) throw new PackRefused("knowledge/ has docs but no index.md");
+  } else if (docFiles.length > 0)
+    throw new PackRefused("knowledge/ has docs but no index.md", "knowledge-index");
 
   // Each tool carries its pack's files hash: a clean taint pin covers it (../manifests/hash.ts `taintHash`),
   // so a change to any file of the pack, one a command could read included, lapses the pin.
@@ -530,9 +629,13 @@ function resolveSources(t: ToolSpec, file: string, o: LoadPacksOptions, scripts:
     if (!snap)
       throw new PackRefused(
         `${file}: ${t.name} uses {source:${id}}, which has no pinned snapshot in the lock`,
+        "tools-source",
       );
     if (!snapshotFile(snap, rel))
-      throw new PackRefused(`${file}: ${t.name}: ${rel} isn't a file in ${id}@${snap.commit.slice(0, 12)}`);
+      throw new PackRefused(
+        `${file}: ${t.name}: ${rel} isn't a file in ${id}@${snap.commit.slice(0, 12)}`,
+        "tools-source",
+      );
     scripts.push({ tool: t.name, source: id, commit: snap.commit, path: rel });
     return join(snap.tree, rel);
   });
@@ -555,9 +658,14 @@ export function filesHash(files: ReadonlyMap<string, Buffer>): string {
 /**
  * A pack folder's files as the loader reads them (dot-files left out; a symlink, or more files, folders or
  * bytes than `limits` (default the loader's), throws before reading past it), relative path → content.
+ * With `modes`, each file's mode as the walk's own look found it (no second look that could race).
  */
-export function readPackDir(dir: string, limits: WalkLimits = LOADER_LIMITS): Map<string, Buffer> {
-  return walk(dir, limits);
+export function readPackDir(
+  dir: string,
+  limits: WalkLimits = LOADER_LIMITS,
+  modes?: Map<string, number>,
+): Map<string, Buffer> {
+  return walk(dir, limits, modes);
 }
 
 /** A pack folder's hash as the loader computes it; sha256 of nothing when there is no folder. */
@@ -570,7 +678,11 @@ export function packDirHash(dir: string): string {
  * Every regular file under `dir`: each entry lstat-ed before anything is read, the running file and folder
  * counts and byte total checked against `limits` before each read, and each read bounded by what is left.
  */
-function walk(dir: string, limits: WalkLimits = LOADER_LIMITS): Map<string, Buffer> {
+function walk(
+  dir: string,
+  limits: WalkLimits = LOADER_LIMITS,
+  modes?: Map<string, number>,
+): Map<string, Buffer> {
   const out = new Map<string, Buffer>();
   let bytes = 0;
   let folders = 0;
@@ -580,17 +692,20 @@ function walk(dir: string, limits: WalkLimits = LOADER_LIMITS): Map<string, Buff
       const a = join(abs, name);
       const r = rel ? `${rel}/${name}` : name;
       const st = lstatSync(a);
-      if (st.isSymbolicLink()) throw new PackRefused(`${r} is a symlink (a pack holds regular files only)`);
+      if (st.isSymbolicLink())
+        throw new PackRefused(`${r} is a symlink (a pack holds regular files only)`, "files-link");
       if (st.isDirectory()) {
-        if (++folders > limits.files) throw new PackRefused(`more than ${limits.files} folders`);
+        if (++folders > limits.files)
+          throw new PackRefused(`more than ${limits.files} folders`, "files-many");
         visit(a, r);
       } else if (st.isFile()) {
-        if (out.size >= limits.files) throw new PackRefused(`more than ${limits.files} files`);
-        if (bytes + st.size > limits.bytes) throw new PackRefused(overBytes(limits));
+        if (out.size >= limits.files) throw new PackRefused(`more than ${limits.files} files`, "files-many");
+        if (bytes + st.size > limits.bytes) throw new PackRefused(overBytes(limits), "files-big");
         const buf = readBounded(a, limits.bytes - bytes);
-        if (buf === undefined) throw new PackRefused(overBytes(limits));
+        if (buf === undefined) throw new PackRefused(overBytes(limits), "files-big");
         bytes += buf.length;
         out.set(r, buf);
+        modes?.set(r, st.mode);
       }
     }
   };
@@ -607,7 +722,7 @@ const overBytes = (limits: WalkLimits) => `its files come to over ${limits.bytes
 export function readBounded(path: string, max: number): Buffer | undefined {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
-    if (!fstatSync(fd).isFile()) throw new PackRefused(`${path} isn't a regular file`);
+    if (!fstatSync(fd).isFile()) throw new PackRefused(`${path} isn't a regular file`, "files-irregular");
     const chunks: Buffer[] = [];
     let total = 0;
     for (;;) {
@@ -715,7 +830,13 @@ function lstatOf(p: string) {
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
-/** The owner's notice after a start's load (journey a.5); empty when nothing was configured or found. */
+/**
+ * The owner's notice after a start's load (journey a.5); empty when nothing was configured or found. A
+ * refused pack's reason quotes the pack (a file's name, a key, a YAML excerpt), and so do the docs' and the
+ * index's notes (a header's YAML error, an unknown field, an audience's handle, a doc's ID): each goes in a
+ * code block, written out and bounded, as an install refusal's notice does (./refusal-notice.ts `fenced`),
+ * and a notice quoting any of it ends asking the owner not to bring its text to FUSHI.
+ */
 export function packNotice(load: PackLoad): string {
   const lines: string[] = [];
   if (load.packs.length > 0) {
@@ -731,24 +852,30 @@ export function packNotice(load: PackLoad): string {
   }
   for (const r of load.refused)
     lines.push(
-      `Pack ${r.name} not loaded: ${r.reason}. FUSHI runs without it; fix it at the terminal and it loads by itself.`,
+      `Pack ${visibleName(r.name)} not loaded: FUSHI runs without it; fix it at the terminal and it loads by itself. The loader's reason, which can quote the pack:`,
+      ...fenced(r.reason),
     );
+  // One line each, written out (a name or a reason can hold a line break); the block bounds them all.
+  const docs: string[] = [];
   if (load.refusedDocs.length > 0)
-    lines.push(
+    docs.push(
       `${plural(load.refusedDocs.length, "doc")} not loaded: ${load.refusedDocs
         .slice(0, 10)
-        .map((d) => `${d.id} (${d.reason})`)
+        .map((d) => `${visibleName(d.id)} (${visibleName(d.reason)})`)
         .join("; ")}${load.refusedDocs.length > 10 ? `; +${load.refusedDocs.length - 10} more` : ""}.`,
     );
-  for (const d of load.docNotes.slice(0, 10)) lines.push(`${d.id}: ${d.reason}.`);
+  for (const d of load.docNotes.slice(0, 10)) docs.push(`${visibleName(d.id)}: ${visibleName(d.reason)}.`);
   if (load.unmatchedAudience.length > 0)
-    lines.push(
+    docs.push(
       `${plural(load.unmatchedAudience.length, "audience names", "audiences name")} no allowlisted chat: ${load.unmatchedAudience
         .slice(0, 10)
-        .map((u) => `${u.id} lists \`${u.handle}\``)
+        .map((u) => `${visibleName(u.id)} lists \`${visibleName(u.handle)}\``)
         .join("; ")}.`,
     );
-  for (const n of load.indexNotes.slice(0, 5)) lines.push(`Index: ${n}.`);
+  for (const n of load.indexNotes.slice(0, 5)) docs.push(`Index: ${visibleName(n)}.`);
+  if (docs.length > 0)
+    lines.push("The packs' knowledge docs, in lines that can quote them:", ...fenced(docs.join("\n")));
+  if (load.refused.length > 0 || docs.length > 0) lines.push(NOTICE_NOT_TO_FUSHI);
   return lines.join("\n");
 }
 

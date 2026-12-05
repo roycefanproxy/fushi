@@ -10,16 +10,19 @@
 import { asSkillRequest } from "../packs/requests.ts";
 import type { SessionRow } from "../registry/index.ts";
 import type { PublishHold } from "./guard.ts";
-import { ownerTurn } from "./manager-tools.ts";
+import { ownerTurn, requestFailed } from "./manager-tools.ts";
 import type { Live, SessionManagerOptions } from "./manager-types.ts";
 import { mcpName } from "./profiles.ts";
 
 export const SKILLS_REQUEST = mcpName("skills_request");
 
-/** A `check` line whose source's fetch failed: its error is git's, which may quote the remote. */
-export const CHECK_FAILED = /: the fetch failed \(/;
+/**
+ * A `check` line whose source's fetch failed, or whose check failed after it (the fetched commit's tree or
+ * diff): its error is git's, which may quote the remote or what the fetched commit holds.
+ */
+export const CHECK_FAILED = /: the (?:fetch failed|check failed after the fetch) \(/;
 
-type SkillsOptions = Pick<SessionManagerOptions, "skillRequests" | "audit">;
+type SkillsOptions = Pick<SessionManagerOptions, "skillRequests" | "audit" | "log">;
 
 /** The turns that ran a `check` (one per turn). */
 const checkedTurns = new WeakSet<object>();
@@ -81,9 +84,22 @@ export async function skillsPinned(
 /**
  * The tool: `check` as asked (once a turn); a change only once the owner approved its card, then exactly the
  * pinned input, once. An owner-sessions change restarts this session's process after its turn, so its next
- * turn has the new set.
+ * turn has the new set. Anything it didn't expect answers in fixed words (`requestFailed`): an error's
+ * message can be git's, quoting a source's remote, and this tool keeps a session clean.
  */
 export async function skillsRequest(
+  o: SkillsOptions,
+  live: Live,
+  args: Record<string, unknown> & { action: string },
+): Promise<{ ok: true; text: string } | { ok: false; reason: string }> {
+  try {
+    return await request(o, live, args);
+  } catch (err) {
+    return requestFailed(o, live, "skills.request", err);
+  }
+}
+
+async function request(
   o: SkillsOptions,
   live: Live,
   args: Record<string, unknown> & { action: string },

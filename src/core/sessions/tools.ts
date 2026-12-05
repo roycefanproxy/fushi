@@ -64,6 +64,11 @@ const text = (t: string, isError = false): CallToolResult => ({
 
 export interface FushiToolsOptions {
   profile: SessionProfile;
+  /**
+   * A tool threw (it didn't expect what happened): the error for fushid's log and the audit. The session
+   * gets `TOOL_FAILED`, fixed words, never the error's message, which can quote outside text.
+   */
+  toolFailed?(tool: string, err: unknown): void;
   reply(args: ReplyRequest): Promise<ReplyOutcome>;
   /** `post_to_group` (owner sessions): the DM→group post on the owner's instruction. */
   post?(args: PostRequest): Promise<ReplyOutcome>;
@@ -1526,7 +1531,32 @@ export function buildFushiServer(o: FushiToolsOptions): FushiServer {
     if (spec.risky) riskyTools.add(name);
     if (spec.dataClass === "code") codeTools.push(name);
   }
-  return { tools, names, codeTools, riskyTools, manifestTools };
+  // Anything a tool didn't expect answers in fixed words: an error's message can quote outside text (git's
+  // words, a file's name, a platform's answer), and a `local` tool's answer keeps a session clean.
+  const guarded = tools.map((t) => guardedTool(t, o.toolFailed));
+  return { tools: guarded, names, codeTools, riskyTools, manifestTools };
+}
+
+/** What a session hears when one of fushid's tools throws: the error goes to fushid's log, never here. */
+export const TOOL_FAILED =
+  "FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal";
+
+/** `t`, answering `TOOL_FAILED` instead of throwing; `failed` gets the error. */
+function guardedTool(t: ToolDef, failed?: (tool: string, err: unknown) => void): ToolDef {
+  const handler = t.handler.bind(t);
+  return {
+    ...t,
+    handler: async (args, extra) => {
+      try {
+        return await handler(args, extra);
+      } catch (err) {
+        try {
+          failed?.(t.name, err);
+        } catch {}
+        return text(`not done: ${TOOL_FAILED}`, true);
+      }
+    },
+  };
 }
 
 function candidate(f: FactRef): string {
