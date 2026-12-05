@@ -14,7 +14,7 @@
 import type { OutboundMessage } from "../adapter/contract.ts";
 import { type Db, getSession, outboxSentMessage } from "../registry/index.ts";
 import { secretCheck } from "../replychecks/checks.ts";
-import { joinedText, mapText } from "../replychecks/fields.ts";
+import { joinedText, mapText, strictText } from "../replychecks/fields.ts";
 import { stripLinkQueries } from "../replychecks/links.ts";
 import { findGroup, type PostGroup } from "../replychecks/path.ts";
 
@@ -117,11 +117,13 @@ export async function forwardMessage(
   const target = found.group;
   const name = target.name ? `"${target.name}"` : target.chatId;
   // An image goes on as the same upload (re-encoded, and scaled down for a tainted session, before it
-  // reached the DM: safeguards §2.8); it has no text to normalise or check. The owner saw it.
+  // reached the DM: safeguards §2.8); it has no text to normalise or check. The owner saw it. A text goes on
+  // as its `strict` fields where the DM reply left links inside code as written (safeguards §2.5): a group's
+  // rendering may not show the code as code (a plain-text fallback), and normalising may change its lines.
   const out: ForwardMessage =
     message.form === "image"
       ? { form: "image", image: message.image }
-      : normalised(message, o.extraLinks?.());
+      : normalised(strictText(message), o.extraLinks?.());
   // Safeguards §2.8: the owner is told when the image came from a conversation that had read outside content.
   const tainted = message.form === "image" && message.outside === true;
   if (out.form !== "image") {

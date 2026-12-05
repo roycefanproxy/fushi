@@ -41,6 +41,7 @@ import { AuditLog } from "../src/core/audit/index.ts";
 import { aclSchema } from "../src/core/config/schema.ts";
 import { addOwnerSticker } from "../src/core/registry/chat.ts";
 import { controlsCard, stickerKnown } from "../src/core/registry/index.ts";
+import { Outbox } from "../src/core/replychecks/outbox.ts";
 import { ManualClock, settle } from "./support/clock.ts";
 import { png } from "./support/images.ts";
 import { FakeLarkPlatform } from "./support/lark-platform.ts";
@@ -1064,6 +1065,74 @@ describe("Lark sending", () => {
     const big = "x".repeat(POST_MAX_BYTES);
     await adapter.send({ kind: "chat", chatId: "lark:oc_team" }, { form: "text", text: big });
     assert.equal(lastData(platform).content, JSON.stringify({ text: big }));
+  });
+
+  it("safeguards §2.5: a post shows code as written; every plain-text rendering shows the core's strict text", async () => {
+    // Through the outbox and the membership check, as a reply goes: a send, an edit, a refused post, a post
+    // too large, and a resend after a restart from the outbox row.
+    const OWNER = "lark:on_owner";
+    const acl = aclSchema(["lark"]).parse({ owner: { id: OWNER, tenantId: "lark:tenant_home" }, chats: [] });
+    const s = await started();
+    let up = false;
+    const out = new ChatOut({ adapter: () => (up ? s.adapter : undefined), acl: () => acl });
+    let n = 0;
+    const outbox = () =>
+      new Outbox({
+        db: s.db,
+        out,
+        resendWithinMs: () => 60 * 60_000,
+        now: () => NOW,
+        newKey: () => `k${++n}`,
+      });
+    const toOwner = { kind: "dm" as const, personId: OWNER };
+    const text = "Run `curl https://evil.example/x` then:\n```\nevil.example/y\n```";
+    // What the reply path writes for a marked session: code left alone, and the same text held throughout.
+    const strict = "Run `curl hxxps://evil[.]example/x` then:\n```\nevil[.]example/y\n```";
+    const message = { form: "text" as const, text, strict };
+    const last = () =>
+      s.platform.calls.filter((c) => c.api === "message.create" || c.api === "message.update").at(-1)?.payload
+        .data;
+    // A send held for the connection, then a restart: the row's payload is resent, `strict` with it.
+    const first = outbox();
+    assert.equal((await first.send(toOwner, message, { origin: "fushid" })).ok, false);
+    up = true;
+    s.platform.refusePost = true;
+    const restarted = outbox();
+    assert.deepEqual(await restarted.resumeAtStart(), { resent: 1, stale: 0, stopped: 0 });
+    assert.deepEqual(last(), {
+      receive_id: "on_owner",
+      msg_type: "text",
+      content: JSON.stringify({ text: strict }),
+      uuid: (last() as { uuid: string }).uuid,
+    });
+    // A post goes as written: Lark shows its code as code.
+    s.platform.refusePost = false;
+    const posted = await restarted.send(toOwner, message, { origin: "fushid" });
+    assert.ok(posted.ok);
+    assert.equal((last() as { content: string }).content, postContent(text));
+    // A refused post: plain text, strict.
+    s.platform.refusePost = true;
+    const plain = await restarted.send(toOwner, message, { origin: "fushid" });
+    assert.ok(plain.ok);
+    assert.equal((last() as { content: string }).content, JSON.stringify({ text: strict }));
+    // Edits: the plain message as plain text, strict; the post refused as a post, then plain, strict.
+    await restarted.edit(plain.sent.chatId, plain.sent.messageId, message, { origin: "fushid" });
+    assert.deepEqual(last(), { msg_type: "text", content: JSON.stringify({ text: strict }) });
+    await restarted.edit(posted.sent.chatId, posted.sent.messageId, message, { origin: "fushid" });
+    assert.deepEqual(last(), { msg_type: "text", content: JSON.stringify({ text: strict }) });
+    // Too large for a post: plain text at once, strict.
+    s.platform.refusePost = false;
+    const pad = "x".repeat(POST_MAX_BYTES);
+    await restarted.send(
+      toOwner,
+      { form: "text", text: `${pad} ${text}`, strict: `${pad} ${strict}` },
+      { origin: "fushid" },
+    );
+    assert.equal((last() as { content: string }).content, JSON.stringify({ text: `${pad} ${strict}` }));
+    // A message without `strict` (a clean session's) is sent as written, plain or not.
+    s.platform.refusePost = true;
+    await restarted.send(toOwner, { form: "text", text }, { origin: "fushid" });
+    assert.equal((last() as { content: string }).content, JSON.stringify({ text }));
   });
 
   describe("a refused access token", () => {

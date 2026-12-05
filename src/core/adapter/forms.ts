@@ -12,7 +12,12 @@ const ACK_TEXT: Record<AckSignal, string> = { seen: "👀", done: "✅", picked_
 export function planForm(message: OutboundMessage, caps: Capabilities): OutboundMessage | undefined {
   switch (message.form) {
     case "text":
-      return caps.mentions || !message.mention ? message : { form: "text", text: message.text };
+      if (caps.mentions || !message.mention) return message;
+      return {
+        form: "text",
+        text: message.text,
+        ...(message.strict !== undefined ? { strict: message.strict } : {}),
+      };
     case "ack":
       return caps.reactions ? message : { form: "text", text: ACK_TEXT[message.signal] };
     case "react":
@@ -31,14 +36,16 @@ export function planForm(message: OutboundMessage, caps: Capabilities): Outbound
       // Without cards: an edited text line, or nothing until the answer where edits are missing too.
       if (!caps.editInPlace && message.state === "working") return undefined;
       return { form: "text", text: `${message.title}: ${message.text}` };
-    case "details":
+    case "details": {
       if (caps.cards) return message;
+      // One text, which no markdown element of a card shows: from the `strict` fields where the message has
+      // them (safeguards §2.5).
+      const f = message.strict ?? message;
       return {
         form: "text",
-        text: [message.title, message.summary, ...message.sections.map((s) => `${s.title}\n${s.body}`)].join(
-          "\n\n",
-        ),
+        text: [f.title, f.summary, ...f.sections.map((s) => `${s.title}\n${s.body}`)].join("\n\n"),
       };
+    }
     case "controls":
       // Without buttons the card is no control at all: the terminal and `/fushi stop|start` remain.
       return caps.cards && caps.cardButtons ? message : undefined;

@@ -28,7 +28,15 @@ import {
   type IdentifierPattern,
   secretCheck,
 } from "./checks.ts";
-import { joinedText, mapText, type PostRequest, postMessage, type SessionText } from "./fields.ts";
+import {
+  joinedText,
+  mapText,
+  type PostRequest,
+  postMessage,
+  type SentText,
+  type SessionText,
+  textFields,
+} from "./fields.ts";
 import { HELD_NOTE, heldLinks, STRIPPED_NOTE, stripLinkQueries } from "./links.ts";
 import type { ChatPort } from "./port.ts";
 import type { SessionReads } from "./reads.ts";
@@ -162,7 +170,7 @@ export function findGroup(
 }
 
 /** A job run's reply, checked and held until the run ends. */
-export type HeldReply = SessionText;
+export type HeldReply = SentText;
 
 /**
  * Told around each message that answers in the turn's chat (a reply, or fushid's line standing in for one),
@@ -352,24 +360,43 @@ export class TurnOut {
   /**
    * The message with every text field's links stripped of queries and fragments, where this turn strips
    * them; and, in a DM reply from a session that read outside content (safeguards §2.5), its links held to
-   * the URLs it read: any other defanged, a markdown link shown as `text (URL)`.
+   * the URLs it read: any other defanged, a markdown link shown as `text (URL)`. Inside code they stay as
+   * written where the adapter says its client neither links nor previews code (`linksInCode: false`); then
+   * the message carries `strict`, every field held with code treated as prose, which the adapter shows
+   * wherever code doesn't render.
    */
   #noPreviews(m: NewMessage): { m: NewMessage; stripped: number; held: number } {
     if (!this.stripsLinks) return { m, stripped: 0, held: 0 };
     const hold = this.style !== "compact" && this.info.outside?.() === true;
     const read = hold ? (this.info.readUrls?.() ?? new Set<string>()) : undefined;
     const links = this.#extraLinks();
+    // No adapter, or one that doesn't say: links inside code are held like any other. Nor where a `details`
+    // reply goes without cards: its fields are joined into one text (`planForm`), and a fence one field opens
+    // could close in the next, so code each field showed on its own might not be code there.
+    const caps = this.#o.chat()?.capabilities();
+    const linksInCode = caps?.linksInCode !== false || (m.form === "details" && caps.cards !== true);
     let stripped = 0;
     let held = 0;
     const out = mapText(m, (t) => {
       const r = stripLinkQueries(t, links);
       stripped += r.stripped;
       if (!read) return r.text;
-      const h = heldLinks(r.text, read, links);
+      const h = heldLinks(r.text, read, links, { linksInCode });
       held += h.changed;
       return h.text;
     });
-    return { m: out, stripped, held };
+    if (!read || linksInCode) return { m: out, stripped, held };
+    // Code was left alone: the same fields held with code treated as prose, for where code doesn't render.
+    const strict = mapText(m, (t) => heldLinks(stripLinkQueries(t, links).text, read, links).text);
+    const shown = textFields(out);
+    if (textFields(strict).every((t, i) => t === shown[i])) return { m: out, stripped, held };
+    const sent: NewMessage =
+      out.form === "text" && strict.form === "text"
+        ? { ...out, strict: strict.text }
+        : out.form === "details" && strict.form === "details"
+          ? { ...out, strict: { title: strict.title, summary: strict.summary, sections: strict.sections } }
+          : out;
+    return { m: sent, stripped, held };
   }
 
   /** A new message or an edit, its links stripped first; the note says when they were. */
@@ -1174,7 +1201,7 @@ export class TurnOut {
   }
 }
 
-type NewMessage = SessionText;
+type NewMessage = SentText;
 
 function plainReason(c: Extract<CheckResult, { ok: false }>): string {
   switch (c.check) {

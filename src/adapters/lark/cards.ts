@@ -98,12 +98,16 @@ export function renderMessage(
         .map((p) => openIdOf(p))
         .filter((id): id is string => id !== undefined && MENTION_ID.test(id))
         .map((id) => `<at user_id="${id}"></at>`);
-      const text = [...tags, escapePostMarkdown(message.text)].join(" ");
+      // Safeguards §2.5: where a marked session's links were left in code, the core's `strict` text holds
+      // them too. It is shown wherever the code may not show as code: after the mentions (its first line no
+      // longer starts the text) and in plain text.
+      const held = message.strict ?? message.text;
+      const as = (body: string) => [...tags, escapePostMarkdown(body)].join(" ");
       if (!options.plain) {
-        const content = postContent(text);
+        const content = postContent(as(tags.length > 0 ? held : message.text));
         if (Buffer.byteLength(content, "utf8") <= POST_MAX_BYTES) return { msgType: "post", content };
       }
-      return { msgType: "text", content: JSON.stringify({ text }) };
+      return { msgType: "text", content: JSON.stringify({ text: as(held) }) };
     }
     case "sticker":
       return { msgType: "sticker", content: JSON.stringify({ file_key: stickerKey(message.sticker) }) };
@@ -261,13 +265,26 @@ export function renderCard(message: CardMessage): object {
       }
       return card(message.title, STATUS_COLOR[message.state], elements, message.text);
     }
-    case "details":
+    case "details": {
+      // Safeguards §2.5: where a marked session's links were left in code, the core's `strict` fields hold
+      // them too: shown in the plain-text title and summary, in a section's title (wrapped in bold), and in
+      // a field cut to fit.
+      const st = message.strict;
+      const fit = (t: string, strict: string | undefined) =>
+        strict !== undefined && t.length > MAX_FIELD ? strict : t;
       return card(
-        message.title,
+        st?.title ?? message.title,
         "blue",
-        [md(mdText(message.summary)), ...message.sections.map((s) => panel(s.title, s.body))],
-        message.summary,
+        [
+          md(mdText(fit(message.summary, st?.summary))),
+          ...message.sections.map((s, i) => {
+            const h = st?.sections[i];
+            return panel(h?.title ?? s.title, fit(s.body, h?.body));
+          }),
+        ],
+        st?.summary ?? message.summary,
       );
+    }
     case "approval": {
       const elements: unknown[] = [md(mdText(message.summary)), md(fenced(message.action))];
       if (message.reasons.length > 0)

@@ -60,9 +60,12 @@ const PUBLIC = [
   "researchr.org",
   "simonwillison.net",
   "slack.dev",
-  // Test inputs that need a real ending: link defanging (`evil.com`), suffix matching (`badexample.com`
-  // against example.com), a credentialed host outside the reserved names.
+  // Test inputs that need a real ending: link defanging (`evil.com`, `evil.xn--p1ai` for a punycode one,
+  // `evil.md` for one a file name has too), suffix matching (`badexample.com` against example.com), a
+  // credentialed host outside the reserved names.
   "evil.com",
+  "evil.xn--p1ai",
+  "evil.md",
   "badexample.com",
   "example.biz",
 ];

@@ -95,6 +95,26 @@ export interface Capabilities {
    * the `send_image` tool isn't offered. Absent: none.
    */
   imageSend?: boolean;
+  /**
+   * Whether the chat client may make a link of, or preview, text inside code formatting (safeguards §2.5).
+   * `false` says it never does, for the two CommonMark/GFM constructs the core reads as code
+   * (src/core/replychecks/coderanges.ts), and the evidence must cover both:
+   * - a fenced block: a line of exactly ``` at column 0 (an info string may follow), the lines after it,
+   *   and a line of exactly ``` at column 0 closing it;
+   * - an inline span: a single backtick, text on the same line, a single backtick.
+   * Each must show as code, with nothing in it linked or previewed, where this adapter renders a field as
+   * markdown, with the text inside left as written (a renderer that wants backticks inside code escaped
+   * can't say it). A message whose code links were left as written carries `strict`: the same text held by
+   * the core with code treated as prose. Wherever the adapter shows a field without code formatting (a
+   * plain-text fallback, a plain-text field) or reshapes it (cuts it, wraps it in other markup, puts
+   * something before its first line), it shows that field's `strict` text instead, as it is.
+   * `~~~` fences, longer backtick runs and anything else are never code to the core, whatever the client's
+   * dialect. Then a marked session's DM reply leaves the links inside code as written: no client fetches
+   * them, and the owner would have to copy one out by hand. Set it only on that evidence (the platform's
+   * documentation or a live check), cited where it is set. Absent: `true`, and links inside code are held
+   * like any other.
+   */
+  linksInCode?: boolean;
 }
 
 export type ChatKind = "dm" | "group";
@@ -433,9 +453,25 @@ export interface GroupMetadata {
  */
 export type ApprovalOutcome = "approved" | "denied" | "expired" | "cancelled";
 
+/** A `details` card's text fields held with code treated as prose (`OutboundMessage` details `strict`). */
+export interface StrictDetails {
+  title: string;
+  summary: string;
+  sections: { title: string; body: string }[];
+}
+
 /** A semantic message: the model (or `fushid`) picks the form, the adapter renders it. */
 export type OutboundMessage =
-  | { form: "text"; text: string; mention?: string[] }
+  | {
+      form: "text";
+      text: string;
+      mention?: string[];
+      /**
+       * `text` held with its code treated as prose (`Capabilities.linksInCode`): present when `text` left
+       * links inside code as written. Shown instead of `text`, verbatim, wherever code doesn't render.
+       */
+      strict?: string;
+    }
   | {
       form: "status";
       title: string;
@@ -444,7 +480,17 @@ export type OutboundMessage =
       /** A Stop button; only the owner's click counts. */
       stop?: CardToken;
     }
-  | { form: "details"; title: string; summary: string; sections: { title: string; body: string }[] }
+  | {
+      form: "details";
+      title: string;
+      summary: string;
+      sections: { title: string; body: string }[];
+      /**
+       * The card's text held with its code treated as prose (`Capabilities.linksInCode`): present when a
+       * field left links inside code as written. Shown instead, field by field, wherever code doesn't render.
+       */
+      strict?: StrictDetails;
+    }
   | {
       form: "approval";
       title: string;

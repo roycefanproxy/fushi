@@ -144,6 +144,21 @@ export const LARK_CAPABILITIES: Capabilities = {
   botMessagesPushed: false,
   // `im.v1.image.create` (type `message`), then an `image` message naming the key (safeguards §2.8).
   imageSend: true,
+  // Safeguards §2.5: Lark neither links nor previews text inside code in the two markdown renderings FUSHI
+  // uses. Lark's docs don't say (the send-message content page documents the post `md` element's code blocks
+  // and links, https://open.larksuite.com/document/server-docs/im-v1/message-content-description/create_json;
+  // the card markdown page is silent too,
+  // https://open.feishu.cn/document/feishu-cards/card-json-v2-components/content-components/rich-text), so
+  // the evidence is the owner's live check on the Lark desktop and mobile apps, 2026-12-04: a post with one
+  // `md` element and a JSON 2.0 card with `markdown` elements in the owner's DM, each with `example.com`,
+  // `https://example.com/x` and a dotted config key outside code, in inline code and in a fenced code block.
+  // On both, only the text outside code was clickable; nothing inside inline code or the code block was
+  // clickable or previewed, and no message showed a link preview. In a plain text message the backticks show
+  // as written, so nothing there is code. Where a field isn't shown as markdown (a plain text fallback, a
+  // card's plain-text title and summary) or is reshaped (cut, wrapped in bold, put after mentions), a
+  // message whose code links were left as written shows its `strict` text, which the core held with code
+  // treated as prose (./cards.ts).
+  linksInCode: false,
 };
 
 /** Lark takes an upload of at most 10 MB, at most 12000 px a side (its upload docs). */

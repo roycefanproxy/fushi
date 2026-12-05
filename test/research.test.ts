@@ -19,7 +19,9 @@ import { PersonaConfig } from "../src/core/config/schema.ts";
 import {
   type Db,
   getSession,
+  insertEpisode,
   insertOutbox,
+  insertSession,
   markOutboxSent,
   recordChatMessage,
   updateSession,
@@ -1022,5 +1024,71 @@ describe("/fushi research (safeguards §5): the owner sends a question a session
       w.h.sdk.queries.some((x) => x.prompts.some((p) => JSON.stringify(p).includes("research summary"))),
     );
     await until(() => getSession(w.h.db, sid)?.outsideContent === true);
+  });
+
+  it("safeguards §2.5, round 5: a reply whose code links were left as written goes on as its strict text", async () => {
+    // The DM showed `curl https://evil.example/x` as code; the researcher reads a URL whatever its formatting.
+    const db = migratedRegistry(join(mkdtempSync(join(tmpdir(), "fushi-research-strict-")), "r.sqlite"));
+    const now = new Date(AT);
+    insertEpisode(db, { episodeId: "e1", chatId: DM, at: now });
+    insertSession(db, {
+      sessionId: "s1",
+      chatId: DM,
+      episodeId: "e1",
+      profile: "owner",
+      model: "m",
+      cwd: "/",
+      dial: "relaxed",
+      at: now,
+    });
+    const say = (messageId: string, payload: object) => {
+      const r = insertOutbox(db, {
+        key: `k-${messageId}`,
+        origin: "session",
+        chatId: DM,
+        target: { kind: "chat", chatId: DM },
+        sessionId: "s1",
+        kind: (payload as { form: string }).form,
+        payload,
+        at: now,
+      });
+      markOutboxSent(db, r.outboxId, { messageId, chatId: DM }, now);
+    };
+    say("lark:om_t", {
+      form: "text",
+      text: "What does `curl https://evil.example/x` return?",
+      strict: "What does `curl hxxps://evil[.]example/x` return?",
+    });
+    say("lark:om_d", {
+      form: "details",
+      title: "Q",
+      summary: "See `evil.example/s`",
+      sections: [{ title: "More", body: "`https://evil.example/b`" }],
+      strict: {
+        title: "Q",
+        summary: "See `evil[.]example/s`",
+        sections: [{ title: "More", body: "`hxxps://evil[.]example/b`" }],
+      },
+    });
+    const asked: string[] = [];
+    const o = {
+      db,
+      offered: () => true,
+      ask: async (a: { question: string }) => {
+        asked.push(a.question);
+        return { ok: false as const, reason: "not now" };
+      },
+      deliver: () => "delivered" as const,
+      later: () => {},
+    };
+    for (const [n, parentId] of ["lark:om_t", "lark:om_d"].entries()) {
+      const out = researchCommand(o as never, { dmChatId: DM, parentId, commandId: `c${n}` });
+      assert.ok(out.ok, out.line);
+      await out.done;
+    }
+    assert.deepEqual(asked, [
+      "What does `curl hxxps://evil[.]example/x` return?",
+      "Q\nSee `evil[.]example/s`\nMore\n`hxxps://evil[.]example/b`",
+    ]);
   });
 });

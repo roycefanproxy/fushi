@@ -8,7 +8,7 @@
 // is, when it holds a known secret value or the session's caps are spent (src/core/research/researcher.ts).
 import type { OutboundMessage } from "../adapter/contract.ts";
 import { type Db, getSession, outboxSentMessage } from "../registry/index.ts";
-import { joinedText } from "../replychecks/fields.ts";
+import { joinedText, strictText } from "../replychecks/fields.ts";
 import type { ResearchAnswer, ResearchAsk } from "../research/researcher.ts";
 import { normaliseForward } from "./send.ts";
 
@@ -76,7 +76,9 @@ export function researchCommand(
     );
   if (!o.offered(sessionId))
     return refuse("not-offered", "That conversation can't take research: nothing researched.");
-  const question = normaliseForward(joinedText(message)).trim();
+  // Safeguards §2.5: its `strict` fields where the DM reply left links inside code as written. The researcher
+  // reads a URL whatever its formatting, so code shields nothing there.
+  const question = normaliseForward(joinedText(strictText(message))).trim();
   const refs = { outboxId: row.outboxId, sessionId, chars: question.length };
   const done = (async () => {
     const a = await o.ask({

@@ -2,7 +2,7 @@
 // link stripping and `/fushi send`'s normalisation and secret check read, so a field added to a form can't
 // be missed by one of them. A `text` message has its text; a `details` card its title, summary and every
 // section's title and body, in that order. Also what `post_to_group` sends: a text, or a card.
-import type { OutboundMessage } from "../adapter/contract.ts";
+import type { OutboundMessage, StrictDetails } from "../adapter/contract.ts";
 
 /** A message a session writes: plain text, or a `details` card. */
 export type SessionText =
@@ -10,11 +10,40 @@ export type SessionText =
   | { form: "details"; title: string; summary: string; sections: { title: string; body: string }[] };
 
 type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
-/** Fails to compile when the adapter contract's `details` form gains a field this list doesn't know. */
+/**
+ * Fails to compile when the adapter contract's `details` form gains a text field this list doesn't know
+ * (`strict` is the same fields, held: the reply path writes it, from these).
+ */
 export const DETAILS_FIELDS_KNOWN: Same<
-  keyof Extract<OutboundMessage, { form: "details" }>,
+  Exclude<keyof Extract<OutboundMessage, { form: "details" }>, "strict">,
   keyof Extract<SessionText, { form: "details" }>
 > = true;
+
+/**
+ * A message a session writes, as the reply path sends it: with `strict`, its text fields held with code
+ * treated as prose, where safeguards §2.5 left the links inside code as written.
+ */
+export type SentText =
+  | { form: "text"; text: string; strict?: string }
+  | {
+      form: "details";
+      title: string;
+      summary: string;
+      sections: { title: string; body: string }[];
+      strict?: StrictDetails;
+    };
+
+/** `m`'s text fields as code-free renderings show them: its `strict` fields where it has them. */
+export function strictText(m: SentText): SessionText {
+  if (m.form === "text") return { form: "text", text: m.strict ?? m.text };
+  const s = m.strict;
+  return {
+    form: "details",
+    title: s?.title ?? m.title,
+    summary: s?.summary ?? m.summary,
+    sections: s?.sections ?? m.sections,
+  };
+}
 
 /** Every text field of `m`, in the order the message shows them. */
 export function textFields(m: SessionText): string[] {
