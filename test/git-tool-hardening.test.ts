@@ -32,6 +32,7 @@ import { loadPacks } from "../src/core/packs/index.ts";
 import { hardenGit, NO_TRANSPORT, READ_SAFE } from "../src/core/process/git-safe.ts";
 import { FUSHI_TOOLS } from "../src/core/sessions/profiles.ts";
 import { git } from "./support/gitrepo.ts";
+import { HOMES } from "./support/homes.ts";
 import { BUNDLED, IDENTIFIERS, tempPacks, writePack } from "./support/packs.ts";
 import { migratedRegistry } from "./support/registry.ts";
 
@@ -65,6 +66,8 @@ function options(p: ReturnType<typeof place>, gitDir: string, over: Partial<RunO
   return {
     repos: { repos: [{ id: "demo", gitDir }] },
     secrets: new Map(),
+    homes: HOMES,
+    ownerPath: undefined,
     audit: new AuditLog(migratedRegistry(join(p.dir, "registry.db"))),
     actor: "session:test",
     baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: p.home, LANG: "C", TZ: "UTC" },

@@ -69,6 +69,8 @@ export function toolLines(t: ToolSpec, taint: string | undefined): string[] {
     risky,
     retry,
     errorTokens,
+    keychain,
+    credentials,
     packHash: _packHash,
     ...other
   } = t;
@@ -82,6 +84,10 @@ export function toolLines(t: ToolSpec, taint: string | undefined): string[] {
     `hosts: ${hosts.length > 0 ? hosts.join(", ") : "none"}`,
     `profiles: ${profiles.join(", ")}`,
     `writable: ${(writable ?? []).length > 0 ? (writable ?? []).join(", ") : "none"}`,
+    ...(keychain ? ["keychain: yes (it reaches the login Keychain, where FUSHI's own Claude login is)"] : []),
+    ...(credentials
+      ? [`credentials: ${credentials.join(", ")} (it reads these, which no other tool may)`]
+      : []),
     `identity: ${identity.length > 0 ? identity.join(" ") : "none in its command"}`,
     `dataClass: ${dataClass}`,
     `env: ${env.length > 0 ? env.join(", ") : "none"}`,

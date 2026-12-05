@@ -16,6 +16,7 @@
 import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { SAFE } from "../process/git-safe.ts";
+import { program } from "../process/programs.ts";
 import { spawnProcess } from "../process/spawn.ts";
 import { parseShell, type SimpleCommand, type Word } from "./shell.ts";
 
@@ -83,7 +84,7 @@ function shown(p: string, home: string): string {
 
 /** The real git, read-only and hardened (no hooks, no fsmonitor), with no secrets in its environment. */
 const defaultGit: GitRun = async (cwd, args) => {
-  const r = await spawnProcess(["git", ...SAFE, "-C", cwd, ...args], {
+  const r = await spawnProcess([program("git"), ...SAFE, "-C", cwd, ...args], {
     env: { kind: "allowlist" },
     set: { GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_OPTIONAL_LOCKS: "0", LANG: "C" },
     secrets: new Map(),

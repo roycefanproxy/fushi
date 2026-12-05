@@ -31,6 +31,7 @@ import {
 import { getSession } from "../src/core/registry/index.ts";
 import { mcpName } from "../src/core/sessions/profiles.ts";
 import { daemonStatus, toolHostCheck } from "../src/daemon/status.ts";
+import { HOMES } from "./support/homes.ts";
 import { migratedRegistry } from "./support/registry.ts";
 import { dm, finish, harness, started } from "./support/sessions-world.ts";
 
@@ -110,6 +111,8 @@ function options(over: Partial<RunOptions> = {}): RunOptions & { db: ReturnType<
     db,
     repos: { repos: [] },
     secrets: new Map(),
+    homes: HOMES,
+    ownerPath: undefined,
     audit: new AuditLog(db),
     actor: "session:test",
     baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tmpdir(), LANG: "C" },

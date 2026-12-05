@@ -30,6 +30,7 @@ import { realSourceGit } from "../src/core/packs/index.ts";
 import { openRegistry } from "../src/core/registry/index.ts";
 import { buildFushiServer, type FushiToolsOptions } from "../src/core/sessions/tools.ts";
 import { git, TempRepo } from "./support/gitrepo.ts";
+import { HOMES } from "./support/homes.ts";
 
 const VALUES = ["region-a", "region-b", "region-c"];
 const MAPPING = "mapping/acme_zones.yaml";
@@ -653,6 +654,8 @@ describe("the runner and the session's schema", () => {
     const opts = {
       repos: REPOS,
       secrets: new Map(),
+      homes: HOMES,
+      ownerPath: undefined,
       audit: new AuditLog(db),
       actor: "session:test",
       sandbox: OPEN,

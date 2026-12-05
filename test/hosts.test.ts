@@ -50,6 +50,7 @@ import {
   seatbeltProfile,
   ToolSpec,
 } from "../src/core/manifests/index.ts";
+import { baseProfile } from "../src/core/manifests/sandbox.ts";
 import {
   addInternalHost,
   blockedHosts,
@@ -72,6 +73,7 @@ import {
   insertHostRequest,
   openRegistry,
 } from "../src/core/registry/index.ts";
+import { HOMES } from "./support/homes.ts";
 import { NO_LOOPBACK, NO_REAL_SANDBOX } from "./support/sandbox.ts";
 
 // ---- host patterns ----
@@ -1009,7 +1011,8 @@ describe("manifest hosts", () => {
   });
 
   it("the Seatbelt profile denies every network but the proxy's port", () => {
-    assert.equal(seatbeltProfile(), "(version 1)\n(allow default)\n(deny network*)");
+    // The base every profile starts from: `(deny default)` and only what commands need (no network).
+    assert.equal(seatbeltProfile(), baseProfile().join("\n"));
     assert.match(seatbeltProfile(4321), /\(allow network-outbound \(remote ip "localhost:4321"\)\)$/);
     assert.throws(() => seatbeltProfile(0));
   });
@@ -1032,7 +1035,15 @@ describe("manifest hosts", () => {
     const r = await runTool(
       tool,
       { url: "http://a.example/" },
-      { repos: RepoRegistry.parse({}), secrets: new Map(), audit, actor: "s1", sandbox: NO_SANDBOX },
+      {
+        repos: RepoRegistry.parse({}),
+        secrets: new Map(),
+        homes: HOMES,
+        ownerPath: undefined,
+        audit,
+        actor: "s1",
+        sandbox: NO_SANDBOX,
+      },
     );
     assert.equal(r.outcome, "refused");
     assert.match(r.reason ?? "", /no network sandbox/);
@@ -1124,6 +1135,8 @@ describe("[mac] the runner's sandbox on macOS (real sandbox-exec and curl, fake 
       {
         repos: RepoRegistry.parse({}),
         secrets: new Map(),
+        homes: HOMES,
+        ownerPath: undefined,
         audit,
         actor: "s1",
         sandbox: sandbox(),
@@ -1173,6 +1186,8 @@ describe("[mac] the runner's sandbox on macOS (real sandbox-exec and curl, fake 
       {
         repos: RepoRegistry.parse({}),
         secrets: new Map(),
+        homes: HOMES,
+        ownerPath: undefined,
         audit,
         actor: "s1",
         sandbox: sandbox(),

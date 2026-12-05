@@ -19,6 +19,7 @@ import {
 import { type RunRecord, runTool } from "../src/core/manifests/run.ts";
 import { OutputSpec, parseToolsYaml, ToolSpec } from "../src/core/manifests/schema.ts";
 import { openRegistry } from "../src/core/registry/index.ts";
+import { HOMES } from "./support/homes.ts";
 import { NO_REAL_SANDBOX } from "./support/sandbox.ts";
 
 const UUID = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/;
@@ -350,6 +351,8 @@ describe("skills and packs 7: the runner passes only the reduction", () => {
   const opts = {
     repos: { repos: [] },
     secrets: new Map<string, string>(),
+    homes: HOMES,
+    ownerPath: undefined,
     audit: new AuditLog(db, { secretValues: () => [] }),
     actor: "session:t",
     baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tmpdir() },
@@ -586,6 +589,8 @@ describe("timeseries_summary through the runner", () => {
   const opts = {
     repos: { repos: [] },
     secrets: new Map<string, string>(),
+    homes: HOMES,
+    ownerPath: undefined,
     audit: new AuditLog(db, { secretValues: () => [] }),
     actor: "session:t",
     baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tmpdir() },
@@ -708,6 +713,8 @@ describe("output.errorPath: a failed call's error", () => {
     const opts = {
       repos: { repos: [] },
       secrets: new Map<string, string>(),
+      homes: HOMES,
+      ownerPath: undefined,
       audit: new AuditLog(db, { secretValues: () => [] }),
       actor: "session:t",
       baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tmpdir() },

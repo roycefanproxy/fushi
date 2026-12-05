@@ -48,7 +48,8 @@ import {
   writeChangeRecord,
 } from "../src/core/config/trial.ts";
 import { manifestHash, taintHash } from "../src/core/manifests/hash.ts";
-import { argLoosening } from "../src/core/packs/card.ts";
+import { ToolSpec } from "../src/core/manifests/index.ts";
+import { argLoosening, toolLines } from "../src/core/packs/card.ts";
 import {
   asPackRequest,
   DETAIL_NOT_SENT,
@@ -910,6 +911,88 @@ describe("pack requests: what a version changes is never invisible", () => {
       d,
       /⚠ Text on this card holds invisible or reordering characters \(format, control, private-use\), written out as `\\u\{…\}`/,
     );
+  });
+
+  it("a tool that comes to reach the Keychain warns; a new one says so on its line and on the card", async () => {
+    const keychain = (f: Record<string, string>) => {
+      f[STATS] = (f[STATS] as string).replace(
+        "    profiles: [owner, group]",
+        "    profiles: [owner, group]\n    keychain: true",
+      );
+    };
+    const p = await world({ installed: acmeFiles(), source: edited(keychain) }).requests.plan(install);
+    assert.ok(p.ok, !p.ok ? p.reason : "");
+    assert.match(
+      p.plan.shown.detail,
+      /⚠ Tool `acme_stats` may reach the login Keychain \(FUSHI's own Claude login is there\)\./,
+    );
+    // A first install: the tool's own line says it.
+    const first = await world({ installed: null, source: edited(keychain) }).requests.plan(install);
+    assert.ok(first.ok, !first.ok ? first.reason : "");
+    assert.match(
+      first.plan.shown.detail,
+      /`acme_stats`.*reaches the login Keychain \(FUSHI's own Claude login is there\)/,
+    );
+    // The installed pack's card, field by field.
+    const spec = ToolSpec.parse({
+      name: "acme_gh",
+      description: "A CLI that keeps its own token.",
+      command: ["gh", "api", "/zen"],
+      timeoutMs: 10_000,
+      cap: { bytes: 4096, lines: 20 },
+      dataClass: "aggregate",
+      profiles: ["owner"],
+      keychain: true,
+    });
+    assert.ok(
+      toolLines(spec, undefined).includes(
+        "keychain: yes (it reaches the login Keychain, where FUSHI's own Claude login is)",
+      ),
+    );
+    assert.ok(!toolLines({ ...spec, keychain: undefined }, undefined).some((l) => l.includes("Keychain")));
+  });
+
+  it("a tool that comes to read a credential file warns; a new one says so on its line and on the card", async () => {
+    const creds = (f: Record<string, string>) => {
+      f[STATS] = (f[STATS] as string).replace(
+        "    profiles: [owner, group]",
+        "    profiles: [owner, group]\n    credentials: [~/.config/gh/hosts.yml]",
+      );
+    };
+    const p = await world({ installed: acmeFiles(), source: edited(creds) }).requests.plan(install);
+    assert.ok(p.ok, !p.ok ? p.reason : "");
+    assert.match(
+      p.plan.shown.detail,
+      /⚠ Tool `acme_stats` may read your credentials `~\/\.config\/gh\/hosts\.yml`\./,
+    );
+    const first = await world({ installed: null, source: edited(creds) }).requests.plan(install);
+    assert.ok(first.ok, !first.ok ? first.reason : "");
+    assert.match(
+      first.plan.shown.detail,
+      /`acme_stats`.*reads your credentials `~\/\.config\/gh\/hosts\.yml`/,
+    );
+    const spec = ToolSpec.parse({
+      name: "acme_gh",
+      description: "A CLI that keeps its own token.",
+      command: ["gh", "api", "/zen"],
+      timeoutMs: 10_000,
+      cap: { bytes: 4096, lines: 20 },
+      dataClass: "aggregate",
+      profiles: ["owner"],
+      keychain: true,
+      credentials: ["~/.config/gh/hosts.yml"],
+    });
+    assert.ok(
+      toolLines(spec, undefined).includes(
+        "credentials: ~/.config/gh/hosts.yml (it reads these, which no other tool may)",
+      ),
+    );
+    assert.ok(
+      !toolLines({ ...spec, credentials: undefined }, undefined).some((l) => l.startsWith("credentials")),
+    );
+    // The paths: plain, absolute or under the home, a file or a folder.
+    for (const bad of [["relative"], ["~/"], ["/"], ["~/.config/gh/"], ['~/a"b'], ["~/../x"], ["~/x", "~/x"]])
+      assert.throws(() => ToolSpec.parse({ ...spec, credentials: bad }), JSON.stringify(bad));
   });
 
   it("description and args shown; env, program env, identity, passthrough, risky, a role and a data class downgrade warn", async () => {

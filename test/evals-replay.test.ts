@@ -72,6 +72,7 @@ import { sessionOptions } from "../src/runtimes/claude/options.ts";
 import { cli, world as cliWorld } from "./support/cli-world.ts";
 import { FakeRuntime } from "./support/fake-runtime.ts";
 import { until } from "./support/fake-sdk.ts";
+import { HOMES } from "./support/homes.ts";
 import { LARK_ADAPTERS, LARK_SESSIONS } from "./support/modules.ts";
 import { outputText, type Script, ScriptedRuntime, type Step } from "./support/scripted-runtime.ts";
 
@@ -534,7 +535,14 @@ describe("the Matcher: exact, then cover, then miss", () => {
 // ---- The Replay runner on the virtual clock ----
 
 describe("the Replay runner and the virtual clock", () => {
-  const opts = (audit: AuditLog): RunOptions => ({ repos: R, secrets: new Map(), audit, actor: "s1" });
+  const opts = (audit: AuditLog): RunOptions => ({
+    repos: R,
+    secrets: new Map(),
+    homes: HOMES,
+    ownerPath: undefined,
+    audit,
+    actor: "s1",
+  });
 
   it("the clock runs at real speed and jumps only forward", () => {
     let real = 1_000;
@@ -1642,7 +1650,7 @@ describe("spot checks, lint and fill", { concurrency: 8 }, () => {
       repos: () => [],
       audit: { write: () => 0 },
       runTool,
-      runOptions: () => ({ secrets: new Map() }),
+      runOptions: () => ({ secrets: new Map(), homes: HOMES, ownerPath: undefined }),
     };
     await assert.rejects(fillCase(fo, "C07"), /no run has replayed C07/);
     // A live case, with no run yet: nothing to fill.
@@ -1716,7 +1724,7 @@ describe("spot checks, lint and fill", { concurrency: 8 }, () => {
       repos: () => [],
       audit: { write: () => 0 },
       runTool,
-      runOptions: () => ({ secrets: new Map() }),
+      runOptions: () => ({ secrets: new Map(), homes: HOMES, ownerPath: undefined }),
     };
     // A run that left C07 (a capture case) with four gaps: one windowed, one with no window declared, one
     // windowed tool whose window couldn't be told, one that fails now.
@@ -1918,7 +1926,7 @@ describe("fushi eval run, lint, check and fill over the console", () => {
               exitCode: 0,
               timedOut: false,
             }),
-            runOptions: () => ({ secrets: new Map() }),
+            runOptions: () => ({ secrets: new Map(), homes: HOMES, ownerPath: undefined }),
           },
         });
       },

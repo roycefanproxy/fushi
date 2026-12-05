@@ -19,9 +19,9 @@
 // macOS only in M0: on Linux the runner sandbox has no host proxy or write limit, so setup is refused.
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { SetupStep } from "../config/schema.ts";
-import { proxyEnv, SANDBOX_EXEC } from "../manifests/sandbox.ts";
+import { baseProfile, proxyEnv, SANDBOX_EXEC, wayIn } from "../manifests/sandbox.ts";
 import { HostProxy } from "../network/proxy.ts";
 import { gitWriteDenies, treeGitPlace, waysDown } from "../process/git-denies.ts";
 import { spawnProcess } from "../process/spawn.ts";
@@ -135,7 +135,9 @@ const literals = (paths: readonly string[]) =>
  * setup again (`gitWriteDenies` for the tree's layout as its `.git` shows it, existing or not, and the
  * folders on the way to them inside the tree and the cache, which a step could otherwise rename aside, write
  * and rename back); deny reading the secrets, `~/.fushi` and the checkout, then allow reading the tree, the cache and
- * the clone again. Network: none, or the proxy's one port on localhost.
+ * the clone again. Network: none, or the proxy's one port on localhost, with the trust services its TLS checks
+ * need. The base is every profile's (`baseProfile`): `(deny default)` and only what commands need, so no
+ * LaunchServices, Apple events, preference writes, Spotlight, Keychain, `launchctl` or other service.
  */
 export function setupProfile(p: SetupPlaces, proxyPort?: number, uid = process.getuid?.() ?? 0): string {
   const git = gitWriteDenies(treeGitPlace(p.tree));
@@ -150,7 +152,7 @@ export function setupProfile(p: SetupPlaces, proxyPort?: number, uid = process.g
     ),
   );
   const readable = [p.tree, p.cache, ...(p.clone ? [p.clone] : [])];
-  const lines = ["(version 1)", "(allow default)", "(deny network*)"];
+  const lines = baseProfile({ tls: proxyPort !== undefined });
   if (proxyPort !== undefined) {
     if (!Number.isInteger(proxyPort) || proxyPort < 1 || proxyPort > 65535) throw new Error("bad proxy port");
     lines.push(`(allow network-outbound (remote ip "localhost:${proxyPort}"))`);
@@ -169,19 +171,6 @@ export function setupProfile(p: SetupPlaces, proxyPort?: number, uid = process.g
   const ways = wayIn(readable, p.fushiHome);
   if (ways.length > 0) lines.push(`(allow file-read-metadata ${literals(ways)})`);
   return lines.join("\n");
-}
-
-/** The folders from `top` (included) down to each path's parent, for paths inside `top`. */
-function wayIn(paths: readonly string[], top: string): string[] {
-  const out = new Set<string>();
-  for (const path of paths) {
-    if (path === top || !path.startsWith(`${top}/`)) continue;
-    for (let d = dirname(path); d.length >= top.length; d = dirname(d)) {
-      out.add(d);
-      if (d === top) break;
-    }
-  }
-  return [...out].sort();
 }
 
 /** Keeps the last `max` lines of what a step writes. */

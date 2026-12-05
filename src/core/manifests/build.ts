@@ -57,6 +57,10 @@ export interface BuiltCall {
   okExitCodes: number[];
   /** Host patterns the runner's sandbox lets the command reach. */
   hosts: string[];
+  /** The tool declares `keychain`: its sandbox reaches the Keychain (./sandbox.ts `baseProfile`). */
+  keychain?: boolean;
+  /** The tool's declared `credentials`: files its sandbox reads though every other tool's denies them. */
+  credentials?: string[];
   /** 1-based inclusive line range to keep from the output, if the tool declares one. */
   lines?: { from: number; to?: number };
   /** Validated arguments, for the audit row. */
@@ -176,6 +180,8 @@ export function buildCall(tool: ToolSpec, rawArgs: unknown, ctx: BuildContext): 
     ...(tool.programEnv ? { setEnv: { ...tool.programEnv } } : {}),
     okExitCodes: tool.okExitCodes,
     hosts: tool.hosts,
+    ...(tool.keychain ? { keychain: true } : {}),
+    ...(tool.credentials ? { credentials: [...tool.credentials] } : {}),
     args: audit,
     ...(aliased.length > 0 ? { aliased } : {}),
     ...(tool.output ? { output: tool.output } : {}),
@@ -252,6 +258,8 @@ function buildPassthrough(tool: ToolSpec, input: Record<string, unknown>): Built
     ...(tool.programEnv ? { setEnv: { ...tool.programEnv } } : {}),
     okExitCodes: tool.okExitCodes,
     hosts: tool.hosts,
+    ...(tool.keychain ? { keychain: true } : {}),
+    ...(tool.credentials ? { credentials: [...tool.credentials] } : {}),
     args: { argv: JSON.stringify(checked.argv) },
     ...(tool.output ? { output: tool.output } : {}),
     writes: { dirs: [...(tool.writable ?? [])] },

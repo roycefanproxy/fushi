@@ -3,6 +3,7 @@
 // result's reads and outside-content marks, the topic tools, `ask_owner` and `brief`, `session_note`, a
 // `post_to_group` target, the owner's turn as memory checks it, and the built-ins a profile gets. Each takes
 // the manager's options as the narrow slice below.
+import { homedir } from "node:os";
 import type { AskFrom, AskResult } from "../approvals/desk.ts";
 import { type RunRecord, runTool, type ToolResult } from "../manifests/run.ts";
 import type { ToolSpec } from "../manifests/schema.ts";
@@ -24,9 +25,11 @@ export type ToolOptions = Pick<
   | "db"
   | "hub"
   | "audit"
+  | "paths"
   | "repos"
   | "secrets"
   | "baseEnv"
+  | "sessionEnv"
   | "runTool"
   | "aliases"
   | "gate"
@@ -343,6 +346,11 @@ export async function runManifest(
     const r = await (o.runTool ?? runTool)(spec, args, {
       // A group session's code tools read only the repos open to groups (`groupRead`, workspace.md §5).
       repos: { repos: codeToolRepos(o.repos(), profileDef(live.profile).repos) },
+      // FUSHI's runtime home as fushid has it: no call reads, runs from or writes in it.
+      homes: { home: homedir(), fushiHome: o.paths.home },
+      // The owner's PATH, as an owner session gets it: no call writes in its folders.
+      ownerPath: o.sessionEnv?.("owner", { outside: false })?.env.PATH,
+      ...(o.log ? { log: o.log } : {}),
       secrets: o.secrets(),
       audit: o.audit,
       actor: live.sessionId,

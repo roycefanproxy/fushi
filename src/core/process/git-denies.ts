@@ -127,7 +127,7 @@ export function waysDown(paths: readonly string[], top: string): string[] {
 }
 
 /** Escapes a path for a regular expression in a profile. */
-const reEscape = (p: string): string => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+export const reEscape = (p: string): string => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /**
  * A Seatbelt regex for every `.git` and every `<name>.git` (a bare repository), folder or file, at any depth

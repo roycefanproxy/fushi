@@ -135,7 +135,7 @@ export function sbplGolden(profile: string, n: Normaliser): string {
     .text(profile)
     .split("\n")
     .map((line) => {
-      const m = /^\((allow|deny) ([^\s()]+) (.+)\)$/.exec(line);
+      const m = /^\((allow|deny) ((?:[^\s()]+ )*[^\s()]+) (\(.+)\)$/.exec(line);
       if (!m) return line;
       const rest = m[3] as string;
       const filters = [...rest.matchAll(filter)].map((x) => x[0]);

@@ -69,6 +69,13 @@ export function sourceSnapshotDir(sourcesDir: string, id: string, commit: string
   return join(sourcesDir, `${id}@${commit}`);
 }
 
+/**
+ * A pinned source snapshot's folder name (`sourceSnapshotDir`: a source ID, `@`, a commit) as a Seatbelt
+ * profile regex, for the manifest runner's read allow (src/core/manifests/run.ts `homeReadDeny`): it matches
+ * no `.mirrors` and no `repos/` folder. No bounded repeats: Seatbelt's regexes don't take them.
+ */
+export const SNAPSHOT_NAME_SBPL = "[a-z][a-z0-9_-]*@[0-9a-f]+";
+
 export function repoSnapshotDir(sourcesDir: string, repoId: string, commit: string): string {
   return join(sourcesDir, "repos", `${repoId}@${commit}`);
 }

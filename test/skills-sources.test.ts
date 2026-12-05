@@ -44,6 +44,7 @@ import { taintReport, toolTaint } from "../src/core/packs/taint.ts";
 import { SkillSources } from "../src/core/packs/updates.ts";
 import { type Db, offers, openRegistry } from "../src/core/registry/index.ts";
 import { skill, TempRepo, git as tgit } from "./support/gitrepo.ts";
+import { HOMES } from "./support/homes.ts";
 import { BUNDLED, IDENTIFIERS, writePack } from "./support/packs.ts";
 
 const sgit = realSourceGit({ secrets: () => new Map() });
@@ -584,6 +585,8 @@ describe("skills and packs 10: CLI fingerprints", () => {
     const notes: string[] = [];
     const fp = new ToolFingerprints({
       db,
+      homes: HOMES,
+      ownerPath: () => undefined,
       audit: new AuditLog(db, { secretValues: () => [] }),
       notify: (t) => notes.push(t),
       path: () => bin,

@@ -95,6 +95,36 @@ No secret goes in `env`: a pack's files are read by whoever reads the pack. A va
 
 A tool is a command the manifest runner runs for a session: an argv array, never a shell string, in an OS sandbox that reaches only the tool's `hosts` through fushid's proxy (none: no network). Sessions call it with typed arguments, checked before anything runs.
 
+**What a tool can't read.** The same sandbox keeps FUSHI's own state from every tool (macOS; the Linux fallback restricts neither reads nor the console socket). A command can't read, list or `stat` anything in FUSHI's home, `~/.fushi`, nor test whether a file there exists or run a program from there. That covers the registry with its chat messages and audit log, the secrets, session transcripts, the persona's config, ACL and memory, logs, backups and installed packs, its own pack included. It can't connect to the console socket either: the sandbox refuses every Unix socket. Inside FUSHI's home it reads only three things:
+- FUSHI's clones of the repos the call may use, `~/.fushi/repos/<id>`, which `{repo}` names (read only; nothing there runs);
+- the pinned source snapshots, `~/.fushi/sources/<id>@<commit>/`, where a `{source:<id>}/…` script runs from and finds its shared `lib/`;
+- its own per-call temp folder.
+
+Nor does a tool read your credentials: SSH private keys (`~/.ssh`'s keys; its `config`, `known_hosts` and `.pub` files stay readable), Kerberos caches, the Keychains (but with `keychain: true`, below) and the token files `.netrc`, `.git-credentials`, `~/.config/gh/hosts.yml`, `~/.aws/credentials`, `~/.docker/config.json`, `~/.npmrc`, `~/.pypirc`, `~/.kube/config`, `~/.config/gcloud`, `~/.gnupg`, `~/.password-store`. A tool that needs one names it in `credentials`, each file by its exact name (never a folder), read only, and your card shows it: `gh` reads `~/.config/gh/hosts.yml` each time it starts and fails without it (example below); kubectl reads `~/.kube/config`. A file it names that doesn't exist reads as missing, as a CLI expects; one it doesn't name reads as "Operation not permitted", whether it exists or not. Nor does it read another of your processes' arguments, environment or open files.
+
+Everything else outside FUSHI's home reads as before, so keep a tool's data and cache in its own `writable` folder, never under `~/.fushi`. A link into FUSHI's home, and another case of a name, are refused the same way: the sandbox judges the real path. A hard link is another name for the same file, and the sandbox goes by the name a file is opened by, so what holds there is that a tool can't make one to a file in FUSHI's home (it writes nothing there). FUSHI makes none elsewhere; don't make one by hand.
+
+**What a tool can't reach.** The sandbox denies everything by default and allows back only what commands need: running programs, reading files, writing (as above), the devices, and a short list of system services (logging, user lookups, the temp folder, fonts, the file-type map). So a tool can't have a program run outside its sandbox, or answer for it: it can't ask LaunchServices to open or register an app (`open`, `lsregister`), send Apple events, write another app's preferences, query Spotlight (`mdfind`), run a Shortcut, start an XPC service an app bundle holds, reach the pasteboard or the window server, run `launchctl`, signal a process outside its sandbox, or use another program's shared memory or semaphores (Python's multiprocessing keeps its own, named `/mp-…`, and those work). It reads the system's settings by name only (CPUs, memory, OS version, boot time, interfaces); a CLI that reads another one gets "Operation not permitted". A service off the list fails as if it weren't there, and the system log names it (`log show --last 5m --predicate 'eventMessage CONTAINS "deny(1)"'`): ask for it to be added, one line in `BASE_SERVICES`. A tool that declares `hosts` also gets the certificate-trust services its TLS checks need. A tool that opens a browser for a login, or scripts another app, doesn't work under FUSHI; give it a token in the secrets file instead.
+
+**Where a tool writes.** Only in its own per-call temp folder (its working folder and `$TMPDIR`, removed after the call) and the folders it declares as `writable`; everywhere else a write gets "Operation not permitted". So a CLI that keeps a cache, a token or an update check's state (kubectl in `~/.kube/cache`, a CLI built on `conf` in `~/Library/Preferences/<name>-nodejs`, the one kind of folder there a tool may declare) needs that folder declared, or moved, usually by an environment variable, into one it declares. At each call fushid refuses a declared folder that is outside your home, your home itself, FUSHI's home or one holding it, a link or under a link, a folder on FUSHI's PATH or yours, or a place where what is written runs later as you or one holding such a place (shell and git start-up files, `~/.ssh`, LaunchAgents, apps' preference files and scripts, the config files that name commands to run: the never-writable list of [safeguards §3](../m0/walkthroughs/safeguards.md#3-the-floor-and-per-action-rules-every-session-whatever-the-taint)).
+
+**The Keychain.** No tool reaches it unless it declares `keychain: true`, for a CLI that keeps its token there (as `gh` does). Your approval card shows it. The tool's command can then read any Keychain item the `security` command made, FUSHI's own Claude login among them, and the Keychains' files, so declare it only for a CLI you trust with that. `gh` needs both: its token is in the Keychain, and its `hosts.yml`, which it reads as it starts, is a credential file every other tool is denied:
+
+```yaml
+  - name: gh_pr
+    description: One pull request's title and state.
+    args:
+      number: { type: pattern, regex: "[0-9]{1,7}", maxLen: 7, description: The pull request's number. }
+    command: [gh, pr, view, "{number}", --repo, example/app, --json, "title,state"]
+    timeoutMs: 30000
+    cap: { bytes: 16384, lines: 100 }
+    dataClass: aggregate
+    profiles: [owner]
+    hosts: [api.github.com]
+    keychain: true
+    credentials: [~/.config/gh/hosts.yml]
+```
+
 ```yaml
 tools:
   - name: acme_errors
@@ -123,7 +153,9 @@ tools:
 | `hosts` | [host patterns](../reference/config.md#host-patterns) the command may reach; default none. When the tool times out or fails with a network error, fushid tries the first few names and IPs here on port 443 and, if none answers, tells the session the network or a VPN may be down; `fushi doctor` checks them too. A wildcard names no one host to try, so declare the hosts the tool talks to by name |
 | `risky` | `true`: every call waits for your tap on an approval card |
 | `env` | variables the command needs beyond the basics, passed from fushid's environment by name; credential-looking ones are still stripped |
-| `writable` | the tool's own data and cache folders, the only places besides a per-call temp folder it may write. Recommended for every typed tool ([skills §4b](../m0/walkthroughs/skills.md#4b-writable-on-typed-tools)) |
+| `writable` | the tool's own data and cache folders, the only places besides its per-call temp folder it may write; a tool without it writes only that temp folder. Checked at each call (above) ([skills §4b](../m0/walkthroughs/skills.md#4b-writable-on-typed-tools)) |
+| `keychain` | `true`: the command may read the login Keychain (a CLI that keeps its token there, such as `gh`); default off. It can then read any item `security` made, FUSHI's own Claude login among them, so your card shows it and each call's audit row says so |
+| `credentials` | credential files (absolute or `~/`) the command may read, which every other tool is denied: SSH keys, token files such as `~/.config/gh/hosts.yml` or `~/.kube/config`. Each file by its exact name, read only; fushid's version probe of the tool's program reads them too. At each call fushid refuses one that is a folder, a link, below a folder that is a link, the home or above it, or in FUSHI's home; your card shows them, an update that adds one asks you again, and each call's audit row lists them |
 | `output` | shaping fushid applies to JSON output before the session sees it: `reduce: log_signatures` (log lines become counted signatures, never raw lines), `reduce: timeseries_summary` (metric series become one table, [below](#time-series-output)), `project` or `drop` (keep or remove paths), `jsonStart`, `errorPath` (a failed call's error, [below](#a-failed-calls-error)) ([skills §4](../m0/walkthroughs/skills.md#4-output-reducers)) |
 | `okExitCodes`, `selectLines`, `fresh`, `window`, `replay` | exit codes that mean success (`[0, 1]` for grep); a line range from two int arguments; how fresh a repo's fetch must be; which arguments are the call's time window (for evals); how evals replay it, `live` (recorded) or `fixture` |
 | `errorTokens`, `retry`, `idempotent` | name a failure's error type by token, looked for in named fields of its output or its stderr; try again after a growing random wait when it names one of `retry.on`, within `timeoutMs`. `retry` needs `idempotent: true`, your promise that running it twice is harmless ([below](#retry-and-error-tokens)) |

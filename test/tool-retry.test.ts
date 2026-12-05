@@ -18,6 +18,7 @@ import {
 } from "../src/core/manifests/index.ts";
 import { toolLines } from "../src/core/packs/card.ts";
 import { openRegistry } from "../src/core/registry/index.ts";
+import { HOMES } from "./support/homes.ts";
 
 const RAW = "raw line 7301234567890123 user=alice";
 
@@ -219,6 +220,8 @@ ${o.yaml ?? ""}`).tools[0];
     const o: RunOptions = {
       repos: { repos: [] },
       secrets: new Map<string, string>(),
+      homes: HOMES,
+      ownerPath: undefined,
       audit: new AuditLog(db, { secretValues: () => [] }),
       actor: "session:t",
       baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tmpdir() },

@@ -111,6 +111,7 @@ import { PackRequests, packRecordKey } from "../core/packs/install.ts";
 import { RefusalNotices } from "../core/packs/refusal-notice.ts";
 import { sourceLimits } from "../core/packs/source-dir.ts";
 import { PeopleAccess, PeopleNotes } from "../core/people/index.ts";
+import { resolvedProgram } from "../core/process/programs.ts";
 import { ShellEnv } from "../core/process/shellenv.ts";
 import { EventHub } from "../core/protocol/hub.ts";
 import {
@@ -188,6 +189,7 @@ import { Workspace } from "../core/workspace/workspace.ts";
 import { adapterNames, type Modules, neverPassedOf, pickAdapter } from "./adapters.ts";
 import { type Console, chatDirectory, reportControls, wireConsole } from "./console.ts";
 import { evalRuns } from "./evals.ts";
+import { checkLaunchAgent } from "./launchagent.ts";
 import { type AdapterSpec, Daemon, LifecycleState } from "./lifecycle.ts";
 import { LogRotator } from "./logs.ts";
 import { type DaemonNotices, noLifecycle } from "./notices.ts";
@@ -233,6 +235,11 @@ export interface ComposeOptions {
    * hourly (fushid only; tests leave it off and call `daemon.programCheck`).
    */
   checkPrograms?: boolean;
+  /**
+   * At start, resolve the programs fushid runs by name (git, tar) once and log where, and ask launchd
+   * whether fushid's own LaunchAgent is disabled, telling the owner if so (fushid only; tests leave it off).
+   */
+  startChecks?: boolean;
   /** T16: called once a shutdown ends (fushid exits with the code); 130 on a second signal. */
   exit?: (code: number, outcome?: ShutdownOutcome) => void;
   /** T16: the shutdown's hard deadline; default 15 s. */
@@ -329,6 +336,11 @@ interface Base extends ComposeOptions {
 }
 
 /** config.yaml's `voice` keys as loaded, changed by the owner's commands (written first, then kept). */
+/** The owner's PATH as an owner session gets it (their shell's), for the runner's write deny. */
+function ownerPathOf(shell: ShellEnv | undefined): string | undefined {
+  return shell?.forSession("owner", { outside: false })?.env.PATH;
+}
+
 function voiceSettings(file: string, initial: { on: boolean; stickers: boolean }): VoiceSettings {
   const now = { ...initial };
   return {
@@ -427,6 +439,19 @@ export function compose(o: ComposeOptions): Fushid {
     log,
   });
   notices.on("owner.notice", ({ text }) => void ownerDm.send({ form: "text", text }));
+  if (o.startChecks) {
+    // The programs fushid runs itself, outside any sandbox: resolved once, now (src/core/process/programs.ts).
+    log(`programs: ${["git", "tar"].map((n) => `${n} ${resolvedProgram(n) ?? "not found"}`).join(", ")}`);
+    // A disabled LaunchAgent: launchd wouldn't start fushid after the next login.
+    if (process.platform === "darwin")
+      void checkLaunchAgent({
+        persona: o.paths.persona,
+        uid: process.getuid?.() ?? 0,
+        once: base.onceNotices,
+        tell: (text) => notices.publish("owner.notice", { text }),
+        log,
+      }).catch((err: unknown) => log(`launchagent: not checked: ${(err as Error).message}`));
+  }
   notices.on("acl.refused", ({ message }) => {
     void ownerDm.send({
       form: "text",
@@ -651,7 +676,12 @@ export function compose(o: ComposeOptions): Fushid {
         repos: () => s.repos.current(),
         audit,
         runTool,
-        runOptions: () => ({ secrets: lifecycle.secrets }),
+        runOptions: () => ({
+          secrets: lifecycle.secrets,
+          homes: { home: homedir(), fushiHome: o.paths.home },
+          ownerPath: ownerPathOf(base.shell),
+          log,
+        }),
       },
       ...(o.now ? { now: o.now } : {}),
     }),
@@ -1665,6 +1695,9 @@ function sessionsAndRouting(
       signal: ctx.signal,
       // A passthrough tool's `writable` folders are checked against these (src/core/manifests/run.ts).
       homes: { home: homedir(), fushiHome: paths.home },
+      // The owner's PATH: no call writes in its folders.
+      ownerPath: ownerPathOf(b.shell),
+      log,
       aliases: argAliases,
       blockedHosts: (tool, hosts, worked) => {
         const fresh = hosts.filter((h) => !blockedToldOwner.has(`${tool} ${h}`));
@@ -2763,6 +2796,11 @@ function installedPacks(
     notify,
     notices: b.onceNotices,
     secrets: () => b.lifecycle.secrets,
+    // A probe reads, runs from and writes in FUSHI's runtime home as a tool does: none of it.
+    homes: { home: homedir(), fushiHome: b.paths.home },
+    // A probe writes in none of the owner's PATH folders either (round 6: it had no owner PATH).
+    ownerPath: () => ownerPathOf(b.shell),
+    log,
     ...(b.now ? { now: b.now } : {}),
   });
   const checkPrograms = () =>

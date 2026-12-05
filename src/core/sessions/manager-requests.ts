@@ -4,15 +4,9 @@
 // content can't spam the owner; otherwise it holds the call as risky (`workspaceHold`) and the owner's card
 // shows the exact command. Only a call the owner approved runs (`workspaceRequest`), once.
 
+import { resolvedProgram } from "../process/programs.ts";
 import type { SessionRow } from "../registry/index.ts";
-import {
-  brewPath,
-  type InstallPlan,
-  parseInstall,
-  projectRefusal,
-  runInstall,
-  toolOnPath,
-} from "./install.ts";
+import { brewPath, type InstallPlan, parseInstall, projectRefusal, runInstall } from "./install.ts";
 import type { ToolOptions } from "./manager-tools.ts";
 import { ownerTurn } from "./manager-tools.ts";
 import type { Live } from "./manager-types.ts";
@@ -101,8 +95,9 @@ export async function workspaceRequest(
   args: Record<string, unknown> & { action: string; command?: string | undefined },
   ctx: InstallContext,
   brew: (() => string | undefined) | undefined = brewPath,
+  // Resolved once on the owner's PATH (src/core/process/programs.ts), not looked up at each install.
   packageTool: (name: "npm" | "pnpm") => string | undefined = (name) =>
-    toolOnPath(name, (o.baseEnv ?? process.env).PATH),
+    resolvedProgram(name, (o.baseEnv ?? process.env).PATH),
 ): Promise<{ ok: true; text: string } | { ok: false; reason: string }> {
   const key = requestKey(args);
   const approval = live.approvedRequests?.get(key);

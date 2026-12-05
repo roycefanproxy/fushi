@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { RepoEntry, RepoRegistry, type SetupStep } from "../src/core/config/schema.ts";
+import { baseProfile } from "../src/core/manifests/sandbox.ts";
 import {
   gitWriteDenies,
   otherWorktreeAdmins,
@@ -126,7 +127,8 @@ describe("setup: the step's sandbox profile and environment", () => {
   it("denies writes but the tree and the cache, re-denies the tree's git setup after its allow", () => {
     const p = setupProfile(places, undefined, 501).split("\n");
     const at = (re: RegExp) => p.findIndex((l) => re.test(l));
-    assert.equal(p[1], "(allow default)");
+    // Every profile's base: `(deny default)`, then what commands need (no trust services without a proxy).
+    assert.deepEqual(p.slice(0, baseProfile().length), baseProfile());
     assert.ok(p.includes("(deny network*)"));
     assert.ok(!p.some((l) => l.includes("network-outbound")), "no network without a proxy");
     const denyWrites = at(/^\(deny file-write\*\)$/);
@@ -141,7 +143,8 @@ describe("setup: the step's sandbox profile and environment", () => {
     assert.match(p[redeny] ?? "", /\.git\/info"\)/);
     assert.ok(p.some((l) => l.includes("pnpm-[a-z-]+-locks-501")));
     const denyReads = at(/^\(deny file-read\*/);
-    const allowReads = at(/^\(allow file-read\*/);
+    // The base's own `(allow file-read* file-test-existence)` comes first; this is the tree's allow back.
+    const allowReads = at(/^\(allow file-read\* \(subpath/);
     assert.ok(denyReads < allowReads);
     for (const d of [
       "/Users/o/.ssh",

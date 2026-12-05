@@ -141,10 +141,10 @@ const SHOW_MAX_PACKS = 50;
  *
  * A copy by hand can bring a record, though, and the files' hash is a plain sha256 anyone can compute: so
  * the record carries an HMAC under a key derived from the registry's own (`packRecordKey`), which no session,
- * and no pack author who only ships files, can read. Installed pack tools can read the registry today (their
- * sandbox denies only writes to FUSHI's home); a separate hardening change will deny that. A record that
- * doesn't verify (another machine's,
- * a pack author's, edited) says nothing: it reads as none.
+ * and no pack author who only ships files, can read: installed pack tools can't either, since the runner's
+ * sandbox denies them FUSHI's runtime home but its clones and source snapshots (src/core/manifests/run.ts
+ * `homeReadDeny`). A record that doesn't verify (another machine's, a pack author's, edited) says nothing:
+ * it reads as none.
  */
 export const INSTALLED_FROM = ".installed-from.json";
 const RECORD_MAC_LABEL = "fushi pack install record v1";
@@ -1395,6 +1395,8 @@ function newToolLine(t: ToolSpec): string {
     t.hosts.length > 0 ? `reaches ${t.hosts.map(code).join(", ")}` : "reaches no host",
     `for ${t.profiles.join(", ")}${t.profiles.includes("group") ? " (groups can use it)" : ""}`,
     ...((t.writable ?? []).length > 0 ? [`writes ${(t.writable ?? []).map(code).join(", ")}`] : []),
+    ...(t.keychain ? ["reaches the login Keychain (FUSHI's own Claude login is there)"] : []),
+    ...(t.credentials ? [`reads your credentials ${t.credentials.map(code).join(", ")}`] : []),
     ...(t.env.length > 0 ? [`passes ${t.env.map(code).join(", ")} from fushid's environment`] : []),
     ...(program ? [`runs with program env ${program}`] : []),
     ...(t.role ? [`serves the role ${code(t.role)}`] : []),
@@ -1428,6 +1430,10 @@ function toolWarnings(n: string, a: ToolSpec, b: ToolSpec, widens: string[], war
     );
   for (const w of (b.writable ?? []).filter((x) => !(a.writable ?? []).includes(x)))
     widens.push(`Tool ${code(n)} may write ${code(w)}.`);
+  if (!a.keychain && b.keychain)
+    widens.push(`Tool ${code(n)} may reach the login Keychain (FUSHI's own Claude login is there).`);
+  for (const c of (b.credentials ?? []).filter((x) => !(a.credentials ?? []).includes(x)))
+    widens.push(`Tool ${code(n)} may read your credentials ${code(c)}.`);
   if (a.dataClass === "user-level" && b.dataClass !== "user-level")
     widens.push(
       `Tool ${code(n)}'s results are now ${b.dataClass} data (were user-level): they no longer mark sessions, and group sessions may get them.`,

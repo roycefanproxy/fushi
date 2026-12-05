@@ -27,6 +27,14 @@ export const SHELL_STARTUP = [
 ] as const;
 
 /**
+ * Apps' preferences, under the home. Never writable for a session; for a manifest call only the `.plist` files
+ * in it and in `ByHost/` (src/core/manifests/run.ts `homeWriteDeny`): a CLI keeps its own folder there
+ * (`conf` and `env-paths` on macOS), written on every run by some, while cfprefsd's domains, which apps read
+ * as they start, are those files.
+ */
+export const PREFERENCES = "Library/Preferences";
+
+/**
  * The never-writable places under `home`, each with why: what is written there runs later as the owner.
  * The sandbox denies them for every session (deny wins over a grant's allow) and no grant covers them.
  */
@@ -76,6 +84,7 @@ export const COMMAND_CONFIGS: ReadonlyArray<readonly [string, string]> = [
   [".yarnrc.yml", "yarn's config"],
   [".bunfig.toml", "bun's config"],
   [".config/pnpm", "pnpm's config"],
+  // Inside PREFERENCES, where a manifest call is denied only the plists: pnpm's rc names commands too.
   ["Library/Preferences/pnpm", "pnpm's config"],
   [".pypirc", "the Python package index config"],
   [".pip", "pip's config"],
@@ -113,6 +122,13 @@ export const SHELL_EDITOR: ReadonlyArray<readonly [string, string]> = [
   ["Library/Application Support/Code/User", "the editor's user settings and tasks"],
   ["Library/Application Support/Cursor/User", "the editor's user settings and tasks"],
   ["Library/Services", "macOS Services (they run from any app's menu)"],
+  // 2026-12-05, from the review of the runner's sandbox: what an app runs or reads as it starts.
+  [PREFERENCES, "apps' preferences (an app reads them as it starts: a Terminal profile's start command)"],
+  [
+    "Library/Application Scripts",
+    "scripts apps run for you (a Unix or AppleScript task runs outside any sandbox)",
+  ],
+  ["Library/Application Support/iTerm2/Scripts", "iTerm2's scripts (they run when it starts)"],
 ];
 
 /** Folders on the PATH (safeguards §3), besides `~/.local/bin`. */
@@ -201,6 +217,45 @@ export function grantRefusal(folder: string, home: string, fushiHome: string): s
   if (why) return `it is ${why}`;
   for (const n of neverWritable(h)) if (inside(n.path, f)) return `it holds ${n.path}, ${n.why}`;
   return undefined;
+}
+
+/**
+ * Why a tool's declared `writable` folder is refused (src/core/manifests/run.ts `writeScope`), or undefined:
+ * as a grant (`grantRefusal`), but under apps' preferences one thing may be declared: a direct child folder
+ * whose name ends in `-nodejs` (any case), a CLI's own (`conf` and `env-paths` keep one there on macOS).
+ * Anything else there is refused: the folder itself, a plist (existing or not, any case: an app reads it as
+ * it starts, a Terminal profile's start command among them), a file, a deeper path, any other name.
+ */
+export function toolFolderRefusal(folder: string, home: string, fushiHome: string): string | undefined {
+  const f = resolve(folder);
+  const h = resolve(home);
+  if (!inside(f, h)) return "it is outside your home folder";
+  if (f === h) return "it is your whole home folder";
+  if (inside(f, fushiHome) || inside(resolve(fushiHome), f)) return "it holds FUSHI's own files";
+  const prefs = join(h, PREFERENCES);
+  const places = neverWritable(h);
+  const prefsWhy = places.find((n) => n.path === prefs)?.why ?? "apps' preferences";
+  const list = places.filter((n) => n.path !== prefs);
+  if (inside(f, prefs)) {
+    const rest = f.slice(prefs.length + 1);
+    const cli = rest !== "" && !rest.includes(sep) && /-nodejs$/i.test(rest) && !isFile(f);
+    if (!cli) return `it is ${prefsWhy}; only a CLI's own \`<name>-nodejs\` folder there may be declared`;
+  }
+  for (const n of list) if (inside(f, n.path)) return `it is ${n.why}`;
+  if (f.split(sep).includes(".git"))
+    return "it is a git folder (its hooks and config run as you on the next git command)";
+  for (const n of list) if (inside(n.path, f)) return `it holds ${n.path}, ${n.why}`;
+  if (inside(prefs, f)) return `it holds ${prefs}, ${prefsWhy}`;
+  return undefined;
+}
+
+/** Whether `p` is there and isn't a folder (a link counts by itself: the caller refuses links). */
+function isFile(p: string): boolean {
+  try {
+    return !lstatSync(p).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 /** How deep, and how many folders, the `.git` scan of a granted folder reads. */

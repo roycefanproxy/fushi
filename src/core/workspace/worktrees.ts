@@ -18,6 +18,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import type { AuditLog } from "../audit/index.ts";
 import { isLocalRemote, type ResolvedRepo } from "../config/schema.ts";
 import { GIT_REDIRECTS, READ_SAFE, SAFE } from "../process/git-safe.ts";
+import { program } from "../process/programs.ts";
 import { spawnProcess } from "../process/spawn.ts";
 import type { Secrets } from "../secrets/file.ts";
 
@@ -52,8 +53,10 @@ export type GitExec = (args: readonly string[], o: GitRun) => Promise<GitResult>
  * agent and the Kerberos cache, no terminal prompt, no system config, the temp folder by default.
  */
 export function spawnGit(o: { secrets: () => Secrets; baseEnv?: NodeJS.ProcessEnv }): GitExec {
+  // Resolved once, as the runner is made (src/core/process/programs.ts), not on the PATH at each run.
+  const git = program("git", (o.baseEnv ?? process.env).PATH);
   return async (args, r) => {
-    const out = await spawnProcess(["git", ...args], {
+    const out = await spawnProcess([git, ...args], {
       env: { kind: "allowlist", extra: ["SSH_AUTH_SOCK", "KRB5CCNAME"] },
       set: { GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", ...r.env },
       secrets: o.secrets(),

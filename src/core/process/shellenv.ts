@@ -9,7 +9,7 @@
 // the last good set and tells the owner once. Only names ever leave this module in a report.
 import { readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, delimiter, join } from "node:path";
+import { basename, join } from "node:path";
 import type { Secrets } from "../secrets/file.ts";
 import { type ProfileMark, profileDef, type SessionProfile } from "../sessions/profile-registry.ts";
 import type { Dropped, EnvReport } from "./envreport.ts";
@@ -17,6 +17,7 @@ import { anyGlob, credentialName, neverPassed, secretValueReason } from "./envsh
 
 export { globMatch, looksRandom, secretValueReason } from "./envshape.ts";
 
+import { resolvedProgram } from "./programs.ts";
 import { BASIC_ENV, buildEnv, type SpawnOptions, type SpawnResult, spawnProcess } from "./spawn.ts";
 
 /** A session's profile: its environment kind is the registry's (`env`, src/core/sessions/profile-registry.ts). */
@@ -213,15 +214,8 @@ export class ShellEnv {
   shell(): string {
     const want = this.#o.config().shell;
     if (want?.startsWith("/")) return want;
-    if (want) {
-      for (const dir of (this.#base.PATH ?? "").split(delimiter)) {
-        const p = join(dir, want);
-        try {
-          if (statSync(p).isFile()) return p;
-        } catch {}
-      }
-      return `/bin/${want}`;
-    }
+    // A name is resolved once on fushid's PATH (./programs.ts), not looked up at each capture.
+    if (want) return resolvedProgram(want, this.#base.PATH) ?? `/bin/${want}`;
     return this.#base.SHELL || "/bin/zsh";
   }
 

@@ -15,6 +15,7 @@ import {
 } from "../src/core/manifests/index.ts";
 import { spawnProcess } from "../src/core/process/spawn.ts";
 import { type Db, openRegistry } from "../src/core/registry/index.ts";
+import { HOMES } from "./support/homes.ts";
 import { NO_REAL_SANDBOX } from "./support/sandbox.ts";
 
 const root = resolve(dirname(new URL(import.meta.url).pathname), "..");
@@ -89,6 +90,8 @@ function options(over: Partial<RunOptions> = {}): RunOptions {
   return {
     repos,
     secrets,
+    homes: HOMES,
+    ownerPath: undefined,
     audit: new AuditLog(db, { secretValues: () => secrets.values() }),
     actor: "session:test",
     baseEnv,

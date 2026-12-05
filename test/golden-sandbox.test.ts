@@ -61,6 +61,7 @@ async function prepared(spec: ToolSpec, args: unknown) {
     audit: new AuditLog(openRegistry(join(root, "r.sqlite"))),
     actor: "s1",
     baseEnv: { PATH: "/usr/bin:/bin" },
+    ownerPath: undefined,
     homes: { home, fushiHome: join(home, ".fushi") },
     tmpRoot: callTmp,
     sandbox: recording,
@@ -117,6 +118,17 @@ describe("goldens: the manifest runner's Seatbelt profiles", () => {
       command: ["ticket-cli", "get", "{id}"],
     });
     assertGolden("seatbelt/tool-no-hosts.sb", await prepared(spec, { id: "TCK-1234" }));
+  });
+
+  it("a tool that declares `keychain` and `credentials` (the guide's `gh`): the Keychain's services, `security`, the Keychains' files and its credential file", async () => {
+    const spec = tool({
+      name: "vault_get",
+      args: { item: { type: "pattern", regex: "[a-z0-9-]+", maxLen: 60 } },
+      command: ["vault-cli", "get", "{item}"],
+      keychain: true,
+      credentials: ["~/.config/gh/hosts.yml"],
+    });
+    assertGolden("seatbelt/tool-keychain.sb", await prepared(spec, { item: "deploy-token" }));
   });
 });
 

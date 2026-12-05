@@ -45,6 +45,7 @@ command: [python3, -I, "{source:team_skills}/skills/querying-metrics/scripts/que
 | Resolved | by the pack loader, to the lock's pinned snapshot (`<snapshot>/tree/<path>`), which must hold it as a regular file (not through a link); otherwise the pack is refused |
 | `command[0]` | never a source path, never a program inside a pack or `~/.fushi/sources`: always an interpreter or CLI on PATH (`python3 -I` keeps the script's folder and `PYTHONPATH` off `sys.path`). No other item names a path in a pack, the packs folder or `~/.fushi/sources` either: a script is named only as `{source:<id>}/…` |
 | Recorded | each tool's scripts (`ScriptRef`), so an update card names the typed tools a changed script backs |
+| Readable | the runner's sandbox reads the pinned snapshots, `~/.fushi/sources/<id>@<commit>/`, and nothing else of FUSHI's home but the clones of the call's repos and the call's temp folder ([safeguards §3](safeguards.md#3-the-floor-and-per-action-rules-every-session-whatever-the-taint)): a script finds its shared `lib/` in its own snapshot, never in the sources' mirrors, the repos' skill snapshots or a pack's folder |
 
 ## 4. Output reducers
 
@@ -128,9 +129,9 @@ A typed tool (named `args`, no `passthrough`) may declare `writable` too, and **
 
 | | |
 |---|---|
-| Validation | the same as a passthrough tool's: 1 to 8 unique folders, each absolute or `~/`, no quotes, backslashes, control characters or `.`/`..` segments, never `~/` or `/`. At call time a folder is refused when it is the home, FUSHI's home, outside the home, or holds or sits in a never-writable place (`~/.ssh`, all of `~/Library`, …), as written or through a link |
+| Validation | the same as a passthrough tool's: 1 to 8 unique folders, each absolute or `~/`, no quotes, backslashes, control characters or `.`/`..` segments, never `~/` or `/`. At each call a folder is refused when it is the home, FUSHI's home, outside the home, a link or under a link, a folder on a PATH, or holds or sits in a never-writable place (`~/.ssh`, `~/Library/LaunchAgents`, …; under apps' preferences only a direct `<name>-nodejs` folder) |
 | What runs | the runner's write scope, exactly as for a passthrough tool (`BuiltCall.writes`): the command writes only in a per-call temp folder (its cwd and `TMPDIR`, removed after the call) and the declared folders, never a `.git` or a bare `<name>.git` in them. Linux can't enforce this, so the call is refused there |
-| Without it | the tool keeps the runner's default profile, as before (writes not restricted, but in FUSHI's runtime home, which no manifest call writes), so existing packs load and run unchanged. Before declaring it, check that the command still works without writing its usual caches elsewhere |
+| Without it | the tool writes only its per-call temp folder (owner decision 2026-12-05): a CLI that keeps a cache, a token or an update check's state needs that folder declared. Before round 7 a tool without it kept the runner's default profile, writing anywhere but FUSHI's runtime home and a deny list |
 
 ## 4c. Enum arguments that take aliases
 

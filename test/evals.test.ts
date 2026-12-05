@@ -70,6 +70,7 @@ import { claudeRuntime } from "../src/runtimes/claude/index.ts";
 import { cli, world } from "./support/cli-world.ts";
 import { ManualClock, settle } from "./support/clock.ts";
 import { FakeSdk, init, until } from "./support/fake-sdk.ts";
+import { HOMES } from "./support/homes.ts";
 import { LARK_ADAPTERS, LARK_SESSIONS } from "./support/modules.ts";
 
 const MIN = 60_000;
@@ -214,6 +215,8 @@ describe("T17 runner: RunOptions.record (G2)", () => {
   const options = (db: Db, over: Partial<RunOptions> = {}): RunOptions => ({
     repos: { repos: [] },
     secrets: new Map(),
+    homes: HOMES,
+    ownerPath: undefined,
     audit: new AuditLog(db),
     actor: "s1",
     sandbox: OPEN,
@@ -488,6 +491,8 @@ describe("T17 Recorder: by dataClass (§2.3)", () => {
       {
         repos: { repos: [] },
         secrets: new Map(),
+        homes: HOMES,
+        ownerPath: undefined,
         audit,
         actor: "s1",
         sandbox: OPEN,
@@ -1435,7 +1440,7 @@ describe("T17 session manager: the runTool option (G1) and the Recorder from #ru
     });
     const store = new EvalStore(paths.evalsDir);
     const recorder = new Recorder({ store, enabled: () => true, audit });
-    const ran: Array<{ tool: string; record: boolean }> = [];
+    const ran: Array<{ tool: string; record: boolean; fushiHome: string | undefined }> = [];
     const sdk = new FakeSdk();
     const mgr = new SessionManager({
       ...LARK_SESSIONS,
@@ -1454,7 +1459,8 @@ describe("T17 session manager: the runTool option (G1) and the Recorder from #ru
       newId: () => "s_dm_1",
       recorder,
       runTool: async (tool, args, o) => {
-        ran.push({ tool: tool.name, record: o.record !== undefined });
+        // The runner is given fushid's own runtime home, which no call reads, runs from or writes in.
+        ran.push({ tool: tool.name, record: o.record !== undefined, fushiHome: o.homes?.fushiHome });
         const r = record(tool.name, { args: args as Record<string, string | number> });
         o.record?.(r);
         return r.result;
@@ -1479,8 +1485,8 @@ describe("T17 session manager: the runTool option (G1) and the Recorder from #ru
     assert.equal(fixture.isError, false);
     await recorder.flush();
     assert.deepEqual(ran, [
-      { tool: "acme_stats", record: true },
-      { tool: "big_dump", record: false },
+      { tool: "acme_stats", record: true, fushiHome: paths.home },
+      { tool: "big_dump", record: false, fushiHome: paths.home },
     ]);
     const files = store.recordings();
     assert.equal(files.length, 1);

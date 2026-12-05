@@ -21,6 +21,8 @@ import { hasControlChar } from "../manifests/passthrough.ts";
 import { macSandbox, type RunnerSandbox } from "../manifests/sandbox.ts";
 import { type SpawnOptions, type SpawnResult, spawnProcess } from "../process/spawn.ts";
 import type { Secrets } from "../secrets/file.ts";
+import { pathForms } from "../sessions/fspaths.ts";
+import { secretReadDenies } from "../sessions/profiles.ts";
 
 /** What the tool writes: PNG or JPEG to send, BMP (uncompressed pixels) for fushid to read itself. */
 export type ImageFormat = "png" | "jpeg" | "bmp";
@@ -174,7 +176,9 @@ const nameable = (d: string) =>
 
 /**
  * The image tool's own Seatbelt rules, after the call's write scope (`dir`): file contents read nowhere in
- * the home, `/Volumes`, `/Users/Shared`, `/private/var/folders`, `/private/tmp` or `readDenies` but `dir`;
+ * the home, `/Volumes`, `/Users/Shared`, `/private/var/folders`, `/private/tmp`, the owner's credentials
+ * outside the home (src/core/sessions/profiles.ts `secretReadDenies`: the system Keychains, the Kerberos
+ * keytab) or `readDenies` but `dir`;
  * `sips`'s own temp files in the user temp folder (`<UUID>` and `.<UUID>-<suffix>`, read and written); no
  * program run but `exec` (the tool itself, by the path given and its real path); no LaunchServices.
  * Undefined when a path can't be named safely or there is no user temp folder: the call then doesn't run.
@@ -191,7 +195,21 @@ export function imageToolRules(
   } catch {
     return undefined;
   }
-  const denies = [home, "/Volumes", "/Users/Shared", "/private/var/folders", "/private/tmp", ...readDenies];
+  const inHome = (p: string) => p === home || p.startsWith(`${home}/`);
+  const secrets = secretReadDenies(home)
+    .flatMap((p) => pathForms(p))
+    .filter((p) => !inHome(p) && nameable(p));
+  const denies = [
+    ...new Set([
+      home,
+      "/Volumes",
+      "/Users/Shared",
+      "/private/var/folders",
+      "/private/tmp",
+      ...secrets,
+      ...readDenies,
+    ]),
+  ];
   if (!nameable(dir) || !denies.every(nameable) || !userTemp) return undefined;
   if (exec.length === 0 || !exec.every(nameable)) return undefined;
   const t = userTemp.replace(/\/+$/, "");

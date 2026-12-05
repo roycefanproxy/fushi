@@ -18,6 +18,7 @@ import { ToolFingerprints } from "../src/core/packs/index.ts";
 import { loadPacks } from "../src/core/packs/load.ts";
 import { openRegistry } from "../src/core/registry/index.ts";
 import { FUSHI_TOOLS } from "../src/core/sessions/profiles.ts";
+import { HOMES } from "./support/homes.ts";
 import { acmeFiles, BUNDLED, IDENTIFIERS, tempPacks, writePack } from "./support/packs.ts";
 
 const head = "schemaVersion: 1\nname: acme\nversion: 2.3.0\ndescription: An in-house pack (test fixture).\n";
@@ -363,6 +364,8 @@ describe("programs.<program>.env: calls and the probe", () => {
   const opts = (s: RunnerSandbox) => ({
     repos: { repos: [] },
     secrets: new Map([["ACME_BOT_SECRET", "s3cret-value-123"]]),
+    homes: HOMES,
+    ownerPath: undefined,
     audit: new AuditLog(db, { secretValues: () => [] }),
     actor: "session:t",
     baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tmpdir() },
@@ -466,6 +469,8 @@ describe("programs.<program>.env: calls and the probe", () => {
     chmodSync(cli, 0o755);
     const fp = new ToolFingerprints({
       db: openRegistry(join(root, "registry", "fushi.sqlite")),
+      homes: HOMES,
+      ownerPath: () => undefined,
       audit: { write: () => {} },
       notify: () => {},
       path: () => `${bin}:/usr/bin:/bin`,

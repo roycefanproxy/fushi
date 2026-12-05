@@ -103,6 +103,15 @@ export interface ToolFingerprintsOptions {
   secrets?: () => Secrets;
   /** The sandbox probes run in (src/core/manifests/run.ts `runProbe`); default this platform's runner's. */
   sandbox?: RunnerSandbox;
+  /** The owner's home and FUSHI's runtime home, which a probe reads, runs from and writes in as a tool does. */
+  homes: { home: string; fushiHome: string };
+  /**
+   * The owner's PATH as an owner session gets it (src/core/manifests/run.ts `RunOptions.ownerPath`), read at
+   * each probe: a probe writes in none of its folders, as a tool doesn't. Required, as `homes` is.
+   */
+  ownerPath: () => string | undefined;
+  /** fushid's log, for a path the probe's sandbox leaves out (src/core/manifests/run.ts `RunOptions.log`). */
+  log?: (message: string) => void;
   /** How long a probe may run; default PROBE_TIMEOUT_MS. */
   probeTimeoutMs?: number;
 }
@@ -119,7 +128,8 @@ interface Program {
   program: string;
   tools: string[];
   env: Set<string>;
-  writable: Set<string>;
+  /** Its tools' `credentials`: a probe reads them as they do (`gh` reads its `hosts.yml` as it starts). */
+  credentials: Set<string>;
   versionArgs: readonly string[];
   /** The pack's `versionPattern`: how the probe's output is read; the default reading when absent. */
   versionPattern?: string;
@@ -139,7 +149,7 @@ export function programsOf(src: ProgramSource): Program[] {
         program,
         tools: [],
         env: new Set(),
-        writable: new Set(),
+        credentials: new Set(),
         versionArgs: DEFAULT_VERSION_ARGS,
         expected: [],
       };
@@ -147,7 +157,7 @@ export function programsOf(src: ProgramSource): Program[] {
     }
     p.tools.push(t.name);
     for (const e of t.env) p.env.add(e);
-    for (const w of t.writable ?? []) p.writable.add(w);
+    for (const c of t.credentials ?? []) p.credentials.add(c);
   }
   const argsSet = new Set<string>();
   for (const s of src.programs ?? []) {
@@ -406,10 +416,13 @@ export class ToolFingerprints {
     let r: Awaited<ReturnType<typeof runProbe>>;
     try {
       r = await runProbe(argv, {
+        homes: this.#o.homes,
+        ownerPath: this.#o.ownerPath(),
+        ...(this.#o.log ? { log: this.#o.log } : {}),
         secrets: this.#o.secrets?.() ?? new Map(),
         timeoutMs,
         env: [...p.env],
-        writable: [...p.writable],
+        ...(p.credentials.size > 0 ? { credentials: [...p.credentials] } : {}),
         signal: this.#abort.signal,
         baseEnv: { ...process.env, PATH: this.#path() ?? "" },
         killGraceMs: 500,

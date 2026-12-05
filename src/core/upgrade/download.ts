@@ -24,6 +24,7 @@ import { join, posix } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
+import { program } from "../process/programs.ts";
 import { spawnProcess } from "../process/spawn.ts";
 import {
   type Download,
@@ -170,7 +171,7 @@ export async function extract(tarball: string, dir: string, max = UNPACKED_MAX_B
     checkArchive(plain);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const r = await spawnProcess(
-      ["tar", "-x", "-f", plain, "-C", dir, "--strip-components", "1", "--no-same-owner"],
+      [program("tar"), "-x", "-f", plain, "-C", dir, "--strip-components", "1", "--no-same-owner"],
       {
         env: { kind: "allowlist" },
         secrets: new Map(),

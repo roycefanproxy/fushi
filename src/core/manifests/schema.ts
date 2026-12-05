@@ -505,6 +505,37 @@ export const ToolSpec = z
      */
     idempotent: z.boolean().optional(),
     /**
+     * The command reads the login Keychain (a CLI that keeps its token there, as `gh` does): its sandbox lets
+     * it reach the Keychain's services and run `/usr/bin/security`, which every other tool's denies. Whatever
+     * the command runs can then read any item `security` made, FUSHI's own Claude login among them, so the
+     * pack's card shows it and each call's audit row says so. Default off.
+     */
+    keychain: z.boolean().optional(),
+    /**
+     * Credential files or folders (absolute or `~/`) the command reads, which every tool's sandbox otherwise
+     * denies (the owner's SSH keys, token files and Keychains: src/core/sessions/profiles.ts
+     * `secretReadDenies`), for a CLI that keeps its login in one: `gh` reads `~/.config/gh/hosts.yml` as it
+     * starts, and fails on any error but a missing file. Read only, each with everything under it; never one
+     * in or holding FUSHI's runtime home (refused at run time). The pack's card and install plan show them, an
+     * update that adds one is a widening line, and each call's audit row lists them. Default none.
+     */
+    credentials: z
+      .array(
+        z
+          .string()
+          .min(2)
+          .max(500)
+          .regex(WRITABLE_DIR, "an absolute or ~/ path, without quotes or backslashes")
+          .refine((d) => !hasControlChar(d), "no control characters")
+          .refine((d) => !d.split("/").some((x) => x === "." || x === ".."), "no . or .. segments")
+          .refine((d) => !d.endsWith("/"), "no trailing /")
+          .refine((d) => d !== "~/" && d !== "/", "not the home or the root"),
+      )
+      .min(1)
+      .max(8)
+      .refine((l) => new Set(l).size === l.length, "credentials must be unique")
+      .optional(),
+    /**
      * On a failure, which of these tokens its scope holds, named in the reason (`[matched: …]`), so the
      * session can tell a rate limit from another failure without the output (`ErrorTokensSpec`).
      */

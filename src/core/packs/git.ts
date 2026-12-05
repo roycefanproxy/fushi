@@ -5,6 +5,7 @@
 // shared spawn helper); the allowlisted environment plus the SSH agent and the Kerberos cache.
 import { tmpdir } from "node:os";
 import { NO_TRANSPORT, READ_SAFE, SAFE } from "../process/git-safe.ts";
+import { program } from "../process/programs.ts";
 import { spawnProcess } from "../process/spawn.ts";
 import type { Secrets } from "../secrets/file.ts";
 
@@ -63,8 +64,10 @@ export function realSourceGit(o: {
   baseEnv?: NodeJS.ProcessEnv;
   readOnly?: boolean;
 }): SourceGit {
+  // Resolved once, as the runner is made (src/core/process/programs.ts), not on the PATH at each run.
+  const git = program("git", (o.baseEnv ?? process.env).PATH);
   const run = async (args: readonly string[], input?: string, timeoutMs = 120_000): Promise<Buffer> => {
-    const r = await spawnProcess(["git", ...(o.readOnly ? READ_SAFE : SAFE), ...args], {
+    const r = await spawnProcess([git, ...(o.readOnly ? READ_SAFE : SAFE), ...args], {
       env: o.readOnly ? { kind: "allowlist" } : { kind: "allowlist", extra: ["SSH_AUTH_SOCK", "KRB5CCNAME"] },
       set: { GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", ...(o.readOnly ? NO_TRANSPORT : {}) },
       secrets: o.secrets(),

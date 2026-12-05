@@ -327,19 +327,6 @@ export function brewPath(exists: (p: string) => boolean = existsSync): string | 
   return BREW_PATHS.find((p) => exists(p));
 }
 
-/** npm's or pnpm's absolute path on `path` (the owner's PATH), or undefined. */
-export function toolOnPath(
-  name: "npm" | "pnpm",
-  path: string | undefined,
-  exists: (p: string) => boolean = existsSync,
-): string | undefined {
-  return (path ?? "")
-    .split(":")
-    .filter((d) => isAbsolute(d))
-    .map((d) => join(d, name))
-    .find((f) => exists(f));
-}
-
 export interface InstallRun {
   exitCode: number | null;
   timedOut: boolean;

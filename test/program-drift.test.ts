@@ -20,6 +20,7 @@ import { loadPacks } from "../src/core/packs/load.ts";
 import { openRegistry } from "../src/core/registry/index.ts";
 import { FUSHI_TOOLS } from "../src/core/sessions/profiles.ts";
 import { daemonStatus, programCheck } from "../src/daemon/status.ts";
+import { HOMES } from "./support/homes.ts";
 import { acmeFiles, BUNDLED, IDENTIFIERS, tempPacks, writePack } from "./support/packs.ts";
 import { NO_LOOPBACK, NO_REAL_SANDBOX } from "./support/sandbox.ts";
 
@@ -50,6 +51,8 @@ function world() {
   const fingerprints = (o: { timeoutMs?: number } = {}) =>
     new ToolFingerprints({
       db,
+      homes: HOMES,
+      ownerPath: () => undefined,
       audit,
       notify: (t) => notes.push(t),
       notices: auditNotices(db, audit),
@@ -107,6 +110,79 @@ describe("CLI version drift: records, notices and doctor", () => {
     assert.deepEqual(programRows(wire, w.clock.now), [
       { name: "programs", level: "ok", detail: "metrics-cli 2.3.1" },
     ]);
+  });
+
+  it("a probe holds the runtime home fushid names, not a default: it reads, runs and writes none of it, and writes only its temp folder", async () => {
+    const w = world();
+    w.cli("metrics-cli", "2.3.1");
+    const fushiHome = join(w.root, "runtime-home");
+    mkdirSync(fushiHome);
+    const asked: Array<{ reads?: string[]; writes?: string[]; scope?: readonly string[] }> = [];
+    const recording: RunnerSandbox = {
+      kind: "test",
+      writeScopes: true,
+      prepare: async (argv, _hosts, o) => {
+        asked.push({
+          reads: [...(o?.denyReads?.dirs ?? [])],
+          writes: [...(o?.denyWrites?.dirs ?? [])],
+          ...(o?.writes ? { scope: o.writes } : {}),
+        });
+        return { argv: [...argv], env: {}, finish: async () => ({ denied: [] }) };
+      },
+    };
+    const fp = new ToolFingerprints({
+      db: w.db,
+      homes: { home: w.root, fushiHome },
+      ownerPath: () => undefined,
+      audit: { write: () => {} },
+      notify: () => {},
+      path: () => `${w.bin}:/usr/bin:/bin`,
+      sandbox: recording,
+    });
+    await fp.check({ tools: tools(tool("metric_query", ["metrics-cli", "query"])) });
+    assert.equal(asked.length, 1);
+    // The runtime home first, then the owner's credentials (their SSH keys among them).
+    assert.equal(asked[0]?.reads?.[0], realpathSync(fushiHome));
+    assert.ok(asked[0]?.reads?.includes(join(realpathSync(w.root), ".ssh", "id_ed25519")));
+    assert.ok(asked[0]?.writes?.includes(realpathSync(fushiHome)));
+    // Its own temp folder only, the tools' `writable` folders never (owner decision 2026-12-05).
+    assert.equal(asked[0]?.scope?.length, 1);
+    assert.match(asked[0]?.scope?.[0] ?? "", /\/fushi-call-[A-Za-z0-9]{6}$/);
+  });
+
+  it("a probe reads the credential files its program's tools declare, as they do", async () => {
+    const w = world();
+    w.cli("gh", "2.104.0");
+    const fushiHome = join(w.root, "runtime-home");
+    mkdirSync(fushiHome);
+    const asked: Array<readonly string[] | undefined> = [];
+    const scopes: Array<readonly string[] | undefined> = [];
+    const recording: RunnerSandbox = {
+      kind: "test",
+      writeScopes: true,
+      prepare: async (argv, _hosts, o) => {
+        asked.push(o?.denyReads?.files);
+        scopes.push(o?.writes);
+        return { argv: [...argv], env: {}, finish: async () => ({ denied: [] }) };
+      },
+    };
+    const fp = new ToolFingerprints({
+      db: w.db,
+      homes: { home: w.root, fushiHome },
+      ownerPath: () => undefined,
+      audit: { write: () => {} },
+      notify: () => {},
+      path: () => `${w.bin}:/usr/bin:/bin`,
+      sandbox: recording,
+    });
+    const a = `${tool("gh_pr", ["gh", "pr"])}    credentials: [~/.config/gh/hosts.yml]\n    writable: [~/.cache/gh]\n`;
+    const b = `${tool("gh_api", ["gh", "api"])}    credentials: [~/.config/gh/hosts.yml, ~/.netrc]\n`;
+    await fp.check({ tools: tools(a, b) });
+    // Each named under the home's real path (the home's own place is the owner's; below it, no link counts).
+    const home = realpathSync(w.root);
+    assert.deepEqual(asked, [[join(home, ".config", "gh", "hosts.yml"), join(home, ".netrc")]]);
+    // Its temp folder only: never a tool's `writable` folder (owner decision 2026-12-05).
+    assert.equal(scopes[0]?.length, 1);
   });
 
   it("a new version is one notice, one audit row and a week of doctor warnings; nothing changed is none", async () => {
@@ -390,6 +466,8 @@ describe("CLI version drift: records, notices and doctor", () => {
       w.cli("net-cli", "", `if /usr/bin/nc -z -w 1 127.0.0.1 ${port}; then echo 9.9.9; else echo 1.0.0; fi`);
       const fp = new ToolFingerprints({
         db: w.db,
+        homes: HOMES,
+        ownerPath: () => undefined,
         audit: { write: () => {} },
         notify: () => {},
         path: () => `${w.bin}:/usr/bin:/bin`,

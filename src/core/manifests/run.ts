@@ -7,27 +7,42 @@
 // that shapes its output or is user-level: then only what the session was served (the eval Recorder).
 // A passthrough tool (./passthrough.ts), and a typed tool that declares `writable`, runs with a write scope:
 // its per-call temp folder (also its cwd and TMPDIR) and its declared `writable` folders, nothing else. No
-// call writes in FUSHI's runtime home (`homeWriteDeny`), scoped or not, but in its own temp folder. A call
-// that timed out, or exited non-zero with stderr that reads like a network failure, gets fushid's check of
-// its declared hosts when the caller passes `reachability` (sessions do): when none answers, its `hint`
-// says so, added after the audit row and the recording, so neither holds it.
+// call writes in FUSHI's runtime home (`homeWriteDeny`), scoped or not, but in its own temp folder, and none
+// reads or runs a program there (`homeReadDeny`) but FUSHI's clones of the call's repos (read only), the
+// pinned source snapshots and its own temp folder. Nor does any write where something runs later as the owner
+// (the never-writable places, the program folders on fushid's and the owner's PATH, the folders above them),
+// or read the owner's credentials but those the tool declares (`keychain`, `credentials`). A path no rule can
+// name, or one that would cover `/` or the home, is left out with a log line, never the call. A call that
+// timed out, or exited non-zero with stderr that reads like a network failure, gets fushid's check of its
+// declared hosts when the caller passes `reachability` (sessions do): when none answers, its `hint` says so,
+// added after the audit row and the recording, so neither holds it.
 // `retry` (schema `RetrySpec`): a failed call whose `errorTokens` scope names one of its tokens runs again
 // after a random, growing wait, within the tool's `timeoutMs`; still one audit row, listing each retry (no
 // output). `errorTokens`: a failure's reason names which tokens its scope held, whole words, never the text.
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { lstatSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { AuditLog } from "../audit/index.ts";
+import { resolvePaths } from "../config/load.ts";
 import { type HostReachability, NETWORK_FAILURE, unreachableHint } from "../network/reachability.ts";
+import { SNAPSHOT_NAME_SBPL } from "../packs/sources.ts";
 import { hardenGit } from "../process/git-safe.ts";
 import { type CapturedStream, type SpawnResult, spawnProcess } from "../process/spawn.ts";
 import { childEnvDrops, type Secrets } from "../secrets/file.ts";
-import { grantRefusal } from "../sessions/writescope.ts";
+import { pathForms } from "../sessions/fspaths.ts";
+import { secretReadDenies } from "../sessions/profiles.ts";
+import { toolFolderRefusal } from "../sessions/writescope.ts";
 import { type ArgAliases, hasAliases } from "./aliases.ts";
 import { aliasNote, type BuiltCall, buildCall, capOutput, type RepoSet, selectLines } from "./build.ts";
 import { errorFields, failureValues, shapeOutput } from "./reduce.ts";
-import { platformSandbox, type RunnerSandbox } from "./sandbox.ts";
+import {
+  nameableFolder,
+  platformSandbox,
+  type ReadDeny,
+  type RunnerSandbox,
+  type WriteDeny,
+} from "./sandbox.ts";
 import type { DataClass, ToolSpec } from "./schema.ts";
 
 export const TOOL_AUDIT_KIND = "tool.call";
@@ -85,13 +100,23 @@ export interface RunOptions {
    */
   record?: (r: RunRecord) => void;
   /**
-   * The owner's home and FUSHI's runtime home, for a tool's `writable` folders (`~/` resolves
-   * against `home`; neither home, nor a never-writable place, may be one). Defaults to this user's home and
-   * `FUSHI_HOME` or `~/.fushi`.
+   * The owner's home and FUSHI's runtime home (fushid's `paths.home`): a tool's `writable` folders (`~/`
+   * resolves against `home`; neither home, nor a never-writable place, may be one), and the home no call
+   * reads, runs from or writes in. Required: a default (`FUSHI_HOME` or `~/.fushi`) would leave a runtime
+   * home set elsewhere readable and writable.
    */
-  homes?: { home: string; fushiHome: string };
+  homes: { home: string; fushiHome: string };
+  /**
+   * The owner's PATH (their login shell's, as an owner session gets it), or undefined when fushid has none
+   * (no shell captured yet): no command writes in its folders, as in those of the PATH the command gets
+   * (`baseEnv`'s), where a program written would run later as the owner when its name is typed. Required, as
+   * `homes` is: a caller that left it out would leave those folders writable.
+   */
+  ownerPath: string | undefined;
   /** Where a write-scoped call's per-call temp folder is made; the OS temp folder by default. */
   tmpRoot?: string;
+  /** fushid's log: a path left out of the sandbox's rules (a link to `/`, a name with a quote), once each. */
+  log?: (message: string) => void;
   /**
    * The alias tables of enum arguments that declare `aliases` (skills walkthrough §4c), refreshed before
    * such a tool's call. Without them those arguments take their values only.
@@ -391,8 +416,10 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
         : {}),
       sandbox: sandbox.kind,
       ...(call.hosts.length > 0 ? { hosts: call.hosts } : {}),
+      ...(call.keychain ? { keychain: true } : {}),
+      ...(call.credentials ? { credentials: call.credentials } : {}),
       ...(denied.length > 0 ? { deniedHosts: denied } : {}),
-      ...(scope ? { writable: scope.dirs } : {}),
+      ...(scope && call.writes ? { writable: scope.dirs } : {}),
       ...(run ? { outputBytes: run.stdout.totalBytes, durationMs: run.durationMs } : {}),
       ...(run?.signal ? { signal: run.signal } : {}),
       ...(retries.length > 0 ? { retries } : {}),
@@ -473,28 +500,40 @@ async function attempt(
   let prepared: Awaited<ReturnType<RunnerSandbox["prepare"]>>;
   let scope: { tmp: string; dirs: string[] } | undefined;
   try {
-    if (lost.length > 0)
+    const creds = credentialPaths(call.credentials, options);
+    const credentials = "refused" in creds ? [] : creds.paths;
+    if ("refused" in creds) prepared = { refused: creds.refused };
+    else if (lost.length > 0)
       prepared = {
         refused: `its pack's fixed ${lost
           .map((l) => `${l.name} (${l.by === "name" ? "a loaded secret's name" : "holds a loaded secret"})`)
           .join(", ")} would be dropped, so it doesn't run without ${lost.length === 1 ? "it" : "them"}`,
       };
-    else if (call.writes) {
-      const s = writeScope(call.writes.dirs, options);
+    else if (call.writes && !sandbox.writeScopes)
+      prepared = {
+        refused: `${call.tool} writes only in its own folders, which the ${sandbox.kind} sandbox can't enforce`,
+      };
+    else if (sandbox.writeScopes) {
+      // Every call writes only its temp folder and its declared folders (owner decision 2026-12-05).
+      const s = writeScope(call.writes?.dirs ?? [], options);
       if ("refused" in s) prepared = { refused: s.refused };
-      else if (!sandbox.writeScopes) {
-        rmSync(s.tmp, { recursive: true, force: true });
-        prepared = {
-          refused: `${call.tool} writes only in its own folders, which the ${sandbox.kind} sandbox can't enforce`,
-        };
-      } else {
+      else {
         scope = s;
         prepared = await sandbox.prepare(spawned.argv, call.hosts, {
           writes: [s.tmp, ...s.dirs],
           denyWrites: homeWriteDeny(options, s.tmp),
+          denyReads: homeReadDeny(options, options.repos, s.tmp, call.keychain === true, credentials),
+          ...(call.keychain ? { keychain: true } : {}),
         });
       }
-    } else prepared = await sandbox.prepare(spawned.argv, call.hosts, { denyWrites: homeWriteDeny(options) });
+    }
+    // A sandbox that can't scope writes (the Linux fallback): a tool that declares none runs as before.
+    else
+      prepared = await sandbox.prepare(spawned.argv, call.hosts, {
+        denyWrites: homeWriteDeny(options),
+        denyReads: homeReadDeny(options, options.repos, undefined, call.keychain === true, credentials),
+        ...(call.keychain ? { keychain: true } : {}),
+      });
   } catch (err) {
     prepared = { refused: `the runner's sandbox could not start: ${(err as Error).message}` };
   }
@@ -655,8 +694,8 @@ export interface ProbeOptions extends Homes {
   timeoutMs: number;
   /** Variables beyond the basics, by name, as a tool's `env` (secrets still stripped). */
   env?: readonly string[];
-  /** Folders it may write besides its temp folder, as a tool's `writable` (each checked as theirs). */
-  writable?: readonly string[];
+  /** Credential files it may read, as a tool's `credentials` (each checked as theirs, at each probe). */
+  credentials?: readonly string[];
   sandbox?: RunnerSandbox;
   baseEnv?: NodeJS.ProcessEnv;
   killGraceMs?: number;
@@ -666,24 +705,31 @@ export interface ProbeOptions extends Homes {
 /**
  * Runs a fixed argv for fushid's own check (a program's version probe, CLI version drift) the way the
  * runner runs a typed tool: in the runner's sandbox with no hosts (no network), the allowlisted environment,
- * a fresh temp folder as its cwd and TMPDIR, writes only there and in `writable` where the sandbox scopes
- * writes, never in FUSHI's runtime home. A small capture. Audits nothing: the caller does.
+ * a fresh temp folder as its cwd and TMPDIR, writes only there where the sandbox scopes writes, and reads
+ * FUSHI's runtime home and the owner's credentials as a tool does (`homeReadDeny`; its program's tools'
+ * declared `credentials` too). A small capture.
+ * Audits nothing: the caller does.
  */
 export async function runProbe(
   argv: readonly string[],
   o: ProbeOptions,
 ): Promise<{ ran: SpawnResult } | { refused: string }> {
   const sandbox = o.sandbox ?? platformSandbox();
-  const s = writeScope(o.writable ?? [], o);
+  const creds = credentialPaths(o.credentials, o);
+  if ("refused" in creds) return creds;
+  const s = writeScope([], o);
   if ("refused" in s) return s;
   try {
     let prepared: Awaited<ReturnType<RunnerSandbox["prepare"]>>;
     try {
       const denyWrites = homeWriteDeny(o, s.tmp);
+      const denyReads = homeReadDeny(o, undefined, s.tmp, false, creds.paths);
       prepared = await sandbox.prepare(
         argv,
         [],
-        sandbox.writeScopes ? { writes: [s.tmp, ...s.dirs], denyWrites } : { denyWrites },
+        sandbox.writeScopes
+          ? { writes: [s.tmp, ...s.dirs], denyWrites, denyReads }
+          : { denyWrites, denyReads },
       );
     } catch (err) {
       return { refused: `the runner's sandbox could not start: ${(err as Error).message}` };
@@ -711,13 +757,19 @@ export async function runProbe(
   }
 }
 
-/** Where the runner's write rules find the homes and its temp folders (`RunOptions`, `ProbeOptions`). */
-type Homes = Pick<RunOptions, "homes" | "tmpRoot">;
+/**
+ * Where the runner's write rules find the homes, its temp folders and the PATHs whose folders no command
+ * writes (`RunOptions`, `ProbeOptions`).
+ */
+type Homes = Pick<RunOptions, "homes" | "tmpRoot" | "baseEnv" | "ownerPath" | "log">;
 
 /**
- * A write-scoped call's folders: a new per-call temp folder, and the declared `writable` folders resolved
- * (`~/` against the home) to real paths, each refused when it is the home, FUSHI's home, or holds or sits in
- * a never-writable place (src/core/sessions/writescope.ts `grantRefusal`), as written or as resolved.
+ * A call's write scope: a new per-call temp folder, and the declared `writable` folders, each the folder as
+ * written, named under the home's real path. Checked at each call, as a tool could change what is there after
+ * the owner approved its card; refused with fixed words, logged: a folder outside the home, the home, FUSHI's
+ * home or one holding it, a never-writable place or one holding one (src/core/sessions/writescope.ts
+ * `toolFolderRefusal`), a link, a folder under a link, or a folder on the PATH the command gets or the owner's
+ * (`ownerPath`) or one holding such a folder.
  */
 function writeScope(
   declaredDirs: readonly string[],
@@ -725,34 +777,219 @@ function writeScope(
 ): { tmp: string; dirs: string[] } | { refused: string } {
   const homes = homesOf(options);
   const home = realish(homes.home);
-  const fushiHome = realish(homes.fushiHome);
   const dirs: string[] = [];
   for (const d of declaredDirs) {
-    const abs = d.startsWith("~/") ? join(homes.home, d.slice(2)) : d;
-    const real = realish(abs);
-    const why = grantRefusal(abs, homes.home, homes.fushiHome) ?? grantRefusal(real, home, fushiHome);
-    if (why) return { refused: `the tool's writable folder ${d} is refused: ${why}` };
-    dirs.push(real);
+    const lexical = d.startsWith("~/") ? join(homes.home, d.slice(2)) : resolve(d);
+    const top = [homes.home, home].find((h) => lexical === h || lexical.startsWith(`${h}/`));
+    const path = top === undefined ? lexical : `${home}${lexical.slice(top.length)}`;
+    const why =
+      toolFolderRefusal(lexical, homes.home, homes.fushiHome) ??
+      toolFolderRefusal(path, home, realish(homes.fushiHome)) ??
+      linkRefusal(path, home) ??
+      pathFolderRefusal(path, options);
+    if (why !== undefined) {
+      const refused = `the tool's writable folder ${d} is refused: ${why}`;
+      options.log?.(`runner: ${refused}`);
+      return { refused };
+    }
+    dirs.push(path);
   }
   const tmp = realpathSync(mkdtempSync(join(options.tmpRoot ?? tmpdir(), "fushi-call-")));
   return { tmp, dirs };
 }
 
-/** The owner's home and FUSHI's runtime home (`RunOptions.homes`, or this user's and `FUSHI_HOME`'s). */
-function homesOf(options: Homes): { home: string; fushiHome: string } {
-  return options.homes ?? { home: homedir(), fushiHome: process.env.FUSHI_HOME ?? join(homedir(), ".fushi") };
+/** Why `path` (in the real home `home`) is no folder to grant: it, or a folder between it and the home, is a link. */
+function linkRefusal(path: string, home: string): string | undefined {
+  try {
+    if (lstatSync(path).isSymbolicLink()) return "it is a link";
+  } catch {}
+  for (let d = dirname(path); d.length > home.length; d = dirname(d))
+    try {
+      if (lstatSync(d).isSymbolicLink()) return "a folder above it is a link";
+    } catch {}
+  return undefined;
 }
 
 /**
- * Every call's write deny (./sandbox.ts `writeDenyRules`): FUSHI's runtime home, by its real path (and, when
- * it is a symlink, the link itself, so it can't be swapped), but the call's own temp folder `tmp` when that
- * lies inside. Its persona config, packs and lock file are read live, so a command that wrote them would
- * change what FUSHI trusts; its registry and secrets are FUSHI's own.
+ * Why `path` is a folder programs run from by name: one on the PATH the command gets (fushid's own) or on the
+ * owner's shell PATH (`ownerPath`), by name or real path, or one holding such a folder. `/`, the home and the
+ * folders above it on a PATH are passed over (they'd hold every folder).
  */
-function homeWriteDeny(options: Homes, tmp?: string): { dirs: string[]; keep: string[] } {
-  const fushiHome = homesOf(options).fushiHome;
-  const link = join(realish(dirname(fushiHome)), basename(fushiHome));
-  return { dirs: [...new Set([realish(fushiHome), link])], keep: tmp === undefined ? [] : [tmp] };
+function pathFolderRefusal(path: string, o: Homes): string | undefined {
+  const home = homesOf(o).home;
+  const tops = [home, realish(home)];
+  const raw = [(o.baseEnv ?? process.env).PATH, o.ownerPath]
+    .filter((p): p is string => p !== undefined)
+    .join(":");
+  for (const entry of raw.split(":")) {
+    if (!entry.startsWith("/")) continue;
+    for (const f of new Set([resolve(entry), realish(resolve(entry))])) {
+      if (f === "/" || tops.some((t) => t === f || t.startsWith(`${f}/`))) continue;
+      if (path === f || path.startsWith(`${f}/`))
+        return "it is a folder on a PATH (a program there runs when its name is typed)";
+      if (f.startsWith(`${path}/`)) return `it holds ${f}, a folder on a PATH`;
+    }
+  }
+  return undefined;
+}
+
+/** The owner's home and FUSHI's runtime home (`RunOptions.homes`). */
+function homesOf(options: Homes): { home: string; fushiHome: string } {
+  return options.homes;
+}
+
+/**
+ * Every call's write deny (./sandbox.ts `writeDenyRules`): FUSHI's runtime home, by its real path (and its
+ * link, when it is one, so it can't be swapped), but the call's own temp folder `tmp` when that lies inside.
+ * Its persona config, packs and lock file are read live, so a command that wrote them would change what
+ * FUSHI trusts. A call's write scope already keeps it to its temp folder and declared folders, none of which
+ * may be or hold FUSHI's home; this deny comes last, after every allow, should a scope ever reach it. The
+ * owner's never-writable places and the PATH's folders need no deny here: nothing outside a call's scope is
+ * writable (`writeScope` refuses a declared folder that is or holds one).
+ */
+function homeWriteDeny(options: Homes, tmp?: string): WriteDeny {
+  const homes = homesOf(options);
+  const link = join(realish(dirname(homes.fushiHome)), basename(homes.fushiHome));
+  return { dirs: [...new Set([realish(homes.fushiHome), link])], keep: tmp === undefined ? [] : [tmp] };
+}
+
+/** Paths already logged as dropped (`usable`): one line each per fushid process. */
+const droppedLogged = new Set<string>();
+
+/**
+ * Whether a rule may name `p`: a profile string can (./sandbox.ts `nameableFolder`). Else it is dropped,
+ * logged once (`RunOptions.log`), and the call goes on without it: a secret's name with a quote in it.
+ */
+function usable(o: Pick<RunOptions, "log">, p: string, what: string): boolean {
+  if (nameableFolder(p)) return true;
+  if (!droppedLogged.has(`${what}\0${p}`)) {
+    droppedLogged.add(`${what}\0${p}`);
+    o.log?.(`runner: ${JSON.stringify(p)} left out of ${what}: a sandbox profile can't name it`);
+  }
+  return false;
+}
+
+/**
+ * Every call's read deny (./sandbox.ts `readDenyRules`): FUSHI's runtime home, by its real path, is
+ * unreadable to the command, and no program there runs. That is FUSHI's private state: the registry (chat
+ * messages, the audit log, the key that signs install records and the console's idempotency keys) and its
+ * backups, the secrets, FUSHI's Claude config with every transcript, the persona's config, ACL, lock and
+ * memory, the packs, logs, evals, the coding trees and the console socket's folder, and whatever is added
+ * there later. Readable inside it: FUSHI's clones of the call's `repos` (each `gitDir` in `repos/`, what
+ * `{repo}` renders for the code tools; a probe has none), the pinned source snapshots (`sources/<id>@<commit>`,
+ * where a `{source:<id>}/…` script runs from and finds its shared `lib/`; not the sources' mirrors or the
+ * repos' skill snapshots), and the call's own temp folder `tmp` when it lies inside; programs run only from
+ * the last two. A pack's own folder isn't among them: a pack's files are data, never run or read by its tools
+ * (the loader refuses a command that names one), and its knowledge docs reach sessions only through fushid's
+ * knowledge tools. A link to the home reads as the home: Seatbelt judges the real path, so its link form needs
+ * no rule. And the owner's credentials, as a clone-layout coding session's (src/core/sessions/profiles.ts
+ * `secretReadDenies`: SSH private keys, Kerberos caches and keytab, token files, the Keychains), in every
+ * form of their paths: a tool could send what it read to a host it declares. `keychain`: a tool that
+ * declares it reads the Keychains' files, which `security` reads in its own process. `credentials`: the
+ * tool's declared files (`credentialPaths`), read only by their exact names, after the denies, which stay.
+ */
+function homeReadDeny(
+  options: Homes,
+  repos: RepoSet | undefined,
+  tmp?: string,
+  keychain = false,
+  credentials: readonly string[] = [],
+): ReadDeny {
+  const homes = homesOf(options);
+  const home = realish(homes.fushiHome);
+  const paths = resolvePaths(home);
+  const keychains = [join(homes.home, "Library", "Keychains"), "/Library/Keychains"];
+  const secrets = secretReadDenies(homes.home)
+    .filter((s) => !keychain || !keychains.includes(s))
+    .flatMap((s) => pathForms(s))
+    .filter((s) => usable(options, s, "a read deny"));
+  return {
+    dirs: [...new Set([home, ...secrets])],
+    allow: cloneReads(repos, [homes.fushiHome, home], paths.reposDir),
+    ...(credentials.length > 0 ? { files: [...credentials] } : {}),
+    run: tmp === undefined ? [] : [tmp],
+    allowNamed: [{ parent: paths.sourcesDir, name: SNAPSHOT_NAME_SBPL }],
+  };
+}
+
+/**
+ * A tool's declared `credentials`, each the one file its sandbox may read, by that name (a `literal`, named
+ * under the home's real path when it is in the home: never another form of it, so a link put there later leads
+ * only where reads stay denied); or, checked at each call, a refusal with fixed words, logged: the home or a
+ * folder above it, a path in FUSHI's runtime home or holding it, a link, a folder, or a link on the way (below
+ * the home a folder that is a link; outside it, any). A tool could plant such a link itself, in its own
+ * `writable` folder or anywhere an unscoped tool writes, after the owner approved its card.
+ */
+function credentialPaths(
+  declared: readonly string[] | undefined,
+  o: Homes,
+): { paths: string[] } | { refused: string } {
+  const homes = homesOf(o);
+  const home = realish(homes.home);
+  const out = new Set<string>();
+  for (const c of declared ?? []) {
+    const lexical = c.startsWith("~/") ? join(homes.home, c.slice(2)) : resolve(c);
+    const top = [homes.home, home].find((h) => lexical.startsWith(`${h}/`));
+    const path = top === undefined ? lexical : `${home}${lexical.slice(top.length)}`;
+    const why = credentialRefusal(path, top === undefined ? undefined : home, homes, home);
+    if (why !== undefined) {
+      const refused = `the tool's credentials path ${c} is refused: ${why}`;
+      o.log?.(`runner: ${refused}`);
+      return { refused };
+    }
+    out.add(path);
+  }
+  return { paths: [...out] };
+}
+
+/** Why the credential file `path` can't be granted (`credentialPaths`), or undefined. `under`: the real home it is in. */
+function credentialRefusal(
+  path: string,
+  under: string | undefined,
+  homes: { home: string; fushiHome: string },
+  realHome: string,
+): string | undefined {
+  if ([homes.home, realHome].some((h) => h === path || h.startsWith(`${path}/`)))
+    return "it is the home or a folder above it";
+  const fushi = [homes.fushiHome, realish(homes.fushiHome)];
+  if (fushi.some((h) => path === h || path.startsWith(`${h}/`) || h.startsWith(`${path}/`)))
+    return "it is in FUSHI's runtime home or holds it";
+  if (!nameableFolder(path)) return "a sandbox profile can't name it";
+  if (under !== undefined) {
+    for (let d = dirname(path); d.length > under.length; d = dirname(d))
+      try {
+        if (lstatSync(d).isSymbolicLink()) return "a folder above it is a link";
+      } catch {}
+  } else if (realish(dirname(path)) !== dirname(path)) return "a folder above it is a link";
+  try {
+    const st = lstatSync(path);
+    if (st.isSymbolicLink()) return "it is a link";
+    if (st.isDirectory()) return "it is a folder (name each file)";
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") return "it can't be checked";
+  }
+  return undefined;
+}
+
+/**
+ * The call's repos that are FUSHI's clones: each `gitDir` inside `repos/` of the runtime home, as configured
+ * or by its real path (`homes`), named under the real home's `reposDir`, unresolved (a clone that is a link
+ * reads only where it leads). A `gitDir` elsewhere in the home stays denied: only clones are readable there.
+ */
+function cloneReads(repos: RepoSet | undefined, homes: readonly string[], reposDir: string): string[] {
+  const out = new Set<string>();
+  for (const r of repos?.repos ?? []) {
+    if (r.gitDir === undefined) continue;
+    const gitDir = r.gitDir.replace(/\/+$/, "");
+    for (const h of homes) {
+      const base = `${join(h, "repos")}/`;
+      if (!gitDir.startsWith(base)) continue;
+      const rel = gitDir.slice(base.length);
+      if (rel.split("/").every((part) => part !== "" && part !== "." && part !== ".."))
+        out.add(join(reposDir, rel));
+    }
+  }
+  return [...out].sort();
 }
 
 /** The real path of `p`, or of its nearest existing parent with the rest appended (a folder not made yet). */
