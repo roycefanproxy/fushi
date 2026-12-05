@@ -47,7 +47,7 @@ Some rules hold in every session, whatever it read ([safeguards §3](m0/walkthro
 
 Each session carries a **mark**: whether it has read untrusted content. FUSHI decides from where content came from, never from what it says, and **untrusted is the default**. Trusted are, among others: your own typed DM messages, FUSHI's fixed text, registered repos' tracked files at a commit, pack docs, the packs' typed `code`, `docs` and `aggregate` tools, and folders you list in `sessions.trustedFolders`. Everything else marks: forwards and images you send, other people's messages, alerts, web pages, research results, `user-level` and passthrough tools, unknown tools, and most Bash commands.
 
-The mark goes up before the model reads the content, it never goes down, and it survives restarts. It travels with what a marked session writes: memory facts, topic entries, briefs, jobs. A tainted owner session restarts in the tainted profile: no network, no web, folder grants paused, FUSHI's basic environment only.
+The mark goes up before the model reads the content, it never goes down, and it survives restarts. It travels with what a marked session writes: memory facts, topic entries, briefs, jobs. A tainted owner session restarts in the tainted profile: no network, no web, folder grants paused, credentials locked (its shell and file tools read no Keychain, SSH private key or token file such as `~/.aws/credentials` or `~/.config/gh/hosts.yml`), FUSHI's basic environment only. Clean sessions keep those files, so `gh` and other CLIs that keep a login there still work in them.
 
 **Your overrides, per pack tool** (`sessions.taint.tools` in `config.yaml`, absent by default, read at start). A key is `<pack>/<tool>` and names a pack manifest tool only:
 - `mark` makes the tool's result mark every session, whatever its data class. It is always safe;
@@ -73,7 +73,8 @@ What the design knowingly doesn't stop. Among them:
 - the researcher's list of your domains is the boundary, so it must be complete;
 - a `clean` override is your word for a tool's output, and what a session writes after it stays clean;
 - sessions can read (not write) FUSHI's persona config and packs (pack tools can't);
-- an owner session's shell, and a coding session's on the checkout layout, can read FUSHI's Claude login from the Keychain (the CLI's sandbox reaches the Keychain; denying its files to those sessions, or keeping the login out of the Keychain, is a pending decision);
+- a clean owner session's shell, and a coding session's on the checkout layout, can read FUSHI's Claude login from the Keychain (the CLI's sandbox reaches the Keychain; denying its files to those sessions, or keeping the login out of the Keychain, is a pending decision). A tainted one can't;
+- Claude Code's own sandbox lets a sandboxed command read the arguments and environment other processes started with; that is outside FUSHI's control and reported upstream;
 - advice in a reply can mislead; nothing technical stops that.
 
 The full list: [safeguards §8](m0/walkthroughs/safeguards.md#8-accepted-residuals).

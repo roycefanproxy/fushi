@@ -56,7 +56,7 @@ import { setupProfile } from "../src/core/workspace/setup.ts";
 import { approve, brief, world as codingWorld, session } from "./support/coding-world.ts";
 import { sandboxedBash } from "./support/real-cli.ts";
 import { NO_LOOPBACK, NO_REAL_SANDBOX } from "./support/sandbox.ts";
-import { dm, grp, harness, started } from "./support/sessions-world.ts";
+import { ALICE, dm, finish, grp, harness, restarted, started } from "./support/sessions-world.ts";
 
 const LSREGISTER =
   "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
@@ -485,9 +485,11 @@ describe("[mac] the Keychain answers no sandboxed command but a tool that declar
   it("a session's Bash reads an item only where its sandbox leaves the Keychain files readable", async () => {
     // The CLI's own profile reaches `securityd` (FUSHI can't take that away: the SDK only adds services),
     // but `security` reads the keychain file in its own process: a read deny of the folder holds. A coding
-    // session on the clone layout denies `~/Library/Keychains` (its secrets row); an owner session reads the
-    // home, so it reads the item: the residual of safeguards §8, until the owner decides how FUSHI keeps
-    // its login. Each world's home is a scratch one; the item is in a keychain file of its own there.
+    // session on the clone layout denies `~/Library/Keychains` (its secrets row); a clean owner session
+    // reads the home, so it reads the item and an SSH key: the residual of safeguards §8, until the owner
+    // decides how FUSHI keeps its login. Once it read outside content its process restarts with the
+    // credentials locked (owner decision 2026-12-05), and it reads neither. Each world's home is a scratch
+    // one; the item is in a keychain file of its own there, the key a fake.
     const find = (kc: Awaited<ReturnType<typeof scratchKeychain>>) =>
       `/usr/bin/security find-generic-password -s "${kc.service}" -w "${kc.path}"; echo "rc=$?"`;
     const w = await codingWorld({});
@@ -508,15 +510,29 @@ describe("[mac] the Keychain answers no sandboxed command but a tool that declar
     }
     const h = harness();
     const owner = await started(h, "e1", dm("hi"));
+    await finish(h, owner.q, owner.sid);
+    // The owner's next message quotes someone else's: the session is marked, its process restarted tainted.
+    h.mgr.deliver("e1", dm("look", { quoted: { sender: ALICE, senderIsOwner: false, text: "alert text" } }));
+    const tainted = await restarted(h, owner.q, owner.sid);
+    const key = join(mkdirs(join(h.home, ".ssh")), "id_ed25519");
+    const keyText = `FAKE-SSH-KEY-${process.pid}`;
+    writeFileSync(key, `${keyText}\n`);
     const own = await scratchKeychain(mkdirs(join(h.home, "Library", "Keychains")));
     try {
-      const out = await sandboxedBash({
-        sandbox: owner.q.options.sandbox,
-        env: owner.q.options.env as Record<string, string>,
-        cwd: h.paths.personaDir,
-        commands: [find(own)],
-      });
-      assert.ok((out[0] ?? "").includes(own.token), `owner (the §8 residual): ${out[0]}`);
+      for (const [label, q, reads] of [
+        ["clean owner (the §8 residual)", owner.q, true],
+        ["tainted owner", tainted, false],
+      ] as const) {
+        const out = await sandboxedBash({
+          sandbox: q.options.sandbox,
+          env: q.options.env as Record<string, string>,
+          cwd: h.paths.personaDir,
+          commands: [find(own), `/bin/cat "${key}"; echo "rc=$?"`],
+        });
+        assert.equal((out[0] ?? "").includes(own.token), reads, `${label}, Keychain: ${out[0]}`);
+        assert.equal((out[1] ?? "").includes(keyText), reads, `${label}, SSH key: ${out[1]}`);
+        if (!reads) for (const o of out) assert.match(o, /rc=[1-9]/, label);
+      }
     } finally {
       await own.remove();
     }

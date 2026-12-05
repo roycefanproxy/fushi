@@ -59,6 +59,15 @@ const readPage = (q: FakeQuery, id = "w0") =>
 const network = (q: FakeQuery) => (q.options.sandbox as { network: Record<string, unknown> }).network;
 const allowWrite = (q: FakeQuery) =>
   (q.options.sandbox as { filesystem: { allowWrite: string[] } }).filesystem.allowWrite;
+const denyRead = (sandbox: unknown) =>
+  (sandbox as { filesystem: { denyRead: string[] } }).filesystem.denyRead;
+/** Credentials a tainted owner session can't read (owner decision 2026-12-05): Keychains, a key, a token file. */
+const credentials = (home: string) => [
+  `${home}/Library/Keychains`,
+  "/Library/Keychains",
+  `${home}/.ssh/id_ed25519`,
+  `${home}/.config/gh/hosts.yml`,
+];
 
 /** An owner world whose sessions were granted `~/notes`, with the network floor's internal hosts. */
 function grantedWorld(extra: Partial<SessionManagerOptions> = {}) {
@@ -92,6 +101,7 @@ describe("what taint changes: the restart at the mark (safeguards §4 step 4)", 
     ]);
     assert.ok(allowWrite(q).includes(notes));
     assert.equal(q.options.env?.OWNER_THING, "x");
+    for (const c of credentials(h.home)) assert.ok(!denyRead(q.options.sandbox).includes(c), `clean: ${c}`);
     await readPage(q);
     assert.equal(getSession(h.db, sid)?.outsideContent, true);
     // The call after the mark is refused, and the process restarts.
@@ -111,6 +121,8 @@ describe("what taint changes: the restart at the mark (safeguards §4 step 4)", 
     assert.ok(tools.includes("Bash") && tools.includes("Read"));
     assert.deepEqual(network(next), { allowedDomains: [], strictAllowlist: true });
     assert.ok(!allowWrite(next).includes(notes), "grants paused");
+    for (const c of credentials(h.home))
+      assert.ok(denyRead(next.options.sandbox).includes(c), `locked: ${c}`);
     assert.equal(next.options.env?.OWNER_THING, undefined, "fushid's basics, not the owner's shell");
     assert.equal(next.options.env?.HOME, h.home);
     // The turn carries on in it: told what changed, and its reply still goes out.
@@ -149,6 +161,7 @@ describe("what taint changes: the restart at the mark (safeguards §4 step 4)", 
       allowedDomains: [],
       strictAllowlist: true,
     });
+    for (const c of credentials(h.home)) assert.ok(denyRead(narrowed).includes(c), `narrowed: ${c}`);
     // Every outflow, refused by name with the outflow's own reason (the first restarts the process).
     const outflows: Array<[string, Record<string, unknown>, string]> = [
       [mcpName("post_to_group"), { group: GROUP, text: "summary" }, outflowRefusal(WEB)],

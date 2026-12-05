@@ -147,7 +147,8 @@ export function claudeRuntime(o: { sdk?: ClaudeSdk } = {}): ClaudeRuntime {
       // is closed again. Only `sandbox` is sent: the file tools are held to the same lists by the guard.
       const scope = (grants: readonly string[]) => sessionOptions(input(grants), spec.home).sandbox;
       // Safeguards §4 step 4, narrowing live: at the mark, the tainted variant's sandbox (no network, no
-      // granted folders) for the commands the running process starts until it is replaced.
+      // granted folders, credentials locked) for the commands the running process starts until it is
+      // replaced.
       const tainted = () => sessionOptions({ ...base, outside: true }, spec.home).sandbox;
       return new ClaudeSession(sdk.query({ prompt: sdkInput(spec.input), options }), scope, tainted);
     },

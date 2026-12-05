@@ -13,8 +13,8 @@
 // A profile may have variants (safeguards §4 "What taint changes", step 4): the tainted owner is the owner
 // profile once its session read outside content, picked by (profile, mark) and never a profile of its own.
 // It keeps `id: "owner"` (the sessions row's profile never changes: the `sessions_profile_fixed` trigger),
-// and it may change only what `VariantSpec` names: narrower built-ins, network, folder grants and
-// environment. Everything else, the Rule of Two's outflows included, is the profile's own by type
+// and it may change only what `VariantSpec` names: narrower built-ins, network, folder grants, credentials
+// and environment. Everything else, the Rule of Two's outflows included, is the profile's own by type
 // (`ProfileBase`). `profileDef` without the session's mark gives only those shared fields, so a caller that
 // forgets the mark can't read the clean, wider tools, sandbox or environment.
 //
@@ -118,6 +118,12 @@ export interface ProfileDef {
     readonly cliTmp: "own" | "scratch";
     /** The `$TMPDIR` its process gets: fushid's own, or its scratch folder (T12 G7). */
     readonly tmpdir: "process" | "scratch";
+    /**
+     * The owner's credentials, the secrets row's paths (./profiles.ts `secretReadDenies`: the Keychains, SSH
+     * private keys, Kerberos caches and keytab, token files): `readable` as its reads allow (a clone-layout
+     * coding tree denies them anyway), or `locked`, denied to its shell and file tools whatever its reads.
+     */
+    readonly credentials: "readable" | "locked";
   };
   /**
    * Its process environment (src/runtimes/claude/env.ts, src/core/process/shellenv.ts): fushid's basics,
@@ -325,6 +331,7 @@ const OWNER: ProfileDef = {
     unixSockets: false,
     cliTmp: "own",
     tmpdir: "process",
+    credentials: "readable",
   },
   env: "ownerMinusSecrets",
   instructions: "persona",
@@ -412,6 +419,7 @@ const GROUP: ProfileDef = {
     unixSockets: false,
     cliTmp: "scratch",
     tmpdir: "process",
+    credentials: "readable",
   },
   env: "basic",
   instructions: "voiceSeed",
@@ -476,6 +484,7 @@ const CODING: ProfileDef = {
     unixSockets: true,
     cliTmp: "own",
     tmpdir: "scratch",
+    credentials: "readable",
   },
   env: "developer",
   instructions: "repo",
@@ -530,8 +539,8 @@ export interface ProfileMark {
 }
 
 /**
- * What a variant may change of its profile, and nothing else: its built-in tools, its sandbox's network
- * and folder grants, and its process environment. Each must be the profile's own or narrower (the registry
+ * What a variant may change of its profile, and nothing else: its built-in tools, its sandbox's network,
+ * folder grants and credentials, and its process environment. Each must be the profile's own or narrower (the registry
  * test checks). fushid's tools, the Rule of Two's leg and outflows, the working folder, the writes and
  * reads, the prompt and the keys are the profile's: a variant can't drop an outflow, so it can't fail open.
  */
@@ -539,13 +548,14 @@ export interface VariantSpec {
   readonly builtin: readonly string[];
   readonly network: ProfileDef["sandbox"]["network"];
   readonly grants: boolean;
+  readonly credentials: ProfileDef["sandbox"]["credentials"];
   readonly env: ProfileDef["env"];
 }
 
 /** The fields every variant of a profile shares: its definition less what `VariantSpec` may change. */
 export type ProfileBase = Omit<ProfileDef, "tools" | "sandbox" | "env"> & {
   readonly tools: Omit<ProfileDef["tools"], "builtin">;
-  readonly sandbox: Omit<ProfileDef["sandbox"], "network" | "grants">;
+  readonly sandbox: Omit<ProfileDef["sandbox"], "network" | "grants" | "credentials">;
 };
 
 /**
@@ -553,14 +563,17 @@ export type ProfileBase = Omit<ProfileDef, "tools" | "sandbox" | "env"> & {
  * it. No network in its sandbox; no `WebFetch` or `WebSearch` (its web is the quarantined researcher, §5,
  * from the owner's own messages: `research` is shared by type, and a question it wrote is refused); its
  * folder grants paused in all four places (the sandbox, the risk check's workspace, the guard's file scope,
- * the grant apply), so it writes only its own places; and fushid's basic environment, not the owner's
- * shell, so no token the owner's shell holds reaches it. Its outflows are still the owner's, refused by name
- * at every call (./ruleoftwo.ts).
+ * the grant apply), so it writes only its own places; the owner's credentials locked (owner decision
+ * 2026-12-05: its shell and file tools read no Keychain or credential file; with no network they would serve
+ * nothing, and a secret read could go into a reply or a file); and fushid's basic environment, not the
+ * owner's shell, so no token the owner's shell holds reaches it. Its outflows are still the owner's, refused
+ * by name at every call (./ruleoftwo.ts).
  */
 const OWNER_TAINTED: VariantSpec = {
   builtin: OWNER_BUILTINS.filter((t) => t !== "WebFetch" && t !== "WebSearch"),
   network: "none",
   grants: false,
+  credentials: "locked",
   env: "basic",
 };
 
@@ -576,7 +589,7 @@ function withVariant(base: ProfileDef, v: VariantSpec): ProfileDef {
   return {
     ...base,
     tools: { ...base.tools, builtin: v.builtin },
-    sandbox: { ...base.sandbox, network: v.network, grants: v.grants },
+    sandbox: { ...base.sandbox, network: v.network, grants: v.grants, credentials: v.credentials },
     env: v.env,
   };
 }
@@ -633,6 +646,24 @@ export function outflowsRefused(def: ProfileBase, outside: boolean): boolean {
       return outside;
     default: {
       const _unknown: never = w;
+      return true;
+    }
+  }
+}
+
+/**
+ * Whether its shell and file tools are denied the owner's credentials (./profiles.ts `secretReadDenies`):
+ * `locked`, and a value this doesn't know.
+ */
+export function credentialsLocked(sandbox: Pick<ProfileDef["sandbox"], "credentials">): boolean {
+  const c = sandbox.credentials;
+  switch (c) {
+    case "readable":
+      return false;
+    case "locked":
+      return true;
+    default: {
+      const _unknown: never = c;
       return true;
     }
   }

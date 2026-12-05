@@ -2,7 +2,8 @@
 // path-based risk checks, because its OS sandbox already decides where it may write and read, and a tap could
 // never grant beyond it. These are the commands that asked for a tap in the live coding sessions of
 // 2026-11-16 and 2026-11-17, now safe there; what still asks or is refused; the secrets row as the
-// sandbox's read-deny list; and the owner's checkout denied for reads too.
+// sandbox's read-deny list; and the owner's checkout denied for reads too. A tainted owner session's sandbox
+// denies the same list (owner decision 2026-12-05); a clean one reads them as before.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -259,5 +260,34 @@ describe("clone-layout coding: the secrets row is the sandbox's read-deny list",
     assert.equal(push.decision, "wait");
     assert.equal(asked.length, 1);
     assert.match(asked[0] ?? "", /^git:/);
+  });
+});
+
+describe("a tainted owner session: the credentials locked (owner decision 2026-12-05)", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fushi-boundary-")));
+  const home = join(root, "home");
+  mkdirSync(join(home, ".ssh"), { recursive: true });
+  writeFileSync(join(home, ".ssh", "work_key"), "x");
+  const paths = resolvePaths(join(home, ".fushi"));
+  const fsOf = (profile: "owner" | "group", outside: boolean) =>
+    sandboxFilesystem({ profile, outside, paths, scratch: join(paths.sessionsDir, "s1", "tmp") }, home);
+
+  it("its sandbox and file tools read no Keychain or credential file; a clean one, and a group, as before", () => {
+    const secrets = secretReadDenies(home);
+    const probes = [
+      join(home, "Library", "Keychains", "login.keychain-db"),
+      "/Library/Keychains/System.keychain",
+      join(home, ".ssh", "work_key"),
+      join(home, ".aws", "credentials"),
+      join(home, ".config", "gh", "hosts.yml"),
+    ];
+    const tainted = fsOf("owner", true);
+    for (const d of secrets) assert.ok(tainted.denyRead.includes(d), d);
+    for (const p of probes) assert.equal(readDenied(tainted, [p]), true, p);
+    assert.equal(readDenied(tainted, [join(home, "Documents", "notes.md")]), false, "the rest of the home");
+    for (const clean of [fsOf("owner", false), fsOf("group", false), fsOf("group", true)]) {
+      for (const d of secrets) assert.ok(!clean.denyRead.includes(d), d);
+      for (const p of probes) assert.equal(readDenied(clean, [p]), false, p);
+    }
   });
 });

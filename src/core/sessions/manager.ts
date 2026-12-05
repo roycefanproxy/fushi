@@ -1087,9 +1087,9 @@ export class SessionManager implements SessionsForRouter {
    * The session was first marked (`markLive`, or a message its turn took). For a profile with a tainted
    * variant: the turn ends with fushid's line saying what changed. If its process was opened clean, from
    * now on the guard denies every call (`#inWindow`); its background tasks are stopped; the running
-   * process's sandbox is narrowed live (no network, no granted folders) once the call that marked it is
-   * done (`#narrowDue`: that call was judged clean, and its own command keeps the sandbox it was allowed
-   * with); and the process is restarted into the variant at the next call (`#restartDue`), or closed after
+   * process's sandbox is narrowed live (no network, no granted folders, credentials locked) once the call
+   * that marked it is done (`#narrowDue`: that call was judged clean, and its own command keeps the sandbox
+   * it was allowed with); and the process is restarted into the variant at the next call (`#restartDue`), or closed after
    * the turn when the turn makes no other call. A call held on a card is cut at once: it can't run in this
    * process.
    */

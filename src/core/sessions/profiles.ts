@@ -11,6 +11,7 @@ import { gitWriteDenies } from "../process/git-denies.ts";
 import { SSH_PUBLIC, TOKEN_FILES } from "../risk/classify.ts";
 import { expandPaths, type RealPath, type SandboxFilesystem } from "./fspaths.ts";
 import {
+  credentialsLocked,
   type ModelTier,
   PROFILE_IDS,
   PROFILES,
@@ -363,8 +364,9 @@ export function sandboxFilesystem(i: FilesystemInput, home: string): SandboxFile
       ? [c.checkout]
       : [];
   // The secrets row, enforced (owner decision 2026-11-17): a clone-layout coding session gets no path-based
-  // risk checks (src/core/risk/classify.ts `sandboxFiles`), so its sandbox denies reading the secrets.
-  const secrets = c?.layout === "clone" ? secretReadDenies(home) : [];
+  // risk checks (src/core/risk/classify.ts `sandboxFiles`), so its sandbox denies reading the secrets. A
+  // profile that locks the credentials denies them too (owner decision 2026-12-05: the tainted owner).
+  const secrets = c?.layout === "clone" || credentialsLocked(d) ? secretReadDenies(home) : [];
   return {
     allowWrite: expandPaths(allow, i.realpath),
     denyWrite: expandPaths(

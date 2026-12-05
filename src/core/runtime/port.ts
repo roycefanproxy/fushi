@@ -254,8 +254,8 @@ export interface RuntimeSession extends AsyncIterable<RuntimeEvent> {
   setWriteGrants?(folders: readonly string[]): Promise<void>;
   /**
    * The session was marked (safeguards §4 step 4): the running process's sandbox narrows to the profile's
-   * tainted variant (no network, no granted folders) from its next command on, until the process is
-   * replaced. Absent, or rejected: only the guard's per-call refusals hold until then.
+   * tainted variant (no network, no granted folders, credentials locked) from its next command on, until the
+   * process is replaced. Absent, or rejected: only the guard's per-call refusals hold until then.
    */
   narrowToTainted?(): Promise<void>;
 }

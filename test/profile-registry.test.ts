@@ -17,6 +17,7 @@ import { builtinsFor } from "../src/core/sessions/manager-tools.ts";
 import {
   chatStyle,
   cleanFetchesTyped,
+  credentialsLocked,
   hasChat,
   hasVariant,
   inGroup,
@@ -247,6 +248,7 @@ describe("the profile registry", () => {
     assert.equal(inGroup(odd("chat", "thread")), true);
     assert.equal(hasChat(odd("chat", "thread")), false);
     assert.equal(chatStyle(odd("replies", "terse")), "compact");
+    assert.equal(credentialsLocked({ credentials: "sealed" as never }), true);
     assert.throws(() => profileDef("colleague_dm" as SessionProfile), /unknown profile "colleague_dm"/);
     assert.throws(() => offers("colleague_dm" as SessionProfile, "reply"), /unknown profile/);
   });
@@ -307,7 +309,7 @@ describe("the tainted owner: a variant of owner, picked by the session's mark (s
     }
   });
 
-  it("narrows what the design says: no web, no network, grants paused, fushid's basic environment", () => {
+  it("narrows what the design says: no web, no network, grants paused, credentials locked, basic environment", () => {
     const d = profileDef("owner", { outside: true });
     assert.deepEqual(
       [...d.tools.builtin],
@@ -315,6 +317,8 @@ describe("the tainted owner: a variant of owner, picked by the session's mark (s
     );
     assert.equal(d.sandbox.network, "none");
     assert.equal(d.sandbox.grants, false);
+    assert.equal(d.sandbox.credentials, "locked");
+    assert.equal(profileDef("owner", { outside: false }).sandbox.credentials, "readable");
     assert.equal(d.sandbox.writes, "own", "writes only its own places");
     assert.equal(d.env, "basic");
   });
@@ -323,12 +327,14 @@ describe("the tainted owner: a variant of owner, picked by the session's mark (s
     // From the narrowest: each env value and network value only lets in more than the one before.
     const envOrder: ProfileDef["env"][] = ["basic", "developer", "ownerMinusSecrets"];
     const netOrder: ProfileDef["sandbox"]["network"][] = ["none", "floor"];
+    const credOrder: ProfileDef["sandbox"]["credentials"][] = ["locked", "readable"];
     for (const id of PROFILE_IDS) {
       const base = clean(id);
       const v = profileDef(id, { outside: true });
       for (const t of v.tools.builtin) assert.ok(base.tools.builtin.includes(t), `${id}: ${t}`);
       assert.ok(netOrder.indexOf(v.sandbox.network) <= netOrder.indexOf(base.sandbox.network), id);
       assert.ok(!v.sandbox.grants || base.sandbox.grants, id);
+      assert.ok(credOrder.indexOf(v.sandbox.credentials) <= credOrder.indexOf(base.sandbox.credentials), id);
       assert.ok(envOrder.indexOf(v.env) <= envOrder.indexOf(base.env), id);
     }
   });
@@ -343,7 +349,8 @@ describe("the tainted owner: a variant of owner, picked by the session's mark (s
     assert.equal(v.tools.fushi, base.tools.fushi, "fushid's tools: the server built once serves both");
     assert.equal(v.tools.agents, base.tools.agents);
     for (const k of Object.keys(base.sandbox) as (keyof ProfileDef["sandbox"])[])
-      if (k !== "network" && k !== "grants") assert.equal(v.sandbox[k], base.sandbox[k], k);
+      if (k !== "network" && k !== "grants" && k !== "credentials")
+        assert.equal(v.sandbox[k], base.sandbox[k], k);
     // The owner's outflow list, every one refused once tainted: a variant with none would refuse nothing.
     assert.deepEqual(v.ruleOfTwo, base.ruleOfTwo);
     assert.ok(v.ruleOfTwo.outflows.length > 0);
@@ -376,6 +383,8 @@ describe("the tainted owner: a variant of owner, picked by the session's mark (s
     void shared.sandbox.network;
     // @ts-expect-error nor its grants
     void shared.sandbox.grants;
+    // @ts-expect-error nor its credentials
+    void shared.sandbox.credentials;
     // @ts-expect-error nor its environment
     void shared.env;
     // Nor does the registry's map give them (only `profileDef` with the mark does).
