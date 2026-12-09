@@ -363,10 +363,11 @@ export function sandboxFilesystem(i: FilesystemInput, home: string): SandboxFile
     !allow.some((p) => resolve(p).startsWith(`${resolve(c.checkout as string)}/`))
       ? [c.checkout]
       : [];
-  // The secrets row, enforced (owner decision 2026-11-17): a clone-layout coding session gets no path-based
-  // risk checks (src/core/risk/classify.ts `sandboxFiles`), so its sandbox denies reading the secrets. A
-  // profile that locks the credentials denies them too (owner decision 2026-12-05: the tainted owner).
-  const secrets = c?.layout === "clone" || credentialsLocked(d) ? secretReadDenies(home) : [];
+  // The secrets row, enforced: a profile that locks the credentials denies reading them. Every coding session
+  // (owner decisions 2026-11-17 and 2026-12-09: a clone-layout tree gets no path-based risk checks,
+  // src/core/risk/classify.ts `sandboxFiles`, and a checkout-layout tree reads the owner's home), and the
+  // tainted owner (owner decision 2026-12-05).
+  const secrets = credentialsLocked(d) ? secretReadDenies(home) : [];
   return {
     allowWrite: expandPaths(allow, i.realpath),
     denyWrite: expandPaths(

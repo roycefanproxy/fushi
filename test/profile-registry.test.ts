@@ -3,10 +3,11 @@
 // own migration first); a profile's tools never exceed its declaration (the fushi server with every tool
 // wired, the built-ins with a wider list asked for, and the manifest tools by the profile's key); its
 // declared outflows are exactly what `taintedRefusal` refuses once tainted; an enum value a reader doesn't
-// know takes the narrowest answer, and an unknown id throws; the keys it reads exist in the files' own
-// vocabularies; and the views other modules read are the definitions'. The tainted owner (safeguards §4 step
-// 4) is a variant of `owner` picked by the session's mark: same id, no new row value, never wider, the
-// owner's outflows kept, and the lookup needs the mark by type.
+// know takes the narrowest answer, and an unknown id throws; a profile built without private data that has
+// file tools reads none of the owner's credentials; the keys it reads exist in the files' own vocabularies;
+// and the views other modules read are the definitions'. The tainted owner (safeguards §4 step 4) is a
+// variant of `owner` picked by the session's mark: same id, no new row value, never wider, the owner's
+// outflows kept, and the lookup needs the mark by type.
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -267,6 +268,19 @@ describe("the profile registry", () => {
       const files = d.tools.builtin.some((t) => ["Bash", "Read", "Glob", "Grep"].includes(t));
       assert.ok(!files || d.sandbox.reads === "ownPlaces", id);
     }
+  });
+
+  it("locks the owner's credentials wherever a profile without private data has file tools, clean or marked", () => {
+    // Owner decision 2026-12-09: a coding session in either layout (a checkout-layout tree reads the home).
+    for (const id of PROFILE_IDS) {
+      if (clean(id).ruleOfTwo.without !== "privateData") continue;
+      for (const mark of MARKS) {
+        const d = profileDef(id, mark);
+        const files = d.tools.builtin.some((t) => ["Bash", "Read", "Glob", "Grep"].includes(t));
+        if (files) assert.equal(credentialsLocked(d.sandbox), true, `${id}, outside: ${mark.outside}`);
+      }
+    }
+    for (const mark of MARKS) assert.equal(profileDef("coding", mark).sandbox.credentials, "locked");
   });
 
   it("reads keys that exist in the files' own vocabularies", () => {

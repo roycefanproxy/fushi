@@ -120,8 +120,8 @@ export interface ProfileDef {
     readonly tmpdir: "process" | "scratch";
     /**
      * The owner's credentials, the secrets row's paths (./profiles.ts `secretReadDenies`: the Keychains, SSH
-     * private keys, Kerberos caches and keytab, token files): `readable` as its reads allow (a clone-layout
-     * coding tree denies them anyway), or `locked`, denied to its shell and file tools whatever its reads.
+     * private keys, Kerberos caches and keytab, token files): `readable` as its reads allow, or `locked`,
+     * denied to its shell and file tools whatever its reads.
      */
     readonly credentials: "readable" | "locked";
   };
@@ -484,7 +484,12 @@ const CODING: ProfileDef = {
     unixSockets: true,
     cliTmp: "own",
     tmpdir: "scratch",
-    credentials: "readable",
+    // Locked in either layout, clean or marked: it needs no login of the owner's. Its sandbox reaches neither
+    // the code host nor the SSH agent, so fushid pushes its branch from outside it (the owner pushes a
+    // checkout-layout tree's), and setup steps run in a sandbox of their own. Owner decisions 2026-11-17 (a
+    // clone-layout tree, which gets no path-based risk checks) and 2026-12-09 (a checkout-layout tree, which
+    // reads the owner's home).
+    credentials: "locked",
   },
   env: "developer",
   instructions: "repo",

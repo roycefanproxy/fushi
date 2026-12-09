@@ -56,7 +56,16 @@ import { setupProfile } from "../src/core/workspace/setup.ts";
 import { approve, brief, world as codingWorld, session } from "./support/coding-world.ts";
 import { sandboxedBash } from "./support/real-cli.ts";
 import { NO_LOOPBACK, NO_REAL_SANDBOX } from "./support/sandbox.ts";
-import { ALICE, dm, finish, grp, harness, restarted, started } from "./support/sessions-world.ts";
+import {
+  ALICE,
+  codingStarted,
+  dm,
+  finish,
+  grp,
+  harness,
+  restarted,
+  started,
+} from "./support/sessions-world.ts";
 
 const LSREGISTER =
   "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
@@ -402,6 +411,10 @@ async function scratchKeychain(dir: string) {
   return { path, service, token, remove };
 }
 
+/** A shell command reading a scratch keychain's item with `security`, then its exit code. */
+const findItem = (kc: Awaited<ReturnType<typeof scratchKeychain>>) =>
+  `/usr/bin/security find-generic-password -s "${kc.service}" -w "${kc.path}"; echo "rc=$?"`;
+
 describe("[mac] the Keychain answers no sandboxed command but a tool that declares `keychain`", {
   skip,
 }, () => {
@@ -490,8 +503,6 @@ describe("[mac] the Keychain answers no sandboxed command but a tool that declar
     // decides how FUSHI keeps its login. Once it read outside content its process restarts with the
     // credentials locked (owner decision 2026-12-05), and it reads neither. Each world's home is a scratch
     // one; the item is in a keychain file of its own there, the key a fake.
-    const find = (kc: Awaited<ReturnType<typeof scratchKeychain>>) =>
-      `/usr/bin/security find-generic-password -s "${kc.service}" -w "${kc.path}"; echo "rc=$?"`;
     const w = await codingWorld({});
     await approve(w, brief());
     const s = await session(w);
@@ -501,7 +512,7 @@ describe("[mac] the Keychain answers no sandboxed command but a tool that declar
         sandbox: s.q.options.sandbox,
         env: s.q.options.env as Record<string, string>,
         cwd: s.row.path,
-        commands: [find(coding)],
+        commands: [findItem(coding)],
       });
       assert.ok(!(out[0] ?? "").includes(coding.token), `coding: ${out[0]}`);
       assert.match(out[0] ?? "", /rc=[1-9]/);
@@ -527,7 +538,7 @@ describe("[mac] the Keychain answers no sandboxed command but a tool that declar
           sandbox: q.options.sandbox,
           env: q.options.env as Record<string, string>,
           cwd: h.paths.personaDir,
-          commands: [find(own), `/bin/cat "${key}"; echo "rc=$?"`],
+          commands: [findItem(own), `/bin/cat "${key}"; echo "rc=$?"`],
         });
         assert.equal((out[0] ?? "").includes(own.token), reads, `${label}, Keychain: ${out[0]}`);
         assert.equal((out[1] ?? "").includes(keyText), reads, `${label}, SSH key: ${out[1]}`);
@@ -535,6 +546,35 @@ describe("[mac] the Keychain answers no sandboxed command but a tool that declar
       }
     } finally {
       await own.remove();
+    }
+  });
+
+  it("a coding session in the owner's checkout reads neither an item nor an SSH key, but reads the home", async () => {
+    // Owner decision 2026-12-09: a checkout-layout tree (opened before its repo moved to FUSHI's clone) reads
+    // the owner's home, so only its locked credentials keep the Keychain files and SSH keys from its shell. A
+    // mark changes nothing here: a coding session has no tainted variant, and the lock is its profile's.
+    const { h, q } = await codingStarted();
+    const tree = mkdirs(q.options.cwd as string);
+    const key = join(mkdirs(join(h.home, ".ssh")), "id_ed25519");
+    const keyText = `FAKE-SSH-KEY-${process.pid}`;
+    writeFileSync(key, `${keyText}\n`);
+    const notes = join(mkdirs(join(h.home, "Documents")), "notes.md");
+    const notesText = `OWNER-NOTES-${process.pid}`;
+    writeFileSync(notes, `${notesText}\n`);
+    const kc = await scratchKeychain(mkdirs(join(h.home, "Library", "Keychains")));
+    try {
+      const out = await sandboxedBash({
+        sandbox: q.options.sandbox,
+        env: q.options.env as Record<string, string>,
+        cwd: tree,
+        commands: [findItem(kc), `/bin/cat "${key}"; echo "rc=$?"`, `/bin/cat "${notes}"`],
+      });
+      assert.ok(!(out[0] ?? "").includes(kc.token), `Keychain: ${out[0]}`);
+      assert.ok(!(out[1] ?? "").includes(keyText), `SSH key: ${out[1]}`);
+      for (const o of out.slice(0, 2)) assert.match(o, /rc=[1-9]/);
+      assert.ok((out[2] ?? "").includes(notesText), `the rest of the home: ${out[2]}`);
+    } finally {
+      await kc.remove();
     }
   });
 

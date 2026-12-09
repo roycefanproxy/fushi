@@ -4,10 +4,11 @@
 // with the network floor (`internalHosts`, `docHosts` and every `hostKinds` kind) and a pack manifest tool;
 // an owner session clean and tainted (after the owner allowed it a host on a card: its process now the
 // tainted owner, safeguards §4 step 4), with folder grants;
-// coding sessions restricted (with repo hosts, `writable` and `readable`), `readsHome`, and with a short
-// shell `$TMPDIR` as a live install has. Pinned: the sandbox, permissions, tools, agents, settings, the
-// hooks by event, name and order, the environment (secret values and PATH masked), the model and effort,
-// and the system prompt's shape (its parts' hashes and sizes: the text lives in src/core/sessions/prompt.ts).
+// coding sessions restricted (with repo hosts, `writable` and `readable`), `readsHome`, with a short shell
+// `$TMPDIR` as a live install has, and in the owner's checkout (the checkout layout, from before the move).
+// Pinned: the sandbox, permissions, tools, agents, settings, the hooks by event, name and order, the
+// environment (secret values and PATH masked), the model and effort, and the system prompt's shape (its
+// parts' hashes and sizes: the text lives in src/core/sessions/prompt.ts).
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,11 +16,17 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { HostAccess } from "../src/core/network/access.ts";
 import { RUN_VAR } from "../src/core/process/tree.ts";
-import { decideHostRequest, getSession, insertHostRequest } from "../src/core/registry/index.ts";
+import {
+  decideHostRequest,
+  getSession,
+  insertHostRequest,
+  insertWorktree,
+  updateWorktree,
+} from "../src/core/registry/index.ts";
 import type { SessionManagerOptions } from "../src/core/sessions/manager.ts";
 import { researchHooks, researchOptions } from "../src/runtimes/claude/research-model.ts";
 import type { Options } from "../src/runtimes/claude/sdk.ts";
-import { approve, session, world } from "./support/coding-world.ts";
+import { approve, git, session, world } from "./support/coding-world.ts";
 import { type FakeQuery, until } from "./support/fake-sdk.ts";
 import {
   assertGolden,
@@ -388,5 +395,52 @@ describe("goldens: coding session options", () => {
       "session-options/coding-short-tmp.json",
       await coding({ persona: { sessions: SESSIONS }, monoExtra: REPO, shortShellTmp: true }),
     );
+  });
+
+  it("checkout layout: a worktree in the owner's checkout, opened before its repo moved to FUSHI's clone", async () => {
+    // Repo-clones Q5: such a session finishes where it is, on T12's commands. Its row is resumed as fushid
+    // would after a restart: the session manager starts it on the row's tree.
+    const w = await world({ codehost: false });
+    const tree = join(w.mono, ".worktrees", "fushi-legacy");
+    await git(["-C", w.mono, "worktree", "add", "-q", "-b", "fushi/legacy", tree]);
+    w.db
+      .prepare(
+        "INSERT INTO briefs (brief_id, hash, goal, repo_id, base, scope, acceptance_tests, status, created_at) VALUES ('b-legacy', ?, 'fix', 'mono', 'master', 'retry', 'tests pass', 'approved', ?)",
+      )
+      .run("f".repeat(64), new Date(w.clock.now).toISOString());
+    const row = insertWorktree(w.db, {
+      worktreeId: "w-legacy",
+      repoId: "mono",
+      briefId: "b-legacy",
+      approvalId: "a-legacy",
+      subject: "legacy",
+      path: tree,
+      branch: "fushi/legacy",
+      base: "master",
+      state: "creating",
+      at: new Date(w.clock.now),
+      layout: "checkout",
+    });
+    updateWorktree(w.db, row.worktreeId, { state: "active", baseCommit: w.head });
+    const first = dm("brief b-legacy: fix the retry");
+    const sid = w.mgr.start({
+      episodeId: "e-legacy",
+      chatId: first.chatId,
+      profile: "coding",
+      first: [first],
+      coding: { briefId: "b-legacy", repoId: "mono", worktree: tree, branch: "fushi/legacy" },
+    });
+    updateWorktree(w.db, row.worktreeId, { sessionId: sid });
+    await until(() => w.sdk.queries.some((q) => q.options.cwd === tree && q.prompts.length > 0));
+    const q = w.sdk.queries.filter((x) => x.options.cwd === tree).at(-1) as FakeQuery;
+    const n = new Normaliser()
+      .segment(sid, "<session>")
+      .path(tree, "<tree>")
+      .path(w.mono, "<checkout>")
+      .path(w.origin, "<origin>")
+      .path(w.paths.shellTmpDir, "<shell-tmp>")
+      .path(w.home, "<home>")
+      .path(w.root, "<root>");
+    assertGolden("session-options/coding-checkout.json", optionsGolden(q, n));
   });
 });

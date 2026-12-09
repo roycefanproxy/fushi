@@ -2,8 +2,9 @@
 // path-based risk checks, because its OS sandbox already decides where it may write and read, and a tap could
 // never grant beyond it. These are the commands that asked for a tap in the live coding sessions of
 // 2026-11-16 and 2026-11-17, now safe there; what still asks or is refused; the secrets row as the
-// sandbox's read-deny list; and the owner's checkout denied for reads too. A tainted owner session's sandbox
-// denies the same list (owner decision 2026-12-05); a clean one reads them as before.
+// sandbox's read-deny list, in a checkout-layout tree too (owner decision 2026-12-09); and the owner's
+// checkout denied for reads too. A tainted owner session's sandbox denies the same list (owner decision
+// 2026-12-05); a clean one reads them as before.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -154,7 +155,7 @@ describe("clone-layout coding: what still asks or is refused", () => {
   });
 });
 
-describe("clone-layout coding: the secrets row is the sandbox's read-deny list", () => {
+describe("coding: the secrets row is the sandbox's read-deny list, in either layout", () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fushi-boundary-")));
   const home = join(root, "home");
   const checkout = join(root, "work", "mono");
@@ -176,17 +177,38 @@ describe("clone-layout coding: the secrets row is the sandbox's read-deny list",
     checkout,
     memoryDir: join(paths.personaDir, "repos", "mono", "memory"),
   });
-  const fsOf = (layout: CodingPlace["layout"]) =>
+  const fsOf = (layout: CodingPlace["layout"], outside = false) =>
     sandboxFilesystem(
       {
         profile: "coding",
-        outside: false,
+        outside,
         paths,
         scratch: join(paths.sessionsDir, "s1", "tmp"),
         coding: place(layout),
       },
       home,
     );
+  /** The guard of a coding session with `files` as its file scope; `asked` collects the cards it would show. */
+  const guardOf = (files: ReturnType<typeof fsOf>, ctx: RiskContext, asked: string[]) => {
+    const approvals = {
+      request: (r: { reason: string }) => {
+        asked.push(r.reason);
+        return { approval: { approvalId: "a1" }, outcome: new Promise(() => {}) };
+      },
+    } as unknown as Approvals;
+    const guard = new Guard({
+      session: { sessionId: "s1", chatId: "lark:dm", profile: "coding", outside: () => false },
+      allowed: new Set(["Bash", "Read", "Write"]),
+      risk: () => ctx,
+      approvals,
+      audit: { write: () => 0 },
+      files: { ...files, cwd: tree },
+      waiting: () => {},
+      resumed: () => {},
+    });
+    return (name: string, input: Record<string, unknown>, id: string) =>
+      guard.beforeTool({ id, name, input, signal: new AbortController().signal });
+  };
 
   it("names the private keys (not the public files), ticket caches, keytabs, Keychains and token files", () => {
     const list = secretReadDenies(home, fakeTmp);
@@ -204,7 +226,7 @@ describe("clone-layout coding: the secrets row is the sandbox's read-deny list",
       assert.ok(list.includes(join(home, f)), f);
   });
 
-  it("a clone-layout coding session can't read them or the owner's checkout; a checkout-layout one is as before", () => {
+  it("a clone-layout coding session can't read them or the owner's checkout", () => {
     const c = fsOf("clone");
     assert.ok(c.denyRead.includes(join(home, ".ssh", "id_rsa")));
     assert.ok(c.denyRead.includes(join(home, "Library", "Keychains")));
@@ -215,33 +237,34 @@ describe("clone-layout coding: the secrets row is the sandbox's read-deny list",
     assert.equal(readDenied(c, [join(tree, "pay", "retry.go")]), false, "its own tree stays readable");
     assert.equal(readDenied(c, [join(home, "Documents", "notes.md")]), true, "the rest of the home doesn't");
     assert.equal(readDenied(c, [join(home, ".ssh", "id_rsa")]), true);
-    const l = fsOf("checkout");
-    assert.ok(!l.denyRead.includes(join(home, ".ssh", "id_rsa")));
-    assert.ok(!l.denyRead.includes(checkout));
+  });
+
+  it("a checkout-layout coding session can't read them either, clean or marked; it reads the rest of the home", () => {
+    // Owner decision 2026-12-09: a tree in the owner's checkout (opened before its repo moved to FUSHI's
+    // clone) reads the home, so the lock is all that keeps its credentials from it.
+    const secrets = secretReadDenies(home);
+    const probes = [
+      join(home, ".ssh", "id_rsa"),
+      join(home, ".ssh", "work_key"),
+      join(home, "Library", "Keychains", "login.keychain-db"),
+      "/Library/Keychains/System.keychain",
+      join(home, ".config", "gh", "hosts.yml"),
+      join(home, ".aws", "credentials"),
+    ];
+    for (const outside of [false, true]) {
+      const l = fsOf("checkout", outside);
+      for (const d of secrets) assert.ok(l.denyRead.includes(d), `outside: ${outside}: ${d}`);
+      for (const p of probes) assert.equal(readDenied(l, [p]), true, `outside: ${outside}: ${p}`);
+      assert.equal(readDenied(l, [join(home, "Documents", "notes.md")]), false, "the rest of the home");
+      assert.equal(readDenied(l, [join(checkout, "pay", "retry.go")]), false, "the owner's checkout");
+      assert.ok(!l.denyRead.includes(checkout));
+    }
   });
 
   it("the guard refuses reading ~/.ssh/id_rsa with a file tool and the floor; nothing asks", async () => {
     const c = fsOf("clone");
     const asked: string[] = [];
-    const approvals = {
-      request: (r: { reason: string }) => {
-        asked.push(r.reason);
-        return { approval: { approvalId: "a1" }, outcome: new Promise(() => {}) };
-      },
-    } as unknown as Approvals;
-    const ctx: RiskContext = { ...clone, home, cwd: tree, worktree: tree, fushiHome: paths.home };
-    const guard = new Guard({
-      session: { sessionId: "s1", chatId: "lark:dm", profile: "coding", outside: () => false },
-      allowed: new Set(["Bash", "Read", "Write"]),
-      risk: () => ctx,
-      approvals,
-      audit: { write: () => 0 },
-      files: { ...c, cwd: tree },
-      waiting: () => {},
-      resumed: () => {},
-    });
-    const call = (name: string, input: Record<string, unknown>, id: string) =>
-      guard.beforeTool({ id, name, input, signal: new AbortController().signal });
+    const call = guardOf(c, { ...clone, home, cwd: tree, worktree: tree, fushiHome: paths.home }, asked);
     const read = await call("Read", { file_path: join(home, ".ssh", "id_rsa") }, "t1");
     assert.equal(read.decision, "deny");
     assert.equal(
@@ -260,6 +283,27 @@ describe("clone-layout coding: the secrets row is the sandbox's read-deny list",
     assert.equal(push.decision, "wait");
     assert.equal(asked.length, 1);
     assert.match(asked[0] ?? "", /^git:/);
+  });
+
+  it("in a checkout-layout session too, the guard refuses a file tool's read of a key or a Keychain; nothing asks", async () => {
+    // It keeps the path checks (no `sandboxFiles`), which would ask for a tap; the file scope refuses first.
+    const asked: string[] = [];
+    const ctx: RiskContext = { ...legacy, home, cwd: tree, worktree: tree, fushiHome: paths.home };
+    const call = guardOf(fsOf("checkout"), ctx, asked);
+    let n = 0;
+    for (const file_path of [
+      join(home, ".ssh", "id_rsa"),
+      join(home, "Library", "Keychains", "login.keychain-db"),
+      join(home, ".config", "gh", "hosts.yml"),
+    ]) {
+      const d = await call("Read", { file_path }, `t${++n}`);
+      assert.deepEqual(
+        d,
+        { decision: "deny", reason: "This path can't be read in this session." },
+        file_path,
+      );
+    }
+    assert.deepEqual(asked, []);
   });
 });
 

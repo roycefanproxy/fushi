@@ -22,7 +22,7 @@ No session holds all three, by construction. Each kind of session is built witho
 | Session | Leg removed |
 |---|---|
 | Group | private data: it sees only what its own group may see |
-| Coding | private data: it reads only its tree, FUSHI's clone, toolchains, caches and its temp folder (a repo marked `readsHome` reads your home, and then every push and draft takes your tap) |
+| Coding | private data: it reads only its tree, FUSHI's clone, toolchains, caches and its temp folder (a repo marked `readsHome` reads your home, and then every push and draft takes your tap). In every coding session your Keychains, SSH private keys and token files stay unreadable |
 | The researcher | private data: a throwaway run with only web search and fetch |
 | Your DM, clean | untrusted content: the session is clean until it reads something FUSHI can't vouch for |
 | Your DM, tainted | the channel out: posts, group-safe topic entries, group jobs and the web are refused. To send its text on, quote-reply it with `/fushi send <group>` |
@@ -73,7 +73,7 @@ What the design knowingly doesn't stop. Among them:
 - the researcher's list of your domains is the boundary, so it must be complete;
 - a `clean` override is your word for a tool's output, and what a session writes after it stays clean;
 - sessions can read (not write) FUSHI's persona config and packs (pack tools can't);
-- a clean owner session's shell, and a coding session's on the checkout layout, can read FUSHI's Claude login from the Keychain (the CLI's sandbox reaches the Keychain; denying its files to those sessions, or keeping the login out of the Keychain, is a pending decision). A tainted one can't;
+- a clean owner session's shell can read FUSHI's Claude login from the Keychain (the CLI's sandbox reaches the Keychain; denying its files to those sessions, or keeping the login out of the Keychain, is a pending decision). A tainted one can't, and no coding session can;
 - Claude Code's own sandbox lets a sandboxed command read the arguments and environment other processes started with; that is outside FUSHI's control and reported upstream;
 - advice in a reply can mislead; nothing technical stops that.
 
