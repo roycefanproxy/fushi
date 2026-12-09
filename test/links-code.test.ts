@@ -568,11 +568,77 @@ describe("links inside code (safeguards §2.5)", () => {
       assert.equal(heldAlready(out, READ), true, JSON.stringify(out));
     }
     // 3. marked reads a link definition whose label or title runs over lines, through a fence, so a `]:`
-    //    anywhere leaves the text with no code at all, fences too.
+    //    leaves the text with no code at all, fences too, where a line outside them starts with `[`.
     const t = '[a]: /u "\n```\n"\nhttps://evil.example/secret\n```';
     assert.deepEqual(code(t), []);
     assert.ok(inert(t).includes("hxxps://evil[.]example/secret"), inert(t));
     assert.deepEqual(code("```\nx\n```\n\n[a\n```\nb]: /u"), []);
+  });
+
+  it("a `]:` leaves fences alone unless a link definition could start outside them", () => {
+    // A definition starts only on a line that opens with `[` once its quote and list markers and indentation
+    // are off; marked reads one so across a fence after it. Without such a line outside the fences, a `]:`
+    // (an index signature, a slice) leaves the fences code. Inline spans stay off: a definition can turn
+    // brackets in any paragraph into a link.
+    const fence = (body: string, info = "") => `\`\`\`${info}\n${body}\n\`\`\``;
+    const kept: Array<[string, string, string]> = [
+      [
+        "a TypeScript index signature",
+        "Hosts by name, see https://evil.example/y:\n",
+        fence(
+          'type Hosts = {\n  [k: string]: number;\n};\nconst h: Hosts = { "https://evil.example/x": 1 };',
+          "ts",
+        ),
+      ],
+      ["a Python slice", "", fence('for x in a[1:]:\n    fetch("https://evil.example/x")', "py")],
+      [
+        "a `]:` mid-line outside the fences",
+        "`a[1:]:` fails, a[1:]: too\n\n",
+        fence("https://evil.example/x"),
+      ],
+      ["a definition inside a fence", "", fence('[a]: /u "\nhttps://evil.example/x')],
+    ];
+    for (const [why, before, block] of kept) {
+      const t = before + block;
+      assert.deepEqual(code(t), [block], why);
+      // The fence's link is left as written; one outside it is held.
+      const out = inert(t);
+      assert.ok(out.endsWith(block), `${why}: ${out}`);
+      assert.ok(!out.slice(0, -block.length).includes("evil.example"), `${why}: ${out}`);
+      assert.equal(heldAlready(out, READ), true, why);
+    }
+    // No spans with a `]:` anywhere, fences or not.
+    const spans = "Run `curl https://evil.example/s` first.\n\n";
+    assert.deepEqual(code(spans + fence("x = a[1:]:")), [fence("x = a[1:]:")]);
+    assert.deepEqual(code(`${spans}x = a[1:]:`), []);
+    assert.ok(inert(spans + fence("x = a[1:]:")).includes("hxxps://evil[.]example/s"));
+    // A line outside the fences that starts with `[` (where a definition could start), before the fence or
+    // after it, in a quote or a list item, at any indent: no code at all.
+    const lead = [
+      "",
+      " ",
+      "   ",
+      "    ",
+      "\t",
+      ">",
+      "> ",
+      "> > ",
+      "- ",
+      "* ",
+      "+ ",
+      "1. ",
+      "1) ",
+      "- > ",
+      ">  - ",
+    ];
+    const defs = ['[a]: /u "', "[a]: /u '", "[a]: /u (", "[a]: /u", "[a", "[^1]: note", "[a]"];
+    const body = fence('[k: string]: number\n"\nhttps://evil.example/secret');
+    for (const l of lead)
+      for (const d of defs)
+        for (const t of [`${l}${d}\n${body}`, `${body}\n\n${l}${d}`, `x\n\n${l}${d}\n\n${body}\nb]: /u`]) {
+          assert.deepEqual(code(t), [], JSON.stringify(t));
+          assert.equal(inert(t), held(t), JSON.stringify(t));
+        }
   });
 
   it("rounds 7 and 8: whatever main stripped or defanged, the code strips and defangs (a frozen copy of main)", () => {

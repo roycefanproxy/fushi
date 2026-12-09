@@ -17,8 +17,11 @@
 // No code in the rest of the text after any other line that could open or close a fence (``` indented or
 // after a list or quote marker, ~~~, a longer run, an unclosed fence, a closing line with text after it), or
 // that could open an HTML block. None anywhere in a text with a lone carriage return (a line ending to some
-// readers only), or with a `]:`: a link definition can turn brackets in any paragraph into a link, and its
-// label or title can run over lines, through a fence (marked reads `[a]: /u "` and a fence after it so).
+// readers only). A `]:` anywhere may end a link definition's label, so no span anywhere: a definition can
+// turn brackets in any paragraph into a link. Its label or title can run over lines, through a fence (marked
+// reads `[a]: /u "` and a fence after it so), so no fence either if any line outside the fences found starts
+// with `[` once its quote and list markers and indentation are off: a definition can start nowhere else.
+// Without such a line the fences stay, whatever `]:` they hold (an index signature, a slice).
 //
 // No code in a paragraph (lines between blank lines: nothing but spaces and tabs on them) with any of: a
 // backtick without its partner on its line, a run of two or more backticks, a span that doesn't start a word,
@@ -59,13 +62,26 @@ interface Line {
 
 /** The parts of `text` every CommonMark or GFM reading shows as code, in order, none overlapping. */
 export function codeRanges(text: string): Range[] {
-  // A link definition (`]:`) may have a label or a title that runs over lines, through a fence (marked).
-  if (/\r(?!\n)/.test(text) || text.includes("]:")) return [];
+  if (/\r(?!\n)/.test(text)) return [];
   const lines = splitLines(text);
-  const out: Range[] = [];
+  // A `]:` may end a link definition's label: no spans, and no fences if a definition can start outside them.
+  const defs = text.includes("]:");
+  const { ranges, fenced } = blocks(lines, !defs);
+  if (defs && lines.some((l, i) => !fenced.has(i) && afterContainers(l.text).startsWith("["))) return [];
+  return ranges;
+}
+
+/**
+ * The fenced blocks in `lines` and, with `withSpans`, each paragraph's spans, in order; and the lines the
+ * fences take, from opening to closing. Nothing after a line that could be a fence the detector doesn't take,
+ * or an HTML block's first line.
+ */
+function blocks(lines: readonly Line[], withSpans: boolean): { ranges: Range[]; fenced: Set<number> } {
+  const ranges: Range[] = [];
+  const fenced = new Set<number>();
   let para: Line[] = [];
   const flush = () => {
-    out.push(...spans(para));
+    if (withSpans) ranges.push(...spans(para));
     para = [];
   };
   for (let i = 0; i < lines.length; i++) {
@@ -73,18 +89,19 @@ export function codeRanges(text: string): Range[] {
     const bare = afterContainers(line.text);
     if (/^(?:`{3,}|~{3,})/.test(bare)) {
       const close = OPEN.test(line.text) ? closingFence(lines, i) : undefined;
-      if (close === undefined) return out;
+      if (close === undefined) return { ranges, fenced };
       flush();
-      out.push({ start: line.start, end: (lines[close] as Line).end });
+      ranges.push({ start: line.start, end: (lines[close] as Line).end });
+      for (let j = i; j <= close; j++) fenced.add(j);
       i = close;
       continue;
     }
-    if (HTML_START.test(bare)) return out;
+    if (HTML_START.test(bare)) return { ranges, fenced };
     if (BLANK.test(line.text)) flush();
     else para.push(line);
   }
   flush();
-  return out;
+  return { ranges, fenced };
 }
 
 /** Whether `[start, end)` lies inside one of `ranges` (from `codeRanges`). */
