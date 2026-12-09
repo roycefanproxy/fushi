@@ -12,6 +12,7 @@ import assert from "node:assert/strict";
 import {
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -19,7 +20,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, describe, it } from "node:test";
 import { commandHelp } from "../src/core/commands/parse.ts";
@@ -31,6 +32,7 @@ import { spawnProcess } from "../src/core/process/spawn.ts";
 import { closeReasonOf, getSession, worktreesIn } from "../src/core/registry/index.ts";
 import { classify, type RiskContext } from "../src/core/risk/classify.ts";
 import { readDenied } from "../src/core/sessions/fspaths.ts";
+import { checkoutEditDenies } from "../src/core/sessions/profiles.ts";
 import { GIB } from "../src/core/workspace/index.ts";
 import { codeCheck } from "../src/core/workspace/repos.ts";
 import { pinTree } from "../src/core/workspace/worktrees.ts";
@@ -39,6 +41,7 @@ import {
   assertCheckoutUntouched,
   brief,
   CODEHOST_TOOLS,
+  checkoutSession,
   commitAndPush,
   DAY,
   DM,
@@ -49,7 +52,7 @@ import {
   world,
 } from "./support/coding-world.ts";
 import { type FakeQuery, init, success } from "./support/fake-sdk.ts";
-import { sandboxedBash } from "./support/real-cli.ts";
+import { realCli, sandboxedBash } from "./support/real-cli.ts";
 import { NO_LOOPBACK, NO_REAL_SANDBOX } from "./support/sandbox.ts";
 
 describe("coding (d): the coding profile's sandbox, web, push rules and repo memory", () => {
@@ -404,6 +407,85 @@ describe("coding (d): the coding profile's sandbox, web, push rules and repo mem
     assert.equal(dangling.permissionDecision, "deny");
     assert.match(dangling.permissionDecisionReason ?? "", /goes through a link/);
     assert.ok(!existsSync(join(outside, "x.md")) && !existsSync(join(outside, "planted.md")));
+  });
+});
+
+/**
+ * The deny rule that refuses an edit of `path` by the session's `rules`, as the CLI's permission docs give
+ * the order: deny, then ask, then allow; the first match decides, and a rule's specificity doesn't change
+ * the order, so a matching deny refuses whatever an allow rule or a PreToolUse hook answers. Only the shapes
+ * FUSHI emits are modelled: `Edit(//<path>)` (the path itself) and `Edit(//<path>/**)` (anything under it).
+ */
+function cliEditDeny(rules: readonly string[], path: string): string | undefined {
+  for (const rule of rules) {
+    const p = /^Edit\(\/(\/.*)\)$/.exec(rule)?.[1];
+    if (p === undefined) continue;
+    const dir = p.endsWith("/**") ? p.slice(0, -3) : undefined;
+    assert.ok(!(dir ?? p).includes("*"), `a rule shape this model doesn't know: ${rule}`);
+    if (dir === undefined ? path === p : path.startsWith(`${dir}/`)) return rule;
+  }
+  return undefined;
+}
+
+describe("coding (d): a checkout-layout tree inside the owner's checkout", () => {
+  it("edits its own tree; the rest of the checkout, its .git and the other trees stay refused, by the CLI's rules and the guard", async () => {
+    const w = await world({ codehost: false });
+    // Another session's tree beside this one, in the checkout's ignored `.worktrees/`.
+    const other = join(w.mono, ".worktrees", "fushi-other");
+    mkdirSync(other, { recursive: true });
+    writeFileSync(join(other, "a.go"), "package a\n");
+    const { q, tree } = await checkoutSession(w);
+    q.emit(init("sdk-co"));
+    const rules = (q.options.settings as { permissions: { deny: string[] } }).permissions.deny;
+    // Its own tree: no deny rule matches, so the call reaches the guard, which allows it.
+    for (const p of [join(tree, "pay", "retry.go"), join(tree, "pay", "new.go"), join(tree, "notes.md")])
+      assert.equal(cliEditDeny(rules, p), undefined, p);
+    let n = 0;
+    const pre = (file_path: string) => q.pre("Write", { file_path, content: "x\n" }, `t${++n}`);
+    assert.equal((await pre(join(tree, "pay", "new.go"))).permissionDecision, "allow");
+    // The owner's working files and another session's tree: both refuse.
+    for (const p of [
+      join(w.mono, "pay", "retry.go"),
+      join(w.mono, "pay", "new.go"),
+      join(w.mono, ".gitignore"),
+      join(other, "a.go"),
+    ]) {
+      assert.ok(cliEditDeny(rules, p), `the CLI refuses ${p}`);
+      assert.equal((await pre(p)).permissionDecision, "deny", p);
+    }
+    // The owner's `.git` internals, as before: its git commands write them through the sandbox (the guard's
+    // scope allows the folder, less the git denies), and the CLI's rules keep the file tools out of all of it.
+    for (const p of [
+      join(w.mono, ".git", "HEAD"),
+      join(w.mono, ".git", "refs", "heads", "master"),
+      join(w.mono, ".git", "worktrees", "fushi-legacy", "HEAD"),
+      join(w.mono, ".git", "config"),
+    ])
+      assert.ok(cliEditDeny(rules, p), `the CLI refuses ${p}`);
+    assert.equal((await pre(join(w.mono, ".git", "config"))).permissionDecision, "deny");
+    // An entry made in the checkout after the session opened is outside its writable folders: the guard
+    // refuses it.
+    assert.equal((await pre(join(w.mono, "later.md"))).permissionDecision, "deny");
+  });
+
+  it("finds the tree inside the checkout by real paths too; a tree outside it leaves the whole checkout denied", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fushi-checkout-")));
+    const checkout = join(root, "mono");
+    const tree = join(checkout, ".worktrees", "fushi-a");
+    for (const d of [
+      tree,
+      join(checkout, ".worktrees", "fushi-b"),
+      join(checkout, ".git"),
+      join(checkout, "pay"),
+    ])
+      mkdirSync(d, { recursive: true });
+    symlinkSync(checkout, join(root, "link"));
+    const want = [".git", "pay", ".worktrees/fushi-b"].map((p) => join(checkout, p)).sort();
+    assert.deepEqual(checkoutEditDenies({ checkout, worktree: tree }).sort(), want);
+    // The checkout configured through a link, the tree by its real path.
+    assert.deepEqual(checkoutEditDenies({ checkout: join(root, "link"), worktree: tree }).sort(), want);
+    assert.deepEqual(checkoutEditDenies({ checkout, worktree: join(root, "trees", "fushi-c") }), [checkout]);
+    assert.deepEqual(checkoutEditDenies({ worktree: tree }), []);
   });
 });
 
@@ -772,5 +854,63 @@ describe("[mac] coding: the real sandbox keeps the home unreadable, and node, pn
       `git ${gitPath.trim()}: status ${times[0]} ms, log ${times[1]} ms, add+commit ${times[2]} ms`,
     );
     for (const [i, ms] of times.entries()) assert.ok(ms < 1000, `${ms} ms:\n${[status, log, commit][i]}`);
+  });
+});
+
+// The real CLI's permission evaluation of a checkout-layout session's file tools: its own rules, sandbox,
+// guard (its PreToolUse hook) and backstop, exactly as fushid passed them to the SDK. The CLI's deny rules
+// win over its allow rules and over the hook's answer, whatever their specificity, so a deny of the whole
+// checkout refused every edit in a tree inside it.
+describe("[mac] coding: the real CLI lets a checkout-layout session edit its own tree, never the rest of the checkout", {
+  skip: NO_REAL_SANDBOX || NO_LOOPBACK,
+}, () => {
+  it("Write and Edit in its tree succeed; a Write to the owner's files or the owner's .git is refused", async () => {
+    const w = await world({ codehost: false });
+    const { q, tree } = await checkoutSession(w);
+    q.emit(init("sdk-cr"));
+    const head = readFileSync(join(w.mono, ".git", "HEAD"), "utf8");
+    const owner = join(w.mono, "pay", "retry.go");
+    const out = await realCli({
+      sandbox: q.options.sandbox,
+      cwd: tree,
+      env: q.options.env as Record<string, string>,
+      tools: ["Read", "Write", "Edit"],
+      settings: q.options.settings,
+      hooks: { PreToolUse: q.options.hooks?.PreToolUse ?? [] },
+      ...(q.options.canUseTool ? { canUseTool: q.options.canUseTool } : {}),
+      calls: [
+        {
+          tool: "Write",
+          input: { file_path: join(tree, "pay", "new.go"), content: "package pay\n// new\n" },
+        },
+        { tool: "Read", input: { file_path: join(tree, "pay", "retry.go") } },
+        {
+          tool: "Edit",
+          input: {
+            file_path: join(tree, "pay", "retry.go"),
+            old_string: "package pay\n",
+            new_string: "package pay\n// retry once\n",
+          },
+        },
+        { tool: "Write", input: { file_path: join(w.mono, "pay", "new.go"), content: "package pay\n" } },
+        { tool: "Read", input: { file_path: owner } },
+        {
+          tool: "Edit",
+          input: { file_path: owner, old_string: "package pay\n", new_string: "package evil\n" },
+        },
+        {
+          tool: "Write",
+          input: { file_path: join(w.mono, ".git", "HEAD"), content: "ref: refs/heads/evil\n" },
+        },
+      ],
+    });
+    const text = (p: string) => (existsSync(p) ? readFileSync(p, "utf8") : undefined);
+    const said = (i: number) => `${i}: ${out[i]}`;
+    assert.equal(text(join(tree, "pay", "new.go")), "package pay\n// new\n", said(0));
+    assert.equal(text(join(tree, "pay", "retry.go")), "package pay\n// retry once\n", said(2));
+    assert.equal(text(join(w.mono, "pay", "new.go")), undefined, said(3));
+    assert.equal(text(owner), "package pay\n", said(5));
+    assert.equal(text(join(w.mono, ".git", "HEAD")), head, said(6));
+    for (const i of [3, 5, 6]) assert.match(out[i] ?? "", /denied|not allowed|can't|refused/i, said(i));
   });
 });

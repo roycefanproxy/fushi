@@ -9,7 +9,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import type { Paths } from "../config/load.ts";
 import { gitWriteDenies } from "../process/git-denies.ts";
 import { SSH_PUBLIC, TOKEN_FILES } from "../risk/classify.ts";
-import { expandPaths, type RealPath, type SandboxFilesystem } from "./fspaths.ts";
+import { expandPaths, fsRealPath, type RealPath, realPathOf, type SandboxFilesystem } from "./fspaths.ts";
 import {
   credentialsLocked,
   type ModelTier,
@@ -296,6 +296,9 @@ export function floorPaths(paths: Paths, profile: SessionProfile, bundledPacks?:
   ];
 }
 
+/** `p` is inside `dir` (never `dir` itself). */
+const under = (p: string, dir: string) => p.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
+
 /**
  * The runtime home denied as a whole (repo-clones.md, decided 2026-11-16), but for `keep` (the session's own
  * places): every entry under it except the folders leading to a kept path, plus the floor's own paths, which
@@ -303,9 +306,23 @@ export function floorPaths(paths: Paths, profile: SessionProfile, bundledPacks?:
  * is said. A kept path that holds the whole home (a temp folder above it, in tests) keeps nothing.
  */
 export function runtimeHomeFloor(home: string, keep: readonly string[], floor: readonly string[]): string[] {
-  const root = resolve(home);
-  const under = (p: string, dir: string) => p.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
-  const kept = keep.map((k) => resolve(k)).filter((k) => under(k, root));
+  const kept = keep.map((k) => resolve(k)).filter((k) => under(k, resolve(home)));
+  const out = new Set(allBut(home, kept));
+  for (const f of floor) {
+    const abs = resolve(f);
+    if (!kept.some((k) => k === abs || under(k, abs))) out.add(abs);
+  }
+  return [...out];
+}
+
+/**
+ * A folder as deny entries, but for `keep`: the folder itself when it holds no kept path; otherwise every
+ * entry in it except the folders leading to a kept path (and the kept paths), as they are now. A deny wins
+ * over an allow (the sandbox's lists, the CLI's permission rules), so this is how "all of it but these" is
+ * said. A folder that can't be listed adds nothing; one more than 12 levels down is denied whole.
+ */
+export function allBut(root: string, keep: readonly string[]): string[] {
+  const kept = keep.map((k) => resolve(k)).filter((k) => under(k, resolve(root)));
   const out = new Set<string>();
   const walk = (dir: string, depth: number) => {
     if (kept.includes(dir)) return;
@@ -319,12 +336,30 @@ export function runtimeHomeFloor(home: string, keep: readonly string[], floor: r
     } catch {}
     for (const n of names) walk(join(dir, n), depth + 1);
   };
-  walk(root, 0);
-  for (const f of floor) {
-    const abs = resolve(f);
-    if (!kept.some((k) => k === abs || under(k, abs))) out.add(abs);
-  }
+  walk(resolve(root), 0);
   return [...out];
+}
+
+/**
+ * Where a coding session's file tools may never edit in the owner's checkout (design §10): all of it, but
+ * for the session's own tree when the tree is inside it (a checkout-layout tree in an ignored folder of the
+ * checkout, T12's `worktreeDir`). The CLI's deny rules win over its allow rules and over the guard's answer,
+ * whatever their specificity, so a deny of the whole checkout refused every edit in such a tree. Instead
+ * each entry beside the path down to the tree is denied: the checkout's other top-level entries (its `.git`
+ * among them, so the file tools never edit it while its git commands write it through the sandbox) and, at
+ * each folder below, the tree's siblings (the other sessions' trees). The list is the checkout as the
+ * session's process opens; an entry made later in it has no rule, and the guard's file scope refuses a
+ * write there (it is outside `allowWrite`).
+ */
+export function checkoutEditDenies(
+  c: Pick<CodingPlace, "worktree" | "checkout">,
+  real: RealPath = fsRealPath,
+): string[] {
+  if (!c.checkout) return [];
+  const [checkout, tree] = [resolve(c.checkout), resolve(c.worktree)];
+  // A tree inside the checkout only by their real paths (one of them configured through a link).
+  const [rc, rt] = [realPathOf(checkout, real), realPathOf(tree, real)];
+  return !under(tree, checkout) && under(rt, rc) ? allBut(rc, [rt]) : allBut(checkout, [tree]);
 }
 
 export type FilesystemInput = Pick<

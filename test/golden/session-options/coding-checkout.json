@@ -55,7 +55,8 @@
     "autoDreamEnabled": false,
     "permissions": {
       "deny": [
-        "Edit(/<checkout>/**)",
+        "Edit(/<checkout>/.git)",
+        "Edit(/<checkout>/.git/**)",
         "Edit(/<checkout>/.git/commondir)",
         "Edit(/<checkout>/.git/commondir/**)",
         "Edit(/<checkout>/.git/config)",
@@ -76,6 +77,10 @@
         "Edit(/<checkout>/.git/worktrees/fushi-legacy/config.worktree/**)",
         "Edit(/<checkout>/.git/worktrees/fushi-legacy/gitdir)",
         "Edit(/<checkout>/.git/worktrees/fushi-legacy/gitdir/**)",
+        "Edit(/<checkout>/.gitignore)",
+        "Edit(/<checkout>/.gitignore/**)",
+        "Edit(/<checkout>/pay)",
+        "Edit(/<checkout>/pay/**)",
         "Edit(/<home>/.aws)",
         "Edit(/<home>/.aws/**)",
         "Edit(/<home>/.azure)",

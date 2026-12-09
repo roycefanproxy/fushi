@@ -30,7 +30,14 @@ import type { ToolSpec } from "../../src/core/manifests/schema.ts";
 import { loadPacks } from "../../src/core/packs/index.ts";
 import { spawnProcess } from "../../src/core/process/spawn.ts";
 import { EventHub } from "../../src/core/protocol/hub.ts";
-import { getSession, insertEpisode, insertSession, worktreesIn } from "../../src/core/registry/index.ts";
+import {
+  getSession,
+  insertEpisode,
+  insertSession,
+  insertWorktree,
+  updateWorktree,
+  worktreesIn,
+} from "../../src/core/registry/index.ts";
 import { type ChatPort, FUSHI_TOOLS, PersonaMemory, SessionManager } from "../../src/core/sessions/index.ts";
 import { declaredTopicPolicy, TopicLinker } from "../../src/core/topics/index.ts";
 import {
@@ -57,6 +64,7 @@ import { CODE_HOST_ENV, codeHostGitconfig, codeHostRemote } from "./gitrepo.ts";
 import { LARK_ADAPTERS, LARK_SESSIONS } from "./modules.ts";
 import { BUNDLED, IDENTIFIERS, writePack } from "./packs.ts";
 import { migratedRegistry } from "./registry.ts";
+import { dm } from "./sessions-world.ts";
 
 export const T0 = Date.parse("2026-11-14T09:00:00.000Z");
 export const OWNER = "lark:owner";
@@ -675,6 +683,47 @@ export async function session(w: World, i = -1) {
   await until(() => w.sdk.queries.some((q) => q.options.cwd === row.path));
   const q = w.sdk.queries.filter((x) => x.options.cwd === row.path).at(-1) as FakeQuery;
   return { row, q, sid: row.sessionId };
+}
+
+/**
+ * A coding session in a tree of the checkout layout (repo-clones Q5: opened before its repo moved to FUSHI's
+ * clone): a worktree of the owner's `.git` in the checkout's ignored `.worktrees/` folder, its row resumed as
+ * fushid would after a restart (the session manager starts it on the row's tree).
+ */
+export async function checkoutSession(w: World): Promise<{ q: FakeQuery; sid: string; tree: string }> {
+  const tree = join(w.mono, ".worktrees", "fushi-legacy");
+  await git(["-C", w.mono, "worktree", "add", "-q", "-b", "fushi/legacy", tree]);
+  w.db
+    .prepare(
+      "INSERT INTO briefs (brief_id, hash, goal, repo_id, base, scope, acceptance_tests, status, created_at) VALUES ('b-legacy', ?, 'fix', 'mono', 'master', 'retry', 'tests pass', 'approved', ?)",
+    )
+    .run("f".repeat(64), new Date(w.clock.now).toISOString());
+  const row = insertWorktree(w.db, {
+    worktreeId: "w-legacy",
+    repoId: "mono",
+    briefId: "b-legacy",
+    approvalId: "a-legacy",
+    subject: "legacy",
+    path: tree,
+    branch: "fushi/legacy",
+    base: "master",
+    state: "creating",
+    at: new Date(w.clock.now),
+    layout: "checkout",
+  });
+  updateWorktree(w.db, row.worktreeId, { state: "active", baseCommit: w.head });
+  const first = dm("brief b-legacy: fix the retry");
+  const sid = w.mgr.start({
+    episodeId: "e-legacy",
+    chatId: first.chatId,
+    profile: "coding",
+    first: [first],
+    coding: { briefId: "b-legacy", repoId: "mono", worktree: tree, branch: "fushi/legacy" },
+  });
+  updateWorktree(w.db, row.worktreeId, { sessionId: sid });
+  await until(() => w.sdk.queries.some((q) => q.options.cwd === tree && q.prompts.length > 0));
+  const q = w.sdk.queries.filter((x) => x.options.cwd === tree).at(-1) as FakeQuery;
+  return { q, sid, tree };
 }
 
 /** What the coding session does in its worktree: a change, a commit, the push of its own branch. */

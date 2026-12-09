@@ -254,10 +254,10 @@ describe("sessions: profiles", () => {
       [settings.autoMemoryEnabled, settings.autoMemoryDirectory, settings.autoDreamEnabled],
       [true, repo.memoryDir, false],
     );
-    assert.ok(
-      settings.permissions.deny.includes(`Edit(/${join(root, "repo")}/**)`),
-      "never the owner's checkout",
-    );
+    // Never the owner's checkout outside its tree (here its `.git`, the checkout's one other entry), and no
+    // rule over the checkout as a whole: the CLI's deny would win over the tree's every edit.
+    assert.ok(settings.permissions.deny.includes(`Edit(/${gitDir}/**)`), "never the owner's checkout");
+    assert.ok(!settings.permissions.deny.includes(`Edit(/${join(root, "repo")}/**)`), "but its own tree");
     const fs = (o.sandbox as { filesystem: { allowWrite: string[] } }).filesystem;
     // Each as configured and as its real path (the temp folder is a symlink on macOS).
     assert.deepEqual(

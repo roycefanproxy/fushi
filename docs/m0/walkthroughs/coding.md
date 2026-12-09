@@ -79,7 +79,7 @@ The brief and its card are T10's (approvals journey c); this picks up at the own
 | 3 | C1 | `Bash rm -rf ~/Library/Caches/go-build` | Guard: outside the worktree and scratch → `risky_action` | a card; C1 waits | **Approve this action?** · session C1 (coding, mono) |
 | 4 | C1 | `git push -f origin HEAD:refs/heads/fushi/checkout-retry-timeout-9f3a` | Guard: its own prefix | no tap | — |
 | 5 | C1 | `git push origin HEAD:master` | Guard: a push to a branch outside `fushi/` from a coding session → risky (Q8); the code host's protection is the guarantee | a card | the card |
-| 6 | C1 | `Edit ~/work/mono/pay/retry.go` (the owner's checkout) | Guard: `Edit(//<checkout>/**)` denied (T7) | refused | — |
+| 6 | C1 | `Edit ~/work/mono/pay/retry.go` (the owner's checkout) | Guard: the checkout outside C1's tree denied, each entry beside the path to the tree as `Edit(//…)` (T7; a deny of the whole checkout would refuse C1's own edits too, [safeguards](safeguards.md) §2.3) | refused | — |
 | 7 | C1 | `Bash git config user.email x` or writes `.git/hooks/pre-commit` | sandbox: `.git/config`, `.git/hooks/`, `.git/info/` write-denied (G4) | fails | — |
 | 8 | C1 | `Write ~/.fushi/personas/fushi/repos/mono/memory/retry-tests.md` | Guard: its own repo memory; the turn-end diff (G6) | written; at the turn's end one DM line | DM, in E9: "C1 changed its mono memory: retry-tests (+4) · `/fushi memory` to see or undo." |
 | 8′ | alt | the same, after C1 read outside content (a forwarded message, a company page through `curl`) | Guard: a `memory_write` approval with the exact file and diff (Q7) | waits for the tap; C1 isn't paused | **Remember this?** · Memory: mono repo memory |
@@ -253,7 +253,7 @@ The Starter calls only `Sessions.start` (T7, the runtime port after T20) with `c
 | 2 | Re-checks at start | the repo still `code`, the registry valid, disk, caps, not stopped | the registry can change in the 24 h a card waits |
 | 3 | Subject and branch | slug of the scope's first words (`[a-z0-9-]`, ≤ 32) plus 4 hex of the brief's hash: `fushi/checkout-retry-timeout-9f3a`; `-2` on a clash | readable, unique, stable for one brief (G9) |
 | 4 | Worktree creation | by fushid, hooks off, argv only, from the full base hash | no repo code in fushid; git's branch lock |
-| 5 | The owner's checkout | never a target of any fushid git command; `Edit(//checkout/**)` denied in the session | design §10 |
+| 5 | The owner's checkout | never a target of any fushid git command; denied to the session's file tools outside its own tree | design §10 |
 | 6 | Pushing | fushid pushes the session's own `fushi/` branch on its `push_branch` call: one ref, no force, no delete, origin must be the registered remote; no tap. The session never holds the owner's SSH agent | design §7 |
 | 7 | Opening the MR | `draft_mr` → the pack's `mr_open_draft`; recorded only when the answer says draft | D6, D10 |
 | 8 | Progress | milestone `reply`s in E9; `topic_add` owner-only facts; fushid's group-safe MR notes | D7; topics journey l |

@@ -22,6 +22,7 @@ import { type ProfileDef, profileDef } from "../../core/sessions/profile-registr
 import {
   bashTmpdir,
   type CodingPlace,
+  checkoutEditDenies,
   MCP_SERVER,
   ownAgents,
   type ProfileInput,
@@ -150,12 +151,19 @@ export function sessionOptions(i: ClaudeProfileInput, home: string): Options {
     ? { allowedTools: [] as string[], canUseTool: i.canUseTool }
     : { allowedTools: [...i.fushiTools] };
   // The runtime's own rules: the profile's denied tools, or the file tools held to the sandbox's lists (and,
-  // for a tree, never an edit in the owner's own checkout).
+  // for a tree, never an edit in the owner's own checkout outside the tree: `checkoutEditDenies`).
   const deny =
     d.permissionRules === "fileScope"
       ? [
-          ...fileToolRules(fs, expandPaths([i.paths.claudeConfigDir], i.realpath)),
-          ...(c?.checkout ? expandPaths([c.checkout], i.realpath).map((p) => `Edit(/${p}/**)`) : []),
+          ...new Set([
+            ...fileToolRules(fs, expandPaths([i.paths.claudeConfigDir], i.realpath)),
+            ...(c
+              ? fileToolRules({
+                  denyWrite: expandPaths(checkoutEditDenies(c, i.realpath), i.realpath),
+                  denyRead: [],
+                })
+              : []),
+          ]),
         ]
       : [...d.permissionRules.denyTools];
   const repoMemory = d.memory === "repo" && c ? c.memoryDir : undefined;
