@@ -612,8 +612,9 @@ describe("links inside code (safeguards §2.5)", () => {
     assert.deepEqual(code(spans + fence("x = a[1:]:")), [fence("x = a[1:]:")]);
     assert.deepEqual(code(`${spans}x = a[1:]:`), []);
     assert.ok(inert(spans + fence("x = a[1:]:")).includes("hxxps://evil[.]example/s"));
-    // A line outside the fences that starts with `[` (where a definition could start), before the fence or
-    // after it, in a quote or a list item, at any indent: no code at all.
+    // A line outside the fences where a definition could start (one that starts with `[`; the next test has
+    // those that can't be one), before the fence or after it, in a quote or a list item, at any indent: no code
+    // at all.
     const lead = [
       "",
       " ",
@@ -631,7 +632,7 @@ describe("links inside code (safeguards §2.5)", () => {
       "- > ",
       ">  - ",
     ];
-    const defs = ['[a]: /u "', "[a]: /u '", "[a]: /u (", "[a]: /u", "[a", "[^1]: note", "[a]"];
+    const defs = ['[a]: /u "', "[a]: /u '", "[a]: /u (", "[a]: /u", "[a", "[^1]: note"];
     const body = fence('[k: string]: number\n"\nhttps://evil.example/secret');
     for (const l of lead)
       for (const d of defs)
@@ -639,6 +640,73 @@ describe("links inside code (safeguards §2.5)", () => {
           assert.deepEqual(code(t), [], JSON.stringify(t));
           assert.equal(inert(t), held(t), JSON.stringify(t));
         }
+  });
+
+  it("a footnote line keeps the fences when it can't be a link definition in markdown-it or marked", () => {
+    // `[^1]: https://x.example` is a link definition (its label is `^1`), so a `[` line outside the fences drops
+    // them unless reading it as one fails on that line: a `[` in its label, a label whose `]` has no `:` after
+    // it, or after the `]:` a destination and then, on the line, text no title starts with. Whatever may go on
+    // to the next line (the label, a missing destination, a title) counts as a definition, and so does a
+    // destination in `<…>` (it may hold spaces) or one ending in a backslash (markdown-it reads on past an
+    // escaped tab). marked drops a task item's checkbox before reading the item. Checked in markdown-it and
+    // marked: no kept case is a definition in either; each dropped one is in at least one of them, but
+    // `[^1]: see\ more`, dropped only for its backslash.
+    const fence = (body: string, info = "") => `\`\`\`${info}\n${body}\n\`\`\``;
+    const body = fence('[k: string]: number\n"\nhttps://evil.example/secret', "ts");
+    const lead = ["", "   ", "> ", "- ", "1. ", "- > ", "- [ ] ", "- [x] "];
+    const texts = (line: string) =>
+      lead.flatMap((l) => [
+        `${l}${line}\n${body}`,
+        `${body}\n\n${l}${line}`,
+        `${l}${line}\n\n${body}\n\n${l}${line}`,
+      ]);
+    const kept = [
+      "[^1]: see the note",
+      "[^1]: Smith, J. (2020). A title.",
+      "[^2]: (see above)",
+      '[^3]: "Quoted" words',
+      "[^1]: see\tthe note",
+      "[^1]: see [the] note",
+      "[^1] see below",
+      "[a]",
+      "[a [b]]: /u",
+    ];
+    for (const k of kept)
+      for (const t of texts(k)) {
+        assert.deepEqual(code(t), [body], JSON.stringify(t));
+        const out = inert(t);
+        assert.ok(out.includes(body), JSON.stringify(out));
+        assert.equal(heldAlready(out, READ), true, JSON.stringify(out));
+      }
+    const dropped = [
+      "[^1]: https://x.example",
+      '[^1]: https://x.example "Title"',
+      '[^1]: https://x.example\n"Title\ncontinues"',
+      "[^1]: https://x.example\n  'Title'",
+      "[^1]: https://x.example\n(Title)",
+      "[^1]:\nhttps://x.example",
+      "[^1]: <https://x.example>",
+      "[^1]: <see the note>",
+      "[^1]: note",
+      '[^1]: see "the note"',
+      "[^1]: see (the note)",
+      '[^1]: /u\t"t"',
+      "[^1]: see\\\tmore",
+      "[^1]: see\\ more",
+      // marked trims the end of a list's last item, a no-break space too: `1. [^1]: see` is a definition.
+      "[^1]: see \u00a0",
+      // markdown-it reads a destination on past a no-break space.
+      "[^1]: see\u00a0more",
+      "[a\\]b]: /u",
+      "[^1\nnote]: /u",
+      "[^1\\\n]: /u",
+      "[ ] [^1]: https://x.example",
+    ];
+    for (const d of dropped)
+      for (const t of texts(d)) {
+        assert.deepEqual(code(t), [], JSON.stringify(t));
+        assert.equal(inert(t), held(t), JSON.stringify(t));
+      }
   });
 
   it("rounds 7 and 8: whatever main stripped or defanged, the code strips and defangs (a frozen copy of main)", () => {

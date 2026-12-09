@@ -19,9 +19,15 @@
 // that could open an HTML block. None anywhere in a text with a lone carriage return (a line ending to some
 // readers only). A `]:` anywhere may end a link definition's label, so no span anywhere: a definition can
 // turn brackets in any paragraph into a link. Its label or title can run over lines, through a fence (marked
-// reads `[a]: /u "` and a fence after it so), so no fence either if any line outside the fences found starts
-// with `[` once its quote and list markers and indentation are off: a definition can start nowhere else.
-// Without such a line the fences stay, whatever `]:` they hold (an index signature, a slice).
+// reads `[a]: /u "` and a fence after it so), so no fence either if a definition could start on any line
+// outside the fences found: one that starts with `[` once its quote and list markers, its indentation and a
+// task item's checkbox are off (a definition can start nowhere else), unless reading it as one fails on that
+// line, in markdown-it's `reference` rule and in marked's `def` pattern alike. It fails on a `[` in the label,
+// a label whose `]` has no `:` after it, or after the `]:` a destination and then, on the line, text that
+// starts with neither a title's opening nor a space of any kind (`[^1]: see the note`). A label, destination or
+// title that may go on to the next line, a destination in `<…>` (it may hold spaces) or one ending in a
+// backslash counts as a definition. Without such a line the fences stay, whatever `]:` they hold (an index
+// signature, a slice).
 //
 // No code in a paragraph (lines between blank lines: nothing but spaces and tabs on them) with any of: a
 // backtick without its partner on its line, a run of two or more backticks, a span that doesn't start a word,
@@ -51,6 +57,14 @@ const SPAN_LEAD = /^[([*_]*$/;
 const BLANK = /^[ \t]*$/;
 /** In a paragraph, anything that makes its spans uncertain (see the header). */
 const UNSURE = /``|\\`|<(?![ \t]|$)|\][([:]/m;
+/** A task item's checkbox, which marked drops before reading the item. */
+const TASK = /^\[[ xX]\][ \t]/;
+/**
+ * After a link definition's `]:` and the spaces after it, what makes it fail on the line: a destination (not
+ * `<…>`, nor one ending in a backslash), spaces, then a character no title starts with (`"`, `'`, `(`) that
+ * isn't a space of any kind either (marked trims a list item's end, Unicode spaces too).
+ */
+const NO_DEFINITION = /^(?!<)[^ \t]*[^ \t\\][ \t]+[^\s"'(]/;
 
 interface Line {
   start: number;
@@ -67,8 +81,28 @@ export function codeRanges(text: string): Range[] {
   // A `]:` may end a link definition's label: no spans, and no fences if a definition can start outside them.
   const defs = text.includes("]:");
   const { ranges, fenced } = blocks(lines, !defs);
-  if (defs && lines.some((l, i) => !fenced.has(i) && afterContainers(l.text).startsWith("["))) return [];
+  if (defs && lines.some((l, i) => !fenced.has(i) && mayStartDefinition(l.text))) return [];
   return ranges;
+}
+
+/**
+ * Whether a link definition could start on `line` (see the header): it starts with `[` once its containers,
+ * indentation and checkboxes are off, and reading it as one doesn't fail on the line. Modelled on markdown-it's
+ * `reference` rule and marked's `def` pattern; whatever either may read on the next line counts.
+ */
+function mayStartDefinition(line: string): boolean {
+  let s = afterContainers(line);
+  while (TASK.test(s)) s = afterContainers(s.slice(3));
+  if (!s.startsWith("[")) return false;
+  let i = 1;
+  for (; i < s.length && s[i] !== "]"; i++) {
+    if (s[i] === "[") return false;
+    if (s[i] === "\\") i++;
+  }
+  // The label may go on to the next line.
+  if (i >= s.length) return true;
+  if (s[i + 1] !== ":") return false;
+  return !NO_DEFINITION.test(s.slice(i + 2).replace(/^[ \t]+/, ""));
 }
 
 /**
