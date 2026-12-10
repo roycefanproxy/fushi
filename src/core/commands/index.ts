@@ -67,6 +67,7 @@ import {
   revokeTokensOf,
   type SessionRow,
   saveCommandList,
+  setChatFloor,
   setGroupStatus,
   setupTokensOnMessage,
   stopCards,
@@ -123,6 +124,9 @@ function probeToken(chatId: string): CardToken {
 
 /** FUSHI added to groups this close together (a burst redelivered after fushid was down) is decided together. */
 export const SETUP_BATCH_MS = 3000;
+/** `/fushi new`'s word on its floor (owner decision 2026-12-11), in every answer. */
+export const FLOOR_LINE =
+  "Nothing from before this point is read back into a conversation here: not its history, and a reply to an earlier message starts without it.";
 /** A setup card's buttons work this long (`/fushi groups <n>` reissues). */
 export const SETUP_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 /** The kill switch's confirmation card's Start works this long. */
@@ -663,7 +667,10 @@ export class OwnerCommandHandler implements OwnerCommands {
 
   /**
    * `/fushi new`: our DM's conversations that read outside content are closed, so the next message starts a
-   * clean one (with the owner's own environment, the web and its grants: safeguards §4 step 4).
+   * clean one (with the owner's own environment, the web and its grants: safeguards §4 step 4). It is a hard
+   * boundary (owner decision 2026-12-11): the chat's floor moves to now, so nothing from before it is read
+   * back into a conversation here (`chat_history`, a quote, a closed conversation's route), whatever it
+   * closed. Memory facts and topic entries keep their own marks.
    */
   async #newConversation(c: Ctx): Promise<Done> {
     if (!this.#o.conversations) {
@@ -673,16 +680,32 @@ export class OwnerCommandHandler implements OwnerCommands {
     const n = this.#o.conversations.closeMarked(c.event.chatId, c.event.senderId);
     // Skills management: a conversation running with the skills it started with, before a change.
     const m = this.#o.conversations.closeStale?.(c.event.chatId, c.event.senderId) ?? 0;
+    // The command's own platform time is the floor for what is read back; the closes come before `setAt`.
+    const setAt = this.#now();
+    const sent = c.event.sentAt === undefined ? Number.NaN : Date.parse(c.event.sentAt);
+    setChatFloor(this.#o.db, {
+      chatId: c.event.chatId,
+      at: Number.isFinite(sent) ? new Date(sent) : setAt,
+      setAt,
+      by: c.event.senderId,
+    });
+    const them = (k: number) => (k === 1 ? "the conversation" : `${k} conversations`);
+    const marked =
+      n > 0
+        ? `Closed ${them(n)} here that read outside content: your next message starts a clean one. A turn still running there was stopped, and its scratch files are gone.`
+        : "";
     const skills =
       m > 0
-        ? `${n > 0 ? " Also closed" : "Closed"} ${m === 1 ? "the conversation" : `${m} conversations`} here that ran with the skills ${m === 1 ? "it" : "they"} started with before your skills change${n > 0 ? "." : ": your next message starts one with the skills the lock gives now. A reply to one of its messages still goes back to it. Coding sessions and job runs stay as they are."}`
+        ? n > 0
+          ? `Also closed ${them(m)} here that ran with the skills ${m === 1 ? "it" : "they"} started with before your skills change.`
+          : `Closed ${them(m)} here that ran with the skills ${m === 1 ? "it" : "they"} started with before your skills change: your next message starts one with the skills the lock gives now.`
         : "";
+    const head =
+      n + m > 0
+        ? [marked, skills].filter((x) => x !== "").join(" ")
+        : "Nothing here read outside content, so no conversation was closed.";
     await this.#say(
-      n > 0
-        ? `Closed ${n === 1 ? "the conversation" : `${n} conversations`} here that read outside content: your next message starts a clean one. A turn still running there was stopped, and its scratch files are gone; a reply to one of its messages still goes back to it. Coding sessions and job runs stay as they are.${skills}`
-        : m > 0
-          ? skills.trim()
-          : "Nothing here read outside content: your next message carries on as usual.",
+      `${head} ${FLOOR_LINE}${n + m > 0 ? " Coding sessions and job runs stay as they are." : ""}`,
     );
     return { outcome: "done", refs: { closed: n, ...(m > 0 ? { stale: m } : {}) } };
   }

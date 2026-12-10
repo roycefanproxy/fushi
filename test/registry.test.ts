@@ -64,6 +64,7 @@ const TABLES = [
   "briefs",
   "card_tokens",
   "chat_cursors",
+  "chat_floors",
   "chat_messages",
   "command_lists",
   "command_messages",
@@ -1058,6 +1059,8 @@ describe("registry: squashed baseline", () => {
       "session_service_hints",
       // Migration 33: tools' health.
       "tool_health",
+      // Migration 34: each chat's floor at its last `/fushi new`.
+      "chat_floors",
     ];
     assert.deepEqual(
       Object.keys(got.tables).sort(),

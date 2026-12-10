@@ -791,7 +791,7 @@ describe("fushid's start: what the last fushid's sessions left recorded", () => 
         realKills: true,
         extra: {
           sweepReads: { members: memberTable, tags: async () => undefined },
-          ownerLine: (t) => lines.push(t),
+          ownerLine: (t) => lines.push(typeof t === "string" ? t : t.text),
         },
       });
       failing.mgr.reconcileAtStart();

@@ -471,6 +471,12 @@ export type OutboundMessage =
        * links inside code as written. Shown instead of `text`, verbatim, wherever code doesn't render.
        */
       strict?: string;
+      /**
+       * One of fushid's closed templates (`fixedText`, src/core/replychecks/fixed.ts): the outbox records it
+       * on the row, so the line reads back clean, and takes it off before the message is stored or sent.
+       * An adapter never sees it.
+       */
+      fixed?: string;
     }
   | {
       form: "status";

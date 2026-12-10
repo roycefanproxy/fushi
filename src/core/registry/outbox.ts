@@ -31,6 +31,11 @@ export interface OutboxRow {
   unreact: UnreactState | undefined;
   /** Answers the owner's explicit instruction (see `SendOrigin`): the only sends a `post_only` group takes. */
   ownerInstructed: boolean;
+  /**
+   * The closed template this row sent (src/core/replychecks/fixed.ts), recorded from the template when the
+   * row was written or last edited; undefined for any other message and for rows from before it.
+   */
+  fixedLine: string | undefined;
   createdAt: string;
   updatedAt: string;
 }
@@ -54,6 +59,7 @@ interface DbRow {
   reaction_id: string | null;
   unreact: UnreactState | null;
   owner_instructed: number;
+  fixed_line: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -78,6 +84,7 @@ function rowOf(r: DbRow): OutboxRow {
     reactionId: r.reaction_id ?? undefined,
     unreact: r.unreact ?? undefined,
     ownerInstructed: r.owner_instructed === 1,
+    fixedLine: r.fixed_line ?? undefined,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };
@@ -94,6 +101,8 @@ export interface NewOutboxRow {
   payload: unknown;
   /** Only the reply path sets it, for a turn the owner's own message started. */
   ownerInstructed?: boolean;
+  /** The closed template the message is (the outbox's `fixedLineOf`), never set from the text. */
+  fixedLine?: string;
   at: Date;
 }
 
@@ -101,8 +110,8 @@ export interface NewOutboxRow {
 export function insertOutbox(db: Db, r: NewOutboxRow): OutboxRow {
   const at = r.at.toISOString();
   db.prepare(
-    `INSERT INTO outbox (idempotency_key, origin, chat_id, target, session_id, episode_id, kind, payload, owner_instructed, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (idempotency_key) DO NOTHING`,
+    `INSERT INTO outbox (idempotency_key, origin, chat_id, target, session_id, episode_id, kind, payload, owner_instructed, fixed_line, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (idempotency_key) DO NOTHING`,
   ).run(
     r.key,
     r.origin,
@@ -113,6 +122,7 @@ export function insertOutbox(db: Db, r: NewOutboxRow): OutboxRow {
     r.kind,
     JSON.stringify(r.payload),
     r.ownerInstructed === true ? 1 : 0,
+    r.fixedLine ?? null,
     at,
     at,
   );
@@ -348,12 +358,20 @@ export function lastSentOfEpisode(db: Db, episodeId: string, chatId: string): Ou
   return r ? rowOf(r) : undefined;
 }
 
-export function countOutboxEdit(db: Db, outboxId: number, payload: unknown, at: Date): void {
-  db.prepare("UPDATE outbox SET edits = edits + 1, payload = ?, updated_at = ? WHERE outbox_id = ?").run(
-    JSON.stringify(payload),
-    at.toISOString(),
-    outboxId,
-  );
+/**
+ * An edit of the row's message: its new payload, and the closed template it now is (undefined: none, so a
+ * fixed line edited into anything else reads back as any other line).
+ */
+export function countOutboxEdit(
+  db: Db,
+  outboxId: number,
+  payload: unknown,
+  at: Date,
+  fixedLine?: string,
+): void {
+  db.prepare(
+    "UPDATE outbox SET edits = edits + 1, payload = ?, fixed_line = ?, updated_at = ? WHERE outbox_id = ?",
+  ).run(JSON.stringify(payload), fixedLine ?? null, at.toISOString(), outboxId);
 }
 
 /** Outbox rows kept this long after their last change (edits reach back to a week-old episode's messages). */

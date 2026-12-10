@@ -740,12 +740,20 @@ describe("sessions: a crash mid-turn loses no message (follow-ups Q2, G2)", () =
     assert.match(p, /long task/);
     // A crash during the resumed turn counts once: it comes back; a second crash drops it, told to the owner.
     const notes: string[] = [];
-    const h3 = harness({ db: h2.db, home: h2.home, extra: { ownerLine: (t) => notes.push(t) } });
+    const h3 = harness({
+      db: h2.db,
+      home: h2.home,
+      extra: { ownerLine: (t) => notes.push(typeof t === "string" ? t : t.text) },
+    });
     h3.mgr.reconcileAtStart();
     assert.equal(rows(h3, sid)[0]?.restarted, 1);
     h3.mgr.deliverQueued();
     await until(() => h3.sdk.queries.length === 1 && h3.sdk.last.prompts.length === 1);
-    const h4 = harness({ db: h3.db, home: h3.home, extra: { ownerLine: (t) => notes.push(t) } });
+    const h4 = harness({
+      db: h3.db,
+      home: h3.home,
+      extra: { ownerLine: (t) => notes.push(typeof t === "string" ? t : t.text) },
+    });
     h4.mgr.reconcileAtStart();
     assert.deepEqual(
       rows(h4, sid).map((r) => r.status),

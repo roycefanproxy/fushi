@@ -137,8 +137,8 @@ describe("what taint changes: the restart at the mark (safeguards §4 step 4)", 
     const texts = h.chat.texts();
     assert.ok(texts.includes("the page says hi"), texts.join("\n"));
     // The owner hears once what changed and why, and how to start clean.
-    assert.equal(texts.filter((t) => t === markLine(WEB)).length, 1, texts.join("\n"));
-    assert.match(markLine(WEB), /\/fushi new/);
+    assert.equal(texts.filter((t) => t === markLine().text).length, 1, texts.join("\n"));
+    assert.match(markLine().text, /\/fushi new/);
     const audited = h.db.prepare("SELECT decision FROM audit WHERE kind = 'session.restart_tainted'").all();
     assert.deepEqual(
       audited.map((r) => r.decision),
@@ -229,7 +229,7 @@ describe("what taint changes: the restart at the mark (safeguards §4 step 4)", 
     assert.ok(!(next.options.tools as string[]).includes("WebFetch"));
     assert.deepEqual(network(next).allowedDomains, []);
     await settle();
-    assert.equal(h.chat.texts().filter((t) => t === markLine(WEB)).length, 1);
+    assert.equal(h.chat.texts().filter((t) => t === markLine().text).length, 1);
   });
 
   it("a mark as a turn begins replaces the warm clean process before anything goes in", async () => {
@@ -412,12 +412,12 @@ describe("what taint changes: the owner hears it exactly once", () => {
     again.emit(success());
     await until(() => getSession(h.db, sid)?.turn === "finished");
     await settle();
-    assert.equal(h.chat.texts().filter((t) => t === markLine(WEB)).length, 1, h.chat.texts().join("\n"));
+    assert.equal(h.chat.texts().filter((t) => t === markLine().text).length, 1, h.chat.texts().join("\n"));
   });
 
   it("a job run's line goes to the owner's DM (its own lines are held back)", async () => {
     const owner: string[] = [];
-    const h = harness({ extra: { ownerLine: (t) => owner.push(t) } });
+    const h = harness({ extra: { ownerLine: (t) => owner.push(typeof t === "string" ? t : t.text) } });
     const sid = h.mgr.start({
       episodeId: "ej",
       chatId: DM,
@@ -438,6 +438,6 @@ describe("what taint changes: the owner hears it exactly once", () => {
     q.emit(success());
     await until(() => getSession(h.db, sid)?.turn === "finished");
     await settle();
-    assert.deepEqual(owner, [markLine(WEB)]);
+    assert.deepEqual(owner, [markLine().text]);
   });
 });

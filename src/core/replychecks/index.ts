@@ -2,6 +2,7 @@
 // overlap check, and the outbox (idempotency keys, at-most-once, the stop flag, the restart resend).
 export * from "./checks.ts";
 export * from "./fields.ts";
+export * from "./fixed.ts";
 export * from "./outbox.ts";
 export * from "./path.ts";
 export * from "./port.ts";

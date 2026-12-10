@@ -2402,7 +2402,7 @@ function sessionsAndRouting(
     // Upgrades (§2.6, §2.9): a coding turn held for the upgrade, a message dropped after a second crash,
     // and why the last fushid shut down, for the resume note.
     startHeld: (sessionId) => b.upgradeLate.startHeld?.(sessionId),
-    ownerLine: (text) => void ownerDm.send({ form: "text", text }),
+    ownerLine: (line) => void ownerDm.send(typeof line === "string" ? { form: "text", text: line } : line),
     shutdownWhy: () => shutdownWhy,
     onMisrouted: (sessionId, reason, dedupId) =>
       notices.ask(

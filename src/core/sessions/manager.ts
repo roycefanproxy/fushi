@@ -81,6 +81,7 @@ import {
   updateSession,
 } from "../registry/index.ts";
 import { builtinIdentifiers, compileIdentifiers } from "../replychecks/checks.ts";
+import { fixedText } from "../replychecks/fixed.ts";
 import { linkKey } from "../replychecks/links.ts";
 import { type ReplyOutcome, ReplyPath, type ReplyRequest, type TurnOut } from "../replychecks/path.ts";
 import { SessionReads } from "../replychecks/reads.ts";
@@ -131,7 +132,6 @@ import { type Clock, cardWait, onStreamEvent, progressFor, turnLine } from "./ma
 import { builtinsFor } from "./manager-tools.ts";
 import type { RunningTurn } from "./manager-types.ts";
 import {
-  BACKGROUND_NOTICE,
   type DeliverResult,
   FOLLOWUP_PULL_WAIT_MS,
   FOLLOWUP_TIME_LEFT_MS,
@@ -1100,7 +1100,7 @@ export class SessionManager implements SessionsForRouter {
     if (!hasVariant(live.profile)) return;
     const t = live.turn;
     if (t) live.markLineDue = true;
-    else this.#o.ownerLine?.(markLine(live.integrity.sources[0]));
+    else this.#o.ownerLine?.(markLine());
     this.#o.audit.write({
       actor: live.sessionId,
       kind: "session.tainted",
@@ -2272,7 +2272,7 @@ export class SessionManager implements SessionsForRouter {
     if (live.turn !== t || t.interrupted || t.bgNoticeSent) return;
     t.bgNoticeSent = true;
     const info = t.out.info;
-    void t.out.line(BACKGROUND_NOTICE, {
+    void t.out.line(fixedText("background"), {
       ...(info.replyTo ? { replyTo: info.replyTo } : {}),
       ...(info.asker ? { mention: info.asker } : {}),
     });
@@ -2418,7 +2418,7 @@ export class SessionManager implements SessionsForRouter {
    */
   #timeLimit(live: Live): void {
     if (!live.turn) return;
-    live.turn.stopLine = "Stopped: time limit.";
+    live.turn.stopLine = fixedText("timeLimit");
     this.#interrupt(live, "stopped: time limit", false);
   }
 
@@ -2858,7 +2858,7 @@ export class SessionManager implements SessionsForRouter {
     const marked = (): Promise<unknown> => {
       if (!live.markLineDue) return Promise.resolve();
       delete live.markLineDue;
-      const line = markLine(live.integrity.sources[0]);
+      const line = markLine();
       if (!live.job) return t.out.line(line);
       this.#o.ownerLine?.(line);
       return Promise.resolve();

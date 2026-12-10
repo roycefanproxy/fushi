@@ -9,6 +9,7 @@
 // outflow the owner approves on one card that shows them verbatim (src/core/research/card.ts). Pure; it
 // reads only the profile registry (which has no runtime imports): the reply path uses its texts too.
 
+import { type FixedText, fixedText } from "../replychecks/fixed.ts";
 import { profileDef, type SessionProfile, writtenQuestions } from "./profile-registry.ts";
 
 /** fushid's tools as a session calls them (`mcpName` in ./profiles.ts; a test checks they agree). */
@@ -57,11 +58,12 @@ export function restartedInput(source: string | undefined): string {
 }
 
 /**
- * fushid's line in the owner's DM when an owner session is first marked (safeguards §4 step 4): what
- * changed, why, and how to start clean.
+ * fushid's line in the owner's DM when an owner session is first marked (safeguards §4 step 4): what still
+ * works, what changed, and how to start clean (owner decision 2026-12-11). A closed template: it names no
+ * source, so a session that reads it back isn't marked by it.
  */
-export function markLine(source: string | undefined): string {
-  return `This conversation read outside content (${source ?? "outside content"}), so it now runs with outside-content limits: no network or web, folder grants paused, and nothing it writes goes out on its own. \`/fushi new\` starts a clean conversation.`;
+export function markLine(): FixedText {
+  return fixedText("markNotice");
 }
 
 /** fushid's own line in the owner's DM, once per turn in which an outflow was refused. */

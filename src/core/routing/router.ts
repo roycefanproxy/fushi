@@ -35,6 +35,8 @@ import {
   addAnchors,
   anchorsOf,
   askByMessage,
+  beforeFloor,
+  chatFloor,
   chatMessage,
   closeEpisodeRow,
   countAlertEpisodes,
@@ -62,6 +64,7 @@ import {
   openChatEpisode,
   openEpisodes,
   openSessionOfEpisode,
+  outboxSentMessage,
   pruneChatMessages,
   recentMessages,
   recordChatMessage,
@@ -69,6 +72,7 @@ import {
   recordDecision,
   reopenEpisode,
   resolveAsk,
+  type SessionProfile,
   setAskMessage,
   setChatMessageText,
   setEpisodeSummary,
@@ -79,6 +83,7 @@ import {
   touchPerson,
   touchTopic,
 } from "../registry/index.ts";
+import { fixedText } from "../replychecks/fixed.ts";
 import type { ChatPort, DeliverResult, SessionsForRouter } from "../sessions/manager.ts";
 import { hasVariant } from "../sessions/profile-registry.ts";
 import {
@@ -535,8 +540,13 @@ export class ChatRouter implements Router {
     }
     await this.#flushExpired(c.chatId);
     this.#ack(c);
-    // What it quotes, walked up the chain (same chat only), for the session and the model step.
-    const chain = await this.#quoteChain(e);
+    // What it quotes, walked up the chain (same chat only), for the session and the model step; never past
+    // the chat's last `/fushi new` (owner decision 2026-12-11), but for a reply to what that leaves as it was:
+    // a coding session's or a job run's message, or FUSHI's routing question.
+    const floor = chatFloor(db, c.chatId);
+    const kept = c.parentId !== undefined && this.#untouchedByNew(c.chatId, c.parentId);
+    const { chain, parentBeforeFloor } = await this.#quoteChain(e, kept ? undefined : floor?.at);
+    if (parentBeforeFloor) this.#dropQuote(c);
     if (chain) {
       c.turn.quoteChain = chain;
       const parent = chain.findLast((x) => !x.root);
@@ -579,7 +589,9 @@ export class ChatRouter implements Router {
       const ep = episodeByThread(db, c.chatId, c.threadId);
       return ep ? this.#continue(c, ep, "thread") : this.#new(c, "thread", { chat: true });
     }
-    // 3: the reply chain (a reply to FUSHI's question was its answer, above).
+    // 3: the reply chain (a reply to FUSHI's question was its answer, above). A quote of a message from
+    // before the chat's last `/fushi new` was dropped above; a conversation closed by then isn't taken up
+    // again (`#continue`).
     for (const id of [c.parentId, c.rootId]) {
       if (!id) continue;
       if (askByMessage(db, c.chatId, id)) continue;
@@ -641,11 +653,16 @@ export class ChatRouter implements Router {
   /**
    * The messages `e` quote-replies, oldest first: its parent, that one's parent, … up to `QUOTE_DEPTH`, then
    * the reply chain's first message (`rootId`) if not already among them. Each is read from the registry,
-   * else through the adapter (same chat only); a message that can't be read ends the walk. Undefined when
-   * `e` quotes nothing.
+   * else through the adapter (same chat only); a message that can't be read ends the walk. `chain` is
+   * undefined when `e` quotes nothing. Nothing from before the chat's `floor` (its last `/fushi new`) is in
+   * it: a message from before it, or one FUSHI can't date, ends the walk, and `parentBeforeFloor` says the
+   * quoted message itself is one (owner decision 2026-12-11).
    */
-  async #quoteChain(e: MessageEvent): Promise<QuoteEntry[] | undefined> {
-    if (!e.parentId) return undefined;
+  async #quoteChain(
+    e: MessageEvent,
+    floor: Date | undefined,
+  ): Promise<{ chain: QuoteEntry[] | undefined; parentBeforeFloor: boolean }> {
+    if (!e.parentId) return { chain: undefined, parentBeforeFloor: false };
     const newestFirst: QuoteEntry[] = [];
     const walked = new Set<string>([e.messageId]);
     let rootId = e.rootId;
@@ -653,6 +670,11 @@ export class ChatRouter implements Router {
     for (let depth = 0; next !== undefined && depth < QUOTE_DEPTH && !walked.has(next); depth++) {
       walked.add(next);
       const got = await this.#quoted(e.chatId, e.chatKind, next);
+      const sentAt = got?.entry.sentAt ?? this.#sentAt(e.chatId, next);
+      if (beforeFloor(floor, sentAt)) {
+        if (depth === 0) return { chain: undefined, parentBeforeFloor: true };
+        break;
+      }
       if (!got) break;
       newestFirst.push(got.entry);
       rootId ??= got.rootId;
@@ -660,9 +682,53 @@ export class ChatRouter implements Router {
     }
     if (rootId !== undefined && !walked.has(rootId)) {
       const got = await this.#quoted(e.chatId, e.chatKind, rootId);
-      if (got) newestFirst.push({ ...got.entry, root: true });
+      if (got && !beforeFloor(floor, got.entry.sentAt)) newestFirst.push({ ...got.entry, root: true });
     }
-    return newestFirst.reverse();
+    return { chain: newestFirst.reverse(), parentBeforeFloor: false };
+  }
+
+  /**
+   * Whether a message is one `/fushi new` leaves as it was, so a reply to it keeps today's routing and quote
+   * whenever it was sent: FUSHI's routing question (an ask), or a message of a coding session's or a job
+   * run's conversation (the command never closes those).
+   */
+  #untouchedByNew(chatId: string, messageId: string): boolean {
+    if (askByMessage(this.#o.db, chatId, messageId) !== undefined) return true;
+    const ep = this.#episodeOfMessage(chatId, messageId);
+    return ep?.origin === "coding" || ep?.origin === "job";
+  }
+
+  /**
+   * When a message of the chat was sent, as FUSHI recorded it (the router's row, else the outbox row that
+   * sent one of FUSHI's own), or undefined.
+   */
+  #sentAt(chatId: string, messageId: string): string | undefined {
+    return (
+      chatMessage(this.#o.db, chatId, messageId)?.sentAt ??
+      outboxSentMessage(this.#o.db, chatId, messageId)?.createdAt
+    );
+  }
+
+  /**
+   * A quote-reply to a message from before the chat's last `/fushi new` (owner decision 2026-12-11): the
+   * message is routed as if it quoted nothing (no reply chain or thread back to an old conversation, and no
+   * quoted text, so nothing of it marks), and fushid says so in one fixed line.
+   */
+  #dropQuote(c: Ctx): void {
+    c.parentId = undefined;
+    c.rootId = undefined;
+    c.threadId = undefined;
+    const { quoted: _, quoteChain: __, ...turn } = c.turn;
+    c.turn = turn;
+    void this.#o.chat
+      ?.send(c.chatId, fixedText("quoteBeforeNew"), c.messageId ? { replyTo: c.messageId } : {})
+      .catch(() => undefined);
+    this.#o.audit.write({
+      actor: c.sender,
+      kind: "routing.floor",
+      decision: "quote_dropped",
+      refs: { chatId: c.chatId, messageId: c.messageId ?? null },
+    });
   }
 
   async #quoted(
@@ -820,6 +886,26 @@ export class ChatRouter implements Router {
     } = {},
   ): Promise<RouteResult> {
     const db = this.#o.db;
+    // `/fushi new` is a hard boundary (owner decision 2026-12-11): a conversation closed by the time it ran
+    // is never taken up again (an ID it held, its thread), so its mark can't come back; the message is chat
+    // instead. A coding session's or a job run's conversation is left as it was, as the command leaves them.
+    const floor = chatFloor(db, c.chatId);
+    if (
+      found.status === "closed" &&
+      found.origin !== "coding" &&
+      found.origin !== "job" &&
+      floor !== undefined &&
+      (found.closedAt === undefined || Date.parse(found.closedAt) <= floor.setAt.getTime())
+    ) {
+      // The thread stays the old conversation's: the new one doesn't take it over.
+      c.threadId = undefined;
+      return this.#fresh(c, method, {
+        ...(o.modelMs === undefined ? {} : { modelMs: o.modelMs }),
+        ...(o.candidates ? { candidates: o.candidates } : {}),
+        ...(o.correctedFrom ? { correctedFrom: o.correctedFrom } : {}),
+        audit: { ...o.audit, beforeFloor: found.episodeId },
+      });
+    }
     let ep = found;
     const idleMs = c.at.getTime() - Date.parse(ep.lastActivityAt);
     if (ep.status === "closed") reopenEpisode(db, ep.episodeId, c.at);
@@ -1297,21 +1383,27 @@ export class ChatRouter implements Router {
   }
 
   /**
-   * `/fushi new` (safeguards §4 step 4): closes the chat's open conversations whose session read outside
-   * content and runs in its profile's tainted variant (the owner's), chat and labelled ones, threads
-   * included, so the owner's next message starts a clean one. Never a coding session's episode (closed by
-   * the coding desk only: its tree and branch) or a job run's. A quote-reply to one of their messages, or an
-   * ID they hold, still takes it back there, marked. Returns how many it closed.
+   * `/fushi new` (safeguards §4 step 4): closes the chat's open conversations any of whose sessions read
+   * outside content in a profile with a tainted variant (the owner's), chat and labelled ones, threads
+   * included, so the owner's next message starts a clean one. That counts one whose marked session already
+   * ended while the conversation stayed open (its next session would start marked from it). Never a coding
+   * session's episode (closed by the coding desk only: its tree and branch) or a job run's. The command then sets the chat's floor, so
+   * nothing takes the owner back into one: a quote-reply to one of their messages starts without it, and an
+   * ID or thread they hold starts a new conversation (`#continue`). Returns how many it closed.
    */
   closeMarked(chatId: string, by: string): number {
     const db = this.#o.db;
     const open = db
       .prepare("SELECT episode_id FROM episodes WHERE chat_id = ? AND status = 'open'")
       .all(chatId) as Array<{ episode_id: string }>;
+    const marked = db.prepare(
+      "SELECT profile FROM sessions WHERE episode_id = ? AND outside_content = 1 AND job_id IS NULL",
+    );
     let n = 0;
     for (const { episode_id } of open) {
-      const s = openSessionOfEpisode(db, episode_id);
-      if (s?.outsideContent !== true || !hasVariant(s.profile) || s.jobId !== undefined) continue;
+      if (openSessionOfEpisode(db, episode_id)?.jobId !== undefined) continue;
+      const profiles = marked.all(episode_id) as Array<{ profile: SessionProfile }>;
+      if (!profiles.some((p) => hasVariant(p.profile))) continue;
       const ep = getEpisode(db, episode_id);
       if (!ep || ep.origin === "coding" || ep.origin === "job") continue;
       this.#close(ep, by, this.#now());

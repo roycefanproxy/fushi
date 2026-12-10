@@ -31,6 +31,7 @@ import type { RunProcesses, SweepReads } from "../process/tree.ts";
 import type { Emit, EventHub } from "../protocol/hub.ts";
 import type { AckScope, Db, SessionProfile } from "../registry/index.ts";
 import type { IdentifierPattern } from "../replychecks/checks.ts";
+import { FIXED_LINES, type FixedText } from "../replychecks/fixed.ts";
 import { MESSAGES_PER_TURN, type PlatformChecks, type TurnInfo, type TurnOut } from "../replychecks/path.ts";
 import type { ChatPort } from "../replychecks/port.ts";
 import type { ResearchCardAsk, ResearchCardResult } from "../research/card.ts";
@@ -66,7 +67,7 @@ export const RESTARTED_NOTE =
 export const UNSENT_NUDGE =
   "[fushid] Your turn ended without calling `mcp__fushi__reply`, so nobody in the chat saw what you wrote. If it was meant for them, send it now with `mcp__fushi__reply`. If it was a private note, do nothing.";
 /** What the asker reads once when background work outlives `sessions.backgroundLimitMinutes`. */
-export const BACKGROUND_NOTICE = "Still working on it in the background…";
+export const BACKGROUND_NOTICE = FIXED_LINES.background;
 /** After an interrupt, this long without a `result`: `close()` and SIGKILL to the process group. */
 export const INTERRUPT_GRACE_MS = 5_000;
 /** How long a reply, or the turn's last message, waits for the progress card to collapse before going out. */
@@ -448,8 +449,11 @@ export interface SessionManagerOptions {
    * turn's end, a session stop or kill, and the kill switch.
    */
   clearAcks?: (scope: AckScope, reason: string, after?: Promise<unknown>) => void;
-  /** A line in the owner's DM from fushid (a message dropped after a second crash, §2.9). */
-  ownerLine?: (text: string) => void;
+  /**
+   * A line in the owner's DM from fushid (a message dropped after a second crash, §2.9; the mark notice of a
+   * job run): text, or a closed template, which reads back clean.
+   */
+  ownerLine?: (line: string | FixedText) => void;
   /**
    * Why the last fushid shut down cleanly, for the resume note ("an upgrade of FUSHI (v0.2.0 → v0.3.0)");
    * undefined: "a restart".
@@ -568,9 +572,9 @@ export interface Turn {
   interrupted?: string;
   /**
    * Interrupted by its time limit or the disk guard: the held reply still goes out, then this line of
-   * fushid's ("Stopped: time limit.", "Stopped: low disk (14 GiB free).").
+   * fushid's ("Stopped: time limit.", a closed template; "Stopped: low disk (14 GiB free).").
    */
-  stopLine?: string;
+  stopLine?: string | FixedText;
   graceTimer?: unknown;
   /** Aborts this turn's manifest calls. */
   tools: AbortController;

@@ -37,6 +37,7 @@ import {
   type SessionText,
   textFields,
 } from "./fields.ts";
+import { FIXED_LINES, type FixedText, fixedText } from "./fixed.ts";
 import { HELD_NOTE, heldLinks, STRIPPED_NOTE, stripLinkQueries } from "./links.ts";
 import type { ChatPort } from "./port.ts";
 import type { SessionReads } from "./reads.ts";
@@ -75,8 +76,7 @@ const REACTIONS: ReadonlySet<string> = new Set([
 
 export const APPROVAL_REFUSAL =
   "approvals are cards only fushid makes: describe the action in text and it asks the owner (a risky tool call asks by itself)";
-export const FALLBACK_NOTE =
-  "I can't post my answer here as written: it kept including code or user-level data. Ask the owner if you need the details.";
+export const FALLBACK_NOTE = FIXED_LINES.replyFallback;
 
 /** `held`: past the turn's limit, the message waits for the turn's end (`TurnOut.end`). */
 export type ReplyOutcome =
@@ -632,21 +632,31 @@ export class TurnOut {
     return this.#refusedNow() === undefined;
   }
 
-  /** fushid's own line in the session's chat (an error, a time limit, a post's outcome): no limit, no checks. */
-  async line(text: string, o: { replyTo?: string; mention?: string } = {}): Promise<void> {
+  /**
+   * fushid's own line in the session's chat (an error, a time limit, a post's outcome): no limit, no checks.
+   * A closed template (`fixedText`) keeps its mark for the outbox row, so it reads back clean; with a
+   * mention it is no longer one (a person's name shows in it).
+   */
+  async line(text: string | FixedText, o: { replyTo?: string; mention?: string } = {}): Promise<void> {
     // A job run posts nothing but its held replies, and those only when the run ends well.
     if (this.#holding()) {
       this.#o.log?.(
-        `session ${this.info.sessionId}: line held back in a scheduled run: ${oneLine(text, 120)}`,
+        `session ${this.info.sessionId}: line held back in a scheduled run: ${oneLine(typeof text === "string" ? text : text.text, 120)}`,
       );
       return;
     }
     const chat = this.#o.chat();
     if (!chat) return;
     const caps = chat.capabilities();
+    const fixed = typeof text === "string" ? undefined : text.fixed;
+    const mention = o.mention && caps?.mentions ? { mention: [o.mention] } : undefined;
     const r = await chat.send(
       this.info.chatId,
-      { form: "text", text, ...(o.mention && caps?.mentions ? { mention: [o.mention] } : {}) },
+      {
+        form: "text",
+        text: typeof text === "string" ? text : text.text,
+        ...(mention ?? (fixed !== undefined ? { fixed } : {})),
+      },
       {
         sessionId: this.info.sessionId,
         episodeId: this.info.episodeId,
@@ -1174,7 +1184,7 @@ export class TurnOut {
       };
     }
     await this.#answer(() =>
-      this.line(FALLBACK_NOTE, {
+      this.line(fixedText("replyFallback"), {
         ...(this.info.replyTo ? { replyTo: this.info.replyTo } : {}),
         ...(this.info.asker ? { mention: this.info.asker } : {}),
       }),

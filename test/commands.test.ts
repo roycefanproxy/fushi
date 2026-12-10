@@ -28,6 +28,7 @@ import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
 import {
   type CommandSessions,
+  FLOOR_LINE,
   hhmm,
   OwnerCommandHandler,
   queuedEvent,
@@ -42,6 +43,7 @@ import { KillSwitch } from "../src/core/killswitch/index.ts";
 import { PeopleNotes } from "../src/core/people/index.ts";
 import { EventHub } from "../src/core/protocol/hub.ts";
 import {
+  chatFloor,
   createEpisode,
   enqueueInbound,
   finishRun,
@@ -59,6 +61,7 @@ import {
   recordChatMessage,
   recordOwnerDmChat,
   type SessionRow,
+  setChatFloor,
   setEpisodeLabel,
   updateSession,
 } from "../src/core/registry/index.ts";
@@ -2181,7 +2184,7 @@ describe("owner commands: g. memory, jobs, saved, voice, stickers", () => {
     );
     assert.equal(
       (await s.owner("/fushi new")).said[0],
-      "Nothing here read outside content: your next message carries on as usual.",
+      `Nothing here read outside content, so no conversation was closed. ${FLOOR_LINE}`,
     );
     assert.deepEqual(s.closedMarked, [
       [DM, OWNER],
@@ -2196,9 +2199,44 @@ describe("owner commands: g. memory, jobs, saved, voice, stickers", () => {
     s.staleSkills.push(0);
     assert.equal(
       (await s.owner("/fushi new")).said[0],
-      "Nothing here read outside content: your next message carries on as usual.",
+      `Nothing here read outside content, so no conversation was closed. ${FLOOR_LINE}`,
     );
     assert.match((await s.owner("/fushi help new")).said.join("\n"), /\/fushi new/);
+  });
+
+  it("/fushi new is a hard boundary: chat_history reads nothing from before it (owner decision 2026-12-11)", async () => {
+    const s = setup();
+    await s.msg({ id: "early", chat: "dm", sender: "owner", text: "a question from before" });
+    s.setNow(new Date(NOW.getTime() + MIN));
+    assert.equal(chatFloor(s.db, DM), undefined);
+    // The command's own platform time is the floor, not when fushid got to it; the closes come after.
+    await s.owner("/fushi new", { sentAt: new Date(NOW.getTime() + 30_000) });
+    assert.deepEqual(chatFloor(s.db, DM), {
+      at: new Date(NOW.getTime() + 30_000),
+      setAt: new Date(NOW.getTime() + MIN),
+    });
+    s.setNow(new Date(NOW.getTime() + 2 * MIN));
+    await s.msg({ id: "late", chat: "dm", sender: "owner", text: "a question from after" });
+    const log = new ChatLog({
+      db: s.db,
+      acl: s.acl,
+      adapter: () => s.adapter,
+      now: () => new Date(NOW.getTime() + 3 * MIN),
+    });
+    const last = await log.read(DM, "dm", { limit: 50 });
+    assert.deepEqual(last.ok ? last.entries.map((e) => e.text) : last, ["a question from after"]);
+    const before = await log.read(DM, "dm", { before: f("late") });
+    assert.deepEqual(before.ok ? before.entries : before, []);
+    const around = await log.read(DM, "dm", { around: f("early") });
+    assert.equal(around.ok, false);
+    assert.match(around.ok ? "" : around.reason, /from before the owner's last \/fushi new/);
+    // A later `/fushi new` moves it on; an earlier time never moves it back.
+    s.setNow(new Date(NOW.getTime() + 4 * MIN));
+    await s.owner("/fushi new");
+    const later = { at: new Date(NOW.getTime() + 4 * MIN), setAt: new Date(NOW.getTime() + 4 * MIN) };
+    assert.deepEqual(chatFloor(s.db, DM), later);
+    setChatFloor(s.db, { chatId: DM, at: NOW, by: OWNER });
+    assert.deepEqual(chatFloor(s.db, DM), later);
   });
 
   it("T19: /fushi stats [last] is answered by the usage reports, in the DM", async () => {

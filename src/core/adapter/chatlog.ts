@@ -2,10 +2,11 @@
 // adapter's history read (the capability the start read uses). Only that chat: an anchor message must be
 // in it, and the read never names another. Each entry is labelled (the owner, FUSHI, an alert source, a
 // person; never a raw person ID), its text cut, media as placeholders. A `post_only` chat is never read.
-// The owner's `/fushi` commands and fushid's answers to them are left out (T18).
+// The owner's `/fushi` commands and fushid's answers to them are left out (T18), and so is everything from
+// before the chat's last `/fushi new` (its floor, owner decision 2026-12-11): a read never reaches past it.
 // The session manager adds the per-turn cap, the outside-content mark and the audit record.
 import type { Acl } from "../config/schema.ts";
-import { chatMessage, type Db, isCommandMessage } from "../registry/index.ts";
+import { beforeFloor, chatFloor, chatMessage, type Db, isCommandMessage } from "../registry/index.ts";
 import { cut, framedLines, PersonLabels, shortTime } from "../sessions/prompt.ts";
 import { contentText } from "./content.ts";
 import type { ChatAdapter, ChatKind, MessageEvent, OwnMessage, ReadBack } from "./contract.ts";
@@ -88,19 +89,27 @@ export class ChatLog {
     const now = (this.#o.now ?? (() => new Date()))();
     const back = this.#o.lookBackMs ?? CHAT_LOG_LOOKBACK_MS;
     const anchorId = q.before ?? q.around;
+    // The chat's last `/fushi new`: no read reaches back past it.
+    const floor = chatFloor(this.#o.db, chatId)?.at;
+    const from = (t: number) => new Date(floor === undefined ? t : Math.max(t, floor.getTime()));
     try {
       if (anchorId === undefined) {
         const r = await adapter.readHistory(chatId, {
           chatKind,
-          since: new Date(now.getTime() - back),
+          since: from(now.getTime() - back),
           until: now,
           limit,
           includeOwn: true,
         });
-        return { ok: true, entries: this.#entries(chatId, r.messages, r.own ?? []), more: r.more };
+        return { ok: true, entries: this.#entries(chatId, r.messages, r.own ?? [], floor), more: r.more };
       }
       const anchor = await this.#anchor(adapter, chatId, chatKind, anchorId);
       if (anchor === undefined) return { ok: false, reason: `no message ${anchorId} in this chat` };
+      if (beforeFloor(floor, anchor.at))
+        return {
+          ok: false,
+          reason: `${anchorId} is from before the owner's last /fushi new here: nothing from before it is read back`,
+        };
       const at = anchor.at;
       const t = at.getTime();
       const beforeN = q.around === undefined ? limit : Math.floor((limit - 1) / 2);
@@ -111,12 +120,12 @@ export class ChatLog {
           ? { messages: [], own: [], more: false }
           : await adapter.readHistory(chatId, {
               chatKind,
-              since: new Date(t - back),
+              since: from(t - back),
               until: new Date(t - 1),
               limit: beforeN + CHAT_LOG_SLACK,
               includeOwn: true,
             });
-      const earlier = this.#entries(chatId, prior.messages, prior.own ?? []).filter(
+      const earlier = this.#entries(chatId, prior.messages, prior.own ?? [], floor).filter(
         (e) => e.messageId !== anchorId,
       );
       const before = beforeN === 0 ? [] : earlier.slice(-beforeN);
@@ -131,7 +140,7 @@ export class ChatLog {
         order: "oldest",
         includeOwn: true,
       });
-      const read = this.#entries(chatId, next.messages, next.own ?? []);
+      const read = this.#entries(chatId, next.messages, next.own ?? [], floor);
       // The anchor itself always leads the rest, read by ID when the window missed it (a time the registry
       // took after the send returned can be later than the platform's).
       let self = read.find((e) => e.messageId === anchorId);
@@ -140,8 +149,8 @@ export class ChatLog {
         if (got && got.message.chatId === chatId)
           self =
             got.kind === "other"
-              ? this.#entries(chatId, [got.message], [])[0]
-              : this.#entries(chatId, [], [got.message])[0];
+              ? this.#entries(chatId, [got.message], [], floor)[0]
+              : this.#entries(chatId, [], [got.message], floor)[0];
       }
       const rest = read.filter(
         (e) => e.messageId !== anchorId && !before.some((b) => b.messageId === e.messageId),
@@ -175,8 +184,16 @@ export class ChatLog {
     return row ? { at: new Date(row.sentAt) } : undefined;
   }
 
-  /** People's and FUSHI's messages as entries, oldest first, this chat's only, each once. */
-  #entries(chatId: string, people: readonly MessageEvent[], own: readonly OwnMessage[]): ChatLogEntry[] {
+  /**
+   * People's and FUSHI's messages as entries, oldest first, this chat's only, each once, none from before
+   * the chat's floor (one with no time counts as from before it).
+   */
+  #entries(
+    chatId: string,
+    people: readonly MessageEvent[],
+    own: readonly OwnMessage[],
+    floor: Date | undefined,
+  ): ChatLogEntry[] {
     const acl = this.#o.acl();
     const alert = (sender: string) =>
       acl.alertSources.some((a) => a.id === sender && (a.chats === "all" || a.chats.includes(chatId)));
@@ -185,7 +202,7 @@ export class ChatLog {
     // The owner's commands and fushid's answers to them never reach a session (T18).
     const command = (id: string) => isCommandMessage(this.#o.db, chatId, id);
     for (const m of people) {
-      if (m.chatId !== chatId || seen.has(m.messageId)) continue;
+      if (m.chatId !== chatId || seen.has(m.messageId) || beforeFloor(floor, m.sentAt)) continue;
       seen.add(m.messageId);
       const owner = m.senderId === acl.owner.id && m.tenantId === acl.owner.tenantId;
       if (
@@ -207,7 +224,7 @@ export class ChatLog {
       });
     }
     for (const m of own) {
-      if (m.chatId !== chatId || seen.has(m.messageId)) continue;
+      if (m.chatId !== chatId || seen.has(m.messageId) || beforeFloor(floor, m.sentAt)) continue;
       seen.add(m.messageId);
       if (command(m.messageId)) continue;
       out.push({

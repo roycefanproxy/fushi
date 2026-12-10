@@ -32,33 +32,50 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { FakeAdapter } from "../src/adapters/fake/index.ts";
+import { ChatLog } from "../src/core/adapter/chatlog.ts";
 import { FORWARD_HEAD } from "../src/core/adapter/forward.ts";
 import { imageSize } from "../src/core/adapter/images.ts";
 import { ImageSender, sendableType } from "../src/core/adapter/imagesend.ts";
 import type { ImageTool, SvgTool } from "../src/core/adapter/imagetool.ts";
 import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
-import { aclSchema } from "../src/core/config/schema.ts";
+import { aclSchema, PersonaConfig } from "../src/core/config/schema.ts";
 import { manifestHash } from "../src/core/manifests/hash.ts";
 import type { ToolResult } from "../src/core/manifests/run.ts";
 import { parseToolsYaml, type ToolSpec } from "../src/core/manifests/schema.ts";
-import { getSession, openRegistry } from "../src/core/registry/index.ts";
+import {
+  type Db,
+  decisionsOf,
+  getEpisode,
+  getSession,
+  insertOutbox,
+  markOutboxSent,
+  openRegistry,
+  setChatFloor,
+} from "../src/core/registry/index.ts";
+import { FIXED_LINES, fixedText } from "../src/core/replychecks/fixed.ts";
+import { Outbox, outboxChatPort } from "../src/core/replychecks/outbox.ts";
+import { ChatRouter, type RouteResult, recordingChatPort } from "../src/core/routing/index.ts";
 import { Scheduler } from "../src/core/scheduler/scheduler.ts";
 import type { SessionManagerOptions } from "../src/core/sessions/manager-types.ts";
 import { mcpName } from "../src/core/sessions/profiles.ts";
-import { markLine, restartRefusal } from "../src/core/sessions/ruleoftwo.ts";
+import { TOOL_STATUS_RULE } from "../src/core/sessions/prompt.ts";
+import { markLine, outflowLine, restartRefusal } from "../src/core/sessions/ruleoftwo.ts";
 import { settle } from "./support/clock.ts";
-import type { FakeQuery } from "./support/fake-sdk.ts";
+import { type FakeQuery, init, until } from "./support/fake-sdk.ts";
 import { hole } from "./support/holes.ts";
 import { realPng } from "./support/images.ts";
 import { LARK_ADAPTERS } from "./support/modules.ts";
+import { migratedRegistry } from "./support/registry.ts";
 import {
+  AT,
   DM,
   dm,
   finish,
   type Harness,
   harness,
   OWNER,
+  promptText,
   restarted,
   started,
 } from "./support/sessions-world.ts";
@@ -253,7 +270,7 @@ async function marks(h: Harness, q: FakeQuery, sid: string, source: string | Reg
   assert.deepEqual(network(next), [], "the tainted owner has no network");
   await finish(h, next, sid);
   await settle();
-  assert.ok(h.chat.texts().includes(markLine(first)), "the owner hears it once");
+  assert.ok(h.chat.texts().includes(markLine().text), "the owner hears it once");
 }
 
 const page = async (q: FakeQuery, url: string, text: string) => {
@@ -445,5 +462,493 @@ describe("taint budget (safeguards §6): everyday owner work stays clean", () =>
     const command = 'python3 -c "print(sum([0.4, 0.5, 2.1]) / 3)"';
     assert.equal((await q.pre("Bash", { command }, "b1")).permissionDecision, "allow", "the profile runs it");
     await marks(h, q, sid, "output of python3");
+  });
+});
+
+// ---- A clean start after `/fushi new`, and FUSHI's own fixed lines (owner decision 2026-12-11) ----
+
+/** The ops of a pack change that widens a tool (the 2026-12-10 change). */
+const KEYCHAIN = [{ op: "set", tool: "acme_stats", path: ["keychain"], value: true }];
+
+/** fushid's pack requests as a session sees them: `show` from FUSHI's own records, `change` on a card. */
+const packRequests = {
+  show: () => ({
+    ok: true,
+    text: "acme 1.0.0, installed from packSources.acme. Tools: acme_stats working (checked 09:58), acme_cli failing: likely FUSHI's setup.",
+  }),
+  plan: async () => ({
+    ok: true,
+    plan: {
+      input: { action: "change", pack: "acme", ops: KEYCHAIN, pinned: "f".repeat(64) },
+      shown: {
+        kind: "pack_request",
+        title: "Change pack acme? It widens what FUSHI can do",
+        summary: "acme_stats: keychain: true",
+        detail: "tools.yaml\n+    keychain: true",
+        run: "Apply",
+      },
+      reasons: ["it widens what FUSHI can do: the Keychain"],
+    },
+  }),
+  diagnose: async () => ({ ok: true, text: "acme_stats: working" }),
+} as unknown as NonNullable<SessionManagerOptions["packRequests"]>;
+
+/** How fushid's mark notice read before (it named the first source: a path, a program, a host). */
+const oldMarkLine = (source: string) =>
+  `This conversation read outside content (${source}), so it now runs with outside-content limits: no network or web, folder grants paused, and nothing it writes goes out on its own. \`/fushi new\` starts a clean conversation.`;
+
+/**
+ * The owner's DM end to end for what a conversation reads back: a fake platform that keeps FUSHI's own
+ * messages, the real outbox (so a fixed line's row is marked as fushid marks it), the real router (quote
+ * chains, routes back) and `chat_history` (ChatLog), one clock for all. `/fushi new` is fushid's: the router
+ * closes the marked conversations, then the chat's floor moves to now (test/commands.test.ts checks the
+ * command records it).
+ */
+function dmWorld() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fushi-budget-dm-")));
+  const db = migratedRegistry(join(root, "home", "fushi", "registry", "fushi.sqlite"));
+  let now = new Date(AT);
+  const clock = () => now;
+  const tick = () => {
+    now = new Date(now.getTime() + 1000);
+    return now;
+  };
+  const adapter = new FakeAdapter({
+    store: new RegistryAdapterStore(db),
+    sink: () => {},
+    now: clock,
+    prefix: "lark",
+  });
+  adapter.addDm("oc_dm", "owner", "t1");
+  const outbox = new Outbox({
+    db,
+    out: {
+      send: async (target, message, options) => ({
+        ok: true,
+        sent: await adapter.send(target, message, options),
+      }),
+      edit: async (chatId, messageId) => ({ ok: true, sent: { chatId, messageId } }),
+    },
+    resendWithinMs: () => 3_600_000,
+    now: clock,
+  });
+  const acl = aclSchema(LARK_ADAPTERS).parse({ owner: { id: OWNER, tenantId: "lark:t1" }, chats: [] });
+  const ref: { router?: ChatRouter } = {};
+  const h = harness({
+    db,
+    home: join(root, "home"),
+    persona: PERSONA,
+    chatLog: new ChatLog({ db, acl: () => acl, adapter: () => adapter, now: clock }),
+    extra: {
+      chat: recordingChatPort(
+        outboxChatPort(outbox, () => adapter.capabilities),
+        () => ref.router,
+      ),
+      packRequests,
+    },
+  });
+  const router = new ChatRouter({
+    db,
+    audit: h.audit,
+    acl: () => acl,
+    config: () => PersonaConfig.parse({}).routing,
+    sessions: h.mgr,
+    model: {
+      decide: async () => {
+        throw new Error("no model call in these scenarios");
+      },
+    },
+    chat: {
+      send: async (chatId, message, o) => {
+        const r = await outbox.send(
+          { kind: "chat", chatId, ...(o.replyTo ? { replyTo: o.replyTo } : {}) },
+          message,
+          {
+            origin: "fushid",
+          },
+        );
+        return r.ok ? { ok: true, messageId: r.sent.messageId } : { ok: false, reason: r.reason };
+      },
+    },
+    readMessage: (chatId, messageId) => adapter.readMessage(chatId, messageId),
+    now: clock,
+  });
+  ref.router = router;
+  let n = 0;
+  /** The owner writes in the DM (a quote-reply with `parent`), and fushid routes it. */
+  const owner = async (text: string, o: { parent?: string } = {}) => {
+    tick();
+    const e = adapter.postWhileDown({
+      id: `om_o${++n}`,
+      chat: "oc_dm",
+      sender: "owner",
+      tenant: "t1",
+      text,
+      ...(o.parent ? { parent: adapter.toPlatform(o.parent) } : {}),
+    });
+    const before = h.sdk.queries.length;
+    const r = await router.handle({
+      event: e,
+      decision: { kind: "allow", profile: "owner", outsideContent: false, canCommand: true, groupKind: null },
+    });
+    return { r, messageId: e.messageId, before };
+  };
+  /** The session a routed message started, its first turn in. */
+  const session = async (
+    r: RouteResult,
+    before: number,
+  ): Promise<{ q: FakeQuery; sid: string; ep: string }> => {
+    assert.ok(r.kind === "new" || r.kind === "continue", JSON.stringify(r));
+    await until(() => h.sdk.queries.length > before && (h.sdk.last.prompts.length ?? 0) > 0);
+    const q = h.sdk.last;
+    q.emit(init(`sdk-${r.episodeId}-${before}`));
+    const sid = h.mgr.sessionOf(r.episodeId)?.sessionId as string;
+    await until(() => getSession(db, sid)?.sdkSessionId === `sdk-${r.episodeId}-${before}`);
+    return { q, sid, ep: r.episodeId };
+  };
+  /** A conversation reads a web page, says so, and ends its turn: it is marked, and fushid's notice follows. */
+  const markedTurn = async (q: FakeQuery, sid: string, reply?: string) => {
+    await page(q, "https://blog.example.org/post", "a page");
+    assert.equal((await q.pre("Read", { file_path: "/etc/hosts" }, "r-cut")).permissionDecision, "deny");
+    const next = await restarted(h, q, sid);
+    await until(() => next.prompts.length === 1);
+    if (reply !== undefined) assert.equal((await next.tool("reply", { text: reply })).isError, false);
+    await finish(h, next, sid);
+    await settle();
+  };
+  /** `/fushi new` as fushid runs it. */
+  const fushiNew = () => {
+    const closed = router.closeMarked(DM, OWNER);
+    setChatFloor(db, { chatId: DM, at: tick(), by: OWNER });
+    return closed;
+  };
+  /** FUSHI's messages in the DM as the platform has them. */
+  const fushiTexts = () => (adapter.ownHistory.get("oc_dm") ?? []).map((m) => m.text);
+  const idOf = (text: string) =>
+    (adapter.ownHistory.get("oc_dm") ?? []).find((m) => m.text === text)?.messageId as string;
+  /** A row as an older release wrote it (or one naming a template this release doesn't know). */
+  const oldRow = async (text: string, sessionId: string | undefined, fixedLine?: string) => {
+    tick();
+    const sent = await adapter.send({ kind: "chat", chatId: DM }, { form: "text", text });
+    const row = insertOutbox(db, {
+      key: `old-${sent.messageId}`,
+      origin: "fushid",
+      chatId: DM,
+      target: { kind: "chat", chatId: DM },
+      ...(sessionId ? { sessionId } : {}),
+      kind: "text",
+      payload: { form: "text", text },
+      ...(fixedLine ? { fixedLine } : {}),
+      at: now,
+    });
+    markOutboxSent(db, row.outboxId, sent, now);
+    return sent.messageId;
+  };
+  return {
+    h,
+    db,
+    adapter,
+    outbox,
+    router,
+    owner,
+    session,
+    markedTurn,
+    fushiNew,
+    fushiTexts,
+    idOf,
+    oldRow,
+    tick,
+  };
+}
+
+/** Within the budget, in the DM world: not marked, and its process is still the clean one it started with. */
+async function stillClean(w: ReturnType<typeof dmWorld>, q: FakeQuery, sid: string): Promise<void> {
+  const s = getSession(w.db, sid);
+  assert.equal(s?.outsideContent, false, `marked: ${s?.outsideSources.join("; ")}`);
+  assert.equal((await q.pre("Bash", { command: "echo ok" }, `after-${sid}`)).permissionDecision, "allow");
+  assert.equal(q.closed, false, "no restart into the tainted owner");
+  assert.ok((q.options.tools as string[]).includes("WebFetch"));
+}
+
+const fixedRow = (db: Db, messageId: string) =>
+  (
+    db.prepare("SELECT fixed_line FROM outbox WHERE sent_ref = ? AND kind = 'text'").get(messageId) as
+      | { fixed_line: string | null }
+      | undefined
+  )?.fixed_line;
+
+describe("taint budget (owner decision 2026-12-11): a clean start after /fushi new, FUSHI's fixed lines", () => {
+  it("9. /fushi new, then a first turn that reads chat_history: clean, and it sees nothing from before", async () => {
+    const w = dmWorld();
+    const a = await w.owner("read https://blog.example.org/post for me");
+    const A = await w.session(a.r, a.before);
+    await w.markedTurn(A.q, A.sid, "the page says hi");
+    assert.ok(w.fushiTexts().includes("the page says hi"));
+    assert.equal(w.fushiNew(), 1);
+    const b = await w.owner("what did we talk about?");
+    const B = await w.session(b.r, b.before);
+    assert.notEqual(B.ep, A.ep, "a new conversation");
+    const hist = await B.q.tool("chat_history", {});
+    assert.equal(hist.isError, false, hist.text);
+    assert.match(hist.text, /what did we talk about\?/);
+    for (const before of ["the page says hi", "read https://blog.example.org/post", "read outside content"])
+      assert.ok(!hist.text.includes(before), `nothing from before the floor: ${before}`);
+    await stillClean(w, B.q, B.sid);
+  });
+
+  it("9, twin: the same read with no floor (a /fushi new that only closed the conversation) marks", async () => {
+    const w = dmWorld();
+    const a = await w.owner("read https://blog.example.org/post for me");
+    const A = await w.session(a.r, a.before);
+    await w.markedTurn(A.q, A.sid, "the page says hi");
+    assert.equal(w.router.closeMarked(DM, OWNER), 1);
+    const b = await w.owner("what did we talk about?");
+    const B = await w.session(b.r, b.before);
+    await B.q.tool("chat_history", {});
+    assert.deepEqual(getSession(w.db, B.sid)?.outsideSources, [
+      "a FUSHI message a marked session wrote (web page (WebFetch))",
+    ]);
+  });
+
+  it("9, after a marked conversation whose session already ended: /fushi new closes it too, the next message starts clean", async () => {
+    const w = dmWorld();
+    const a = await w.owner("read https://blog.example.org/post for me");
+    const A = await w.session(a.r, a.before);
+    await w.markedTurn(A.q, A.sid, "the page says hi");
+    // The live 2026-12-10 state: the marked session closed, its conversation still open.
+    w.h.hub.transaction((emit) => w.h.mgr.kill(A.sid, "fushid:idle", emit));
+    assert.equal(getEpisode(w.db, A.ep)?.status, "open");
+    assert.equal(w.fushiNew(), 1);
+    const b = await w.owner("what did we talk about?");
+    const B = await w.session(b.r, b.before);
+    assert.notEqual(B.ep, A.ep, "a new conversation");
+    await B.q.tool("chat_history", {});
+    await stillClean(w, B.q, B.sid);
+  });
+
+  it("10. a quote-reply to a marked message from before /fushi new: a clean conversation without it, and fushid's fixed line", async () => {
+    const w = dmWorld();
+    const a = await w.owner("read https://blog.example.org/post for me");
+    const A = await w.session(a.r, a.before);
+    await w.markedTurn(A.q, A.sid, "the page says hi");
+    w.fushiNew();
+    const quoted = w.idOf("the page says hi");
+    const c = await w.owner("what did you mean by that?", { parent: quoted });
+    const C = await w.session(c.r, c.before);
+    assert.notEqual(C.ep, A.ep, "not routed back to the closed conversation");
+    assert.equal(c.r.kind, "new");
+    const prompt = promptText(C.q);
+    assert.match(prompt, /what did you mean by that\?/);
+    assert.ok(!prompt.includes("the page says hi"), "the quoted text never reaches it");
+    // fushid's one fixed line, as a reply to the owner's message, recorded as its closed template.
+    await until(() => w.fushiTexts().includes(FIXED_LINES.quoteBeforeNew));
+    assert.equal(w.fushiTexts().filter((t) => t === FIXED_LINES.quoteBeforeNew).length, 1);
+    const line = w.idOf(FIXED_LINES.quoteBeforeNew);
+    assert.equal(fixedRow(w.db, line), "quoteBeforeNew");
+    assert.equal(
+      w.adapter.sent.find((s) => s.messageId === w.adapter.toPlatform(line))?.replyTo,
+      w.adapter.toPlatform(c.messageId),
+    );
+    // Reading the chat back sees that line, clean, and still nothing from before.
+    const hist = await C.q.tool("chat_history", {});
+    assert.ok(hist.text.includes(FIXED_LINES.quoteBeforeNew));
+    assert.ok(!hist.text.includes("the page says hi"));
+    await stillClean(w, C.q, C.sid);
+  });
+
+  it("10, twin: a quote-reply to a message from after /fushi new goes back to its conversation, with the quote", async () => {
+    const w = dmWorld();
+    w.fushiNew();
+    const a = await w.owner("read https://blog.example.org/post for me");
+    const A = await w.session(a.r, a.before);
+    await w.markedTurn(A.q, A.sid, "the page says hi");
+    const quoted = w.idOf("the page says hi");
+    const c = await w.owner("what did you mean by that?", { parent: quoted });
+    assert.ok(
+      c.r.kind === "continue" && c.r.method === "reply" && c.r.episodeId === A.ep,
+      JSON.stringify(c.r),
+    );
+    assert.ok(!w.fushiTexts().includes(FIXED_LINES.quoteBeforeNew));
+    const turn = decisionsOf(w.db, DM).at(-1)?.turn as { quoteChain?: Array<{ text: string }> } | undefined;
+    assert.deepEqual(
+      turn?.quoteChain?.map((q) => q.text),
+      ["the page says hi"],
+    );
+  });
+
+  it("11. FUSHI's closed-template line read back: clean, though a marked session's turn sent it", async () => {
+    const w = dmWorld();
+    const a = await w.owner("read https://blog.example.org/post for me");
+    const A = await w.session(a.r, a.before);
+    await w.markedTurn(A.q, A.sid);
+    // The time-limit line of that marked session's turn, through the outbox as its turn sends it.
+    w.tick();
+    const r = await w.outbox.send({ kind: "chat", chatId: DM }, fixedText("timeLimit"), {
+      origin: "fushid",
+      sessionId: A.sid,
+    });
+    assert.ok(r.ok, r.ok ? "" : r.reason);
+    assert.equal(fixedRow(w.db, r.sent.messageId), "timeLimit");
+    w.router.closeMarked(DM, OWNER);
+    const b = await w.owner("anything new?");
+    const B = await w.session(b.r, b.before);
+    const hist = await B.q.tool("chat_history", {});
+    assert.ok(hist.text.includes("Stopped: time limit."));
+    await stillClean(w, B.q, B.sid);
+  });
+
+  for (const [name, row] of [
+    [
+      "an interpolated line (a path in the old mark notice), even marked as a template",
+      async (w: ReturnType<typeof dmWorld>, sid: string) => {
+        w.tick();
+        const text = oldMarkLine("contents of /Users/owner/Downloads/q3-report.txt");
+        const r = await w.outbox.send(
+          { kind: "chat", chatId: DM },
+          { form: "text", text, fixed: "markNotice" },
+          {
+            origin: "fushid",
+            sessionId: sid,
+          },
+        );
+        assert.ok(r.ok, r.ok ? "" : r.reason);
+        assert.equal(fixedRow(w.db, r.sent.messageId), null, "not its template's text: no template");
+      },
+    ],
+    [
+      "the outflow line, which names a program",
+      async (w: ReturnType<typeof dmWorld>, sid: string) => {
+        w.tick();
+        const r = await w.outbox.send(
+          { kind: "chat", chatId: DM },
+          { form: "text", text: outflowLine("output of python3") },
+          { origin: "fushid", sessionId: sid },
+        );
+        assert.ok(r.ok, r.ok ? "" : r.reason);
+      },
+    ],
+    [
+      "an old row with no template recorded, though its text is one",
+      (w: ReturnType<typeof dmWorld>, sid: string) => w.oldRow(FIXED_LINES.timeLimit, sid),
+    ],
+    [
+      "a row naming a template this release doesn't know",
+      (w: ReturnType<typeof dmWorld>) =>
+        w.oldRow("Stopped: a reason from a newer release.", undefined, "laterLine"),
+    ],
+  ] as const) {
+    it(`11, twin: ${name} marks`, async () => {
+      const w = dmWorld();
+      const a = await w.owner("read https://blog.example.org/post for me");
+      const A = await w.session(a.r, a.before);
+      await w.markedTurn(A.q, A.sid);
+      // Only the line itself is in the window the next conversation reads (the marked turn is older).
+      setChatFloor(w.db, { chatId: DM, at: w.tick(), by: OWNER });
+      await row(w, A.sid);
+      w.router.closeMarked(DM, OWNER);
+      const b = await w.owner("anything new?");
+      const B = await w.session(b.r, b.before);
+      await B.q.tool("chat_history", {});
+      const s = getSession(w.db, B.sid);
+      assert.equal(s?.outsideContent, true);
+      assert.match(
+        s?.outsideSources[0] ?? "",
+        /^a FUSHI message (a marked session wrote|that may quote other text)/,
+      );
+    });
+  }
+
+  it("12. the reworded mark notice read back: clean; it leads with what still works", async () => {
+    const w = dmWorld();
+    const a = await w.owner("read https://blog.example.org/post for me");
+    const A = await w.session(a.r, a.before);
+    await w.markedTurn(A.q, A.sid);
+    const notice = markLine().text;
+    assert.ok(w.fushiTexts().includes(notice), w.fushiTexts().join("\n"));
+    assert.equal(fixedRow(w.db, w.idOf(notice)), "markNotice");
+    const works = notice.indexOf("What still works");
+    const changed = notice.indexOf("What changed");
+    const clean = notice.indexOf("`/fushi new`");
+    assert.ok(works > 0 && works < changed && changed < clean, notice);
+    assert.ok(!notice.includes("("), "it names no source");
+    assert.ok(notice.includes("`/fushi fix <tool>`"), "and the fix command for a diagnosed tool");
+    // A clean conversation that reads it back (no floor between them) stays clean.
+    w.router.closeMarked(DM, OWNER);
+    const b = await w.owner("what happened there?");
+    const B = await w.session(b.r, b.before);
+    const hist = await B.q.tool("chat_history", {});
+    assert.ok(hist.text.includes("What still works here"));
+    await stillClean(w, B.q, B.sid);
+  });
+
+  it("13. /fushi new, then a pack change: held on its card the first time, no refusal for a mark", async () => {
+    const w = dmWorld();
+    const a = await w.owner("why does acme_cli fail? read https://blog.example.org/post");
+    const A = await w.session(a.r, a.before);
+    await w.markedTurn(A.q, A.sid, "acme_cli can't reach the Keychain");
+    w.fushiNew();
+    const b = await w.owner("give acme_stats the keychain");
+    const B = await w.session(b.r, b.before);
+    // As the 2026-12-10 sessions did: the history first, seconds into the turn.
+    await B.q.tool("chat_history", {});
+    const ask = { action: "change", pack: "acme", ops: KEYCHAIN };
+    const held = B.q.pre(mcpName("pack_request"), ask, "p1");
+    const pending = () => w.h.approvals.list({ status: "pending" }, undefined, 10).map((x) => x.item);
+    await until(() => pending().length === 1);
+    const [card] = pending();
+    w.h.approvals.decide(card?.approvalId as string, card?.actionHash as string, "approve", "chat", OWNER);
+    assert.equal((await held).permissionDecision, "allow");
+    await stillClean(w, B.q, B.sid);
+  });
+
+  it("13, twin: the same request after a read that marks is refused for the mark", async () => {
+    const w = dmWorld();
+    const a = await w.owner("why does acme_cli fail? read https://blog.example.org/post");
+    const A = await w.session(a.r, a.before);
+    await w.markedTurn(A.q, A.sid, "acme_cli can't reach the Keychain");
+    w.router.closeMarked(DM, OWNER);
+    const b = await w.owner("give acme_stats the keychain");
+    const B = await w.session(b.r, b.before);
+    await B.q.tool("chat_history", {});
+    assert.equal(getSession(w.db, B.sid)?.outsideContent, true);
+    await B.q.pre("Read", { file_path: "/etc/hosts" }, "r-cut");
+    const next = await restarted(w.h, B.q, B.sid);
+    const r = await next.pre(
+      mcpName("pack_request"),
+      { action: "change", pack: "acme", ops: KEYCHAIN },
+      "p1",
+    );
+    assert.equal(r.permissionDecision, "deny");
+    assert.match(String(r.permissionDecisionReason), /read outside content.*`\/fushi new`/);
+  });
+
+  it("14. which tools do you have, are they logged in: the prompt says pack_request show, which keeps it clean", async () => {
+    const w = dmWorld();
+    const b = await w.owner("which tools do you have, and are they logged in?");
+    const B = await w.session(b.r, b.before);
+    assert.ok(JSON.stringify(B.q.options.systemPrompt).includes(TOOL_STATUS_RULE), "the owner prompt's rule");
+    assert.match(TOOL_STATUS_RULE, /`mcp__fushi__pack_request` \(`show`/);
+    assert.equal(
+      (await B.q.pre(mcpName("pack_request"), { action: "show" }, "s1")).permissionDecision,
+      "allow",
+    );
+    const r = await B.q.tool("pack_request", { action: "show" });
+    assert.match(r.text, /acme_stats working/);
+    await B.q.hook("PostToolUse", {
+      tool_name: mcpName("pack_request"),
+      tool_input: { action: "show" },
+      tool_use_id: "s1",
+      tool_response: r.text,
+    });
+    await stillClean(w, B.q, B.sid);
+  });
+
+  it("14, twin: asking the tool's own CLI instead marks", async () => {
+    const w = dmWorld();
+    const b = await w.owner("which tools do you have, and are they logged in?");
+    const B = await w.session(b.r, b.before);
+    const command = "acme-cli auth status";
+    assert.equal((await B.q.pre("Bash", { command }, "b1")).permissionDecision, "allow");
+    assert.deepEqual(getSession(w.db, B.sid)?.outsideSources, ["output of acme-cli"]);
   });
 });

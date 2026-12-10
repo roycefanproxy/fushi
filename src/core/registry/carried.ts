@@ -2,6 +2,7 @@
 // something a session reads, or starts from, was written by a marked session. Each answers the source the
 // reader is marked with, or undefined when FUSHI can vouch for it. Rows from before the marks were recorded
 // go by the author session's mark now (the mark only goes up, so that errs only towards marking).
+import { isFixedLine } from "../replychecks/fixed.ts";
 import type { Db } from "./db.ts";
 import { outboxSentMessage } from "./outbox.ts";
 import { getSession, sessionMarkNow } from "./sessions.ts";
@@ -113,12 +114,16 @@ export function briefMark(db: Db, approvalId: string): string | undefined {
 /**
  * Why one of FUSHI's own messages in a chat is outside content when read back (`chat_history`, a quote):
  * a session may have written it, so it is clean only when the outbox row that sent it names a session that
- * is clean now. fushid's own lines and cards quote session text (a post's DM line, an approval's command),
- * and a message the outbox no longer keeps can't be traced: both mark.
+ * is clean now, or names one of fushid's closed templates (owner decision 2026-12-11: nothing filled in, so
+ * nothing anyone else wrote; recorded when the row was written, from the template). fushid's other lines and
+ * cards quote session text (a post's DM line, an approval's command) or name a source, a path or a count,
+ * and a message the outbox no longer keeps can't be traced: all of them mark, as does a template this
+ * release doesn't know (fail closed).
  */
 export function fushiLineMark(db: Db, chatId: string, messageId: string): string | undefined {
   const row = outboxSentMessage(db, chatId, messageId);
   if (!row) return "a FUSHI message FUSHI can't trace to its session";
+  if (row.fixedLine !== undefined && isFixedLine(row.fixedLine)) return undefined;
   if (row.sessionId === undefined) return "a FUSHI message that may quote other text";
   const now = sessionMarkNow(db, row.sessionId);
   return now === undefined ? undefined : `a FUSHI message a marked session wrote (${now})`;

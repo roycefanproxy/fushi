@@ -1,7 +1,7 @@
 // Owner commands' registry rows (T18): the `groups` FUSHI was added to (undecided, allowed, ignored, left),
 // the stop lines (`/fushi start` replying to one resumes its sessions), the command messages (the owner's
-// `/fushi …` and fushid's answers, left out of `chat_history` and quote chains), the numbered lists the
-// owner's numbers refer to, and the people notes' write log.
+// `/fushi …` and fushid's answers, left out of `chat_history` and quote chains), the floor each chat's last
+// `/fushi new` left, the numbered lists the owner's numbers refer to, and the people notes' write log.
 import type { Db } from "./db.ts";
 
 export type GroupStatus = "undecided" | "allowed" | "ignored" | "left";
@@ -142,6 +142,46 @@ export function isCommandMessage(db: Db, chatId: string, messageId: string): boo
       .prepare("SELECT 1 AS x FROM command_messages WHERE chat_id = ? AND message_id = ?")
       .get(chatId, messageId) !== undefined
   );
+}
+
+// ─── /fushi new floors ─────────────────────────────────────────────────────────
+
+/**
+ * The owner's last `/fushi new` in a chat (safeguards §4, owner decision 2026-12-11). `at`: the command's own
+ * time on the platform; nothing sent there before it is read back into a conversation (`chat_history`, a
+ * quote). `setAt`: when fushid ran it, after its closes; no conversation closed by then is taken up again.
+ */
+export interface ChatFloor {
+  at: Date;
+  setAt: Date;
+}
+
+/** Records the chat's floor (`setAt` defaults to `at`). A later one moves it on; it never moves back. */
+export function setChatFloor(db: Db, f: { chatId: string; at: Date; setAt?: Date; by: string }): void {
+  db.prepare(
+    `INSERT INTO chat_floors (chat_id, floor_at, set_at, set_by) VALUES (?, ?, ?, ?)
+     ON CONFLICT (chat_id) DO UPDATE SET floor_at = excluded.floor_at, set_at = excluded.set_at, set_by = excluded.set_by
+     WHERE excluded.floor_at > chat_floors.floor_at`,
+  ).run(f.chatId, f.at.toISOString(), (f.setAt ?? f.at).toISOString(), f.by);
+}
+
+/** The chat's floor, or undefined: no `/fushi new` there. */
+export function chatFloor(db: Db, chatId: string): ChatFloor | undefined {
+  const r = db.prepare("SELECT floor_at, set_at FROM chat_floors WHERE chat_id = ?").get(chatId) as
+    | { floor_at: string; set_at: string }
+    | undefined;
+  return r ? { at: new Date(r.floor_at), setAt: new Date(r.set_at) } : undefined;
+}
+
+/**
+ * Whether a message sent at `sentAt` is from before the chat's floor: true when there is a floor and the
+ * time is earlier or unknown (fail closed: a message FUSHI can't date is treated as from before it).
+ */
+export function beforeFloor(floor: Date | undefined, sentAt: string | Date | undefined): boolean {
+  if (floor === undefined) return false;
+  if (sentAt === undefined) return true;
+  const t = typeof sentAt === "string" ? Date.parse(sentAt) : sentAt.getTime();
+  return !Number.isFinite(t) || t < floor.getTime();
 }
 
 // ─── numbered lists ────────────────────────────────────────────────────────────

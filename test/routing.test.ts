@@ -36,9 +36,11 @@ import {
   queuedForSession,
   recordChatMessage,
   recordCommandMessage,
+  setChatFloor,
   setStopped,
   updateSession,
 } from "../src/core/registry/index.ts";
+import { FIXED_LINES, fixedText } from "../src/core/replychecks/fixed.ts";
 import {
   AnchorPatternError,
   askQuestion,
@@ -1051,6 +1053,208 @@ describe("router: `/fushi new` closes the conversations that read outside conten
     const next = await h.send(DM, "what's new?");
     assert.equal(next.kind, "new");
     assert.notEqual(episodeOf(next), chat);
+  });
+});
+
+/** FUSHI asks between two open conversations in the DM (as the asks' own tests set it up). */
+async function askedIn(h: H): Promise<{ e1: string; e2: string }> {
+  const e1 = episodeOf(await h.fresh(DM, "checkout errors in region A?"));
+  h.clock.advance(3);
+  const e2 = episodeOf(await h.work(DM, `also review ${MR}`, {}, "MR 1234 review"));
+  h.clock.advance(3);
+  h.model.answer({ decision: "ask", ids: ["E2", "E1"], label: "?", confidence: 0.5 });
+  assert.equal((await h.send(DM, "is it still failing?")).kind, "ask");
+  return { e1, e2 };
+}
+
+describe("router: `/fushi new` is a hard boundary (owner decision 2026-12-11)", () => {
+  /** A marked conversation in the DM, closed by `/fushi new`, then the floor; FUSHI's line in it is `om_h`. */
+  const closedByNew = async (h: H, o: { text?: string; threadId?: string; label?: string } = {}) => {
+    const ep = episodeOf(
+      o.label
+        ? await h.work(DM, o.text ?? "whats ur harness?", {}, o.label)
+        : await h.send(DM, o.text ?? "whats ur harness?", o.threadId ? { threadId: o.threadId } : {}),
+    );
+    const sid = h.sessions.sessionOf(ep)?.sessionId as string;
+    h.router.recordOwn(DM, "lark:om_h", sid, "Claude Code on the Agent SDK");
+    updateSession(h.db, sid, { outsideContent: true, outsideSources: ["web page (WebFetch)"] });
+    h.clock.advance(1);
+    assert.equal(h.router.closeMarked(DM, OWNER), 1);
+    setChatFloor(h.db, { chatId: DM, at: h.clock.now, by: OWNER });
+    h.clock.advance(1);
+    return ep;
+  };
+
+  it("a quote-reply to a message from before it starts without it: no route back, no quote, one fixed line", async () => {
+    const h = harness();
+    const old = await closedByNew(h);
+    const r = await h.send(DM, "and does it run tools?", { parentId: "lark:om_h" });
+    assert.equal(r.kind, "new");
+    assert.notEqual(episodeOf(r), old);
+    const first = h.sessions.started.at(-1)?.first[0];
+    assert.equal(first?.text, "and does it run tools?");
+    assert.equal(first?.quoted, undefined);
+    assert.equal(first?.quoteChain, undefined);
+    const line = h.chat.sent.find((x) => x.message.form === "text");
+    assert.deepEqual(line?.message, fixedText("quoteBeforeNew"));
+    assert.equal(line?.replyTo, `lark:om_${n}`);
+    assert.equal(
+      (h.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'routing.floor'").get() as { n: number }).n,
+      1,
+    );
+    // A quote-reply to a message from after it routes as before: back to its conversation, with the quote.
+    const now = episodeOf(r);
+    h.router.recordOwn(DM, "lark:om_after", h.sessions.sessionOf(now)?.sessionId, "yes, it runs tools");
+    h.clock.advance(1);
+    const back = await h.send(DM, "which ones?", { parentId: "lark:om_after" });
+    assert.ok(back.kind === "continue" && back.method === "reply" && back.episodeId === now);
+    assert.deepEqual(
+      h.sessions.delivered.at(-1)?.turn.quoteChain?.map((q) => q.text),
+      ["yes, it runs tools"],
+    );
+    assert.equal(h.chat.texts().filter((t) => t === FIXED_LINES.quoteBeforeNew).length, 1, "once");
+  });
+
+  it("a later message's quote chain stops at it, and its first message from before it routes nowhere", async () => {
+    const h = harness();
+    await closedByNew(h);
+    const ep = episodeOf(await h.send(DM, "hello again"));
+    // FUSHI's line after the floor, itself a reply in a chain that began before it.
+    recordChatMessage(h.db, {
+      chatId: DM,
+      messageId: "lark:om_mid",
+      episodeId: ep,
+      sender: "fushi",
+      fromFushi: true,
+      sentAt: h.clock.now,
+      text: "picking that up",
+      parentId: "lark:om_h",
+      rootId: "lark:om_h",
+    });
+    h.clock.advance(1);
+    const r = await h.send(DM, "go on", { parentId: "lark:om_mid", rootId: "lark:om_h" });
+    assert.ok(r.kind === "continue" && r.episodeId === ep, JSON.stringify(r));
+    assert.deepEqual(
+      h.sessions.delivered.at(-1)?.turn.quoteChain?.map((q) => q.text),
+      ["picking that up"],
+    );
+    assert.ok(!h.chat.texts().includes(FIXED_LINES.quoteBeforeNew), "its quote is from after it");
+  });
+
+  it("an ID or a thread a conversation closed by then holds starts a new conversation", async () => {
+    const h = harness();
+    const work = await closedByNew(h, { text: `please review ${MR}`, label: "MR 1234 review" });
+    const r = await h.send(DM, `any news on ${MR}?`);
+    assert.equal(r.kind, "new");
+    assert.notEqual(episodeOf(r), work);
+    assert.equal(getEpisode(h.db, work)?.status, "closed");
+    const t = harness();
+    const thread = await closedByNew(t, { threadId: "lark:omt_x" });
+    const again = await t.send(DM, "and in this thread?", { threadId: "lark:omt_x" });
+    assert.notEqual(episodeOf(again), thread);
+    assert.equal(getEpisode(t.db, thread)?.status, "closed");
+    // One closed after it still comes back by its ID, as before.
+    t.clock.advance(1);
+    const later = episodeOf(await t.work(DM, `please review ${MR2}`, {}, "MR 77 review"));
+    t.clock.advance(1);
+    updateSession(t.db, t.sessions.sessionOf(later)?.sessionId as string, {
+      outsideContent: true,
+      outsideSources: ["web page (WebFetch)"],
+    });
+    assert.equal(t.router.closeMarked(DM, OWNER), 1);
+    t.clock.advance(1);
+    const back = await t.send(DM, `any news on ${MR2}?`);
+    assert.ok(back.kind === "continue" && back.episodeId === later, JSON.stringify(back));
+  });
+
+  it("/fushi new closes a marked conversation whose session already ended, so nothing takes it up again", async () => {
+    const h = harness();
+    const ep = episodeOf(await h.send(DM, "whats ur harness?"));
+    const sid = h.sessions.sessionOf(ep)?.sessionId as string;
+    // The live 2026-12-10 state: the marked session closed, its conversation still open.
+    updateSession(h.db, sid, {
+      outsideContent: true,
+      outsideSources: ["web page (WebFetch)"],
+      status: "closed",
+      closedAt: h.clock.now.toISOString(),
+    });
+    h.clock.advance(1);
+    assert.equal(h.router.closeMarked(DM, OWNER), 1);
+    assert.equal(getEpisode(h.db, ep)?.status, "closed");
+    setChatFloor(h.db, { chatId: DM, at: h.clock.now, by: OWNER });
+    h.clock.advance(1);
+    const r = await h.send(DM, "and does it run tools?");
+    assert.equal(r.kind, "new");
+    assert.notEqual(episodeOf(r), ep);
+  });
+
+  it("a reply to a coding session's or a routing question from before it keeps today's routing and quote", async () => {
+    const h = harness();
+    h.db.exec("PRAGMA foreign_keys = OFF");
+    createEpisode(h.db, { episodeId: "Ecode", chatId: DM, label: "Coding: retry", origin: "coding", at: T0 });
+    insertSession(h.db, {
+      sessionId: "scode",
+      chatId: DM,
+      episodeId: "Ecode",
+      profile: "coding",
+      model: "x",
+      cwd: "/",
+      dial: "light",
+      at: T0,
+      briefId: "b1",
+      repoId: "shop",
+      worktreePath: "/t",
+      branch: "fushi/retry",
+    });
+    h.db.exec("PRAGMA foreign_keys = ON");
+    h.router.recordOwn(DM, "lark:om_code", "scode", "Which branch should the fix go on?");
+    h.clock.advance(1);
+    setChatFloor(h.db, { chatId: DM, at: h.clock.now, by: OWNER });
+    h.clock.advance(1);
+    const r = await h.send(DM, "main, please", { parentId: "lark:om_code" });
+    assert.ok(r.kind === "continue" && r.method === "reply" && r.episodeId === "Ecode", JSON.stringify(r));
+    // (This fake has no process for the coding session, so the router starts one with the turn.)
+    assert.deepEqual(
+      h.sessions.started.at(-1)?.first[0]?.quoteChain?.map((q) => q.text),
+      ["Which branch should the fix go on?"],
+    );
+    assert.ok(!h.chat.texts().includes(FIXED_LINES.quoteBeforeNew));
+    // FUSHI's routing question from before it: still answered by a reply, quote and all.
+    const q = harness();
+    const { e2 } = await askedIn(q);
+    const askMsg = `lark:om_fushi${q.chat.sent.length}`;
+    recordChatMessage(q.db, {
+      chatId: DM,
+      messageId: askMsg,
+      sender: "fushi",
+      fromFushi: true,
+      sentAt: q.clock.now,
+      text: q.chat.texts().at(-1) ?? "",
+    });
+    q.clock.advance(1);
+    setChatFloor(q.db, { chatId: DM, at: q.clock.now, by: OWNER });
+    const a = await q.send(DM, "the review", { parentId: askMsg });
+    assert.equal(episodeOf(a), e2);
+    assert.equal(
+      (q.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'routing.floor'").get() as { n: number }).n,
+      0,
+      "the quote wasn't dropped",
+    );
+    assert.ok(!q.chat.texts().includes(FIXED_LINES.quoteBeforeNew));
+  });
+
+  it("a quote of a message FUSHI can't date counts as from before it (fail closed)", async () => {
+    const h = harness();
+    setChatFloor(h.db, { chatId: DM, at: h.clock.now, by: OWNER });
+    h.clock.advance(1);
+    const r = await h.send(DM, "this one?", { parentId: "lark:om_unknown" });
+    assert.equal(r.kind, "new");
+    assert.equal(h.sessions.started.at(-1)?.first[0]?.quoted, undefined);
+    assert.ok(h.chat.texts().includes(FIXED_LINES.quoteBeforeNew));
+    // With no floor, nothing changes: the walk just ends there.
+    const q = harness();
+    await q.send(DM, "this one?", { parentId: "lark:om_unknown" });
+    assert.ok(!q.chat.texts().includes(FIXED_LINES.quoteBeforeNew));
   });
 });
 

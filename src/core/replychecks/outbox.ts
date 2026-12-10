@@ -32,6 +32,7 @@ import {
   waitingOutbox,
 } from "../registry/index.ts";
 import { offers } from "../sessions/profile-registry.ts";
+import { fixedLineOf, withoutFixed } from "./fixed.ts";
 import type { ChatPort } from "./port.ts";
 
 /** Reasons ChatOut gives when the pre-send checks refuse: the row is `blocked`, not `failed`. */
@@ -138,6 +139,9 @@ export class Outbox {
       });
       return { ok: false, reason: image };
     }
+    // Safeguards §4: a closed template is recorded on its row from the template itself (`fixedLineOf`),
+    // never from the text later, and the message is stored and sent without the mark.
+    const fixedLine = fixedLineOf(message);
     const row = insertOutbox(db, {
       key: o.key ?? this.#o.newKey?.() ?? `o:${crypto.randomUUID()}`,
       origin: o.origin,
@@ -146,8 +150,9 @@ export class Outbox {
       ...(o.sessionId ? { sessionId: o.sessionId } : {}),
       ...(o.episodeId ? { episodeId: o.episodeId } : {}),
       kind: message.form,
-      payload: message,
+      payload: withoutFixed(message),
       ...(o.ownerInstructed === true ? { ownerInstructed: o.ownerInstructed } : {}),
+      ...(fixedLine ? { fixedLine } : {}),
       at: this.#now(),
     });
     if (row.status === "sent" && row.sentRef && row.sentChat)
@@ -196,12 +201,14 @@ export class Outbox {
       if (s && (s.status === "stopped" || s.status === "closed"))
         return { ok: false, reason: "the session was stopped" };
     }
-    const r = await this.#o.out.edit(chatId, messageId, message, {
+    const sent = withoutFixed(message);
+    const r = await this.#o.out.edit(chatId, messageId, sent, {
       ...(o.dmWith ? { dmWith: o.dmWith } : {}),
       ...(o.ownerInstructed === true ? { ownerInstructed: o.ownerInstructed } : {}),
     });
     if (!r.ok) return { ok: false, reason: r.reason };
-    if (row) countOutboxEdit(db, row.outboxId, message, this.#now());
+    // The row's template is what the edit made it: an edit into anything but a closed template drops it.
+    if (row) countOutboxEdit(db, row.outboxId, sent, this.#now(), fixedLineOf(message));
     return { ok: true };
   }
 

@@ -1231,6 +1231,9 @@ describe("sessions: background work keeps the turn open (live bug: a late answer
     await until(() => h.chat.texts().includes(BACKGROUND_NOTICE));
     await h.clock.advance(5 * 60_000);
     assert.equal(h.chat.texts().filter((t) => t === BACKGROUND_NOTICE).length, 1, "once");
+    // One of fushid's closed templates (owner decision 2026-12-11): its outbox row reads back clean.
+    const notice = h.chat.sent.find((x) => x.message.form === "text" && x.message.text === BACKGROUND_NOTICE);
+    assert.equal(notice?.message.form === "text" ? notice.message.fixed : undefined, "background");
     assert.deepEqual(h.mgr.activity(), { working: 1, waiting: 0, warm: 0 });
     assert.equal(finishedCount(h, sid), 0);
     assert.equal(audits(h, "session.background").at(-1)?.decision, "limit");

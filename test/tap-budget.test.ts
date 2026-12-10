@@ -206,7 +206,7 @@ describe("tap budget (safeguards §6): everyday work costs no card", () => {
     await finish(h, next, sid);
     await settle();
     assert.ok(h.chat.texts().includes(outflowLine("web page (WebFetch)")), "fushid's line names /fushi send");
-    assert.ok(h.chat.texts().includes(markLine("web page (WebFetch)")), "and the one saying what changed");
+    assert.ok(h.chat.texts().includes(markLine().text), "and the one saying what changed");
     // The owner quote-replies the summary with `/fushi send oncall`: fushid forwards that outbox row. (This
     // world's chat port isn't the outbox, so the row is recorded as the outbox records a sent reply.)
     const sent = h.chat.sent.find(

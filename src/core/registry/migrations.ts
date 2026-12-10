@@ -1904,6 +1904,23 @@ CREATE TABLE tool_health (
 ) STRICT;
 `;
 
+// Migration 34 (safeguards §4, owner decision 2026-12-11): a clean start after \`/fushi new\`, and fushid's
+// own fixed lines read back clean. \`outbox.fixed_line\`: the closed template a row sent
+// (src/core/replychecks/fixed.ts), set from the template at write time; NULL for every other row and for rows
+// from before it, which mark when read back as before. \`chat_floors\`: per chat, the owner's last
+// \`/fushi new\` there: \`floor_at\` its platform time (nothing sent before it is read back into a
+// conversation: \`chat_history\`, a quote), \`set_at\` when fushid ran it (no conversation closed by then is
+// taken up again). Additive: a column and a table an older fushid ignores.
+const v34 = `
+ALTER TABLE outbox ADD COLUMN fixed_line TEXT CHECK (fixed_line IS NULL OR fixed_line GLOB '[a-zA-Z]*');
+CREATE TABLE chat_floors (
+  chat_id   TEXT PRIMARY KEY,
+  floor_at  TEXT NOT NULL,
+  set_at    TEXT NOT NULL,
+  set_by    TEXT NOT NULL
+) STRICT;
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, sql: v1 },
   { version: 2, sql: v2 },
@@ -1949,4 +1966,10 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 31, sql: v31, kind: "expand", name: "skills checks record a head skipped quietly" },
   { version: 32, sql: v32, kind: "expand", name: "programs' records keep their version and last change" },
   { version: 33, sql: v33, kind: "expand", name: "tools' health" },
+  {
+    version: 34,
+    sql: v34,
+    kind: "expand",
+    name: "fixed lines read back clean, and a floor at /fushi new",
+  },
 ];
