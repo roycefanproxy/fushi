@@ -982,6 +982,13 @@ export function compose(o: ComposeOptions): Fushid {
     knowledge: { command: (a, by) => s.packs.refs.command(a, by) },
     // Upgrades: `/fushi upgrade [vX.Y.Z|cancel]`, `/fushi status`.
     upgrade: { command: (a, by) => upgrades.command(a, by), status: () => upgrades.status() },
+    // `/fushi fix [<tool>]` (owner decision 2026-12-11): the pack fix FUSHI's own tool diagnosis named, on
+    // `pack_request change`'s card, from the owner's typed command alone (no session, so no mark matters).
+    fix: {
+      health: s.packs.health,
+      packs: s.packRequests,
+      sources: () => base.personaLive.current().packSources,
+    },
     // T19: `/fushi stats [last]`.
     stats: { command: (a) => s.usageReports.command(a) },
     // Safeguards §4 step 4: `/fushi new` closes our DM's conversations that read outside content; skills
@@ -2588,6 +2595,8 @@ function sessionsAndRouting(
     researcher,
     researchCards,
     leftovers,
+    // `/fushi fix` (owner decision 2026-12-11): `pack_request change`'s planner and tap, for the owner's command.
+    packRequests,
     // `daemon.status`'s `research`: only where the runtime can research at all.
     research: researchModel
       ? researchReady.offered

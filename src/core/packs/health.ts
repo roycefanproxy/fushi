@@ -22,6 +22,10 @@
 // two failing runs (the call's own lossless signal or an earlier diagnosis, then a diagnosis's re-run), or
 // when the program never started. A fix that widens access always reads "if it is meant to …". Calls keep
 // running while a tool is out of service: a run that works brings it back.
+//
+// The owner's `/fushi fix <tool>` (2026-12-11, ../commands/fix.ts) applies the pack fix a tool's record names
+// (`fixFor`): the declarations from its blocks, and FUSHI's last sight of each (`Sighting`: the exact host,
+// folder or file, when, on which kind of call), which fushid keeps in memory only, as it does the notice.
 import { createHmac, hkdfSync, randomBytes } from "node:crypto";
 import { statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
@@ -422,6 +426,14 @@ export interface CallWatch {
   close(): void;
 }
 
+/** Where a call came from, as `/fushi fix`'s card names it (src/core/commands/fix.ts): FUSHI's words only. */
+export interface CallOrigin {
+  /** An owner conversation, a group's, a coding session's, or a job run. */
+  kind: "owner" | "group" | "coding" | "job";
+  /** Its conversation had read outside content when it made the call. */
+  outside: boolean;
+}
+
 /** The session's context for a call's result. */
 export interface CallContext {
   /** An owner session (not a group, not a job run): its text names the cause and the fix. */
@@ -431,6 +443,65 @@ export interface CallContext {
   repos?: RepoSet;
   /** The session that made the call: only it may have FUSHI re-run its call (`pack_request diagnose`). */
   sessionId?: string;
+  /** Where the call came from, for `/fushi fix`'s evidence (kept in memory only). */
+  origin?: CallOrigin;
+}
+
+/**
+ * One block of a tool's current problem as FUSHI last saw it, for `/fushi fix` (owner decision 2026-12-11):
+ * the block with the owner's detail (the exact host, folder or file), when and how. Kept in fushid's memory
+ * only, like the owner's notice: `tool_health` never holds a path or host the tool chose, so a restart
+ * forgets it until the tool is seen blocked again.
+ */
+export interface Sighting {
+  block: Block;
+  /** When (ISO). */
+  at: string;
+  /** A session's call, FUSHI's run of the tool's check, or its re-run of the same call. */
+  via: HealthReason["via"];
+  /** The call it was seen on, or whose failure started the diagnosis; none for a check at load. */
+  origin?: CallOrigin;
+}
+
+/** A declaration that fixes one block, as `/fushi fix` applies it. */
+export interface FixItem {
+  /** `keychain: true`, `hosts: [api.example.com]`: the owner's words, exact. */
+  fix: string;
+  /** What was refused, exactly: "the Keychain", "the host api.example.com". */
+  what: string;
+  /** After "if it is meant to": "use the Keychain", "reach api.example.com". */
+  meant: string;
+  /** FUSHI's last sight of the block, when it has one since its start. */
+  seen?: Sighting;
+  /** Certain: the program never started. */
+  sure?: boolean;
+}
+
+/**
+ * What `/fushi fix <tool>` applies (owner decision 2026-12-11), from fushid's own health record of the tool:
+ * the declarations its pack can make, as `pack_request change` operations (`fixOps`), with what FUSHI saw.
+ */
+export interface FixFinding {
+  ok: true;
+  tool: string;
+  pack: string;
+  ops: Array<{ op: "set" | "add"; tool: string; path: string[]; value: unknown }>;
+  items: FixItem[];
+  certainty: HealthReason["certainty"];
+  /** The record's `since`. */
+  since: string;
+  /** Blocks of the same problem no declaration allows, in FUSHI's words: the fix may not be enough. */
+  others: string[];
+  /** The tool has no problem of its own: it runs the same program as `of`, which was kept from the Keychain. */
+  sibling?: { of: string };
+}
+
+/** Why `/fushi fix <tool>` has nothing to apply, in plain words for the owner. */
+export interface FixRefusal {
+  ok: false;
+  why: "unknown-tool" | "no-record" | "working" | "unchecked" | "no-fix" | "bundled" | "detail-lost";
+  text: string;
+  pack?: string;
 }
 
 /** Tracks each tool's health; see the header. */
@@ -464,6 +535,11 @@ export class ToolHealth {
    * was watched), and why its last call ran without a reader, in FUSHI's fixed words (`missWords`).
    */
   readonly #calls = new Map<string, ToolCalls>();
+  /**
+   * What FUSHI saw of each block of a tool's current problem, by tool, then the block's hashed key: the owner's
+   * detail and the call, for `/fushi fix`'s card. Memory only (see `Sighting`).
+   */
+  readonly #seen = new Map<string, Map<string, Sighting>>();
 
   constructor(o: ToolHealthOptions) {
     this.#o = o;
@@ -611,8 +687,12 @@ export class ToolHealth {
     const benign = this.#benign(spec.name);
     const evidence = signalBlocks(signals).filter((b) => !this.#isBenign(benign, b));
     const row = this.#row(spec.name);
-    // Already out of service: FUSHI's words again, from what it recorded.
-    if (row.state === "setup" || row.state === "failing") return this.#served(spec, result, row, ctx);
+    // Already out of service: FUSHI's words again, from what it recorded. A recorded block this call met
+    // again (a refused host is seen on every call) is the newest sight of it, for `/fushi fix`.
+    if (row.state === "setup" || row.state === "failing") {
+      this.#seeAgain(spec.name, evidence, ctx.origin);
+      return this.#served(spec, result, row, ctx);
+    }
 
     // A diagnosis of this tool already running (calls failing at once): its verdict is this call's too.
     const running = this.#running.get(specKey(spec));
@@ -629,7 +709,16 @@ export class ToolHealth {
     const verdict = this.#verdict(spec, evidence, d);
     if (verdict === "worked") return result;
     if (verdict === undefined) return result;
-    const next = this.#enter(spec, verdict.state, verdict.reason, verdict.source);
+    // A block only this call's own signals showed (a refused host) was seen on the call, not on the
+    // diagnosis's run: `/fushi fix`'s card must not pin a host the call chose on the tool's fixed check.
+    const next = this.#enter(
+      spec,
+      verdict.state,
+      verdict.reason,
+      verdict.source,
+      ctx.origin,
+      verdict.freeOnly,
+    );
     return this.#served(spec, result, next, ctx);
   }
 
@@ -661,6 +750,7 @@ export class ToolHealth {
       "setup",
       { blocks, certainty: certain ? "blocked" : "likely", via: "call" },
       "call",
+      ctx.origin,
     );
     return this.#served(spec, result, next, ctx);
   }
@@ -742,7 +832,13 @@ export class ToolHealth {
     d: Diagnosis | undefined,
   ):
     | "worked"
-    | { state: "setup" | "failing"; reason: HealthReason; source: "call" | "check" | "diagnosis" }
+    | {
+        state: "setup" | "failing";
+        reason: HealthReason;
+        source: "call" | "check" | "diagnosis";
+        /** Keys of the blocks only `evidence` showed, not the diagnosis's runs (a call's refused host). */
+        freeOnly?: ReadonlySet<string>;
+      }
     | undefined {
     const benign = this.#benign(spec.name);
     const free = evidence.filter((b) => VERDICT_KINDS.has(b.kind));
@@ -769,6 +865,7 @@ export class ToolHealth {
         state: "setup",
         reason: { blocks, certainty: certain ? "blocked" : "likely", via: d.via },
         source: "diagnosis",
+        freeOnly: new Set(free.filter((b) => !seen.some((x) => x.key === b.key)).map((b) => b.key)),
       };
     }
     if (free.length > 0)
@@ -942,6 +1039,7 @@ export class ToolHealth {
   #worked(spec: ToolSpec, via: "call" | "check" | "diagnosis", seen: readonly Block[]): void {
     // Any good run: the next failure may be diagnosed again (within the rate limit).
     this.#diagnosedIn.delete(spec.name);
+    this.#seen.delete(spec.name);
     const row = this.#row(spec.name);
     const now = this.#now().toISOString();
     const pack = this.#o.packOf(spec.name);
@@ -993,6 +1091,9 @@ export class ToolHealth {
     state: "setup" | "failing",
     reason: HealthReason,
     source: "call" | "check" | "diagnosis",
+    origin?: CallOrigin,
+    /** Blocks (raw keys) a session's call showed itself, when `reason.via` names a diagnosis's run. */
+    fromCall?: ReadonlySet<string>,
   ): ToolHealthRow {
     const row = this.#row(spec.name);
     const pack = this.#o.packOf(spec.name);
@@ -1023,6 +1124,17 @@ export class ToolHealth {
     };
     putToolHealth(this.#o.db, next);
     this.#diagnosedIn.set(spec.name, state);
+    // The sights `/fushi fix` names: this problem's blocks, with the owner's detail, now, each on the run that
+    // showed it (a call's refused host on that call, the check's own block on the check).
+    const sights = new Map<string, Sighting>();
+    for (const b of reason.blocks)
+      sights.set(this.#hk(b.key), {
+        block: b,
+        at: now,
+        via: fromCall?.has(b.key) ? "call" : reason.via,
+        ...(origin ? { origin } : {}),
+      });
+    this.#seen.set(spec.name, sights);
     this.#o.audit.write({
       actor: "fushid",
       kind: "tool.health",
@@ -1065,6 +1177,179 @@ export class ToolHealth {
       )
       .map((t) => t.name)
       .slice(0, 5);
+  }
+
+  /**
+   * A failing call of an out-of-service tool met a block its record names again: the newest sight of it, with
+   * the owner's detail (a refused host comes with every call, so a restart's loss mends itself).
+   */
+  #seeAgain(tool: string, blocks: readonly Block[], origin: CallOrigin | undefined): void {
+    const recorded = new Set(this.#recorded(tool).map((b) => b.key));
+    let sights = this.#seen.get(tool);
+    for (const b of blocks) {
+      const k = this.#hk(b.key);
+      if (!recorded.has(k)) continue;
+      sights ??= new Map();
+      sights.set(k, {
+        block: b,
+        at: this.#now().toISOString(),
+        via: "call",
+        ...(origin ? { origin } : {}),
+      });
+    }
+    if (sights) this.#seen.set(tool, sights);
+  }
+
+  /**
+   * The tool in `setup` whose Keychain block `t` may share: the same program, and `t` declares no Keychain
+   * (`show`'s "may be the same as", and `/fushi fix`'s unconfirmed card). Only for a tool with no problem of
+   * its own recorded.
+   */
+  #siblingOf(
+    t: ToolSpec,
+    tools: readonly ToolSpec[],
+    rowOf: (tool: string) => ToolHealthRow | undefined,
+  ): ToolSpec | undefined {
+    if (t.keychain === true) return undefined;
+    return tools.find((o) => {
+      if (o.name === t.name || o.command[0] !== t.command[0]) return false;
+      const r = rowOf(o.name);
+      return (
+        r?.state === "setup" &&
+        ((r.reason as HealthReason | undefined)?.blocks ?? []).some((b) => b.kind === "keychain")
+      );
+    });
+  }
+
+  /**
+   * What `/fushi fix <tool>` applies (owner decision 2026-12-11): from fushid's own record of the tool's
+   * problem, the declarations its pack can make, each with FUSHI's last sight of its block (the exact host,
+   * folder or file, when, on which call); or, in plain words, why there is nothing to apply. A tool with no
+   * problem of its own that runs the same program as one kept from the Keychain gets the same fix, marked a
+   * sibling (not confirmed). Reads only.
+   */
+  fixFor(tool: string): FixFinding | FixRefusal {
+    return this.#fixFor(tool, this.#o.tools(), (n) => toolHealthRow(this.#o.db, n));
+  }
+
+  #fixFor(
+    tool: string,
+    tools: readonly ToolSpec[],
+    rowOf: (tool: string) => ToolHealthRow | undefined,
+  ): FixFinding | FixRefusal {
+    const spec = tools.find((t) => t.name === tool);
+    if (!spec) return { ok: false, why: "unknown-tool", text: `no loaded tool is called ${tool}` };
+    const pack = this.#o.packOf(tool)?.name;
+    const refuse = (why: FixRefusal["why"], text: string): FixRefusal => ({
+      ok: false,
+      why,
+      text,
+      ...(pack ? { pack } : {}),
+    });
+    if (pack === undefined)
+      return refuse("no-fix", `FUSHI can't tell which pack declares ${tool}, so it can't change it`);
+    if (BUNDLED_PACKS.has(pack))
+      return refuse(
+        "bundled",
+        `${tool} comes with FUSHI (the bundled pack ${pack}), so its fixes come with an upgrade, not a pack change`,
+      );
+    const row = rowOf(tool);
+    if (!row || row.state === "unknown") {
+      const sib = this.#siblingOf(spec, tools, rowOf);
+      if (sib) {
+        const k = [...(this.#seen.get(sib.name)?.values() ?? [])].find((s) => s.block.kind === "keychain");
+        return {
+          ok: true,
+          tool,
+          pack,
+          ops: fixOps(tool, [KEYCHAIN_BLOCK]),
+          items: [
+            {
+              fix: KEYCHAIN_BLOCK.fix as string,
+              what: KEYCHAIN_BLOCK.what,
+              meant: KEYCHAIN_BLOCK.meant as string,
+              ...(k ? { seen: k } : {}),
+            },
+          ],
+          certainty: "likely",
+          since: rowOf(sib.name)?.since ?? this.#now().toISOString(),
+          others: [],
+          sibling: { of: sib.name },
+        };
+      }
+      return row
+        ? refuse(
+            "unchecked",
+            `${tool} is not checked yet (its pack or FUSHI changed since its last problem), so FUSHI has no diagnosis to fix it from: its next failure, or \`pack_request diagnose\`, gives one`,
+          )
+        : refuse(
+            "no-record",
+            `FUSHI has no health record for ${tool}: nothing has shown it failing in its sandbox (\`fushi doctor\` lists each tool's health)`,
+          );
+    }
+    if (row.state === "working")
+      return refuse("working", `${tool} is ${words(tool, row)}: there is nothing to fix`);
+    const r = row.reason as HealthReason | undefined;
+    if (row.state === "failing" || !r || r.blocks.length === 0)
+      return refuse(
+        "no-fix",
+        `${tool} is out of service, but its sandbox refused it nothing FUSHI could see, so no pack change fixes it (the cause may be a login, the service or the network)`,
+      );
+    const sights = this.#seen.get(tool);
+    const items: FixItem[] = [];
+    const others: string[] = [];
+    const lost: string[] = [];
+    for (const b of r.blocks) {
+      const seen = sights?.get(b.key);
+      const owner = seen?.block.owner;
+      const sure = b.sure === true ? { sure: true } : {};
+      if (b.fix !== undefined && b.meant !== undefined)
+        items.push({ fix: b.fix, what: b.what, meant: b.meant, ...(seen ? { seen } : {}), ...sure });
+      else if (owner?.fix !== undefined && owner.meant !== undefined && seen)
+        items.push({ fix: owner.fix, what: owner.what, meant: owner.meant, seen, ...sure });
+      // A host, a folder or a file under a credential folder: its fix names what the tool chose, which
+      // FUSHI keeps in memory only. Without a sight since this start, FUSHI can't name it.
+      else if (!seen && (b.kind === "host" || b.kind === "write" || b.kind === "credential"))
+        lost.push(b.what);
+      else others.push(owner?.what ?? b.what);
+    }
+    if (items.length === 0) {
+      if (lost.length > 0)
+        return refuse(
+          "detail-lost",
+          `${tool}'s sandbox ${r.certainty === "blocked" ? "keeps" : "likely keeps"} it from ${list(lost)}, but FUSHI keeps which one a tool tried in memory only, and it restarted since: the tool's next blocked call (or a diagnosis) names it again, then send \`/fushi fix ${tool}\` again`,
+        );
+      return refuse(
+        "no-fix",
+        `${tool}'s sandbox ${r.certainty === "blocked" ? "keeps" : "likely keeps"} it from ${list(others)}, which no declaration allows, so no pack change fixes it`,
+      );
+    }
+    return {
+      ok: true,
+      tool,
+      pack,
+      ops: fixOps(tool, items),
+      items,
+      certainty: r.certainty,
+      since: row.since,
+      others: [...others, ...lost],
+    };
+  }
+
+  /**
+   * Plain `/fushi fix`: each loaded tool `/fushi fix` would apply a fix to, and each whose fix FUSHI saw but
+   * can't name since its restart (`detail-lost`).
+   */
+  fixable(): Array<FixFinding | (FixRefusal & { why: "detail-lost"; tool: string })> {
+    const out: Array<FixFinding | (FixRefusal & { why: "detail-lost"; tool: string })> = [];
+    const tools = this.#o.tools().slice(0, 200);
+    const rows = new Map(tools.map((t) => [t.name, toolHealthRow(this.#o.db, t.name)]));
+    for (const t of tools) {
+      const f = this.#fixFor(t.name, tools, (n) => rows.get(n));
+      if (f.ok) out.push(f);
+      else if (f.why === "detail-lost") out.push({ ...f, why: "detail-lost", tool: t.name });
+    }
+    return out;
   }
 
   #tell(tool: string, text: string): void {
@@ -1173,6 +1458,7 @@ export class ToolHealth {
         });
         this.#o.notices.clear(`tool-health:${t.name}`);
         this.#diagnosedIn.delete(t.name);
+        this.#seen.delete(t.name);
       }
     }
     const checked = tools.filter((t) => t.check);
@@ -1233,13 +1519,20 @@ export class ToolHealth {
     return this.report().map((r) => `- ${r.tool}: ${r.words}${this.#changeLine(r)}`);
   }
 
-  /** The `pack_request change` that declares a setup problem's fix, as `show` names it; "" when none. */
+  /**
+   * The `pack_request change` that declares a setup problem's fix, as `show` names it, then the owner's own
+   * `/fushi fix <tool>` (2026-12-11), which applies it from any conversation; "" when none. A fix that names a
+   * host or path the tool chose has no `change` here (a session never reads it): only the command.
+   */
   #changeLine(r: ToolHealthReport): string {
     if (r.state !== "setup" || !r.pack || BUNDLED_PACKS.has(r.pack)) return "";
     const reason = toolHealthRow(this.#o.db, r.tool)?.reason as HealthReason | undefined;
     const ops = fixOps(r.tool, reason?.blocks ?? []);
-    if (ops.length === 0) return "";
-    return `; if the owner wants that, \`pack_request\` \`change\` applies it on one card: ${JSON.stringify({ action: "change", pack: r.pack, ops })}`;
+    const fix = this.fixFor(r.tool);
+    const command = fix.ok ? `\`/fushi fix ${r.tool}\`` : undefined;
+    if (ops.length === 0)
+      return command ? `; the owner sees the exact fix and can apply it on one card with ${command}` : "";
+    return `; if the owner wants that, \`pack_request\` \`change\` applies it on one card: ${JSON.stringify({ action: "change", pack: r.pack, ops })}${command ? `, or the owner sends ${command}` : ""}`;
   }
 
   /** Each loaded tool's health, for `daemon.status`, doctor and `show`. */
@@ -1257,16 +1550,7 @@ export class ToolHealth {
       const diagnosable = own || (watched && !unwatched);
       let w = row ? words(t.name, row) : "not checked yet";
       if (!row || row.state === "unknown") {
-        const sib = tools.find((o) => {
-          const r = rows.get(o.name);
-          return (
-            o.name !== t.name &&
-            r?.state === "setup" &&
-            o.command[0] === t.command[0] &&
-            ((r.reason as HealthReason | undefined)?.blocks ?? []).some((b) => b.kind === "keychain") &&
-            t.keychain !== true
-          );
-        });
+        const sib = this.#siblingOf(t, tools, (n) => rows.get(n));
         if (sib) w += `; may be the same as ${sib.name} (same program, no keychain)`;
       }
       if (!own)
@@ -1321,7 +1605,11 @@ function pause(ms: number): Promise<void> {
 
 /** "the Keychain and the host x": what was refused. */
 function whatList(blocks: readonly Block[], forOwner = false): string {
-  const w = blocks.map((b) => (forOwner ? (b.owner?.what ?? b.what) : b.what));
+  return list(blocks.map((b) => (forOwner ? (b.owner?.what ?? b.what) : b.what)));
+}
+
+/** "a, b and c". */
+export function list(w: readonly string[]): string {
   return w.length <= 1 ? (w[0] ?? "") : `${w.slice(0, -1).join(", ")} and ${w.at(-1)}`;
 }
 
@@ -1344,13 +1632,14 @@ function fixList(tool: string, blocks: readonly Block[], who: "its pack needs" |
 }
 
 /**
- * A setup problem's pack fixes as `pack_request change` operations on the tool's entry: the fixes a session
- * may see (`Block.fix`: `keychain: true`, `credentials: [~/.netrc]`), never the owner's own (a path the tool
- * chose, a host).
+ * A setup problem's pack fixes as `pack_request change` operations on the tool's entry: `keychain: true` sets
+ * a flag, `credentials: [~/.netrc]` adds an item. `show` passes the blocks a session may see (`Block.fix`),
+ * never the owner's own (a path the tool chose, a host); `/fushi fix`, the owner's own command, passes those
+ * too (`FixItem.fix`: `hosts: [api.example.com]`, `writable: [~/.acme-cache]`).
  */
 export function fixOps(
   tool: string,
-  blocks: readonly Block[],
+  blocks: ReadonlyArray<Pick<Block, "fix">>,
 ): Array<{ op: "set" | "add"; tool: string; path: string[]; value: unknown }> {
   const out: Array<{ op: "set" | "add"; tool: string; path: string[]; value: unknown }> = [];
   for (const b of blocks) {
@@ -1494,7 +1783,12 @@ export function ownerText(
     r.certainty === "blocked"
       ? " No declaration allows that: the tool can't work in FUSHI's sandbox as it is."
       : " No declaration allows that, so if that is what stops it, the tool can't work in FUSHI's sandbox as it is.";
-  return `${lead}: ${tool}${where} failed. ${capital(seenHow(tool, r, true))}${declarable ? ", which its manifest doesn't declare" : ""}.${since}${fixes ? ` ${fixes} in tools.yaml in the pack's source folder${keychain}: ask me to make that change (one card shows you the edit, then I install it), or make it yourself and ask me to install the update.` : none}${sib} Until a check or call passes, sessions hear it is ${r.certainty === "blocked" ? "" : "likely "}out of service.`;
+  // The owner's own command (2026-12-11) applies it from any conversation, one that read outside content too.
+  const command = fixes !== "" && pack !== undefined && !BUNDLED_PACKS.has(pack);
+  const how = command
+    ? "make it yourself and ask me to install the update, or have me make it."
+    : "ask me to make that change (one card shows you the edit, then I install it), or make it yourself and ask me to install the update.";
+  return `${lead}: ${tool}${where} failed. ${capital(seenHow(tool, r, true))}${declarable ? ", which its manifest doesn't declare" : ""}.${since}${fixes ? ` ${fixes} in tools.yaml in the pack's source folder${keychain}: ${how}` : none}${sib} Until a check or call passes, sessions hear it is ${r.certainty === "blocked" ? "" : "likely "}out of service.${command ? ` To have me make it on one card (the edit, then the install), send \`/fushi fix ${tool}\`.` : ""}`;
 }
 
 const capital = (s: string) => (s === "" ? s : `${s[0]?.toUpperCase()}${s.slice(1)}`);

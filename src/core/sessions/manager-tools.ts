@@ -395,6 +395,8 @@ export async function runManifest(
             repos,
             // Only this session may have FUSHI re-run its call.
             sessionId: live.sessionId,
+            // Where the call came from, for `/fushi fix`'s card (in fushid's memory only).
+            origin: { kind: live.job ? "job" : live.profile, outside: live.integrity.outside },
           },
           captured,
         )

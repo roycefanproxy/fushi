@@ -319,6 +319,15 @@ export const COMMANDS: readonly CommandHelp[] = [
     where: "dm",
   },
   {
+    verb: "fix",
+    group: "FUSHI",
+    usage: "/fushi fix [<tool>]",
+    detail:
+      "Applies the pack fix FUSHI's own diagnosis of a tool named (its sandbox kept it from the Keychain, a host, a folder or a credential file) on one card: what FUSHI saw and when, the edit to the pack's source folder, and the install; your Apply makes it. No conversation takes part, so it works while ours have read outside content. Alone: the tools it can fix, one line each. Only here in our DM.",
+    example: "/fushi fix doc_read",
+    where: "dm",
+  },
+  {
     verb: "status",
     group: "FUSHI",
     usage: "/fushi status",

@@ -75,6 +75,7 @@ import {
   upsertGroup,
 } from "../registry/index.ts";
 import { describeSchedule, slotLabel } from "../scheduler/cron.ts";
+import { type FixCard, type FixOptions, fixListText, prepareFix, stillFixes } from "./fix.ts";
 import type { JobCommands } from "./jobs.ts";
 import {
   closestCommand,
@@ -138,6 +139,8 @@ export const BOTS_HISTORY_MESSAGES = 50;
 export const AWAY_SWEEP_MS = 60 * 60 * 1000;
 /** A disambiguation card's choice is kept this long (in memory). */
 const PICK_TTL_MS = 24 * 60 * 60 * 1000;
+/** A `/fushi fix` card's Apply works this long (in memory: a restart ends it). */
+export const FIX_TTL_MS = 24 * 60 * 60 * 1000;
 
 const SUGGEST_ONCALL = /on-?call|incident|alert|sev\b|p[01]\b/i;
 
@@ -234,6 +237,11 @@ export interface OwnerCommandsOptions {
   /** `/fushi send <group>` (safeguards §2.5): forwards one of FUSHI's DM messages to a group, verbatim. */
   send?: ForwardOptions;
   /**
+   * `/fushi fix [<tool>]` (owner decision 2026-12-11, ./fix.ts): the pack fix FUSHI's own tool diagnosis
+   * named, on `pack_request change`'s one card, applied on the owner's tap.
+   */
+  fix?: FixOptions;
+  /**
    * `/fushi new` (safeguards §4 step 4): closes the chat's open conversations that read outside content, so
    * the owner's next message starts a clean one; how many it closed.
    */
@@ -277,6 +285,20 @@ interface Done {
   refs?: Record<string, unknown>;
 }
 
+/** A `/fushi fix` card waiting for the owner's tap: the pinned change, as the card showed it. */
+interface PendingFix {
+  tool: string;
+  pack: string;
+  input: Parameters<FixOptions["packs"]["run"]>[0];
+  /** Key paths only, for the audit. */
+  paths: string;
+  /** The finding's operations when the card was made (`stillFixes`). */
+  ops: string;
+  card: FixCard;
+  at: number;
+  sent?: { chatId: string; messageId: string };
+}
+
 type Pending =
   | {
       kind: "allow";
@@ -306,6 +328,8 @@ export class OwnerCommandHandler implements OwnerCommands {
   #shownUpTo = 0;
   readonly #names = new Map<string, string>();
   readonly #pending = new Map<string, Pending>();
+  /** `/fushi fix` cards waiting for a tap, by their token's reference (`fix:<random>`). */
+  readonly #fixes = new Map<string, PendingFix>();
   #sweeper: ReturnType<typeof setInterval> | undefined;
   readonly #offKill: () => void;
   /** Bot-added events waiting to be decided together, and the timer that sends their cards. */
@@ -604,6 +628,8 @@ export class OwnerCommandHandler implements OwnerCommands {
         return this.#newConversation(c);
       case "research":
         return this.#research(c);
+      case "fix":
+        return this.#fix(c);
       default: {
         const near = closestCommand(p.verb);
         const tail = p.args.length > 0 ? ` ${p.args.join(" ")}` : "";
@@ -678,6 +704,194 @@ export class OwnerCommandHandler implements OwnerCommands {
     });
     await this.#say(r.line);
     return r.ok ? { outcome: "done", refs: r.refs } : { outcome: "refused", refs: { reason: r.reason } };
+  }
+
+  /**
+   * `/fushi fix [<tool>]` (owner decision 2026-12-11; ./fix.ts): the pack fix FUSHI's own diagnosis of the
+   * tool named, planned by `pack_request change`'s planner, on its one card; the tap applies it as `change`'s
+   * does. The owner's DM only, parsed here (never by a model). No session takes part, so whether a
+   * conversation here read outside content doesn't matter. Alone: the tools it can fix, one line each.
+   */
+  async #fix(c: Ctx): Promise<Done> {
+    const o = this.#o.fix;
+    if (!o) {
+      await this.#say("Pack fixes aren't available.");
+      return { outcome: "refused", refs: { reason: "no-fix" } };
+    }
+    if (c.p.args.length === 0) {
+      const l = fixListText(o);
+      await this.#say(l.text);
+      return { outcome: "done", refs: { listed: l.count } };
+    }
+    if (c.p.args.length > 1) return this.#usage("fix");
+    const tool = c.p.args[0] as string;
+    // As an approval card: the kill switch changes nothing until FUSHI is started again.
+    if (this.#o.killSwitch.state.stopped) {
+      await this.#say(
+        `FUSHI is stopped: nothing changes until you start it again (\`/fushi start all\`); then send \`/fushi fix ${tool.slice(0, 64)}\` again.`,
+      );
+      return { outcome: "refused", refs: { reason: "stopped" } };
+    }
+    const expires = new Date(this.#now().getTime() + FIX_TTL_MS).toISOString();
+    const r = await prepareFix(o, tool, expires);
+    const named = (x: { tool?: string; pack?: string }) => ({
+      ...(x.tool ? { tool: x.tool } : {}),
+      ...(x.pack ? { pack: x.pack } : {}),
+    });
+    if (!r.ok) {
+      await this.#say(r.line);
+      return { outcome: "refused", refs: { reason: r.reason, ...named(r) } };
+    }
+    // Unique across restarts: an old card's token must never name a new pending fix.
+    const k = `fix:${randomBytes(6).toString("hex")}`;
+    let built: Extract<OutboundMessage, { form: "approval" }> | undefined;
+    const sent = await this.#o.owner.sendCard((target) => {
+      built = {
+        form: "approval",
+        title: r.card.title,
+        summary: r.card.summary,
+        action: r.card.action,
+        reasons: r.card.reasons,
+        token: issueCardToken(this.#o.db, {
+          purpose: "setup",
+          refId: k,
+          chatId: target,
+          choices: ["approve", "deny"],
+          ttlMs: FIX_TTL_MS,
+          now: this.#now(),
+        }),
+        buttons: [
+          { label: r.card.run, choice: "approve", style: "primary" },
+          { label: "No", choice: "deny", style: "danger" },
+        ],
+      };
+      return built;
+    });
+    if (!sent.ok || !built) {
+      this.#log(`fix card not sent: ${sent.ok ? "no token" : sent.reason}`);
+      await this.#say(`The card for ${r.tool} couldn't be sent, so nothing changes: send the command again.`);
+      return { outcome: "refused", refs: { reason: "card", ...named(r) } };
+    }
+    bindCardToken(this.#o.db, built.token, sent.sent.messageId);
+    this.#answered(sent);
+    for (const [key, v] of this.#fixes)
+      if (this.#now().getTime() - v.at > FIX_TTL_MS) this.#fixes.delete(key);
+    this.#fixes.set(k, {
+      tool: r.tool,
+      pack: r.pack,
+      input: r.input,
+      paths: r.paths,
+      ops: r.ops,
+      card: r.card,
+      at: this.#now().getTime(),
+      sent: { chatId: sent.sent.chatId, messageId: sent.sent.messageId },
+    });
+    // Key paths only, as `pack_request change`'s rows: never a value (a host, a folder).
+    return { outcome: "done", refs: { tool: r.tool, pack: r.pack, paths: r.paths, plan: r.plan, card: k } };
+  }
+
+  /** A `/fushi fix` card's tap: Apply runs the pinned change exactly as `change`'s tap does; No drops it. */
+  async #fixClick(i: Parameters<OwnerCommands["cardClick"]>[0]): Promise<void> {
+    const p = this.#fixes.get(i.refId);
+    const at = { chatId: i.chatId, messageId: i.messageId };
+    if (!p) {
+      await this.#resolve(at, {
+        form: "approval",
+        title: "Fix a tool",
+        summary: "This card is from before FUSHI restarted.",
+        action: "",
+        reasons: [],
+        token: this.#deadToken(i.refId, i.chatId),
+        buttons: [],
+        resolved: "Out of date: nothing changed. Send `/fushi fix <tool>` again for a new card.",
+        outcome: "cancelled",
+      });
+      return;
+    }
+    this.#fixes.delete(i.refId);
+    const audit = (decision: string, more: Record<string, unknown> = {}) =>
+      this.#o.audit.write({
+        actor: i.by,
+        kind: "pack.fix",
+        decision,
+        refs: { tool: p.tool, pack: p.pack, paths: p.paths, card: i.refId, ...more },
+      });
+    if (i.choice !== "approve") {
+      audit("declined");
+      await this.#fixResolved(i, p, "Not applied: nothing changed.", "denied");
+      return;
+    }
+    if (this.#o.killSwitch.state.stopped || !this.#o.fix) {
+      audit("not_changed", { reason: "stopped" });
+      await this.#fixResolved(
+        i,
+        p,
+        `Not applied: FUSHI is stopped. Nothing changed; once it runs, send \`/fushi fix ${p.tool}\` again.`,
+        "cancelled",
+      );
+      return;
+    }
+    // The record again: a card lasts a day, and a finding since contradicted (the tool works, its diagnosis
+    // changed) widens nothing.
+    const stale = stillFixes(this.#o.fix, p);
+    if (stale) {
+      audit("not_changed", { reason: "stale" });
+      await this.#fixResolved(i, p, stale, "cancelled");
+      return;
+    }
+    const ran = await this.#o.fix.packs.run(
+      p.input,
+      { approvalId: i.refId, sessionId: "owner-command" },
+      { owner: true },
+    );
+    audit(ran.changed ? "changed" : "not_changed", { changed: ran.changed });
+    await this.#fixResolved(
+      i,
+      p,
+      ran.ok ? ran.text : ran.text.replace("ask again for a new card", `send \`/fushi fix ${p.tool}\` again`),
+      ran.ok ? "approved" : "cancelled",
+    );
+  }
+
+  /** A fix card edited to its outcome: the card as it was, its buttons replaced by what happened. */
+  async #fixResolved(
+    i: { chatId: string; messageId: string; refId: string },
+    p: PendingFix,
+    text: string,
+    outcome: "approved" | "denied" | "cancelled",
+  ): Promise<void> {
+    await this.#resolve(i, {
+      form: "approval",
+      title: p.card.title,
+      summary: p.card.summary,
+      action: p.card.action,
+      reasons: p.card.reasons,
+      token: this.#deadToken(i.refId, i.chatId),
+      buttons: [],
+      resolved: text,
+      outcome,
+    });
+  }
+
+  /** The kill switch: every `/fushi fix` card waiting is cancelled, as an approval card is. */
+  async #cancelFixes(): Promise<void> {
+    const open = [...this.#fixes.entries()];
+    this.#fixes.clear();
+    for (const [refId, p] of open) {
+      if (!p.sent) continue;
+      this.#o.audit.write({
+        actor: "fushid",
+        kind: "pack.fix",
+        decision: "cancelled",
+        refs: { tool: p.tool, pack: p.pack, paths: p.paths, card: refId, reason: "stopped" },
+      });
+      await this.#fixResolved(
+        { ...p.sent, refId },
+        p,
+        `Cancelled: FUSHI was stopped. Nothing changed; once it runs, send \`/fushi fix ${p.tool}\` again.`,
+        "cancelled",
+      );
+    }
   }
 
   /** `/fushi upgrade`: the owner's DM only, parsed here (never by a model); its lines go out as it goes. */
@@ -1077,6 +1291,7 @@ export class OwnerCommandHandler implements OwnerCommands {
 
   /** Every stop, whoever made it (the console's too): a card naming what stopped, with a Start button. */
   async #stopped(change: Extract<KillSwitchChange, { kind: "stopped" }>): Promise<void> {
+    await this.#cancelFixes();
     const via = this.#via;
     this.#via = undefined;
     const at = new Date(change.at);
@@ -2313,6 +2528,7 @@ export class OwnerCommandHandler implements OwnerCommands {
       return;
     }
     if (i.refId.startsWith("pick:")) return this.#pickClick(i);
+    if (i.refId.startsWith("fix:")) return this.#fixClick(i);
     if (i.refId.startsWith("answer:")) return this.#answerClick(i);
     return this.#setupClick(i);
   }

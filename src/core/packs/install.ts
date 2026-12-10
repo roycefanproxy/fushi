@@ -48,7 +48,8 @@
 // `pack_request` keeps a session clean, and a source's text (a file's name, a key in policy.yaml, a YAML
 // error's excerpt of a line, the loader's reason quoting any of them) is outside content. What exactly is
 // wrong goes to the owner from fushid itself (`tellOwner`: a notice in the owner's DM, ./refusal-notice.ts),
-// never through the session.
+// never through the session. The owner's own `/fushi fix` (2026-12-11, ../commands/fix.ts) plans and taps a
+// `change` too, with no session (`ForOwner`): its answer goes to the owner alone, so a detail goes with it.
 import { createHash, createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   chmodSync,
@@ -390,6 +391,14 @@ export interface PackRequestsOptions {
 type Refusal = { ok: false; reason: string; detail?: string; kind?: "fushi" };
 
 /**
+ * `owner`: the owner's own command asked (`/fushi fix`, src/core/commands/fix.ts), not a session: a refusal's
+ * detail goes into its answer, which only the owner reads, instead of a separate notice.
+ */
+export interface ForOwner {
+  owner?: boolean;
+}
+
+/**
  * What a session hears of a refusal's detail once fushid told the owner (owner decision 2026-12-04): never
  * the detail itself, and not to read it back, since reading the notice marks the session and an install
  * asked after it is then refused.
@@ -713,28 +722,30 @@ export class PackRequests {
    * The guard's look before any card: why this install isn't asked, or its pinned input and card. A
    * refusal's detail is told to the owner first, so the session hears whether they have it.
    */
-  async plan(i: PackRequestInput): Promise<{ ok: true; plan: PackPlan } | Refusal> {
+  async plan(i: PackRequestInput, o: ForOwner = {}): Promise<{ ok: true; plan: PackPlan } | Refusal> {
     if ((i.action !== "install" && i.action !== "change") || !i.pack)
       return { ok: false, reason: "`show` asks nothing" };
     const blocked = this.#o.blocked?.();
     if (blocked) return { ok: false, reason: blocked };
     const p = this.#read(i.pack, i.action === "change" ? (i.ops ?? []) : undefined);
-    if (!p.ok) return this.#refuse(i.pack, p);
+    if (!p.ok) return this.#refuse(i.pack, p, o);
     let c: { ok: true; plan: PackPlan } | Refusal;
     try {
       c = this.#card(p.planned);
     } finally {
       p.cleanup();
     }
-    return c.ok ? c : this.#refuse(i.pack, c);
+    return c.ok ? c : this.#refuse(i.pack, c, o);
   }
 
   /**
    * A refusal as the session gets it: a detail (it quotes the source) goes to the owner from fushid, and the
    * session hears only whether the owner has it (`DETAIL_TO_OWNER`, `DETAIL_NOT_SENT`).
    */
-  async #refuse(pack: string, r: Refusal): Promise<Refusal> {
+  async #refuse(pack: string, r: Refusal, o: ForOwner = {}): Promise<Refusal> {
     if (r.detail === undefined) return r;
+    // The owner's own command (`/fushi fix`): its answer goes to the owner alone, so the detail goes with it.
+    if (o.owner) return { ...r, reason: `${r.reason} (details: ${r.detail})` };
     const source = this.#o.config().packSources[pack];
     // The guard and the tool wait for the owner's DM, but not long: a send that hangs would hold the
     // session's call, which its stop doesn't reach. Past the wait the notice may still go out.
@@ -775,8 +786,9 @@ export class PackRequests {
   async run(
     i: PackRequestInput,
     who: { approvalId: string; sessionId: string },
+    o: ForOwner = {},
   ): Promise<{ ok: boolean; changed: boolean; text: string }> {
-    if (i.action === "change") return this.#runChange(i, who);
+    if (i.action === "change") return this.#runChange(i, who, o);
     const no = (why: string) => ({
       ok: false,
       changed: false,
@@ -805,6 +817,7 @@ export class PackRequests {
   async #runChange(
     i: PackRequestInput,
     who: { approvalId: string; sessionId: string },
+    o: ForOwner,
   ): Promise<{ ok: boolean; changed: boolean; text: string }> {
     const no = (why: string) => ({
       ok: false,
@@ -815,7 +828,7 @@ export class PackRequests {
     const blocked = this.#o.blocked?.();
     if (blocked) return no(blocked);
     const r = this.#read(i.pack, i.ops);
-    if (!r.ok) return no((await this.#refuse(i.pack, r)).reason);
+    if (!r.ok) return no((await this.#refuse(i.pack, r, o)).reason);
     const p = r.planned;
     r.cleanup();
     if (p.change?.source !== i.pinned.source)
@@ -823,7 +836,7 @@ export class PackRequests {
     if (p.installed !== i.pinned.installed)
       return no(`the installed pack ${p.name} changed since the card was made`);
     if (p.candidate !== i.pinned.candidate) return no("the change no longer gives what the card showed");
-    return this.#swapIn(p, who, no);
+    return this.#swapIn(p, who, no, o);
   }
 
   /**
@@ -834,6 +847,7 @@ export class PackRequests {
     p: Planned,
     who: { approvalId: string; sessionId: string },
     no: (why: string) => { ok: boolean; changed: boolean; text: string },
+    o: ForOwner = {},
   ): Promise<{ ok: boolean; changed: boolean; text: string }> {
     const target = join(this.#o.homeDir, p.name);
     // A staging folder an earlier tap left (cut off before its swap) goes first.
@@ -873,12 +887,16 @@ export class PackRequests {
       const at = join(this.#o.homeDir, `.staging-${p.name}-<random>`);
       return no(
         (
-          await this.#refuse(p.name, {
-            ok: false,
-            reason: "the new version couldn't be staged in FUSHI's packs folder",
-            detail: `the new version couldn't be staged in FUSHI's packs folder: ${errorText(err).split(staging).join(at)}`,
-            kind: "fushi",
-          })
+          await this.#refuse(
+            p.name,
+            {
+              ok: false,
+              reason: "the new version couldn't be staged in FUSHI's packs folder",
+              detail: `the new version couldn't be staged in FUSHI's packs folder: ${errorText(err).split(staging).join(at)}`,
+              kind: "fushi",
+            },
+            o,
+          )
         ).reason,
       );
     }
@@ -891,7 +909,7 @@ export class PackRequests {
       const b = backupSource(p.from, p.change.edits, now);
       if (!b.ok) {
         rmSync(staging, { recursive: true, force: true });
-        return no((await this.#refuse(p.name, sourceRefusal(b.error, p.from))).reason);
+        return no((await this.#refuse(p.name, sourceRefusal(b.error, p.from), o)).reason);
       }
       source = b;
     }
@@ -936,7 +954,7 @@ export class PackRequests {
         dropBackups();
         rmSync(staging, { recursive: true, force: true });
         clearChangeRecord(recordFile);
-        return no((await this.#refuse(p.name, sourceRefusal(why, p.from))).reason);
+        return no((await this.#refuse(p.name, sourceRefusal(why, p.from), o)).reason);
       }
     }
     // From here to the restart, the live reload is held: the new version runs only on its trial.
