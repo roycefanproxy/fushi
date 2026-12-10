@@ -137,11 +137,13 @@ export function sbplGolden(profile: string, n: Normaliser): string {
     .map((line) => {
       const m = /^\((allow|deny) ((?:[^\s()]+ )*[^\s()]+) (\(.+)\)$/.exec(line);
       if (!m) return line;
-      const rest = m[3] as string;
+      // A deny's message (src/core/manifests/sandbox.ts `denyTag`) stays last, after the sorted filters.
+      const tagged = /^(.*) (\(with message "[^"]*"\))$/.exec(m[3] as string);
+      const rest = tagged ? (tagged[1] as string) : (m[3] as string);
       const filters = [...rest.matchAll(filter)].map((x) => x[0]);
       if (filters.join(" ") !== rest || filters.length < 2) return line;
       const kept = [...new Set(filters)].filter((f) => !/"(\/private)?\/tmp\/krb5cc/.test(f)).sort();
-      return `(${m[1]} ${m[2]}\n${kept.map((f) => `  ${f}`).join("\n")})`;
+      return `(${m[1]} ${m[2]}\n${[...kept, ...(tagged ? [tagged[2] as string] : [])].map((f) => `  ${f}`).join("\n")})`;
     })
     .join("\n");
 }

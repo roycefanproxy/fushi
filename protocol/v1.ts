@@ -875,6 +875,57 @@ export const DaemonStatus = z
     programs: ProgramCheck.optional().describe(
       "The last check of the programs pack tools run: at each pack load, hourly, and at a `daemon.programCheck` (`fushi doctor`). Absent before the first.",
     ),
+    toolHealth: z
+      .array(
+        z.object({
+          tool: z.string().describe("The loaded tool's name."),
+          pack: z.string().optional().describe("The pack it came from."),
+          state: z
+            .enum(["working", "setup", "failing", "unknown"])
+            .describe(
+              "FUSHI's own verdict: `working` (a call or check passed), `setup` (likely a FUSHI setup problem: its sandbox refused it something), `failing` (its check fails too, for a cause FUSHI couldn't see), `unknown` (not checked yet).",
+            ),
+          since: z.string().optional().describe("When it entered that state (ISO 8601)."),
+          words: z
+            .string()
+            .describe(
+              "FUSHI's line for it, as `pack_request show` gives it: what likely blocked it and the pack fix.",
+            ),
+          diagnosable: z
+            .boolean()
+            .describe(
+              "Whether FUSHI can diagnose it: it declares a `check`, or it may run again on its own.",
+            ),
+        }),
+      )
+      .optional()
+      .describe(
+        "Each loaded manifest tool's health (owner decision 2026-12-10): from checks at load, failures' diagnoses and calls. Absent when fushid keeps none.",
+      ),
+    toolCapture: z
+      .object({
+        watched: z
+          .int()
+          .min(0)
+          .describe("Calls that ran with a log reader of their own since fushid started."),
+        missed: z
+          .int()
+          .min(0)
+          .describe(
+            "Calls that should have had one but ran without it: the reader didn't start or attach in time.",
+          ),
+        lastMiss: z
+          .object({
+            at: z.string().describe("When (ISO 8601)."),
+            why: z.string().describe("fushid's reason, e.g. that no header came in time."),
+          })
+          .optional()
+          .describe("The last such call."),
+      })
+      .optional()
+      .describe(
+        "Calls of tools FUSHI can't otherwise diagnose, watched by their own log reader (`config.yaml` `toolHealth.captureCalls`). Absent when fushid keeps none.",
+      ),
     configRenamed: z
       .array(
         z.object({

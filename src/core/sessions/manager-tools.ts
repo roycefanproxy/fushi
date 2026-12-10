@@ -5,7 +5,8 @@
 // the manager's options as the narrow slice below.
 import { homedir } from "node:os";
 import type { AskFrom, AskResult } from "../approvals/desk.ts";
-import { type RunRecord, runTool, type ToolResult } from "../manifests/run.ts";
+import type { Denial } from "../manifests/denials.ts";
+import { type RunRecord, type RunSignals, runTool, type ToolResult } from "../manifests/run.ts";
 import type { ToolSpec } from "../manifests/schema.ts";
 import { cutAt, visibleName } from "../packs/card.ts";
 import { getSession, type SessionProfile, type SessionRow, updateSession } from "../registry/index.ts";
@@ -34,6 +35,7 @@ export type ToolOptions = Pick<
   | "aliases"
   | "gate"
   | "reachability"
+  | "toolHealth"
   | "recorder"
   | "userLevel"
   | "groups"
@@ -343,23 +345,60 @@ export async function runManifest(
         reason: gate.reason,
       };
     }
-    const r = await (o.runTool ?? runTool)(spec, args, {
-      // A group session's code tools read only the repos open to groups (`groupRead`, workspace.md §5).
-      repos: { repos: codeToolRepos(o.repos(), profileDef(live.profile).repos) },
-      // FUSHI's runtime home as fushid has it: no call reads, runs from or writes in it.
-      homes: { home: homedir(), fushiHome: o.paths.home },
-      // The owner's PATH, as an owner session gets it: no call writes in its folders.
-      ownerPath: o.sessionEnv?.("owner", { outside: false })?.env.PATH,
-      ...(o.log ? { log: o.log } : {}),
-      secrets: o.secrets(),
-      audit: o.audit,
-      actor: live.sessionId,
-      signal,
-      ...(o.baseEnv ? { baseEnv: o.baseEnv } : {}),
-      ...(o.aliases ? { aliases: o.aliases } : {}),
-      ...(record ? { record } : {}),
-      ...(o.reachability ? { reachability: o.reachability } : {}),
-    });
+    let signals: RunSignals | undefined;
+    // A group session's code tools read only the repos open to groups (`groupRead`, workspace.md §5).
+    const repos = { repos: codeToolRepos(o.repos(), profileDef(live.profile).repos) };
+    // A tool FUSHI can't otherwise diagnose gets a log reader of its own around this call, attached before
+    // the call starts and stopped with it (`toolHealth.captureCalls`); one that didn't attach in time
+    // holds nothing up: the call runs without it.
+    const watch = o.toolHealth ? await o.toolHealth.watchCall(spec, signal) : undefined;
+    let ran: ToolResult;
+    let captured: Denial[] | undefined;
+    try {
+      ran = await (o.runTool ?? runTool)(spec, args, {
+        repos,
+        // FUSHI's runtime home as fushid has it: no call reads, runs from or writes in it.
+        homes: { home: homedir(), fushiHome: o.paths.home },
+        // The owner's PATH, as an owner session gets it: no call writes in its folders.
+        ownerPath: o.sessionEnv?.("owner", { outside: false })?.env.PATH,
+        ...(o.log ? { log: o.log } : {}),
+        secrets: o.secrets(),
+        audit: o.audit,
+        actor: live.sessionId,
+        signal,
+        ...(o.baseEnv ? { baseEnv: o.baseEnv } : {}),
+        ...(o.aliases ? { aliases: o.aliases } : {}),
+        ...(record ? { record } : {}),
+        ...(o.reachability ? { reachability: o.reachability } : {}),
+        signals: (s) => {
+          signals = s;
+        },
+        ...(watch ? { tagged: (n: string) => watch.tagged(n) } : {}),
+      });
+      captured = watch ? await watch.finish(ran.outcome) : undefined;
+    } finally {
+      watch?.close();
+    }
+    // Tool health: a failure that FUSHI's own signals put down to its setup gets FUSHI's words, never the
+    // tool's (its advice could be to weaken the owner's login storage). An owner session's text names the
+    // cause and the pack fix; a group's or a job run's only says the owner was told.
+    const r = o.toolHealth
+      ? await o.toolHealth.afterCall(
+          spec,
+          args,
+          ran,
+          signals,
+          {
+            owner: live.profile === "owner" && !live.job,
+            signal,
+            // A re-run of this call reads no repo the call couldn't.
+            repos,
+            // Only this session may have FUSHI re-run its call.
+            sessionId: live.sessionId,
+          },
+          captured,
+        )
+      : ran;
     // The Gate's note never reaches a recording: the Recorder saw the result before it.
     return gate.note ? { ...r, note: r.note ? `${gate.note} ${r.note}` : gate.note } : r;
   } finally {

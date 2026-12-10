@@ -202,6 +202,14 @@ The eval suite's recorder. Read live.
 |---|---|---|---|
 | `evals.record` | `true` or `false` | `true` | Off (`/fushi evals off`): no live recording and no save cards. Files already in `~/.fushi/evals/` stay. |
 
+### `toolHealth`
+
+FUSHI's own look at whether its tools work in their sandboxes. Read live.
+
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `toolHealth.captureCalls` | `true` or `false` | `true` | On: a call of a tool FUSHI can't otherwise diagnose (no `check`, and not safe to run again) runs with a short-lived reader of the system log beside it, which keeps only that call's own sandbox lines, so its first failure can be put down to its sandbox without a re-run. Adds about the reader's start to such a call. No line is stored: only FUSHI's verdict, in its own words, with keyed hashes of what the tool met. Off: such a tool's failures reach the session as the tool wrote them. Read live. |
+
 ### `upgrade`
 
 Where releases come from. Read live.

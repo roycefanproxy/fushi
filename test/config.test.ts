@@ -61,6 +61,8 @@ describe("loadConfig", () => {
       research: { enabled: false, internalNetwork: true },
       company: { domains: [] },
       evals: { record: true },
+      // Tool health: calls of tools FUSHI can't otherwise diagnose are watched (owner decision 2026-12-10).
+      toolHealth: { captureCalls: true },
       upgrade: { github: UPSTREAM },
       backfill: { lookBackHours: 24, maxMessagesPerChat: 200 },
       alerts: { pollSeconds: 60 },

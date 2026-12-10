@@ -69,7 +69,12 @@ async function prepared(spec: ToolSpec, args: unknown) {
   const call = seen[0];
   if (!call) throw new Error(`the runner never prepared ${spec.name}`);
   const n = new Normaliser().path(callTmp, "<call-tmp>").path(home, "<home>").path(root, "<root>");
-  const tidy = (s: string) => n.text(s).replace(/fushi-call-[A-Za-z0-9]{6}/g, "fushi-call-<random>");
+  // A call's profile names its own nonce in each deny's message (src/core/manifests/sandbox.ts `denyTag`).
+  const tidy = (s: string) =>
+    n
+      .text(s)
+      .replace(/fushi-call-[A-Za-z0-9]{6}/g, "fushi-call-<random>")
+      .replace(/fushi:[0-9a-f]{12} /g, "fushi:<nonce> ");
   const [exe, flag, profile, ...rest] = call.argv;
   const head = [
     `; argv: ${[exe, flag, "<profile>", ...rest].map((a) => tidy(a ?? "")).join(" ")}`,

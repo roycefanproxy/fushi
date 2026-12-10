@@ -68,7 +68,7 @@ import {
   writeChangeRecord,
 } from "../config/trial.ts";
 import { manifestHash, taintHash } from "../manifests/hash.ts";
-import { isPackVersion, PACK_VERSION_MAX, type ToolSpec } from "../manifests/schema.ts";
+import { isPackVersion, PACK_VERSION_MAX, TOOL_NAME, type ToolSpec } from "../manifests/schema.ts";
 import {
   argLoosening,
   changedLines,
@@ -86,6 +86,7 @@ import {
   visibleName,
   wrap,
 } from "./card.ts";
+import type { ToolHealth } from "./health.ts";
 import {
   BUNDLED_PACKS,
   filesHash,
@@ -217,21 +218,31 @@ export function readInstalledFrom(packDir: string, key: Buffer): InstalledFrom |
 }
 
 export interface PackRequestInput {
-  action: "show" | "install";
+  action: "show" | "install" | "diagnose";
   pack?: string;
+  /** For `diagnose`: the loaded tool to look at. */
+  tool?: string;
   /** fushid's own: the source's hash and the installed folder's, as the card showed them (ignored when sent). */
   pinned?: { candidate: string; installed: string };
 }
 
 /** A request as fushid reads it, or why it isn't one. */
 export function asPackRequest(input: Record<string, unknown>): PackRequestInput | { refused: string } {
-  if (Object.keys(input).some((k) => k !== "action" && k !== "pack" && k !== "pinned"))
-    return { refused: "only `action`, `pack` and `pinned`" };
+  if (Object.keys(input).some((k) => k !== "action" && k !== "pack" && k !== "pinned" && k !== "tool"))
+    return { refused: "only `action`, `pack`, `tool` and `pinned`" };
   if (input.action === "show") {
-    if (input.pack !== undefined) return { refused: "`show` takes nothing else" };
+    if (input.pack !== undefined || input.tool !== undefined) return { refused: "`show` takes nothing else" };
     return { action: "show" };
   }
-  if (input.action !== "install") return { refused: "`action` is show or install" };
+  if (input.action === "diagnose") {
+    if (input.pack !== undefined || input.pinned !== undefined)
+      return { refused: "`diagnose` takes only `tool`" };
+    if (typeof input.tool !== "string" || !TOOL_NAME.test(input.tool))
+      return { refused: "`tool` is a loaded tool's name, lower_snake_case" };
+    return { action: "diagnose", tool: input.tool };
+  }
+  if (input.tool !== undefined) return { refused: "`tool` is for `diagnose`" };
+  if (input.action !== "install") return { refused: "`action` is show, install or diagnose" };
   if (typeof input.pack !== "string" || !PACK_NAME.test(input.pack))
     return { refused: "`pack` is a pack name: lowercase letters, digits and dashes" };
   const p = input.pinned;
@@ -311,6 +322,11 @@ export interface PackRequestsOptions {
    * `DETAIL_TO_OWNER` or, when the owner wasn't told, `DETAIL_NOT_SENT`.
    */
   tellOwner?: (r: RefusalDetail) => Promise<boolean> | boolean;
+  /**
+   * Tool health (./health.ts): each loaded tool's line for `show`, and `diagnose` (owner decision 2026-12-10).
+   * Without it, `show` lists no health and `diagnose` is refused.
+   */
+  health?: Pick<ToolHealth, "lines" | "diagnose">;
 }
 
 /**
@@ -496,7 +512,27 @@ export class PackRequests {
       "",
       "fushid checks a source itself when a `config_request` proposes it: the folder must be one only the owner writes, be there, and hold a pack.yaml at its top naming the pack. A refusal says what's wrong (and names a subfolder that holds the pack, if one does), and the owner's card shows the version it holds. So never look into a pack's folder or its repo yourself (Bash, git, file reads): what that reads can count as outside content, and a conversation that read outside content can't change config.yaml or install a pack.",
     );
+    const health = this.#o.health?.lines() ?? [];
+    if (health.length > 0)
+      out.push(
+        "",
+        "The loaded tools' health (FUSHI's own look: a check at load, a failure's diagnosis; `diagnose` with `tool` looks again):",
+        ...health,
+      );
     return { ok: true, text: out.join("\n") };
+  }
+
+  /**
+   * `diagnose` (owner decision 2026-12-10): fushid re-runs the tool under watch (its check, or its last failed
+   * call when it may run again on its own) and answers in its own words; ./health.ts `ToolHealth.diagnose`.
+   */
+  async diagnose(
+    tool: string,
+    signal: AbortSignal,
+    sessionId?: string,
+  ): Promise<{ ok: boolean; text: string }> {
+    if (!this.#o.health) return { ok: false, text: "tool health isn't kept here" };
+    return this.#o.health.diagnose(tool, signal, sessionId);
   }
 
   /**

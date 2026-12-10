@@ -60,6 +60,10 @@ export interface StatusSource {
   toolHosts?: () => DaemonStatus["toolHosts"];
   /** The last check of the programs pack tools run (CLI version drift); undefined before the first. */
   programs?: () => DaemonStatus["programs"];
+  /** Each loaded tool's health (src/core/packs/health.ts). */
+  toolHealth?: () => DaemonStatus["toolHealth"];
+  /** Calls watched by their own log reader, and those that ran without one. */
+  toolCapture?: () => DaemonStatus["toolCapture"];
   /** T16: the checkout's commit, read once at start. */
   commit?: string;
   /** The release (`v0.3.0`) or `dev <commit>`, read once at start. */
@@ -163,6 +167,10 @@ export function daemonStatus(src: StatusSource): DaemonStatus {
   if (hosts) status.toolHosts = { ...hosts, hosts: hosts.hosts.map((h) => ({ ...h })) };
   const programs = src.programs?.();
   if (programs) status.programs = programs;
+  const health = src.toolHealth?.();
+  if (health) status.toolHealth = health;
+  const capture = src.toolCapture?.();
+  if (capture) status.toolCapture = capture;
   const renamed = src.configRenamed?.() ?? [];
   if (renamed.length > 0) status.configRenamed = renamed.map((r) => ({ ...r }));
   const packs = src.packs?.();

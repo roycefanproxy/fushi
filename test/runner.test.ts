@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { before, describe, it } from "node:test";
@@ -7,7 +7,9 @@ import { AuditLog } from "../src/core/audit/index.ts";
 import { RepoRegistry } from "../src/core/config/schema.ts";
 import {
   parseToolsYaml,
+  type RunnerSandbox,
   type RunOptions,
+  type RunSignals,
   runTool,
   TOOL_AUDIT_KIND,
   type ToolResult,
@@ -324,5 +326,169 @@ describe("manifest runner", () => {
     await call(gitTool("code_search"), { repo: "demo", commit: commit1, [SECRET_VALUE]: 1 });
     const all = JSON.stringify(db.prepare("SELECT * FROM audit").all());
     assert.ok(!all.includes(SECRET_VALUE));
+  });
+});
+
+describe("manifest runner: what fushid saw of a call (tool health's signals)", () => {
+  /** A pass-through sandbox named as macOS's: it records each try's tag and reports `denied` hosts. */
+  const recording = (denied: string[] = []) => {
+    const tags: Array<string | undefined> = [];
+    const sandbox: RunnerSandbox = {
+      kind: "sandbox-exec",
+      writeScopes: true,
+      prepare: async (argv, _hosts, o) => {
+        tags.push(o?.tag);
+        return { argv: [...argv], env: {}, finish: async () => ({ denied }) };
+      },
+    };
+    return { tags, sandbox };
+  };
+
+  it("each try's profile gets its own nonce; the hook hears them, the refused hosts and the outcome, once", async () => {
+    const r = recording(["evil.example"]);
+    const heard: RunSignals[] = [];
+    const res = await call(
+      nodeTool({ command: [process.execPath, "-e", "process.exit(3)"], hosts: ["api.example.com"] }),
+      {},
+      { sandbox: r.sandbox, signals: (s) => heard.push(s) },
+    );
+    assert.equal(res.outcome, "failed");
+    assert.equal(heard.length, 1);
+    assert.equal(r.tags.length, 1);
+    assert.match(r.tags[0] ?? "", /^[0-9a-f]{12}$/);
+    const { built, ...rest } = heard[0] as RunSignals;
+    assert.deepEqual(rest, {
+      tool: "node_tool",
+      outcome: "failed",
+      nonces: [r.tags[0]],
+      deniedHosts: ["evil.example"],
+      stopped: false,
+    });
+    // The call as it ran, for a re-run of exactly it.
+    assert.deepEqual(built?.argv, [process.execPath, "-e", "process.exit(3)"]);
+    // A second call gets a new nonce.
+    await call(nodeTool({}), {}, { sandbox: r.sandbox, signals: (s) => heard.push(s) });
+    assert.notEqual(r.tags[1], r.tags[0]);
+    assert.equal(heard[1]?.outcome, "ok");
+  });
+
+  it("a hook that throws never fails the call", async () => {
+    const r = recording();
+    const res = await call(
+      nodeTool({}),
+      {},
+      {
+        sandbox: r.sandbox,
+        signals: () => {
+          throw new Error("boom");
+        },
+      },
+    );
+    assert.equal(res.outcome, "ok");
+  });
+
+  it("a sandbox that isn't macOS's gets no nonce", async () => {
+    const tags: Array<string | undefined> = [];
+    const plain: RunnerSandbox = {
+      kind: "test",
+      prepare: async (argv, _h, o) => {
+        tags.push(o?.tag);
+        return { argv: [...argv], env: {}, finish: async () => ({ denied: [] }) };
+      },
+    };
+    const heard: RunSignals[] = [];
+    await call(nodeTool({}), {}, { sandbox: plain, signals: (s) => heard.push(s) });
+    assert.deepEqual(tags, [undefined]);
+    assert.deepEqual(heard[0]?.nonces, []);
+  });
+
+  it("a re-run runs the call exactly as it ran: its built argv, not one rebuilt from the arguments", async () => {
+    const r = recording();
+    const heard: RunSignals[] = [];
+    const tool = nodeTool({
+      args: { n: { type: "string", maxLen: 10 } },
+      command: [process.execPath, "-e", "process.stdout.write(process.argv.at(-1))", "{n}"],
+    });
+    await call(tool, { n: "first" }, { sandbox: r.sandbox, signals: (x) => heard.push(x) });
+    const built = heard[0]?.built;
+    assert.ok(built);
+    const again = await call(tool, { n: "other" }, { sandbox: r.sandbox, built });
+    assert.equal(again.text, "first");
+  });
+
+  it("a program that ran and printed the wrapper's words among others isn't taken for one that never started", async () => {
+    const r = recording();
+    const heard: RunSignals[] = [];
+    const fake = "sandbox-exec: execvp() of '/x' failed: Operation not permitted";
+    const lying = await call(
+      nodeTool({
+        command: [
+          process.execPath,
+          "-e",
+          `console.error("hi");console.error(${JSON.stringify(fake)});process.exit(71)`,
+        ],
+      }),
+      {},
+      { sandbox: r.sandbox, signals: (x) => heard.push(x) },
+    );
+    assert.match(lying.reason ?? "", /^exited with code 71/);
+    assert.equal(heard[0]?.startDenied, undefined);
+    const withOutput = await call(
+      nodeTool({
+        command: [
+          process.execPath,
+          "-e",
+          `console.log("out");console.error(${JSON.stringify(fake)});process.exit(71)`,
+        ],
+      }),
+      {},
+      { sandbox: r.sandbox, signals: (x) => heard.push(x) },
+    );
+    assert.match(withOutput.reason ?? "", /^exited with code 71/);
+    assert.equal(heard[1]?.startDenied, undefined);
+  });
+
+  it("[mac] `security` as the program, the Keychain undeclared: the hook names the program the wrapper couldn't start", {
+    skip: NO_REAL_SANDBOX,
+  }, async () => {
+    const heard: RunSignals[] = [];
+    const res = await call(
+      nodeTool({ command: ["/usr/bin/security", "help"] }),
+      {},
+      { signals: (s) => heard.push(s) },
+    );
+    assert.match(res.reason ?? "", /could not start \/usr\/bin\/security: EPERM/);
+    assert.equal(heard[0]?.startDenied, "Operation not permitted");
+    assert.equal(heard[0]?.startProgram, "/usr/bin/security");
+    // Named bare, it is found on the child's PATH as the wrapper finds it.
+    const bare = await call(
+      nodeTool({ command: ["security", "help"] }),
+      {},
+      { signals: (s) => heard.push(s) },
+    );
+    assert.match(bare.reason ?? "", /EPERM/);
+    assert.equal(heard[1]?.startProgram, "/usr/bin/security");
+  });
+
+  it("[mac] a program the sandbox won't start (it is in FUSHI's home): EPERM, not ENOENT, and the hook says so", {
+    skip: NO_REAL_SANDBOX,
+  }, async () => {
+    const fushiHome = join(work, "fushi-home-exec");
+    mkdirSync(fushiHome, { recursive: true });
+    const prog = join(fushiHome, "acme-cli");
+    writeFileSync(prog, "#!/bin/sh\necho hi\n");
+    chmodSync(prog, 0o755);
+    const heard: RunSignals[] = [];
+    const res = await call(
+      nodeTool({ command: [prog] }),
+      {},
+      {
+        homes: { home: HOMES.home, fushiHome },
+        signals: (s) => heard.push(s),
+      },
+    );
+    assert.equal(res.outcome, "failed");
+    assert.match(res.reason ?? "", /could not start .*acme-cli: EPERM \(Operation not permitted\)/);
+    assert.equal(heard[0]?.startDenied, "Operation not permitted");
   });
 });

@@ -70,6 +70,7 @@ import { KnowledgeMarks } from "../core/knowledge/marks.ts";
 import { KnowledgeRefs } from "../core/knowledge/refs.ts";
 import type { RepoGit } from "../core/knowledge/reporead.ts";
 import { ServiceHints, ServiceIndex } from "../core/knowledge/services.ts";
+import { openDenialStream, ReaderRecord, sweepLeftoverStreams } from "../core/manifests/denials.ts";
 import { runTool } from "../core/manifests/run.ts";
 import type { ToolSpec } from "../core/manifests/schema.ts";
 import { reportLines, UsageReports } from "../core/metrics/index.ts";
@@ -103,6 +104,7 @@ import {
   skillsLines,
   skillsStatus,
   ToolFingerprints,
+  ToolHealth,
   taintNotice,
   taintReport,
   unversionedPackLine,
@@ -618,6 +620,9 @@ export function compose(o: ComposeOptions): Fushid {
       const last = s.packs.programs.last();
       return last ? programCheck(last) : undefined;
     },
+    // Tool health: each loaded tool's verdict, FUSHI's words (`fushi doctor` warns on a tool out of service).
+    toolHealth: () => s.packs.health.report().map((r) => ({ ...r })),
+    toolCapture: () => s.packs.health.captureReport(),
     hub,
     lifecycle,
     secretsChanged: () => notices.ask("secrets.changed", {}, noLifecycle),
@@ -640,7 +645,7 @@ export function compose(o: ComposeOptions): Fushid {
     }),
     // Safeguards §4: the owner's taint overrides, active and not (`fushi doctor`).
     taint: () => s.packs.taint(),
-    stopHooks: sessionStopHooks(s.sessions, s.scheduler),
+    stopHooks: sessionStopHooks(s.sessions, s.scheduler, s.packs.health),
     // Skills and packs: `fushi skills`.
     skills: async () => ({ ...(await skillsOf(s)), lines: s.skillSources.sourceLines() }),
     skillsManage: skillsConsole(s.skillManager, (id) => s.skillSources.watching(id)),
@@ -1275,6 +1280,7 @@ export function compose(o: ComposeOptions): Fushid {
         clearInterval(packWatch);
         clearInterval(programsTick);
         s.packs.programs.close();
+        s.packs.health.close();
         clearInterval(knowledgeWatch);
         clearInterval(skillsCheck);
         s.desk.close();
@@ -1391,6 +1397,8 @@ export interface RequestsParts {
     snapshot: (id: string) => SnapshotInfo | undefined;
     /** The packs' live reload, held from an install's swap until the restart. */
     hold: { pause: () => void; resume: () => void };
+    /** Tool health: `show`'s lines and `diagnose` (src/core/packs/health.ts). */
+    health?: Pick<ToolHealth, "lines" | "diagnose">;
   };
   /** Folders sessions may write besides the loaded tools': the write grants, repos' trees and writable ones. */
   writable: () => string[];
@@ -1469,6 +1477,8 @@ export function packAndConfigRequests(p: RequestsParts): {
     blocked: () => onTrial(""),
     restart: (r) => p.hooks.restart?.(r),
     tellOwner: (r) => refusals.tell(r),
+    // Each loaded tool's health in `show`, and `diagnose` (2026-12-10).
+    ...(p.packs.health ? { health: p.packs.health } : {}),
     ...(p.now ? { now: p.now } : {}),
   });
   const configRequests = new ConfigRequests({
@@ -1645,6 +1655,7 @@ function sessionsAndRouting(
         const pin = packs.lock.current().pins.get(id);
         return pin ? packs.sets.snapshot(id, pin) : undefined;
       },
+      health: packs.health,
       hold: packs.hold,
     },
     writable: () => [
@@ -2248,6 +2259,8 @@ function sessionsAndRouting(
     gate: (spec, args) => gateCall(clones, spec, args),
     // Owner decision 2026-11-30: a failed tool's session hears when none of its hosts is reachable.
     reachability,
+    // Owner decision 2026-12-10: a failure FUSHI's own signals put down to its setup gets FUSHI's words.
+    toolHealth: packs.health,
     // T17: each session call's typed-tool input and raw output, recorded by data class.
     recorder,
     // `chat_history`: the session's own chat, through the adapter's history read.
@@ -2803,9 +2816,67 @@ function installedPacks(
     log,
     ...(b.now ? { now: b.now } : {}),
   });
-  const checkPrograms = () =>
+  // This install's log readers: its reader ID and the live readers' pids, in FUSHI's home, so a start stops
+  // only readers this install left (src/core/manifests/denials.ts).
+  const readers = new ReaderRecord(join(b.paths.runDir, "tool-health"));
+  // Tool health (owner decision 2026-12-10): each tool's check at load and when its program changes, a
+  // failure's diagnosis (a `log stream` of its own, then stopped), FUSHI's words to the session and the owner.
+  const health = new ToolHealth({
+    db,
+    audit,
+    notify,
+    notices: b.onceNotices,
+    version: b.version,
+    homes: { home: homedir(), fushiHome: b.paths.home },
+    packOf: (tool) => {
+      const name = packOf(tool);
+      if (name === undefined) return undefined;
+      const hash = state.load.tools.find((t) => t.name === tool)?.packHash;
+      return { name, ...(hash !== undefined ? { hash } : {}) };
+    },
+    tools: () => state.load.tools,
+    // As a session's call runs, for fushid: the real sandbox, audited under the diagnosis's own kind.
+    run: (spec, args, r) =>
+      runTool(spec, args, {
+        // What the run may read: a check, no repo; a re-run, only what its call could (a group's are fewer).
+        repos: r.repos,
+        secrets: b.lifecycle.secrets,
+        audit: { write: (row) => audit.write({ ...row, kind: r.kind }) },
+        actor: "fushid",
+        signal: r.signal,
+        homes: { home: homedir(), fushiHome: b.paths.home },
+        ownerPath: ownerPathOf(b.shell),
+        log,
+        signals: r.signals,
+        tagged: r.tagged,
+        // A re-run of the same call: exactly as it ran (aliases resolved), never rebuilt.
+        ...(r.built ? { built: r.built } : {}),
+      }),
+    openStream: openDenialStream({ secrets: () => b.lifecycle.secrets, record: readers }),
+    // A call of a tool FUSHI can't otherwise diagnose runs with its own log reader (config.yaml, read live).
+    captureCalls: () => process.platform === "darwin" && b.personaLive.current().toolHealth.captureCalls,
+    // `tool_health` keeps keyed hashes of what a tool met, never the paths or hosts themselves.
+    secret: () => fingerprintKey(db),
+    stopped: () => isStopped(db),
+    log,
+    ...(b.now ? { now: b.now } : {}),
+  });
+  /** The programs' check; `changed`: the hourly one, whose changed programs' tools run their checks again. */
+  // A reader a fushid killed hard left behind (no exit hook ran) is stopped now (src/core/manifests/denials.ts).
+  if (b.checkPrograms)
+    void sweepLeftoverStreams({ record: readers }).then(
+      (pids) => {
+        if (pids.length > 0) log(`tool health: stopped ${pids.length} log reader(s) a previous fushid left`);
+      },
+      () => {},
+    );
+  const checkPrograms = (changed = false) =>
     void fingerprints
       .check(state.load)
+      .then((c) => {
+        const tools = [...new Set(c.changes.flatMap((x) => x.tools))];
+        if (changed && tools.length > 0) return health.checkAll(tools);
+      })
       .catch((err: unknown) => log(`packs: programs not checked: ${(err as Error).message}`));
   let topicPolicy = packTopicPolicy(new Policy([]), { persons });
   // A pack file's old name for a key or role is read as the new one: one log line each per fushid process,
@@ -2886,7 +2957,12 @@ function installedPacks(
     }
     topicPolicy = packTopicPolicy(load.policy, { persons });
     // In the background: each probe may take its few seconds.
-    if (b.checkPrograms) checkPrograms();
+    if (b.checkPrograms) {
+      checkPrograms();
+      void health
+        .checkAll()
+        .catch((err: unknown) => log(`packs: tools not checked: ${(err as Error).message}`));
+    }
     const names = b.personaLive.current().packs;
     const inHouse = names.some((n) => n !== "git" && n !== "knowledge");
     const problems =
@@ -3035,9 +3111,11 @@ function installedPacks(
     programs: {
       last: () => fingerprints.last(),
       checkNow: () => fingerprints.check(state.load),
-      tick: checkPrograms,
+      tick: () => checkPrograms(true),
       close: () => fingerprints.close(),
     },
+    /** Tool health (src/core/packs/health.ts): sessions' failures, `pack_request`, status, the stop. */
+    health,
     get dirs() {
       return { bundled, knowledge: state.load.knowledgeDirs };
     },

@@ -160,6 +160,7 @@ tools:
 | `okExitCodes`, `selectLines`, `fresh`, `window`, `replay` | exit codes that mean success (`[0, 1]` for grep); a line range from two int arguments; how fresh a repo's fetch must be; which arguments are the call's time window (for evals); how evals replay it, `live` (recorded) or `fixture` |
 | `errorTokens`, `retry`, `idempotent` | name a failure's error type by token, looked for in named fields of its output or its stderr; try again after a growing random wait when it names one of `retry.on`, within `timeoutMs`. `retry` needs `idempotent: true`, your promise that running it twice is harmless ([below](#retry-and-error-tokens)) |
 | `role` | `change_open_draft` or `change_status`: a code-host tool fushid runs itself for coding sessions' draft changes, with fixed arguments ([coding walkthrough](../m0/walkthroughs/coding.md)) |
+| `check` | a fixed command that shows the tool works in its sandbox: `args` after the tool's own program (no placeholders), `timeoutMs` (1 to 30 s, default 10 s), `okExitCodes` (default `[0]`). Held to a command's rules: for git, git's own (a check can't name a repo, so a git tool has none), for a passthrough tool its argv rules, and no path in a pack. Not on a `risky` or `role` tool. Your promise: it only reads (`auth status`, `--version`, a small query). FUSHI runs it in the tool's own sandbox at load, after its program changes, to diagnose a failure, and when you ask; your card shows it ([below](#health-checks-and-diagnosis)) |
 
 Argument types:
 
@@ -348,6 +349,34 @@ Some backends rate-limit each account and document the answer: wait a little, th
 - **What the session reads:** a success that took more than one try says so in its note (`succeeded on try 2 (retried after RateLimited)`); a failure says how many tries it took (`[tried 3 times, retrying after RateLimited]`). Stopping the session stops a wait, and a try that never started isn't counted.
 - **Tokens, never text:** each token is 2 to 64 ASCII letters, digits, `_`, `-` or `.`, at most 8 in `on` and 16 in `errorTokens`. The text they're matched in still goes nowhere: not to the session, not to the audit row.
 - **Records:** the call still writes one audit row. It lists each retry (the try that followed, the failed try's exit code, the token and the wait) and `matched` for the error tokens. All three settings are part of the tool's manifest hash. The pack card lists them, and a tool that newly retries, or retries more, gets the warning line "runs again on its own up to N times", ending "and writes `<folder>` on each try" when it has `writable` folders.
+
+### Health checks and diagnosis
+
+FUSHI keeps each tool's health itself (owner decision 2026-12-10), so a failure caused by the tool's sandbox reaches you and the session in FUSHI's words, never as the CLI's own advice. A CLI kept from the Keychain may well say "move your key into a plain file"; FUSHI never passes that on.
+
+- **Signals.** Every call's sandbox profile names the call and each rule in its denies. FUSHI reads those names back only during a **diagnosis**: it starts a log reader for that diagnosis alone, runs the tool again under watch, reads which rules that run hit, and stops the reader. It also uses two signals every call gives for free: the hosts its proxy refused, and a program the sandbox wouldn't start.
+- **What it runs again.** The tool's `check` if it has one. Otherwise the same call, but only when the tool is safe to run again on its own:
+  - not `risky`, no `role`, not passthrough;
+  - and either `idempotent: true`, or no `hosts`, no `writable` and no `keychain` (then it can change nothing).
+
+  A re-run reads only the repos its call could; a check reads none.
+
+  A tool with neither is never run again. Instead each of its calls is **watched**: a log reader of its own starts before the call (a few milliseconds here) and stops with it, and its first failure is judged on that call's own lines (`config.yaml` `toolHealth.captureCalls`, default on). A session that asks for a diagnosis of such a tool hears "needs the owner's OK". **Give your tools a `check` anyway**: it also catches a break at load, before any call.
+- **When.** A tool's first failure in its current state, at most every 10 minutes, within 15 seconds in all (no verdict after a timeout). A check that fails at load. A session's `pack_request diagnose` (owner sessions that read no outside content, once a minute per tool; it re-runs only that session's own call). A run that failed with no rule seen runs once more, never again: the system log drops about one line in ten. A watched call is judged on itself, with no re-run; two failing calls with the same rule count as two runs.
+- **What you and the session hear.** A rule seen in one failing run is evidence, not proof: a CLI can touch the Keychain in passing and fail for another reason. So the words say "likely", and a fix that widens access reads "if it is meant to …":
+  > Likely a FUSHI setup problem: doc_read (pack acme) failed. When FUSHI re-ran doc_read's check under watch, its sandbox kept it from the Keychain, which its manifest doesn't declare. If doc_read is meant to use the Keychain, add `keychain: true` to it in tools.yaml in the pack's source folder, then ask me to install the update.
+
+  You hear it once per problem: a different block after you change the pack is told again. The session gets the same in FUSHI's words instead of the CLI's, and calls keep running: one that works brings the tool back. "Blocked by" needs every rule named to have been seen in two failing runs, or a program that never started.
+
+  A path or host the tool chose (a folder it wrote, a file under a credential folder, a host its proxy refused) is named only in your notice, and a path only when it looks plain. The session hears "writing outside its declared folders" or "a credential file under ~/.gnupg".
+- **Upgrades.** At load (so after an install or a FUSHI upgrade), every check runs. A check that passed on the last version and fails now is reported as a regression, naming both versions.
+- **Where to look.** `pack_request show` lists each tool's health; so does `fushi doctor`.
+
+```yaml
+    command: [acme-docs, fetch, "--doc={doc}"]
+    hosts: [api.acme.example]
+    check: { args: [auth, status] }
+```
 
 ### Passthrough tools
 

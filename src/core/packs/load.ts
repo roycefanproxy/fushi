@@ -460,6 +460,13 @@ function stagePack(name: string, o: Loading): Staged {
           `${path}: ${t.name}: its command's item ${into} (${clip(t.command[into] as string, 120)}) names a path in a pack, the packs folder or the sources folder: a pack's files are data, never run or read by its tools (a script runs from a skills source: python3 -I {source:<id>}/…)`,
           "tools-path",
         );
+      // A check's arguments are a command's items too: none names a path in a pack.
+      const intoCheck = (t.check?.args ?? []).findIndex((a) => pointsInto(a, noPathTo));
+      if (intoCheck >= 0)
+        throw new PackRefused(
+          `${path}: ${t.name}: its check's argument ${intoCheck + 1} (${clip(t.check?.args[intoCheck] as string, 120)}) names a path in a pack, the packs folder or the sources folder: a pack's files are data, never run or read by its tools`,
+          "tools-path",
+        );
       if (tools.some((x) => x.name === t.name))
         throw new PackRefused(`${path}: tool name \`${t.name}\` twice`, "tools-twice");
       tools.push(resolveSources(t, path, o, scripts));

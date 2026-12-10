@@ -19,6 +19,10 @@
 // `retry` (schema `RetrySpec`): a failed call whose `errorTokens` scope names one of its tokens runs again
 // after a random, growing wait, within the tool's `timeoutMs`; still one audit row, listing each retry (no
 // output). `errorTokens`: a failure's reason names which tokens its scope held, whole words, never the text.
+// Signals (owner decision 2026-12-10): each try's profile carries a fresh nonce (./sandbox.ts `denyTag`), and
+// the caller's `signals` hook hears, once per call, the nonces, the hosts the proxy refused and whether the
+// program itself was denied its start (`sandbox-exec` exits 71): what a tool-health verdict reads
+// (src/core/packs/health.ts), never the tool's own words.
 import { lstatSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -38,6 +42,7 @@ import { aliasNote, type BuiltCall, buildCall, capOutput, type RepoSet, selectLi
 import { errorFields, failureValues, shapeOutput } from "./reduce.ts";
 import {
   nameableFolder,
+  newTag,
   platformSandbox,
   type ReadDeny,
   type RunnerSandbox,
@@ -131,6 +136,41 @@ export interface RunOptions {
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   random?: () => number;
   clock?: () => number;
+  /**
+   * Told once per call that ran or was refused at its sandbox, after its audit row: what fushid itself saw
+   * (./sandbox.ts tags, the proxy, the wrapper's exit 71), for src/core/packs/health.ts. It must return at once;
+   * a throw is ignored.
+   */
+  signals?: (s: RunSignals) => void;
+  /**
+   * Told each try's profile nonce before its child starts (./sandbox.ts tags): a log reader watching this
+   * call keeps that nonce's lines and drops every other line (./denials.ts). It must return at once; a throw
+   * is ignored.
+   */
+  tagged?: (nonce: string) => void;
+  /**
+   * Run this call exactly as it ran before (`RunSignals.built`: validated, aliases resolved), not one built
+   * from `rawArgs`: a diagnosis's re-run of the same call. Its tool must be `tool`.
+   */
+  built?: BuiltCall;
+}
+
+/** What fushid saw of one call, apart from the tool's own output (`RunOptions.signals`). */
+export interface RunSignals {
+  tool: string;
+  outcome: ToolOutcome;
+  /** Each try's profile nonce, in order (./sandbox.ts `PrepareOptions.tag`); none off macOS or with tags off. */
+  nonces: string[];
+  /** Undeclared hosts the call's proxy refused, each once. */
+  deniedHosts: string[];
+  /** The program itself didn't start: the wrapper's exec of it failed (exit 71), with the error's words. */
+  startDenied?: string;
+  /** That program, by its real path (resolved on the child's PATH when the command named it bare). */
+  startProgram?: string;
+  /** The call as it ran (validated, aliases resolved): a re-run of the same call runs exactly this. */
+  built?: BuiltCall;
+  /** The call was stopped (a session stop, the kill switch) before it finished. */
+  stopped: boolean;
 }
 
 /** One call that ran, for the eval Recorder: the input, the raw output, and what the session was served. */
@@ -165,7 +205,46 @@ export const RECORD_RAW_LIMIT_BYTES = 8 * 1_048_576;
 
 /** `sandbox-exec` exits 71 (EX_OSERR) when it can't exec the program it wraps. */
 const WRAPPER_EXEC_FAILED = 71;
-const WRAPPER_EXEC = /^sandbox-exec: execvp\(\) of '[^']*' failed: (.*)$/m;
+const WRAPPER_EXEC = /^sandbox-exec: execvp\(\) of '([^']*)' failed: (.*)$/m;
+/** The errno name of the wrapper's exec failure, by its words (exit 71). */
+const EXEC_ERRORS: Readonly<Record<string, string>> = {
+  "No such file or directory": "ENOENT",
+  "Operation not permitted": "EPERM",
+  "Permission denied": "EACCES",
+};
+/**
+ * The wrapper's words for a failed exec of the program, or undefined when it isn't that: exit 71, nothing on
+ * stdout, and the wrapper's one line as the whole of stderr (a program that did start and printed the same
+ * line among others, or anything on stdout, isn't taken for it).
+ */
+function wrapperExecError(run: SpawnResult | undefined): string | undefined {
+  if (!run || run.exitCode !== WRAPPER_EXEC_FAILED || run.stdout.totalBytes > 0) return undefined;
+  const err = run.stderr.text.trim();
+  if (err.includes("\n")) return undefined;
+  const words = WRAPPER_EXEC.exec(err)?.[2]?.trim();
+  return words === undefined ? undefined : words.slice(0, 120);
+}
+
+/**
+ * The program the wrapper couldn't start, by its real path: as the command named it when absolute, else found
+ * on the child's PATH (the wrapper's execvp looks there too); undefined when it can't be found.
+ */
+function startProgram(program: string | undefined, path: string | undefined): string | undefined {
+  if (!program) return undefined;
+  const candidates = program.startsWith("/")
+    ? [program]
+    : program.includes("/")
+      ? []
+      : (path ?? "")
+          .split(":")
+          .filter((d) => d.startsWith("/"))
+          .map((d) => join(d, program));
+  for (const c of candidates)
+    try {
+      return realpathSync(c);
+    } catch {}
+  return undefined;
+}
 
 /** Output that says a direct connection was blocked (the sandbox can't name its host). */
 const DIRECT_BLOCKED =
@@ -186,11 +265,14 @@ export async function runTool(tool: ToolSpec, rawArgs: unknown, options: RunOpti
       // The last tables read stay; a table never read says it is unavailable.
     }
   }
-  const built = buildCall(tool, rawArgs, {
-    repos: options.repos,
-    now,
-    ...(options.aliases ? { aliases: options.aliases } : {}),
-  });
+  const built: ReturnType<typeof buildCall> =
+    options.built && options.built.tool === tool.name
+      ? options.built
+      : buildCall(tool, rawArgs, {
+          repos: options.repos,
+          now,
+          ...(options.aliases ? { aliases: options.aliases } : {}),
+        });
   if (!built.ok) {
     options.audit.write({
       actor: options.actor,
@@ -227,11 +309,13 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
   const started = clock();
   const retries: RetryRow[] = [];
   const deniedAll = new Set<string>();
+  const nonces: string[] = [];
   let notRetried: string | undefined;
   let once: Attempt;
   let timeoutMs = call.timeoutMs;
   for (;;) {
     once = await attempt(call, options, sandbox, spawned, lost, timeoutMs);
+    if (once.tag !== undefined) nonces.push(once.tag);
     if ("refused" in once) break;
     for (const h of once.denied) deniedAll.add(h);
     const failed = failureTokens(call, once.run);
@@ -279,6 +363,13 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
         sandbox: sandbox.kind,
         ...(retries.length > 0 ? { retries } : {}),
       },
+    });
+    tell(options, {
+      tool: call.tool,
+      outcome: "refused",
+      nonces,
+      deniedHosts: [...deniedAll],
+      stopped: false,
     });
     return {
       tool: call.tool,
@@ -328,9 +419,10 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
   } else if (run.error !== undefined) summary = `could not start ${call.argv[0]}: ${run.error}`;
   else if (run.aborted) summary = "stopped before it finished";
   else if (run.exitCode === null) summary = `killed by ${run.signal ?? "a signal"}`;
-  else if (run.exitCode === WRAPPER_EXEC_FAILED && WRAPPER_EXEC.test(run.stderr.text))
-    summary = `could not start ${call.argv[0]}: ENOENT (${WRAPPER_EXEC.exec(run.stderr.text)?.[1] ?? "not found"})`;
-  else if (!call.okExitCodes.includes(run.exitCode)) {
+  else if (wrapperExecError(run) !== undefined) {
+    const words = wrapperExecError(run) as string;
+    summary = `could not start ${call.argv[0]}: ${EXEC_ERRORS[words] ?? "exec failed"} (${words})`;
+  } else if (!call.okExitCodes.includes(run.exitCode)) {
     summary = `exited with code ${run.exitCode}`;
     network = NETWORK_FAILURE.test(run.stderr.text);
   } else if (shapeFailed !== undefined) summary = shapeFailed;
@@ -426,6 +518,19 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
       ...(tokens.length > 0 ? { matched: tokens } : {}),
     },
   });
+  const startDenied = wrapperExecError(run);
+  const startPath =
+    startDenied !== undefined ? startProgram(call.argv[0], (options.baseEnv ?? process.env).PATH) : undefined;
+  tell(options, {
+    tool: call.tool,
+    outcome: result.outcome,
+    nonces,
+    deniedHosts: denied,
+    ...(startDenied !== undefined ? { startDenied } : {}),
+    ...(startPath !== undefined ? { startProgram: startPath } : {}),
+    built: call,
+    stopped: run?.aborted === true,
+  });
   if (options.record) {
     const stdout = run?.stdout.text ?? "";
     const rawDropped = Buffer.byteLength(stdout, "utf8") > RECORD_RAW_LIMIT_BYTES;
@@ -459,6 +564,15 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
   return result;
 }
 
+/** `RunOptions.signals`, if any: a throw is ignored. */
+function tell(options: RunOptions, s: RunSignals): void {
+  try {
+    options.signals?.(s);
+  } catch {
+    // The hook's own failure never fails the call.
+  }
+}
+
 /** A retried try, for the audit row: which try comes next, why, and the wait before it. No output. */
 interface RetryRow {
   /** The try that follows the wait (2 is the first retry). */
@@ -471,8 +585,10 @@ interface RetryRow {
 
 /** One try of a call: refused before it ran, or what it did. */
 type Attempt =
-  | { refused: string }
+  | { refused: string; tag?: string }
   | {
+      /** This try's profile nonce (./sandbox.ts `PrepareOptions.tag`). */
+      tag?: string;
       run?: SpawnResult;
       startError?: string;
       /** Undeclared hosts it tried (blocked). */
@@ -499,6 +615,14 @@ async function attempt(
 ): Promise<Attempt> {
   let prepared: Awaited<ReturnType<RunnerSandbox["prepare"]>>;
   let scope: { tmp: string; dirs: string[] } | undefined;
+  // Each try's own nonce, named in its profile's denies (./sandbox.ts `denyTag`), told before anything runs.
+  const tag = sandbox.kind === "sandbox-exec" ? newTag() : undefined;
+  if (tag !== undefined)
+    try {
+      options.tagged?.(tag);
+    } catch {
+      // The hook's own failure never fails the call.
+    }
   try {
     const creds = credentialPaths(call.credentials, options);
     const credentials = "refused" in creds ? [] : creds.paths;
@@ -524,6 +648,7 @@ async function attempt(
           denyWrites: homeWriteDeny(options, s.tmp),
           denyReads: homeReadDeny(options, options.repos, s.tmp, call.keychain === true, credentials),
           ...(call.keychain ? { keychain: true } : {}),
+          ...(tag !== undefined ? { tag } : {}),
         });
       }
     }
@@ -533,13 +658,14 @@ async function attempt(
         denyWrites: homeWriteDeny(options),
         denyReads: homeReadDeny(options, options.repos, undefined, call.keychain === true, credentials),
         ...(call.keychain ? { keychain: true } : {}),
+        ...(tag !== undefined ? { tag } : {}),
       });
   } catch (err) {
     prepared = { refused: `the runner's sandbox could not start: ${(err as Error).message}` };
   }
   if ("refused" in prepared) {
     if (scope) rmSync(scope.tmp, { recursive: true, force: true });
-    return { refused: prepared.refused };
+    return { refused: prepared.refused, ...(tag !== undefined ? { tag } : {}) };
   }
   const runnerEnv: Record<string, string> = {
     ...spawned.env,
@@ -574,6 +700,7 @@ async function attempt(
   const { denied } = await prepared.finish();
   if (scope) rmSync(scope.tmp, { recursive: true, force: true });
   return {
+    ...(tag !== undefined ? { tag } : {}),
     ...(run ? { run } : {}),
     ...(startError === undefined ? {} : { startError }),
     denied,
@@ -605,7 +732,7 @@ function failureTokens(call: BuiltCall, run: SpawnResult | undefined): string[] 
   const spec = call.errorTokens;
   if (!spec || !run || run.timedOut || run.aborted || run.error !== undefined || run.signal) return [];
   if (run.exitCode === null || call.okExitCodes.includes(run.exitCode)) return [];
-  if (run.exitCode === WRAPPER_EXEC_FAILED && WRAPPER_EXEC.test(run.stderr.text)) return [];
+  if (wrapperExecError(run) !== undefined) return [];
   const texts =
     spec.from === "stderr"
       ? [run.stderr.text]
@@ -724,11 +851,12 @@ export async function runProbe(
     try {
       const denyWrites = homeWriteDeny(o, s.tmp);
       const denyReads = homeReadDeny(o, undefined, s.tmp, false, creds.paths);
+      const tag = sandbox.kind === "sandbox-exec" ? newTag() : undefined;
       prepared = await sandbox.prepare(
         argv,
         [],
         sandbox.writeScopes
-          ? { writes: [s.tmp, ...s.dirs], denyWrites, denyReads }
+          ? { writes: [s.tmp, ...s.dirs], denyWrites, denyReads, ...(tag !== undefined ? { tag } : {}) }
           : { denyWrites, denyReads },
       );
     } catch (err) {

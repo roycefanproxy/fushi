@@ -3,6 +3,7 @@
 // and packs: pinned source snapshots, the lock, each session's explicit skill set, updates, fingerprints.
 export * from "./fingerprints.ts";
 export * from "./git.ts";
+export * from "./health.ts";
 export * from "./load.ts";
 export * from "./lock.ts";
 export * from "./manage.ts";

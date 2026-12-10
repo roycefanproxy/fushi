@@ -279,3 +279,89 @@ export function recordFingerprint(
     f.change ? JSON.stringify(f.change.previous) : null,
   );
 }
+
+/** A manifest tool's last known health (migration 33; src/core/packs/health.ts). */
+export interface ToolHealthRow {
+  tool: string;
+  pack?: string;
+  packHash?: string;
+  fushiVersion?: string;
+  state: "working" | "setup" | "failing" | "unknown";
+  /** FUSHI's own account of a setup problem or failure (src/core/packs/health.ts `HealthReason`). */
+  reason?: unknown;
+  source?: "call" | "check" | "diagnosis";
+  since: string;
+  checkedAt?: string;
+  lastOkAt?: string;
+  lastOkVersion?: string;
+  /** Blocks seen on runs that worked (keys), so never a cause. */
+  benign: string[];
+}
+
+export function toolHealthRow(db: Db, tool: string): ToolHealthRow | undefined {
+  const r = db.prepare("SELECT * FROM tool_health WHERE tool = ?").get(tool) as
+    | {
+        tool: string;
+        pack: string | null;
+        pack_hash: string | null;
+        fushi_version: string | null;
+        state: ToolHealthRow["state"];
+        reason: string | null;
+        source: "call" | "check" | "diagnosis" | null;
+        since: string;
+        checked_at: string | null;
+        last_ok_at: string | null;
+        last_ok_version: string | null;
+        benign: string;
+      }
+    | undefined;
+  if (!r) return undefined;
+  let reason: unknown;
+  let benign: string[] = [];
+  try {
+    reason = r.reason === null ? undefined : JSON.parse(r.reason);
+  } catch {}
+  try {
+    const b = JSON.parse(r.benign) as unknown;
+    if (Array.isArray(b)) benign = b.filter((x): x is string => typeof x === "string");
+  } catch {}
+  return {
+    tool: r.tool,
+    ...(r.pack !== null ? { pack: r.pack } : {}),
+    ...(r.pack_hash !== null ? { packHash: r.pack_hash } : {}),
+    ...(r.fushi_version !== null ? { fushiVersion: r.fushi_version } : {}),
+    state: r.state,
+    ...(reason !== undefined ? { reason } : {}),
+    ...(r.source !== null ? { source: r.source } : {}),
+    since: r.since,
+    ...(r.checked_at !== null ? { checkedAt: r.checked_at } : {}),
+    ...(r.last_ok_at !== null ? { lastOkAt: r.last_ok_at } : {}),
+    ...(r.last_ok_version !== null ? { lastOkVersion: r.last_ok_version } : {}),
+    benign,
+  };
+}
+
+export function putToolHealth(db: Db, h: ToolHealthRow): void {
+  db.prepare(
+    `INSERT INTO tool_health (tool, pack, pack_hash, fushi_version, state, reason, source, since, checked_at,
+       last_ok_at, last_ok_version, benign)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (tool) DO UPDATE SET pack = excluded.pack, pack_hash = excluded.pack_hash,
+       fushi_version = excluded.fushi_version, state = excluded.state, reason = excluded.reason,
+       source = excluded.source, since = excluded.since, checked_at = excluded.checked_at,
+       last_ok_at = excluded.last_ok_at, last_ok_version = excluded.last_ok_version, benign = excluded.benign`,
+  ).run(
+    h.tool,
+    h.pack ?? null,
+    h.packHash ?? null,
+    h.fushiVersion ?? null,
+    h.state,
+    h.reason === undefined ? null : JSON.stringify(h.reason),
+    h.source ?? null,
+    h.since,
+    h.checkedAt ?? null,
+    h.lastOkAt ?? null,
+    h.lastOkVersion ?? null,
+    JSON.stringify(h.benign.slice(-32)),
+  );
+}

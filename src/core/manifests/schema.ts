@@ -8,7 +8,7 @@ import { hostPatternList } from "../network/hosts.ts";
 import { CREDENTIAL_NAMES } from "../process/envshape.ts";
 import { ARG_NAME_RE, ArgSpec, type ArgType, PATTERN_REF, TOOL_NAME_RE } from "./args.ts";
 import { gitCommandProblems, isGitAlias, isGitProgram } from "./git.ts";
-import { hasControlChar, PassthroughSpec } from "./passthrough.ts";
+import { checkPassthrough, hasControlChar, PassthroughSpec } from "./passthrough.ts";
 import { checkValue, durationSeconds } from "./values.ts";
 import { parseRange, versionPatternProblem } from "./versions.ts";
 
@@ -505,6 +505,37 @@ export const ToolSpec = z
      */
     idempotent: z.boolean().optional(),
     /**
+     * A fixed command FUSHI runs to see whether the tool works in its sandbox (owner decision 2026-12-10): the
+     * tool's own program (`command[0]`) with these arguments, no placeholders and no session input, in the
+     * tool's real sandbox (its hosts, `keychain`, `credentials`, `writable`, env). Run at load (so after an
+     * install or an upgrade), after its program changes, to diagnose a failure, and when the owner asks; never
+     * on a timer. The pack author's promise: it only reads (`auth status`, `--version`, a dry query). Its
+     * output is never shown to a session. The card shows it.
+     */
+    check: z
+      .object({
+        args: z
+          .array(
+            z
+              .string()
+              .min(1)
+              .max(200)
+              .refine((a) => !a.includes("{"), "a check's arguments are fixed: no {placeholders}")
+              .refine((a) => !hasControlChar(a), "no control characters"),
+          )
+          .min(1)
+          .max(16),
+        timeoutMs: z.int().min(1000).max(30_000).default(10_000),
+        okExitCodes: z
+          .array(z.int().min(0).max(255))
+          .min(1)
+          .max(16)
+          .refine((c) => new Set(c).size === c.length, "exit codes must be unique")
+          .default([0]),
+      })
+      .strict()
+      .optional(),
+    /**
      * The command reads the login Keychain (a CLI that keeps its token there, as `gh` does): its sandbox lets
      * it reach the Keychain's services and run `/usr/bin/security`, which every other tool's denies. Whatever
      * the command runs can then read any item `security` made, FUSHI's own Claude login among them, so the
@@ -584,6 +615,33 @@ export const ToolSpec = z
             .map(([n]) => n),
         );
         for (const p of gitCommandProblems(tool.command, parsed, repos)) issue(p.message, ["command", p.at]);
+      }
+    }
+
+    // A check is a command FUSHI runs on its own: held to a command's rules (git's, a passthrough tool's
+    // argv), never for a tool whose every call asks the owner or that only fushid runs.
+    if (tool.check) {
+      const argv = [program, ...tool.check.args];
+      if (tool.risky)
+        issue("a risky tool asks the owner each call, so FUSHI doesn't run its check on its own", ["check"]);
+      if (tool.role)
+        issue("a role tool is fushid's to run for a coding session's change: no check", ["check"]);
+      if (isGitProgram(program)) {
+        const parsed: Part[][] = [];
+        for (const element of argv) {
+          try {
+            parsed.push(parseElement(element));
+          } catch {
+            break;
+          }
+        }
+        if (parsed.length === argv.length)
+          for (const p of gitCommandProblems(argv, parsed, new Set()))
+            issue(`check: ${p.message}`, p.at > 0 ? ["check", "args", p.at - 1] : ["check"]);
+      }
+      if (tool.passthrough) {
+        const r = checkPassthrough(tool.passthrough, program, tool.check.args);
+        if (!r.ok) issue(`check: ${r.reason}`, ["check", "args"]);
       }
     }
 

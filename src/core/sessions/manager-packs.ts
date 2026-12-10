@@ -6,7 +6,9 @@
 // pack, a source that doesn't load, the installed version already) is refused there too. Otherwise the
 // guard holds it on a card whose text fushid wrote, with the input fushid pinned (`packPinned`: the
 // source's hash and the installed folder's), stored with the approval. Only that approved input runs
-// (`packRequest`), once: the new version swapped in, then fushid restarts to run it on trial.
+// (`packRequest`), once: the new version swapped in, then fushid restarts to run it on trial. `diagnose`
+// (2026-12-10) asks fushid to look at one tool again (src/core/packs/health.ts), with no card: its answer is
+// fushid's own words.
 import { asPackRequest, packRequestKey } from "../packs/install.ts";
 import type { SessionRow } from "../registry/index.ts";
 import type { PublishHold } from "./guard.ts";
@@ -34,7 +36,8 @@ export function packRefusal(
   if (!o.packRequests) return "packs can't be read or installed here";
   const r = asPackRequest(input);
   if ("refused" in r) return `not asked: ${r.refused}`;
-  if (r.action === "show") return undefined;
+  // `diagnose` (2026-12-10): fushid's own look at a tool, its words only; an owner session's, no card.
+  if (r.action === "show" || r.action === "diagnose") return undefined;
   if (!ownerTurn(live, row).ownerInDm)
     return "only on the owner's own message in this turn, in the DM: ask the owner to say it themselves";
   if (live.integrity.outside)
@@ -52,7 +55,7 @@ export async function packPinned(
 ): Promise<PublishHold | undefined> {
   const r = asPackRequest(input);
   if ("refused" in r) return { refused: `not asked: ${r.refused}` };
-  if (r.action === "show") return undefined;
+  if (r.action === "show" || r.action === "diagnose") return undefined;
   if (!o.packRequests) return { refused: "packs can't be installed here" };
   const p = await o.packRequests.plan(r);
   if (!p.ok) return { refused: `not asked: ${p.reason}` };
@@ -87,6 +90,27 @@ async function request(
   if ("refused" in input) return { ok: false, reason: input.refused };
   if (input.action === "show") {
     const r = requests.show();
+    return r.ok ? { ok: true, text: r.text } : { ok: false, reason: r.text };
+  }
+  if (input.action === "diagnose") {
+    // A conversation that read outside content doesn't have tools re-run on its say-so.
+    if (live.integrity.outside)
+      return {
+        ok: false,
+        reason:
+          "this conversation read outside content (messages from others, alerts, logs or web pages): FUSHI diagnoses a tool only from a clean one. Ask the owner to send `/fushi new`, then ask again",
+      };
+    const r = await requests.diagnose(
+      input.tool ?? "",
+      live.turn?.tools.signal ?? AbortSignal.abort(),
+      live.sessionId,
+    );
+    o.audit.write({
+      actor: live.sessionId,
+      kind: "pack.request",
+      decision: r.ok ? "diagnosed" : "not_diagnosed",
+      refs: { action: "diagnose", tool: input.tool ?? null },
+    });
     return r.ok ? { ok: true, text: r.text } : { ok: false, reason: r.text };
   }
   const key = packKey(args);

@@ -1881,6 +1881,29 @@ ALTER TABLE tool_fingerprints ADD COLUMN changed_at TEXT;
 ALTER TABLE tool_fingerprints ADD COLUMN previous TEXT CHECK (previous IS NULL OR json_valid(previous));
 `;
 
+// Migration 33 (tool health, owner decision 2026-12-10): each manifest tool's last known health, fushid's
+// own verdict (src/core/packs/health.ts): working, likely a FUSHI setup problem (with FUSHI's words for what
+// blocked it and the pack fix), failing for a cause FUSHI couldn't see, or unknown; the FUSHI version and
+// pack hash it was reached on (a check that passed before an upgrade and fails after it is a regression); the
+// last good run; and the blocks seen on good runs (not a cause). Never the tool's output. Additive: a new
+// table, which an older fushid ignores.
+const v33 = `
+CREATE TABLE tool_health (
+  tool             TEXT PRIMARY KEY,
+  pack             TEXT,
+  pack_hash        TEXT,
+  fushi_version    TEXT,
+  state            TEXT NOT NULL CHECK (state IN ('working', 'setup', 'failing', 'unknown')),
+  reason           TEXT CHECK (reason IS NULL OR json_valid(reason)),
+  source           TEXT CHECK (source IS NULL OR source IN ('call', 'check', 'diagnosis')),
+  since            TEXT NOT NULL,
+  checked_at       TEXT,
+  last_ok_at       TEXT,
+  last_ok_version  TEXT,
+  benign           TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(benign))
+) STRICT;
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, sql: v1 },
   { version: 2, sql: v2 },
@@ -1925,4 +1948,5 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 30, sql: v30, kind: "expand", name: "leftover card tokens" },
   { version: 31, sql: v31, kind: "expand", name: "skills checks record a head skipped quietly" },
   { version: 32, sql: v32, kind: "expand", name: "programs' records keep their version and last change" },
+  { version: 33, sql: v33, kind: "expand", name: "tools' health" },
 ];

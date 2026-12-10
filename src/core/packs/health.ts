@@ -1,0 +1,1363 @@
+// Tool health (owner decision 2026-12-10): fushid, not the model, knows whether each manifest tool works in
+// its sandbox and, when it doesn't, what likely blocked it. A sandbox block used to reach a session as a
+// third-party CLI's error and advice (a CLI whose login key the sandbox kept from it told the session to move
+// the key into a plain file, and the session passed that on); now fushid decides from its own signals, tells
+// the owner the pack fix once, and gives the session FUSHI's words instead of the CLI's.
+//
+// Signals, all fushid's own, never the tool's text:
+// - free on every call (src/core/manifests/run.ts `RunSignals`): the hosts the call's proxy refused, and
+//   whether its program was denied its start (the wrapper's exit 71);
+// - a diagnosis (src/core/manifests/denials.ts): a `log stream` started for it alone, the tool re-run (its
+//   `check`, or the same call when the tool is re-runnable: `rerunnable`), that run's tagged kernel lines read,
+//   the stream stopped. A run that failed with no line is re-run once (about 1 line in 10 never comes), never
+//   more. No log reader runs otherwise, and a session never reads the system log.
+// A diagnosis runs on a tool's first failure in its current health state (at most once per
+// `AUTO_EVERY_MS` per tool), at load for a check that fails, and when the owner asks (`pack_request
+// diagnose`, owner sessions only, once a minute per tool). Checks run at load (so after an install or an
+// upgrade), when a program the tool runs changes, in a diagnosis and when asked; never on a timer.
+//
+// Words are calibrated: a block seen in one failing run is evidence (a CLI can touch the Keychain in passing
+// and fail for another reason), so the texts say "likely"; "blocked by" only when the same block was seen in
+// two failing runs (the call's own lossless signal or an earlier diagnosis, then a diagnosis's re-run), or
+// when the program never started. A fix that widens access always reads "if it is meant to …". Calls keep
+// running while a tool is out of service: a run that works brings it back.
+import { createHmac, hkdfSync, randomBytes } from "node:crypto";
+import { statSync } from "node:fs";
+import { dirname, join, resolve, sep } from "node:path";
+import type { AuditLog } from "../audit/index.ts";
+import type { OnceNotices } from "../audit/once.ts";
+import type { BuiltCall, RepoSet } from "../manifests/build.ts";
+import {
+  ATTACH_TIMEOUT_MS,
+  CALL_ATTACH_MS,
+  type Denial,
+  type DenialStream,
+  LINES_GRACE_MS,
+  type OpenDenialStream,
+} from "../manifests/denials.ts";
+import type { RunSignals, ToolResult } from "../manifests/run.ts";
+import { KEYCHAIN_PROGRAM, NEVER_RUN, nameableFolder } from "../manifests/sandbox.ts";
+import type { ToolSpec } from "../manifests/schema.ts";
+import { type Db, putToolHealth, type ToolHealthRow, toolHealthRow } from "../registry/index.ts";
+import { secretReadDenies } from "../sessions/profiles.ts";
+import { toolFolderRefusal } from "../sessions/writescope.ts";
+
+export type HealthState = ToolHealthRow["state"];
+
+/** What a sandbox refused a run, in FUSHI's words (never the tool's). */
+export interface Block {
+  kind: "keychain" | "credential" | "write" | "host" | "program" | "home" | "git" | "network" | "other";
+  /** For the benign set and "the same block" across runs. */
+  key: string;
+  /** What was refused: "the Keychain", "the credential file ~/.netrc", "the host api.example.com". */
+  what: string;
+  /** The access in words, after "if it is meant to": "use the Keychain", "reach api.example.com". */
+  meant?: string;
+  /** The declaration that would allow it, when one can: `keychain: true`, `hosts: [api.example.com]`. */
+  fix?: string;
+  /**
+   * The owner's words, when they need a path the tool chose (a write's folder, a file under a credential
+   * folder): only for the owner's notice, never a session's text, `show` or doctor. Named only when every
+   * part of the path has a plain shape (`ownerPath`).
+   */
+  owner?: { what: string; meant?: string; fix?: string };
+  /**
+   * Certain from one run: the program never started (the wrapper's exit 71), so nothing else can have stopped
+   * it. Every other block is evidence until a second failing run meets it.
+   */
+  sure?: boolean;
+}
+
+/** Kinds that make a setup verdict; `network` (a direct connection) and `other` are kept for doctor only. */
+const VERDICT_KINDS: ReadonlySet<Block["kind"]> = new Set([
+  "keychain",
+  "credential",
+  "write",
+  "host",
+  "program",
+  "home",
+  "git",
+]);
+
+/** A setup problem or failure as fushid recorded it (`tool_health.reason`): FUSHI's words only. */
+export interface HealthReason {
+  blocks: Block[];
+  /** `blocked`: the same block in two failing runs, or the program never started; else `likely`. */
+  certainty: "likely" | "blocked";
+  /** How it was seen: the call's own signals, or a diagnosis re-running the check or the call. */
+  via: "call" | "check" | "rerun";
+  /** The tool worked before a change of FUSHI's version or its pack. */
+  regressed?: { fromVersion?: string; toVersion?: string; packChanged?: boolean };
+}
+
+/** One tool as `daemon.status` and doctor report it. */
+export interface ToolHealthReport {
+  tool: string;
+  pack?: string;
+  state: HealthState;
+  since?: string;
+  /** FUSHI's line for it (`pack_request show`'s). */
+  words: string;
+  /** Whether FUSHI can diagnose it: it has a check or is re-runnable. */
+  diagnosable: boolean;
+}
+
+/** How often a tool's failures may start a diagnosis on their own. */
+export const AUTO_EVERY_MS = 10 * 60_000;
+/** How often the owner's request may diagnose one tool. */
+export const ASKED_EVERY_MS = 60_000;
+/** How long a failed call's input is kept for a diagnosis the owner asks for. */
+export const LAST_FAILED_MS = 60 * 60_000;
+/**
+ * A diagnosis's whole time: the stream's start and every run (a session's call waits for an inline one). A run
+ * cut short by it, or timed out, gives no verdict and isn't retried.
+ */
+export const DIAGNOSIS_MS = 15_000;
+/** Benign keys kept per kind of block (only kinds that can be a cause are kept at all). */
+const BENIGN_PER_KIND = 8;
+/** Notices per tool per day, at most (doctor has the rest). */
+const NOTICES_PER_DAY = 3;
+/** Load-time checks at once. */
+const CHECKS_AT_ONCE = 2;
+
+/**
+ * Whether FUSHI may run the tool again without asking (a diagnosis's same-call re-run), from its manifest:
+ * not `risky` (each call waits for the owner's tap), no `role` (fushid's code-host writes), not `passthrough`
+ * (its argv is the session's), and either `idempotent: true` (the pack author's promise that a second run is
+ * harmless) or no `hosts`, no `writable` and no `keychain` (its sandbox lets it change nothing but its own temp
+ * folder).
+ */
+export function rerunnable(spec: ToolSpec): boolean {
+  if (spec.risky || spec.role || spec.passthrough) return false;
+  if (spec.idempotent === true) return true;
+  // The Keychain is writable too (`security` can add an item): only an idempotent tool runs again with it.
+  return spec.hosts.length === 0 && (spec.writable ?? []).length === 0 && spec.keychain !== true;
+}
+
+/** The tool's check as a call: its own program and sandbox, the check's fixed arguments, a small capture. */
+export function checkSpec(spec: ToolSpec): ToolSpec | undefined {
+  const c = spec.check;
+  const program = spec.command[0];
+  // The schema refuses a check on these; never run one regardless.
+  if (!c || program === undefined || spec.risky || spec.role) return undefined;
+  const {
+    output: _o,
+    selectLines: _s,
+    retry: _r,
+    errorTokens: _e,
+    passthrough: _p,
+    role: _ro,
+    window: _w,
+    fresh: _f,
+    ...rest
+  } = spec;
+  return {
+    ...rest,
+    args: {},
+    command: [program, ...c.args],
+    timeoutMs: c.timeoutMs,
+    okExitCodes: c.okExitCodes,
+    cap: { bytes: 4096, lines: 40 },
+    risky: false,
+  };
+}
+
+/** Where a path sits for the owner: `~/…` inside the home. */
+function tilde(p: string, home: string): string {
+  return p === home ? "~" : p.startsWith(`${home}/`) ? `~/${p.slice(home.length + 1)}` : p;
+}
+
+/** One part of a path FUSHI names to the owner: plain characters, at most one space (`Application Support`). */
+const PLAIN_PART = /^[A-Za-z0-9._@+-]+(?: [A-Za-z0-9._@+-]+)?$/;
+
+/**
+ * A path the tool chose, as the owner may read it: absolute, at most 160 characters, every part plain and at
+ * most 40 characters (no sentence fits). Otherwise undefined, and the owner's notice names no path.
+ */
+export function ownerPath(p: string): string | undefined {
+  if (!p.startsWith("/") || p.length > 160 || !nameableFolder(p)) return undefined;
+  const parts = p.split("/").slice(1);
+  return parts.every((x) => x.length <= 40 && PLAIN_PART.test(x)) ? p : undefined;
+}
+
+const inside = (p: string, dir: string) => p === dir || p.startsWith(`${dir}${sep}`);
+
+/** Entries of `secretReadDenies` that are folders when they aren't there to look at. */
+const SECRET_FOLDERS = [".config/gcloud", ".gnupg", ".password-store"];
+
+function isFolder(path: string, home: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return SECRET_FOLDERS.some((f) => path === join(home, f));
+  }
+}
+
+/**
+ * A denial the kernel reported, as FUSHI's block (./denials.ts tags). The session's words come from FUSHI's
+ * own lists only (the Keychain, a `secretReadDenies` entry, `NEVER_RUN`); a path the tool chose reaches only
+ * the owner's notice, and only when plain (`ownerPath`).
+ */
+export function blockOf(d: Denial, o: { home: string; fushiHome: string }): Block {
+  const home = resolve(o.home);
+  const fushiHome = resolve(o.fushiHome);
+  const keychainBlock: Block = KEYCHAIN_BLOCK;
+  const homeBlock: Block = {
+    kind: "home",
+    key: "home",
+    what: "FUSHI's own files (no declaration allows them)",
+  };
+  const target = d.target.split("\n")[0] ?? "";
+  const plain = ownerPath(target);
+  switch (d.tag) {
+    case "keychain":
+      return keychainBlock;
+    case "program": {
+      if (target === KEYCHAIN_PROGRAM) return keychainBlock;
+      if (NEVER_RUN.includes(target))
+        return {
+          kind: "program",
+          key: `program:${target}`,
+          what: `running ${target} (no declaration allows it)`,
+        };
+      return {
+        kind: "program",
+        key: `program:${plain ?? "?"}`,
+        what: "running a program its sandbox doesn't let it run",
+        ...(plain ? { owner: { what: `running \`${tilde(plain, home)}\`` } } : {}),
+      };
+    }
+    case "read": {
+      if (inside(target, fushiHome)) return homeBlock;
+      if (inside(target, join(home, "Library", "Keychains")) || inside(target, "/Library/Keychains"))
+        return keychainBlock;
+      const entry = secretReadDenies(home).find((x) => inside(target, x));
+      if (entry !== undefined) {
+        const named = tilde(entry, home);
+        if (!isFolder(entry, home))
+          return {
+            kind: "credential",
+            key: `credential:${named}`,
+            what: `the credential file ${named}`,
+            meant: `read ${named}`,
+            fix: `credentials: [${named}]`,
+          };
+        // A folder of credentials: `credentials` names files, which the tool chose here.
+        const file = plain && plain !== entry ? tilde(plain, home) : undefined;
+        return {
+          kind: "credential",
+          key: `credential:${named}`,
+          what: `a credential file under ${named}`,
+          ...(file
+            ? {
+                owner: {
+                  what: `the credential file \`${file}\``,
+                  meant: `read ${file}`,
+                  fix: `credentials: [${file}]`,
+                },
+              }
+            : {}),
+        };
+      }
+      return {
+        kind: "other",
+        key: `read:${plain ? tilde(plain, home) : "?"}`,
+        what: "reading a file",
+        ...(plain ? { owner: { what: `reading \`${tilde(plain, home)}\`` } } : {}),
+      };
+    }
+    case "write": {
+      if (inside(target, fushiHome)) return homeBlock;
+      const folder = plain ? dirname(plain) : undefined;
+      const named = folder ? tilde(folder, home) : undefined;
+      const base: Block = {
+        kind: "write",
+        key: `write:${named ?? "?"}`,
+        what: "writing outside its declared folders",
+      };
+      if (!folder || !named) return base;
+      const why = toolFolderRefusal(folder, home, fushiHome);
+      return {
+        ...base,
+        owner:
+          why === undefined
+            ? { what: `writing in \`${named}\``, meant: `write in ${named}`, fix: `writable: [${named}]` }
+            : { what: `writing in \`${named}\` (no declaration allows it: ${why})` },
+      };
+    }
+    case "home-write":
+      return homeBlock;
+    case "git-write":
+      return { kind: "git", key: "git", what: "writing a git folder (no declaration allows it)" };
+    case "network":
+      return { kind: "network", key: "network", what: "a direct connection, not through FUSHI's proxy" };
+    default:
+      return { kind: "other", key: `other:${d.op}`, what: d.op };
+  }
+}
+
+/** The blocks of a call's free signals: refused hosts, and a program denied its start. */
+export function signalBlocks(s: RunSignals | undefined): Block[] {
+  if (!s) return [];
+  const out: Block[] = [];
+  // The wrapper couldn't start the program (exit 71): which program says why. `security` is the Keychain's
+  // (`keychain: true` allows it); `launchctl` and a program in FUSHI's home no declaration allows.
+  if (s.startDenied === "Operation not permitted") {
+    const program = s.startProgram;
+    if (program === KEYCHAIN_PROGRAM) out.push({ ...KEYCHAIN_BLOCK, sure: true });
+    else if (program !== undefined && NEVER_RUN.includes(program))
+      out.push({
+        kind: "program",
+        key: `program:${program}`,
+        what: `running ${program} (no declaration allows it)`,
+        sure: true,
+      });
+    else
+      out.push({
+        kind: "program",
+        key: "start",
+        what: "starting its program (it is in a place no tool may run from)",
+        sure: true,
+      });
+  }
+  // A refused host is named only in the owner's notice: the session hears FUSHI's words (another chat's call
+  // may have tried it).
+  for (const h of s.deniedHosts.slice(0, 4))
+    out.push({
+      kind: "host",
+      key: `host:${h}`,
+      what: "a host its pack doesn't declare",
+      owner: { what: `the host ${h}`, meant: `reach ${h}`, fix: `hosts: [${h}]` },
+    });
+  return out;
+}
+
+/** The Keychain, in FUSHI's words: a kernel line, `security` refused, or the Keychains' files. */
+const KEYCHAIN_BLOCK: Block = {
+  kind: "keychain",
+  key: "keychain",
+  what: "the Keychain",
+  meant: "use the Keychain",
+  fix: "keychain: true",
+};
+
+/** One diagnosis: how it re-ran the tool, how that went, and the blocks seen in its failing runs. */
+export interface Diagnosis {
+  via: "check" | "rerun";
+  /** The last run's outcome; undefined when nothing ran (stopped, refused before a run). */
+  outcome?: ToolResult["outcome"];
+  /** Blocks seen in failing runs, verdict kinds first. */
+  blocks: Block[];
+  /** Blocks seen in a run that worked (never a cause). */
+  benign: Block[];
+  /** Whether the kernel's lines could be read (the stream attached). */
+  watched: boolean;
+  runs: number;
+  /** A reload replaced the manifest before a run: no verdict. */
+  stale?: boolean;
+}
+
+export interface ToolHealthOptions {
+  db: Db;
+  audit: Pick<AuditLog, "write">;
+  /** The owner's DM. */
+  notify: (text: string) => void;
+  notices: OnceNotices;
+  /** This fushid's version, for regressions across upgrades. */
+  version: string | undefined;
+  homes: { home: string; fushiHome: string };
+  /** The tool's pack and its hash. */
+  packOf: (tool: string) => { name: string; hash?: string } | undefined;
+  /** The loaded tools now. */
+  tools: () => readonly ToolSpec[];
+  /**
+   * Runs a tool for fushid as the runner runs a session's call (its real sandbox), auditing under `kind`;
+   * `signals` hears the run's signals; `repos`: the repos it may read (a re-run: its call's own; a check: none).
+   */
+  run: (
+    spec: ToolSpec,
+    args: unknown,
+    o: {
+      kind: string;
+      signal: AbortSignal;
+      signals: (s: RunSignals) => void;
+      repos: RepoSet;
+      /** Each try's nonce, before its child starts (the diagnosis's stream expects it). */
+      tagged: (nonce: string) => void;
+      /** A re-run: the call exactly as it ran (run.ts `RunOptions.built`). */
+      built?: BuiltCall;
+    },
+  ) => Promise<ToolResult>;
+  openStream: OpenDenialStream;
+  /**
+   * Whether a call of a tool FUSHI can't otherwise diagnose gets a stream of its own around it (`config.yaml`
+   * `toolHealth.captureCalls`, read live; macOS only). Absent: never.
+   */
+  captureCalls?: () => boolean;
+  /** How long a watched call waits for its reader's header (default `CALL_ATTACH_MS`). */
+  callAttachMs?: number;
+  /**
+   * The key of the hashes `tool_health` keeps instead of a block's own words (a path or a host the tool
+   * chose): the registry's key. Default: one per process (tests).
+   */
+  secret?: () => Buffer;
+  /** A diagnosis's whole time, stream and runs (default `DIAGNOSIS_MS`). */
+  diagnosisMs?: number;
+  /** The kill switch. */
+  stopped: () => boolean;
+  now?: () => Date;
+  log?: (message: string) => void;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/** A call's own stream (`ToolHealth.watchCall`). */
+export interface CallWatch {
+  /** A try's nonce, before its child starts (run.ts `RunOptions.tagged`). */
+  tagged(nonce: string): void;
+  /** The call's kernel lines, once it ended (`outcome`: a failure's are waited for). */
+  finish(outcome: ToolResult["outcome"]): Promise<Denial[]>;
+  /** Stops the stream. Idempotent; always called, whatever happened. */
+  close(): void;
+}
+
+/** The session's context for a call's result. */
+export interface CallContext {
+  /** An owner session (not a group, not a job run): its text names the cause and the fix. */
+  owner: boolean;
+  signal: AbortSignal;
+  /** The repos the call could read (a group's are fewer): a re-run of it reads no more. */
+  repos?: RepoSet;
+  /** The session that made the call: only it may have FUSHI re-run its call (`pack_request diagnose`). */
+  sessionId?: string;
+}
+
+/** Tracks each tool's health; see the header. */
+export class ToolHealth {
+  readonly #o: ToolHealthOptions;
+  #abort = new AbortController();
+  #closed = false;
+  /** A running diagnosis per tool: later failures wait for it. */
+  readonly #running = new Map<string, Promise<Diagnosis | undefined>>();
+  /** When a diagnosis last started on its own, and when the owner last asked for one, per tool. */
+  readonly #autoAt = new Map<string, number>();
+  readonly #askedAt = new Map<string, number>();
+  /** Whether a diagnosis ran in the tool's current state (one automatic one per state). */
+  readonly #diagnosedIn = new Map<string, HealthState>();
+  /** A failed call's input, for a diagnosis the owner asks for. */
+  /** A failed call as it ran, by session and tool (`lastKey`), for a diagnosis its own session asks for. */
+  readonly #lastFailed = new Map<string, { built: BuiltCall; key: string; repos: RepoSet; at: number }>();
+  #secret: Buffer | undefined;
+  /** Notices sent per tool in the last day. */
+  readonly #sent = new Map<string, number[]>();
+  /** Tools whose benign set was seeded from the audit log this process. */
+  readonly #seeded = new Set<string>();
+  /** Calls watched by a stream of their own, and those that ran without one (its stream didn't attach). */
+  readonly #capture = {
+    watched: 0,
+    missed: 0,
+    lastMiss: undefined as { at: string; why: string } | undefined,
+  };
+
+  constructor(o: ToolHealthOptions) {
+    this.#o = o;
+  }
+
+  /** Stops for good: a running check or diagnosis is killed, and none starts. */
+  close(): void {
+    this.#closed = true;
+    this.#abort.abort();
+  }
+
+  /** The kill switch: running checks and diagnoses are killed; later ones run once FUSHI is started again. */
+  interrupt(): void {
+    this.#abort.abort();
+    if (!this.#closed) this.#abort = new AbortController();
+  }
+
+  #now(): Date {
+    return this.#o.now?.() ?? new Date();
+  }
+
+  #row(tool: string): ToolHealthRow {
+    return (
+      toolHealthRow(this.#o.db, tool) ?? {
+        tool,
+        state: "unknown",
+        since: this.#now().toISOString(),
+        benign: [],
+      }
+    );
+  }
+
+  /**
+   * A block's key as `tool_health` keeps it: its kind, then a keyed hash of the rest (`keychain` stays as
+   * it is), so no path or host a tool chose is stored, yet the same block always gives the same key.
+   */
+  #hk(key: string): string {
+    const i = key.indexOf(":");
+    if (i < 0) return key;
+    if (!this.#secret) {
+      const base = this.#o.secret?.() ?? randomBytes(32);
+      this.#secret = Buffer.from(hkdfSync("sha256", base, Buffer.alloc(0), "fushi tool health keys", 32));
+    }
+    return `${key.slice(0, i)}:${createHmac("sha256", this.#secret).update(key).digest("hex").slice(0, 24)}`;
+  }
+
+  /** The benign keys of `tool` (hashed): from its row, seeded once from the last 30 days' good calls' refused hosts. */
+  #benign(tool: string): Set<string> {
+    const row = this.#row(tool);
+    const keys = new Set(row.benign);
+    if (!this.#seeded.has(tool)) {
+      this.#seeded.add(tool);
+      const since = new Date(this.#now().getTime() - 30 * 86_400_000).toISOString();
+      try {
+        const rows = this.#o.db
+          .prepare(
+            `SELECT refs FROM audit WHERE kind = 'tool.call' AND decision = 'ok' AND at >= ?
+               AND json_extract(refs, '$.tool') = ? AND json_extract(refs, '$.deniedHosts') IS NOT NULL
+             ORDER BY audit_id DESC LIMIT 200`,
+          )
+          .all(since, tool) as Array<{ refs: string }>;
+        for (const r of rows) {
+          const hosts = (JSON.parse(r.refs) as { deniedHosts?: unknown }).deniedHosts;
+          if (Array.isArray(hosts))
+            for (const h of hosts) if (typeof h === "string") keys.add(this.#hk(`host:${h}`));
+        }
+      } catch {}
+      if (keys.size > row.benign.length) putToolHealth(this.#o.db, { ...row, benign: capBenign([...keys]) });
+    }
+    return keys;
+  }
+
+  /** Whether `b` is benign for this tool (met on a run that worked). */
+  #isBenign(benign: ReadonlySet<string>, b: Block): boolean {
+    return benign.has(this.#hk(b.key));
+  }
+
+  #learnBenign(tool: string, blocks: readonly Block[]): void {
+    const causes = blocks.filter((b) => VERDICT_KINDS.has(b.kind));
+    if (causes.length === 0) return;
+    const row = this.#row(tool);
+    const keys = new Set(row.benign);
+    const before = keys.size;
+    for (const b of causes) keys.add(this.#hk(b.key));
+    if (keys.size > before) putToolHealth(this.#o.db, { ...row, benign: capBenign([...keys]) });
+  }
+
+  /** The reason as `tool_health` keeps it: FUSHI's words for the session, hashed keys, no owner detail. */
+  #stored(reason: HealthReason): HealthReason {
+    return {
+      ...reason,
+      blocks: reason.blocks.map(({ owner: _o, ...b }) => ({ ...b, key: this.#hk(b.key) })),
+    };
+  }
+
+  /**
+   * After a session's call: a run that worked is a working tool; a failure is looked at (a diagnosis on the
+   * first in this state), and when FUSHI's own signals point at its setup, the session gets FUSHI's words in
+   * place of the tool's. Never throws: on any error the result goes back as it was.
+   */
+  async afterCall(
+    spec: ToolSpec,
+    _args: unknown,
+    result: ToolResult,
+    signals: RunSignals | undefined,
+    ctx: CallContext,
+    captured?: readonly Denial[],
+  ): Promise<ToolResult> {
+    try {
+      return await this.#afterCall(spec, result, signals, ctx, captured);
+    } catch (err) {
+      this.#o.log?.(`tool health: ${spec.name}: ${(err as Error).message}`);
+      return result;
+    }
+  }
+
+  async #afterCall(
+    spec: ToolSpec,
+    result: ToolResult,
+    signals: RunSignals | undefined,
+    ctx: CallContext,
+    captured: readonly Denial[] | undefined,
+  ): Promise<ToolResult> {
+    if (signals?.stopped || result.outcome === "refused") return result;
+    // The call's own kernel lines, when it was watched (`watchCall`): FUSHI's blocks, never the targets' text.
+    const watched = (captured ?? []).map((l) => blockOf(l, this.#o.homes));
+    if (result.outcome === "ok") {
+      // What a working call met in passing is no cause later.
+      this.#worked(spec, "call", merge(signalBlocks(signals), watched));
+      return result;
+    }
+    const repos = ctx.repos ?? { repos: [] };
+    if (signals?.built)
+      this.#lastFailed.set(lastKey(ctx.sessionId, spec.name), {
+        built: signals.built,
+        // The manifest it ran under: a re-run needs that same manifest loaded (its grants, no more).
+        key: specKey(spec),
+        repos,
+        at: this.#now().getTime(),
+      });
+    if (captured !== undefined) return this.#watchedFailure(spec, result, signals, ctx, watched);
+    const benign = this.#benign(spec.name);
+    const evidence = signalBlocks(signals).filter((b) => !this.#isBenign(benign, b));
+    const row = this.#row(spec.name);
+    // Already out of service: FUSHI's words again, from what it recorded.
+    if (row.state === "setup" || row.state === "failing") return this.#served(spec, result, row, ctx);
+
+    // A diagnosis of this tool already running (calls failing at once): its verdict is this call's too.
+    const running = this.#running.get(specKey(spec));
+    if (running) {
+      await running;
+      const after = this.#row(spec.name);
+      if (after.state === "setup" || after.state === "failing") return this.#served(spec, result, after, ctx);
+    }
+    let d: Diagnosis | undefined;
+    if (!running && this.#mayDiagnose(spec, "auto"))
+      d = await this.#diagnoseOnce(spec, signals?.built, ctx.signal, repos);
+    // The pack changed meanwhile: this run's manifest isn't the loaded one, so no verdict on it.
+    if (!this.#current(spec)) return result;
+    const verdict = this.#verdict(spec, evidence, d);
+    if (verdict === "worked") return result;
+    if (verdict === undefined) return result;
+    const next = this.#enter(spec, verdict.state, verdict.reason, verdict.source);
+    return this.#served(spec, result, next, ctx);
+  }
+
+  /**
+   * A watched call's failure (a tool FUSHI can't otherwise diagnose): judged on the call itself, no re-run.
+   * A block in this one failing call is "likely"; it is certain once an earlier failing call (or run) of the
+   * tool met the same block. Nothing seen: the result as it was, or FUSHI's words while out of service.
+   */
+  #watchedFailure(
+    spec: ToolSpec,
+    result: ToolResult,
+    signals: RunSignals | undefined,
+    ctx: CallContext,
+    watched: readonly Block[],
+  ): ToolResult {
+    // A call that started before a pack reload isn't judged against the manifest that replaced its own.
+    if (!this.#current(spec)) return result;
+    const benign = this.#benign(spec.name);
+    const blocks = merge(watched, signalBlocks(signals)).filter(
+      (b) => VERDICT_KINDS.has(b.kind) && !this.#isBenign(benign, b),
+    );
+    const row = this.#row(spec.name);
+    const out = row.state === "setup" || row.state === "failing";
+    if (blocks.length === 0) return out ? this.#served(spec, result, row, ctx) : result;
+    const before = new Set(this.#recorded(spec.name).map((b) => b.key));
+    const certain = blocks.every((b) => b.sure === true || before.has(this.#hk(b.key)));
+    const next = this.#enter(
+      spec,
+      "setup",
+      { blocks, certainty: certain ? "blocked" : "likely", via: "call" },
+      "call",
+    );
+    return this.#served(spec, result, next, ctx);
+  }
+
+  /**
+   * A stream of its own around one call of a tool FUSHI can't otherwise diagnose (no `check`, not safe to run
+   * again), when `captureCalls` is on: attached before the call starts, or undefined (the call runs without
+   * one, never held up longer than `CALL_ATTACH_MS`; counted for doctor). The caller tells it each try's
+   * nonce (`tagged`), takes the lines with `finish` and always calls `close`, which stops the stream.
+   */
+  async watchCall(spec: ToolSpec, signal: AbortSignal): Promise<CallWatch | undefined> {
+    if (spec.check || rerunnable(spec) || this.#closed || this.#o.stopped()) return undefined;
+    if (!this.#o.captureCalls?.()) return undefined;
+    let opened: DenialStream | { unavailable: string };
+    try {
+      opened = await this.#o.openStream(
+        AbortSignal.any([signal, this.#abort.signal]),
+        this.#o.callAttachMs ?? CALL_ATTACH_MS,
+      );
+    } catch (err) {
+      opened = { unavailable: (err as Error).message };
+    }
+    if ("unavailable" in opened) {
+      this.#capture.missed++;
+      this.#capture.lastMiss = { at: this.#now().toISOString(), why: opened.unavailable.slice(0, 200) };
+      this.#o.log?.(`tool health: ${spec.name}: ran without its log reader (${opened.unavailable})`);
+      return undefined;
+    }
+    this.#capture.watched++;
+    const stream = opened;
+    const nonces: string[] = [];
+    return {
+      tagged: (n) => {
+        nonces.push(n);
+        stream.expect(n);
+      },
+      finish: async (outcome) => {
+        // A failure's lines are waited for; a working call's are taken as they are (no added wait).
+        if (outcome !== "ok") await (this.#o.sleep ?? pause)(LINES_GRACE_MS);
+        return nonces.flatMap((n) => stream.take(n));
+      },
+      close: () => stream.close(),
+    };
+  }
+
+  /** Calls watched and missed since start, for `daemon.status` and doctor. */
+  captureReport(): { watched: number; missed: number; lastMiss?: { at: string; why: string } } {
+    const { watched, missed, lastMiss } = this.#capture;
+    return { watched, missed, ...(lastMiss ? { lastMiss: { ...lastMiss } } : {}) };
+  }
+
+  /** What the run(s) say, or undefined when nothing points at FUSHI's setup. */
+  #verdict(
+    spec: ToolSpec,
+    evidence: readonly Block[],
+    d: Diagnosis | undefined,
+  ):
+    | "worked"
+    | { state: "setup" | "failing"; reason: HealthReason; source: "call" | "check" | "diagnosis" }
+    | undefined {
+    const benign = this.#benign(spec.name);
+    const free = evidence.filter((b) => VERDICT_KINDS.has(b.kind));
+    if (d && d.outcome === "ok") {
+      // The re-run worked: what it met in passing is no cause. Only a re-run of the same call clears the call's
+      // own lossless signals (a refused host, a program that didn't start): a check proves nothing about them.
+      this.#learnBenign(spec.name, d.benign);
+      this.#worked(spec, d.via === "check" ? "check" : "diagnosis", []);
+      if (d.via === "rerun" || free.length === 0) return "worked";
+    }
+    const seen = (d?.blocks ?? []).filter((b) => VERDICT_KINDS.has(b.kind) && !this.#isBenign(benign, b));
+    // Certain only when every block named was seen in two failing runs (the call's own signal or an earlier
+    // diagnosis, then this one), or is a program that never started; else likely.
+    if (d && d.outcome !== undefined && d.outcome !== "ok" && seen.length > 0) {
+      const before = new Set([
+        ...free.map((b) => this.#hk(b.key)),
+        ...this.#recorded(spec.name).map((b) => b.key),
+      ]);
+      const blocks = merge(seen, free).filter((b) => VERDICT_KINDS.has(b.kind));
+      const certain = blocks.every(
+        (b) => b.sure === true || (before.has(this.#hk(b.key)) && seen.some((x) => x.key === b.key)),
+      );
+      return {
+        state: "setup",
+        reason: { blocks, certainty: certain ? "blocked" : "likely", via: d.via },
+        source: "diagnosis",
+      };
+    }
+    if (free.length > 0)
+      return {
+        state: "setup",
+        reason: {
+          blocks: free,
+          certainty: free.every((b) => b.sure === true) ? "blocked" : "likely",
+          via: "call",
+        },
+        source: "call",
+      };
+    // The check failed too, with no block FUSHI could see: out of service, cause unknown.
+    if (d && d.via === "check" && d.outcome !== undefined && d.outcome !== "ok")
+      return { state: "failing", reason: { blocks: [], certainty: "likely", via: "check" }, source: "check" };
+    return undefined;
+  }
+
+  /** The blocks recorded for the tool's current problem (an earlier run's). */
+  #recorded(tool: string): Block[] {
+    const r = this.#row(tool).reason as HealthReason | undefined;
+    return Array.isArray(r?.blocks) ? r.blocks : [];
+  }
+
+  /** Whether a diagnosis may start now: by its trigger's rate limit, the kill switch, and how it would run. */
+  #mayDiagnose(spec: ToolSpec, by: "auto" | "asked"): boolean {
+    if (this.#o.stopped() || this.#closed) return false;
+    if (!spec.check && !rerunnable(spec)) return false;
+    const now = this.#now().getTime();
+    if (by === "auto") {
+      const state = this.#row(spec.name).state;
+      if (this.#diagnosedIn.get(spec.name) === state) return false;
+      if (now - (this.#autoAt.get(spec.name) ?? -Infinity) < AUTO_EVERY_MS) return false;
+      this.#autoAt.set(spec.name, now);
+      this.#diagnosedIn.set(spec.name, state);
+    } else {
+      if (now - (this.#askedAt.get(spec.name) ?? -Infinity) < ASKED_EVERY_MS) return false;
+      this.#askedAt.set(spec.name, now);
+    }
+    return true;
+  }
+
+  /** One diagnosis of a tool's manifest at a time: a second caller waits for the first's. */
+  #diagnoseOnce(
+    spec: ToolSpec,
+    built: BuiltCall | undefined,
+    signal: AbortSignal,
+    repos: RepoSet = { repos: [] },
+  ): Promise<Diagnosis | undefined> {
+    const key = specKey(spec);
+    const running = this.#running.get(key);
+    if (running) return running;
+    const p = this.#diagnose(spec, built, signal, repos).finally(() => this.#running.delete(key));
+    this.#running.set(key, p);
+    return p;
+  }
+
+  /** Whether `spec` is still the loaded manifest of its tool (a pack reload replaces it). */
+  #current(spec: ToolSpec): boolean {
+    const now = this.#o.tools().find((t) => t.name === spec.name);
+    return now !== undefined && specKey(now) === specKey(spec);
+  }
+
+  /**
+   * Re-runs the tool under watch: its check, or the same call exactly as it ran (`built`) when the tool is
+   * re-runnable. One deadline covers it all (`DIAGNOSIS_MS`: the stream's start and every run, so a session's
+   * call waits no longer). A run that failed with no block seen runs once more (the kernel's lines are lossy),
+   * never again, and never after a timeout or the deadline: those give no verdict.
+   */
+  async #diagnose(
+    spec: ToolSpec,
+    built: BuiltCall | undefined,
+    signal: AbortSignal,
+    repos: RepoSet,
+  ): Promise<Diagnosis | undefined> {
+    const check = checkSpec(spec);
+    const how =
+      check !== undefined
+        ? { via: "check" as const, spec: check }
+        : rerunnable(spec) && built !== undefined && built.tool === spec.name
+          ? { via: "rerun" as const, spec }
+          : undefined;
+    if (!how) return undefined;
+    const budget = this.#o.diagnosisMs ?? DIAGNOSIS_MS;
+    const ends = Date.now() + budget;
+    const left = () => ends - Date.now();
+    const both = AbortSignal.any([signal, this.#abort.signal, AbortSignal.timeout(budget)]);
+    const opened = await this.#o.openStream(both, Math.max(1, Math.min(ATTACH_TIMEOUT_MS, left())));
+    const stream = "unavailable" in opened ? undefined : opened;
+    if (!stream)
+      this.#o.log?.(
+        `tool health: ${spec.name}: diagnosed without the kernel's lines (${(opened as { unavailable: string }).unavailable})`,
+      );
+    const d: Diagnosis = { via: how.via, blocks: [], benign: [], watched: stream !== undefined, runs: 0 };
+    try {
+      for (let i = 0; i < 2 && !both.aborted && !this.#o.stopped(); i++) {
+        // Never a run of a manifest a reload replaced: what it declared may no longer be approved.
+        if (!this.#current(spec)) {
+          d.stale = true;
+          break;
+        }
+        const time = left();
+        // Too little left for a run to tell anything.
+        if (time < 250) break;
+        let s: RunSignals | undefined;
+        const r = await this.#o.run(
+          how.via === "check" ? { ...how.spec, timeoutMs: Math.min(how.spec.timeoutMs, time) } : how.spec,
+          {},
+          {
+            kind: how.via === "check" ? "tool.check" : "tool.rerun",
+            signal: both,
+            signals: (x) => {
+              s = x;
+            },
+            // A check reads no repo; a re-run reads only what its call could.
+            repos: how.via === "check" ? { repos: [] } : repos,
+            tagged: (n) => stream?.expect(n),
+            // The same call: exactly its argv as it ran, within what's left of the deadline.
+            ...(how.via === "rerun" && built
+              ? { built: { ...built, timeoutMs: Math.min(built.timeoutMs, time) } }
+              : {}),
+          },
+        );
+        d.runs++;
+        if (s?.stopped || r.outcome === "refused" || both.aborted) {
+          if (r.outcome === "refused") d.outcome = "refused";
+          else delete d.outcome;
+          break;
+        }
+        // A timeout says nothing about the sandbox: no verdict, no retry.
+        if (r.outcome === "timedOut") {
+          delete d.outcome;
+          break;
+        }
+        await (this.#o.sleep ?? pause)(LINES_GRACE_MS);
+        const lines = stream ? (s?.nonces ?? []).flatMap((n) => stream.take(n)) : [];
+        const blocks = merge(
+          lines.map((l) => blockOf(l, this.#o.homes)),
+          signalBlocks(s),
+        );
+        d.outcome = r.outcome;
+        if (r.outcome === "ok") {
+          d.benign = merge(d.benign, blocks);
+          break;
+        }
+        d.blocks = merge(d.blocks, blocks);
+        // Lines came, or none could: no second run.
+        if (!stream || blocks.some((b) => VERDICT_KINDS.has(b.kind))) break;
+      }
+    } finally {
+      stream?.close();
+    }
+    this.#o.audit.write({
+      actor: "fushid",
+      kind: "tool.diagnosis",
+      decision: d.stale ? "stale" : (d.outcome ?? "not_run"),
+      refs: {
+        tool: spec.name,
+        via: d.via,
+        runs: d.runs,
+        watched: d.watched,
+        // Kinds only: no path or host the tool chose is audited.
+        blocks: d.blocks.map((b) => b.kind),
+        ...(d.benign.length > 0 ? { benign: d.benign.map((b) => b.kind) } : {}),
+      },
+    });
+    return d.outcome === "refused" || d.stale || !this.#current(spec) ? undefined : d;
+  }
+
+  /** A run that worked: the tool is working; one that was out of service is back, and the owner hears it. */
+  #worked(spec: ToolSpec, via: "call" | "check" | "diagnosis", seen: readonly Block[]): void {
+    // Any good run: the next failure may be diagnosed again (within the rate limit).
+    this.#diagnosedIn.delete(spec.name);
+    const row = this.#row(spec.name);
+    const now = this.#now().toISOString();
+    const pack = this.#o.packOf(spec.name);
+    const changed = row.state !== "working";
+    // A good call is written only when something changed or an hour passed: not one write per call.
+    const stale = row.lastOkAt === undefined || Date.parse(now) - Date.parse(row.lastOkAt) > 3_600_000;
+    const moved = row.fushiVersion !== this.#o.version || row.packHash !== pack?.hash;
+    const learned = seen.some((b) => VERDICT_KINDS.has(b.kind) && !row.benign.includes(this.#hk(b.key)));
+    if (!changed && !stale && !moved && !learned) return;
+    const keys = new Set(row.benign);
+    for (const b of seen) if (VERDICT_KINDS.has(b.kind)) keys.add(this.#hk(b.key));
+    putToolHealth(this.#o.db, {
+      ...row,
+      ...(pack ? { pack: pack.name, ...(pack.hash ? { packHash: pack.hash } : {}) } : {}),
+      ...(this.#o.version ? { fushiVersion: this.#o.version } : {}),
+      state: "working",
+      source: via,
+      since: changed ? now : row.since,
+      ...(via !== "call" ? { checkedAt: now } : {}),
+      lastOkAt: now,
+      ...(this.#o.version ? { lastOkVersion: this.#o.version } : {}),
+      benign: capBenign([...keys]),
+      reason: undefined,
+    });
+    if (!changed) return;
+    this.#o.audit.write({
+      actor: "fushid",
+      kind: "tool.health",
+      decision: "working",
+      refs: { tool: spec.name, via, ...(pack ? { pack: pack.name } : {}) },
+    });
+    const slot = `tool-health:${spec.name}`;
+    if (row.state === "setup" || row.state === "failing") {
+      if (this.#o.notices.claim(slot, "working"))
+        this.#tell(
+          spec.name,
+          `${spec.name} works again: ${via === "call" ? "a call succeeded" : "its check passed"}.`,
+        );
+    } else this.#o.notices.clear(slot);
+  }
+
+  /**
+   * Records a setup problem or failure, and tells the owner once per state and problem (its blocks, so its
+   * fixes): a later certainty for the same blocks (likely, then blocked by) shows in `show` and doctor only. The row keeps FUSHI's words and hashed keys,
+   * never the owner's detail (a path or host the tool chose), which goes only into the notice.
+   */
+  #enter(
+    spec: ToolSpec,
+    state: "setup" | "failing",
+    reason: HealthReason,
+    source: "call" | "check" | "diagnosis",
+  ): ToolHealthRow {
+    const row = this.#row(spec.name);
+    const pack = this.#o.packOf(spec.name);
+    const now = this.#now().toISOString();
+    if (
+      row.state === "working" &&
+      row.lastOkVersion !== undefined &&
+      (row.lastOkVersion !== this.#o.version || (pack?.hash !== undefined && row.packHash !== pack.hash))
+    )
+      reason.regressed = {
+        ...(row.lastOkVersion ? { fromVersion: row.lastOkVersion } : {}),
+        ...(this.#o.version ? { toVersion: this.#o.version } : {}),
+        ...(pack?.hash !== undefined && row.packHash !== undefined && row.packHash !== pack.hash
+          ? { packChanged: true }
+          : {}),
+      };
+    const kept = row.reason as HealthReason | undefined;
+    if (row.state === state && kept?.regressed && !reason.regressed) reason.regressed = kept.regressed;
+    const next: ToolHealthRow = {
+      ...row,
+      ...(pack ? { pack: pack.name, ...(pack.hash ? { packHash: pack.hash } : {}) } : {}),
+      ...(this.#o.version ? { fushiVersion: this.#o.version } : {}),
+      state,
+      reason: this.#stored(reason),
+      source,
+      since: row.state === state ? row.since : now,
+      ...(source !== "call" ? { checkedAt: now } : {}),
+    };
+    putToolHealth(this.#o.db, next);
+    this.#diagnosedIn.set(spec.name, state);
+    this.#o.audit.write({
+      actor: "fushid",
+      kind: "tool.health",
+      decision: state,
+      reason: words(spec.name, next),
+      refs: {
+        tool: spec.name,
+        ...(pack ? { pack: pack.name } : {}),
+        certainty: reason.certainty,
+        via: reason.via,
+        // Kinds only: no path or host the tool chose is audited.
+        blocks: reason.blocks.map((b) => b.kind),
+        ...(reason.regressed ? { regressed: reason.regressed } : {}),
+      },
+    });
+    // A new notice for a new state or a different problem (its blocks, so its fixes), never for the wording
+    // alone (likely, then blocked by).
+    const problem = reason.blocks
+      .map((b) => this.#hk(b.key))
+      .sort()
+      .join(",");
+    if (this.#o.notices.claim(`tool-health:${spec.name}`, `${state}|${problem}`))
+      this.#tell(spec.name, ownerText(spec, { ...next, reason }, this.#siblings(spec, reason), pack?.name));
+    return next;
+  }
+
+  /** Tools that run the same program and lack the same declaration (for the owner's notice and `show`). */
+  #siblings(spec: ToolSpec, reason: HealthReason): string[] {
+    const fixes = reason.blocks.filter((b) => b.kind === "keychain" || b.kind === "credential");
+    if (fixes.length === 0) return [];
+    return this.#o
+      .tools()
+      .filter((t) => t.name !== spec.name && t.command[0] === spec.command[0])
+      .filter((t) =>
+        fixes.some((b) =>
+          b.kind === "keychain"
+            ? t.keychain !== true
+            : !(t.credentials ?? []).includes((b.fix ?? "").replace(/^credentials: \[|\]$/g, "")),
+        ),
+      )
+      .map((t) => t.name)
+      .slice(0, 5);
+  }
+
+  #tell(tool: string, text: string): void {
+    const now = this.#now().getTime();
+    const sent = (this.#sent.get(tool) ?? []).filter((t) => now - t < 86_400_000);
+    if (sent.length >= NOTICES_PER_DAY) {
+      this.#o.log?.(`tool health: ${tool}: notice not sent (${NOTICES_PER_DAY} today): ${text}`);
+      return;
+    }
+    sent.push(now);
+    this.#sent.set(tool, sent);
+    this.#o.notify(text);
+  }
+
+  /** The result the session gets for an out-of-service tool: FUSHI's words, never the tool's. */
+  #served(spec: ToolSpec, result: ToolResult, row: ToolHealthRow, ctx: CallContext): ToolResult {
+    const { hint: _hint, note: _note, ...rest } = result;
+    return { ...rest, outcome: "failed", text: "", reason: sessionText(spec.name, row, ctx.owner) };
+  }
+
+  /**
+   * The owner's request (`pack_request diagnose`): a diagnosis now, on the tool's check or its last failed
+   * call; FUSHI's answer in its own words.
+   */
+  async diagnose(
+    tool: string,
+    signal: AbortSignal,
+    sessionId?: string,
+  ): Promise<{ ok: boolean; text: string }> {
+    if (this.#o.stopped())
+      return { ok: false, text: "FUSHI is stopped: nothing runs until the owner starts it again" };
+    const spec = this.#o.tools().find((t) => t.name === tool);
+    if (!spec) return { ok: false, text: `no loaded tool is called ${tool}` };
+    // Only the asking session's own last failed call is re-run, never another chat's.
+    const last = this.#lastFailed.get(lastKey(sessionId, tool));
+    const fresh = last && this.#now().getTime() - last.at < LAST_FAILED_MS ? last : undefined;
+    const args = fresh?.built;
+    if (!spec.check) {
+      if (!rerunnable(spec))
+        return {
+          ok: false,
+          text: `needs the owner's OK: ${tool} declares no check, and FUSHI doesn't run it again on its own (it may change something: it isn't marked idempotent, and it reaches hosts, writes folders or the Keychain). A \`check\` in its pack lets FUSHI diagnose it.`,
+        };
+      if (args === undefined)
+        return {
+          ok: false,
+          text: `nothing to re-run: ${tool} declares no check and no call of it failed in this conversation in the last hour`,
+        };
+      // A re-run gets the loaded manifest's grants and never more than its call had: the same manifest only.
+      if (fresh?.key !== specKey(spec))
+        return {
+          ok: false,
+          text: `${tool} changed since that call (its pack was updated): call it again, then ask`,
+        };
+    }
+    const running = this.#running.get(specKey(spec));
+    if (!running && !this.#mayDiagnose(spec, "asked"))
+      return { ok: false, text: `${tool} was diagnosed less than a minute ago: ask again in a minute` };
+    const d = await (running ?? this.#diagnoseOnce(spec, args, signal, fresh?.repos));
+    if (!d || !this.#current(spec))
+      return {
+        ok: false,
+        text: `${tool} couldn't be re-run now (stopped, refused before it ran, or its pack changed)`,
+      };
+    const verdict = this.#verdict(spec, [], d);
+    if (verdict === "worked")
+      return {
+        ok: true,
+        text: `${tool}: working. ${d.via === "check" ? "Its check" : "The same call"} passed under watch${d.watched ? "" : " (without the kernel's lines)"}.`,
+      };
+    if (verdict === undefined)
+      return {
+        ok: true,
+        text: `${tool}: the re-run failed, and FUSHI's sandbox refused it nothing it could see${d.watched ? "" : " (the kernel's lines couldn't be read)"}: the cause looks outside FUSHI's setup (the input, a login, the service).`,
+      };
+    const row = this.#enter(spec, verdict.state, verdict.reason, verdict.source);
+    return { ok: true, text: `${tool}: ${words(tool, row)}` };
+  }
+
+  /**
+   * At load (a start, an install, an upgrade) or when programs changed: runs the checks of `names` (all
+   * tools with a check when absent), at most two at once; a failing one is diagnosed. A tool without a check
+   * whose pack or FUSHI's version moved since its problem was recorded is unknown again.
+   */
+  async checkAll(names?: readonly string[]): Promise<void> {
+    const tools = this.#o.tools().filter((t) => names === undefined || names.includes(t.name));
+    for (const t of tools) {
+      if (t.check) continue;
+      const row = toolHealthRow(this.#o.db, t.name);
+      if (!row || (row.state !== "setup" && row.state !== "failing")) continue;
+      const pack = this.#o.packOf(t.name);
+      if (row.fushiVersion !== this.#o.version || (pack?.hash !== undefined && row.packHash !== pack.hash)) {
+        putToolHealth(this.#o.db, {
+          ...row,
+          state: "unknown",
+          reason: undefined,
+          since: this.#now().toISOString(),
+        });
+        this.#o.notices.clear(`tool-health:${t.name}`);
+        this.#diagnosedIn.delete(t.name);
+      }
+    }
+    const checked = tools.filter((t) => t.check);
+    for (let i = 0; i < checked.length; i += CHECKS_AT_ONCE) {
+      if (this.#o.stopped() || this.#closed) return;
+      await Promise.all(checked.slice(i, i + CHECKS_AT_ONCE).map((t) => this.#checkOne(t)));
+    }
+  }
+
+  async #checkOne(spec: ToolSpec): Promise<void> {
+    const check = checkSpec(spec);
+    if (!check) return;
+    try {
+      let s: RunSignals | undefined;
+      const r = await this.#o.run(
+        check,
+        {},
+        {
+          kind: "tool.check",
+          signal: this.#abort.signal,
+          signals: (x) => {
+            s = x;
+          },
+          repos: { repos: [] },
+          tagged: () => {},
+        },
+      );
+      if (s?.stopped || r.outcome === "refused" || !this.#current(spec)) return;
+      if (r.outcome === "ok") {
+        this.#worked(spec, "check", []);
+        return;
+      }
+      // A failing check is diagnosed (once per state), else judged on its own signals.
+      const benign = this.#benign(spec.name);
+      const evidence = signalBlocks(s).filter((b) => !this.#isBenign(benign, b));
+      const d = this.#mayDiagnose(spec, "auto")
+        ? await this.#diagnoseOnce(spec, undefined, this.#abort.signal)
+        : undefined;
+      if (!this.#current(spec)) return;
+      const verdict = this.#verdict(spec, evidence, d);
+      if (verdict === "worked") return;
+      this.#enter(
+        spec,
+        verdict?.state ?? "failing",
+        verdict?.reason ?? { blocks: [], certainty: "likely", via: "check" },
+        verdict?.source ?? "check",
+      );
+    } catch (err) {
+      this.#o.log?.(`tool health: ${spec.name}: check not run: ${(err as Error).message}`);
+    }
+  }
+
+  /** Each loaded tool's line for `pack_request show`, FUSHI's words only. */
+  lines(): string[] {
+    return this.report().map((r) => `- ${r.tool}: ${r.words}`);
+  }
+
+  /** Each loaded tool's health, for `daemon.status`, doctor and `show`. */
+  report(): ToolHealthReport[] {
+    const tools = this.#o.tools();
+    const rows = new Map(tools.map((t) => [t.name, toolHealthRow(this.#o.db, t.name)]));
+    return tools.slice(0, 200).map((t) => {
+      const row = rows.get(t.name);
+      const diagnosable = t.check !== undefined || rerunnable(t);
+      let w = row ? words(t.name, row) : "not checked yet";
+      if (!row || row.state === "unknown") {
+        const sib = tools.find((o) => {
+          const r = rows.get(o.name);
+          return (
+            o.name !== t.name &&
+            r?.state === "setup" &&
+            o.command[0] === t.command[0] &&
+            ((r.reason as HealthReason | undefined)?.blocks ?? []).some((b) => b.kind === "keychain") &&
+            t.keychain !== true
+          );
+        });
+        if (sib) w += `; may be the same as ${sib.name} (same program, no keychain)`;
+      }
+      if (!diagnosable) w += "; FUSHI can't diagnose it (no check, and it isn't re-runnable)";
+      const pack = this.#o.packOf(t.name);
+      return {
+        tool: t.name,
+        ...(pack ? { pack: pack.name } : {}),
+        state: row?.state ?? "unknown",
+        ...(row ? { since: row.since } : {}),
+        words: w,
+        diagnosable,
+      };
+    });
+  }
+}
+
+/** `#lastFailed`'s key: the session and the tool. */
+function lastKey(sessionId: string | undefined, tool: string): string {
+  return `${sessionId ?? ""}\0${tool}`;
+}
+
+/** Benign keys, at most `BENIGN_PER_KIND` of each kind, the newest kept: a flood of one kind evicts no other. */
+function capBenign(keys: readonly string[]): string[] {
+  const per = new Map<string, string[]>();
+  for (const k of keys) {
+    const kind = k.split(":")[0] as string;
+    const list = per.get(kind) ?? [];
+    list.push(k);
+    per.set(kind, list);
+  }
+  return [...per.values()].flatMap((l) => l.slice(-BENIGN_PER_KIND));
+}
+
+/** A manifest's identity: its tool's name and its pack's files hash (a reload that changes it, changes this). */
+function specKey(spec: ToolSpec): string {
+  return `${spec.name}@${spec.packHash ?? ""}`;
+}
+
+/** Blocks, each key once, verdict kinds first, at most 4. */
+function merge(a: readonly Block[], b: readonly Block[]): Block[] {
+  const out = new Map<string, Block>();
+  for (const x of [...a, ...b]) if (!out.has(x.key)) out.set(x.key, x);
+  return [...out.values()]
+    .sort((x, y) => Number(VERDICT_KINDS.has(y.kind)) - Number(VERDICT_KINDS.has(x.kind)))
+    .slice(0, 4);
+}
+
+function pause(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+/** "the Keychain and the host x": what was refused. */
+function whatList(blocks: readonly Block[], forOwner = false): string {
+  const w = blocks.map((b) => (forOwner ? (b.owner?.what ?? b.what) : b.what));
+  return w.length <= 1 ? (w[0] ?? "") : `${w.slice(0, -1).join(", ")} and ${w.at(-1)}`;
+}
+
+/** "If it is meant to use the Keychain, its pack needs keychain: true": conditional, widening fixes only. */
+function fixList(tool: string, blocks: readonly Block[], who: "its pack needs" | "add"): string {
+  // The owner's notice ("add") may use the owner's detail; a session's text never does.
+  const fixOf = (b: Block) =>
+    who === "add" && b.owner?.fix !== undefined
+      ? { fix: b.owner.fix, meant: b.owner.meant }
+      : { fix: b.fix, meant: b.meant };
+  return blocks
+    .map(fixOf)
+    .filter((f) => f.fix !== undefined && f.meant !== undefined)
+    .map((f) =>
+      who === "add"
+        ? `If ${tool} is meant to ${f.meant}, add \`${f.fix}\` to it`
+        : `if it is meant to ${f.meant}, its pack needs ${f.fix}`,
+    )
+    .join("; ");
+}
+
+/** How the problem was seen, in words. */
+function seenHow(tool: string, r: HealthReason, forOwner = false): string {
+  const what = whatList(r.blocks, forOwner);
+  const kept = `its sandbox kept it from ${what}`;
+  if (r.via === "check") return `when FUSHI re-ran ${tool}'s check under watch, ${kept}`;
+  if (r.via === "rerun") return `when FUSHI re-ran the same call under watch, ${kept}`;
+  return `FUSHI's sandbox kept ${tool} from ${what}`;
+}
+
+/** The tool's state in FUSHI's words: `show`, doctor, the audit row. */
+export function words(tool: string, row: ToolHealthRow): string {
+  const since = row.since.slice(0, 16).replace("T", " ");
+  if (row.state === "working")
+    return `working (last good run ${(row.lastOkAt ?? row.since).slice(0, 16).replace("T", " ")})`;
+  if (row.state === "unknown") return "not checked yet";
+  const r = row.reason as HealthReason | undefined;
+  if (row.state === "failing" || !r || r.blocks.length === 0)
+    return `out of service since ${since}: its check fails, and FUSHI's sandbox refused it nothing FUSHI could see`;
+  const lead = r.certainty === "blocked" ? "out of service" : "likely out of service";
+  const fixes = fixList(tool, r.blocks, "its pack needs");
+  return `${lead} since ${since} (FUSHI setup): its sandbox ${r.certainty === "blocked" ? "keeps it from" : "likely keeps it from"} ${whatList(r.blocks)}${fixes ? `; ${fixes}` : ""}`;
+}
+
+/** The session's text for an out-of-service tool (the reason after `failed: `). */
+export function sessionText(tool: string, row: ToolHealthRow, owner: boolean): string {
+  const r = row.reason as HealthReason | undefined;
+  const failing = row.state === "failing" || !r || r.blocks.length === 0;
+  if (!owner)
+    return failing
+      ? "out of service: FUSHI's own check of this tool fails too (not your input); the owner has been told."
+      : `${r?.certainty === "blocked" ? "a FUSHI setup problem" : "likely a FUSHI setup problem"} (not your input); the owner has been told.`;
+  const rules =
+    "Don't retry it, don't suggest changing how this machine stores logins or turning a safeguard off, and offer another tool only if pack_request show says it works.";
+  if (failing)
+    return `out of service: FUSHI's own check of ${tool} fails too, and its sandbox refused it nothing FUSHI could see (the cause may be a login, the service or the network); not your input. The owner has been told. ${rules}`;
+  const lead = r.certainty === "blocked" ? "a FUSHI setup problem" : "likely a FUSHI setup problem";
+  const fixes = fixList(tool, r.blocks, "its pack needs");
+  return `${lead}, not your input: ${seenHow(tool, r)}${r.blocks.some((b) => b.fix) ? ", which its pack doesn't declare" : ""}.${fixes ? ` ${capital(fixes)}.` : ""} The owner has been told. ${rules}`;
+}
+
+/** The owner's notice for a setup problem or failure. */
+export function ownerText(
+  spec: ToolSpec,
+  row: ToolHealthRow,
+  siblings: readonly string[],
+  pack?: string,
+): string {
+  const tool = spec.name;
+  const r = row.reason as HealthReason | undefined;
+  const where = pack ? ` (pack ${pack})` : "";
+  const reg = r?.regressed;
+  const since = reg
+    ? reg.fromVersion && reg.toVersion && reg.fromVersion !== reg.toVersion
+      ? ` It worked on ${reg.fromVersion}; this is since FUSHI ${reg.toVersion}.`
+      : reg.packChanged
+        ? " It worked before its pack changed."
+        : ""
+    : "";
+  if (row.state === "failing" || !r || r.blocks.length === 0)
+    return `${tool}${where} is out of service: it failed, and its own check fails too, but its sandbox refused it nothing FUSHI could see, so the cause is likely outside FUSHI's setup (a login, the service, the network).${since} \`fushi doctor\` lists it. Sessions hear it is out of service until a check or call passes.`;
+  const lead = r.certainty === "blocked" ? "A FUSHI setup problem" : "Likely a FUSHI setup problem";
+  const fixes = fixList(tool, r.blocks, "add");
+  const keychain = r.blocks.some((b) => b.kind === "keychain")
+    ? " (`keychain` lets the program read any Keychain item `security` made)"
+    : "";
+  const sib =
+    siblings.length > 0
+      ? ` ${siblings.join(", ")} run${siblings.length === 1 ? "s" : ""} the same program without that too.`
+      : "";
+  const declarable = r.blocks.some((x) => (x.owner?.fix ?? x.fix) !== undefined);
+  const none =
+    r.certainty === "blocked"
+      ? " No declaration allows that: the tool can't work in FUSHI's sandbox as it is."
+      : " No declaration allows that, so if that is what stops it, the tool can't work in FUSHI's sandbox as it is.";
+  return `${lead}: ${tool}${where} failed. ${capital(seenHow(tool, r, true))}${declarable ? ", which its manifest doesn't declare" : ""}.${since}${fixes ? ` ${fixes} in tools.yaml in the pack's source folder${keychain}, then ask me to install the update.` : none}${sib} Until a check or call passes, sessions hear it is ${r.certainty === "blocked" ? "" : "likely "}out of service.`;
+}
+
+const capital = (s: string) => (s === "" ? s : `${s[0]?.toUpperCase()}${s.slice(1)}`);

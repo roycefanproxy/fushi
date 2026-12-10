@@ -78,6 +78,10 @@ export interface ConsoleOptions {
   /** `daemon.programCheck` (`fushi doctor`), and the last check of the tools' programs for `daemon.status`. */
   programCheck?: ConsoleServices["programCheck"];
   programs?: () => DaemonStatus["programs"];
+  /** Each loaded tool's health, for `daemon.status`. */
+  toolHealth?: () => DaemonStatus["toolHealth"];
+  /** Calls watched by their own log reader, for `daemon.status`. */
+  toolCapture?: () => DaemonStatus["toolCapture"];
   /** Skills and packs: `daemon.skills`. */
   skills?: ConsoleServices["skills"];
   /** Skills management: `skills.available|show|enable|disable`. */
@@ -122,6 +126,8 @@ export function wireConsole(w: ConsoleWiring): Console {
       ...(w.configRenamed ? { configRenamed: w.configRenamed } : {}),
       ...(w.toolHosts ? { toolHosts: w.toolHosts } : {}),
       ...(w.programs ? { programs: w.programs } : {}),
+      ...(w.toolHealth ? { toolHealth: w.toolHealth } : {}),
+      ...(w.toolCapture ? { toolCapture: w.toolCapture } : {}),
       ...(w.commit ? { commit: w.commit } : {}),
       ...(w.version ? { version: w.version } : {}),
       ...(w.trial ? { trial: w.trial } : {}),

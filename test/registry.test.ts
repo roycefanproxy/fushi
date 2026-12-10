@@ -108,6 +108,7 @@ const TABLES = [
   "stickers",
   "stop_lines",
   "tool_fingerprints",
+  "tool_health",
   "tool_logins",
   "tool_logins_unrecorded_notice",
   "topic_anchors",
@@ -1055,6 +1056,8 @@ describe("registry: squashed baseline", () => {
       "knowledge_ref_notices",
       "knowledge_class_overrides",
       "session_service_hints",
+      // Migration 33: tools' health.
+      "tool_health",
     ];
     assert.deepEqual(
       Object.keys(got.tables).sort(),

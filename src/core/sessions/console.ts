@@ -50,11 +50,16 @@ export function approvalControl(approvals: Approvals): ApprovalControl {
 export function sessionStopHooks(
   m: SessionManager,
   jobs?: { interruptRuns(by: string, emit: Emit): number },
+  checks?: { interrupt(): void },
 ): StopHooks {
   return {
     dropSends: (by, emit) => m.dropSends(by, emit),
     cancelApprovals: (by, emit) => m.cancelApprovals(by, emit),
-    interruptTurns: (by, emit) => m.interruptAll(by, emit),
+    interruptTurns: (by, emit) => {
+      // Tool health's own checks and diagnoses (src/core/packs/health.ts) stop with the turns.
+      checks?.interrupt();
+      return m.interruptAll(by, emit);
+    },
     // T13: runs going are failed (`stopped`) and their held replies dropped.
     interruptJobRuns: (by, emit) => jobs?.interruptRuns(by, emit) ?? 0,
   };

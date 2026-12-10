@@ -283,6 +283,44 @@ export function programRows(c: Pick<ProgramCheck, "programs">, now: Date): Check
   return out;
 }
 
+/**
+ * Tool health (owner decision 2026-12-10): a warning for each tool out of service, in FUSHI's words (what
+ * likely blocked it, the pack fix); one ok line counting the rest, naming the tools FUSHI can't diagnose.
+ */
+export function toolHealthRows(rows: NonNullable<DaemonStatus["toolHealth"]>): CheckResult[] {
+  const name = "tool health";
+  if (rows.length === 0) return [];
+  const out: CheckResult[] = [];
+  for (const r of rows)
+    if (r.state === "setup" || r.state === "failing")
+      out.push({ name, level: "warn", detail: `${r.tool}: ${r.words}` });
+  const working = rows.filter((r) => r.state === "working").length;
+  const unknown = rows.filter((r) => r.state === "unknown").length;
+  const blind = rows.filter((r) => !r.diagnosable).map((r) => r.tool);
+  out.unshift({
+    name,
+    level: "ok",
+    detail: `${working} working, ${unknown} not checked yet, ${out.length} out of service${
+      blind.length > 0
+        ? `; FUSHI can't diagnose ${blind.slice(0, TOOLS_SHOWN).join(", ")}${blind.length > TOOLS_SHOWN ? ` and ${blind.length - TOOLS_SHOWN} more` : ""} (no check, and not re-runnable: a \`check\` in the pack lets it)`
+        : ""
+    }`,
+  });
+  return out;
+}
+
+/** A warning when calls that should have had their own log reader ran without it (it didn't attach). */
+export function toolCaptureRows(c: NonNullable<DaemonStatus["toolCapture"]>): CheckResult[] {
+  if (c.missed === 0) return [];
+  return [
+    {
+      name: "tool health",
+      level: "warn",
+      detail: `${c.missed} call${c.missed === 1 ? "" : "s"} of tools FUSHI can't otherwise diagnose ran without their log reader since fushid started${c.lastMiss ? ` (last: ${c.lastMiss.why})` : ""}; their failures reach sessions as the tools wrote them`,
+    },
+  ];
+}
+
 export interface DoctorReport {
   checks: CheckResult[];
   summary?: string;
@@ -444,6 +482,8 @@ export async function runDoctor(env: Env): Promise<DoctorReport> {
     checks.push(...(await repoChecks(client, now)));
     checks.push(...(await toolHostChecks(client)));
     checks.push(...(await programChecks(client, now, st.programs)));
+    if (st.toolHealth) checks.push(...toolHealthRows(st.toolHealth));
+    if (st.toolCapture) checks.push(...toolCaptureRows(st.toolCapture));
     const summary = [
       `fushid ${st.serverVersion}`,
       `persona ${st.persona}`,

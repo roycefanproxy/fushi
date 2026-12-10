@@ -71,6 +71,7 @@ export function toolLines(t: ToolSpec, taint: string | undefined): string[] {
     errorTokens,
     keychain,
     credentials,
+    check,
     packHash: _packHash,
     ...other
   } = t;
@@ -104,6 +105,11 @@ export function toolLines(t: ToolSpec, taint: string | undefined): string[] {
     ...(errorTokens
       ? [
           `errorTokens: ${errorTokens.tokens.join(", ")} (whole words, in ${errorTokens.from === "stderr" ? "stderr" : errorTokens.from.join(", ")} of a failure)`,
+        ]
+      : []),
+    ...(check
+      ? [
+          `check: ${[command[0] ?? "", ...check.args].join(" ")} (FUSHI runs it in this tool's sandbox at load, after its program changes and to diagnose a failure; it must only read; exit ${check.okExitCodes.join(" or ")} within ${check.timeoutMs} ms means it works)`,
         ]
       : []),
     `other: ${JSON.stringify(other)}`,

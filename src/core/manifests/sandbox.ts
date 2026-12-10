@@ -44,15 +44,28 @@
 // denied. The console socket is out of reach twice: `(deny network*)` refuses a Unix
 // socket connect (the proxy's allow names one TCP port only), and its folder is unreadable.
 //
+// Tags (owner decision 2026-12-10): on macOS every deny FUSHI writes into a runner profile carries
+// `(with message "fushi:<nonce> <tag>")` (`denyTag`), the nonce new for each call (`PrepareOptions.tag`). The
+// kernel then names the call and the rule in its Sandbox line (`Sandbox: <name>(<pid>) deny(1) <op> <target>`,
+// then the message), which a diagnosis reads from a `log stream` it starts for that purpose alone
+// (./denials.ts). A message changes no decision: allows and denies are the same with or without one. With a
+// tag, the Keychain's services also get an explicit deny (they are denied by `(deny default)` either way), so
+// its line says `keychain`, and the one sysctl every process start asks for, `kern.iossupportversion`, is
+// denied without a report, so it adds nothing to the kernel's shared report budget. A `sandbox-exec` that
+// rejects a tagged profile (`tagSelfTest`, once per process) runs every profile untagged; `sandboxTags(false)`
+// turns tags off altogether.
+//
 // Linux (documented fallback, not exercised on this machine): a tool with no hosts runs under
 // `unshare --user --map-root-user --net` (an empty network namespace); a tool that declares hosts is
 // refused, since the proxy bridge into a namespace isn't built in M0; so is a call with a write scope (the
 // namespace doesn't restrict writes, so `denyWrites` isn't enforced there either, nor `denyReads`; and a Unix
 // socket bound to a path, the console's included, is reached through the file system, not the network
 // namespace). Any other platform: refused.
+import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 import { type Connector, HostProxy } from "../network/proxy.ts";
 import { gitFoldersUnder, reEscape } from "../process/git-denies.ts";
+import { spawnProcess } from "../process/spawn.ts";
 import { hasControlChar } from "./passthrough.ts";
 
 export interface PreparedCall {
@@ -97,6 +110,81 @@ export interface PrepareOptions {
    * `/usr/bin/security`, which every other profile denies. macOS only.
    */
   keychain?: boolean;
+  /**
+   * The call's nonce: every deny in its profile names it and the rule (`denyTag`), so a diagnosis's log
+   * stream tells this call's denials apart. 12 lower-case hex characters (`newTag`); ignored when tags are off
+   * (`sandboxTags`). macOS only.
+   */
+  tag?: string;
+}
+
+/** The rules a tagged profile names in its denies' messages (./denials.ts reads them back). */
+export const DENY_TAGS = [
+  "keychain",
+  "read",
+  "write",
+  "home-write",
+  "git-write",
+  "program",
+  "network",
+  "other",
+] as const;
+export type DenyTag = (typeof DENY_TAGS)[number];
+
+/** A call's nonce: 12 lower-case hex characters. */
+export const TAG_NONCE = /^[0-9a-f]{12}$/;
+
+let tagsOn = true;
+/** Whether runner profiles carry tags; `false` turns them off for this process (a `sandbox-exec` that refuses them). */
+export function sandboxTags(on?: boolean): boolean {
+  if (on !== undefined) tagsOn = on;
+  return tagsOn;
+}
+
+/** Per `sandbox-exec` path: whether it takes a tagged profile (`tagSelfTest`), asked once per process. */
+const selfTests = new Map<string, Promise<boolean>>();
+
+/**
+ * Whether `exe` takes a tagged profile: one tagged deny around `/usr/bin/true`. Asked once per process and
+ * path before the first tagged profile runs, so no tool's profile is refused for its messages: one that fails
+ * runs untagged. Off macOS the profile text keeps its tags (nothing runs it there).
+ */
+export function tagSelfTest(exe: string = SANDBOX_EXEC): Promise<boolean> {
+  if (process.platform !== "darwin") return Promise.resolve(true);
+  let t = selfTests.get(exe);
+  if (!t) {
+    const profile = [
+      "(version 1)",
+      "(allow default)",
+      `(deny file-read* (literal "/nonexistent/fushi-tag-self-test")${denyTag("000000000000", "read")})`,
+    ].join("\n");
+    t = spawnProcess([exe, "-p", profile, "/usr/bin/true"], {
+      env: { kind: "allowlist" },
+      secrets: new Map(),
+      timeoutMs: 10_000,
+      capture: { bytes: 2048, lines: 10 },
+    }).then(
+      (r) => r.exitCode === 0,
+      () => false,
+    );
+    selfTests.set(exe, t);
+  }
+  return t;
+}
+
+/** A new call's nonce for `PrepareOptions.tag`, or undefined when tags are off. */
+export function newTag(): string | undefined {
+  return tagsOn ? randomBytes(6).toString("hex") : undefined;
+}
+
+/**
+ * The modifier that names the call and the rule in the kernel's line for a deny: ` (with message
+ * "fushi:<nonce> <tag>")`, or "" without a nonce. The nonce must be `TAG_NONCE`'s shape (nothing to escape).
+ */
+export function denyTag(nonce: string | undefined, tag: DenyTag): string {
+  if (nonce === undefined) return "";
+  if (!TAG_NONCE.test(nonce)) throw new Error("bad sandbox tag");
+  return ` (with message "fushi:${nonce} ${tag}")`;
 }
 
 /** The write deny of `PrepareOptions.denyWrites` (`writeDenyRules`). */
@@ -272,16 +360,27 @@ const services = (names: readonly string[]) => names.map((n) => `(global-name "$
  * command with hosts; `keychain`: the Keychain's services and `security`. No network: the caller allows its
  * proxy's port after it.
  */
-export function baseProfile(o: { tls?: boolean; keychain?: boolean } = {}): string[] {
+export function baseProfile(o: { tls?: boolean; keychain?: boolean; tag?: string } = {}): string[] {
+  const t = o.tag;
   const neverRun = [...NEVER_RUN, ...(o.keychain ? [] : [KEYCHAIN_PROGRAM])];
+  // Tagged, `security` gets its own deny so its line says `keychain` (the same denies either way).
+  const execDenies =
+    t === undefined
+      ? [`(deny process-exec* ${neverRun.map((p) => `(literal "${p}")`).join(" ")})`]
+      : [
+          `(deny process-exec* ${NEVER_RUN.map((p) => `(literal "${p}")`).join(" ")}${denyTag(t, "program")})`,
+          ...(o.keychain
+            ? []
+            : [`(deny process-exec* (literal "${KEYCHAIN_PROGRAM}")${denyTag(t, "keychain")})`]),
+        ];
   return [
     "(version 1)",
-    "(deny default)",
+    `(deny default${denyTag(t, "other")})`,
     "(allow process-exec process-fork)",
-    `(deny process-exec* ${neverRun.map((p) => `(literal "${p}")`).join(" ")})`,
+    ...execDenies,
     // Without the deny, the same-sandbox allow alone leaves every other process's program, open files and
     // details answering (probed 2026-12-05).
-    "(deny process-info*)",
+    `(deny process-info*${denyTag(t, "other")})`,
     "(allow process-info* (target same-sandbox))",
     "(allow signal (target same-sandbox))",
     "(allow mach-priv-task-port (target same-sandbox))",
@@ -292,16 +391,24 @@ export function baseProfile(o: { tls?: boolean; keychain?: boolean } = {}): stri
     `(allow ipc-posix-sem (ipc-posix-name-prefix "${SEMAPHORE_PREFIX}"))`,
     '(allow iokit-open (iokit-registry-entry-class "IOSurfaceRootUserClient") (iokit-registry-entry-class "RootDomainUserClient") (iokit-user-client-class "IOSurfaceSendRight"))',
     "(allow iokit-get-properties)",
-    "(deny sysctl-read)",
+    `(deny sysctl-read${denyTag(t, "other")})`,
     `(allow sysctl-read ${[
       ...BASE_SYSCTLS.map((n) => `(sysctl-name "${n}")`),
       ...BASE_SYSCTL_PREFIXES.map((n) => `(sysctl-name-prefix "${n}")`),
     ].join(" ")})`,
+    // Every process start asks for it (probed 2026-12-10): denied as before, without a report.
+    ...(t === undefined
+      ? []
+      : ['(deny sysctl-read (sysctl-name "kern.iossupportversion") (with no-report))']),
     "(allow system-socket (require-all (socket-domain AF_SYSTEM) (socket-protocol 2)))",
     `(allow mach-lookup ${services(BASE_SERVICES)})`,
     ...(o.tls ? [`(allow mach-lookup ${services(TLS_SERVICES)})`] : []),
     ...(o.keychain ? [`(allow mach-lookup ${services(KEYCHAIN_SERVICES)})`] : []),
-    "(deny network*)",
+    // Denied by `(deny default)` already: named, so its line says `keychain`.
+    ...(o.keychain || t === undefined
+      ? []
+      : [`(deny mach-lookup ${services(KEYCHAIN_SERVICES)}${denyTag(t, "keychain")})`]),
+    `(deny network*${denyTag(t, "network")})`,
   ];
 }
 
@@ -318,21 +425,26 @@ export function seatbeltProfile(
   rules: readonly string[] = [],
   denyWrites?: PrepareOptions["denyWrites"],
   denyReads?: ReadDeny,
-  o: { keychain?: boolean } = {},
+  o: { keychain?: boolean; tag?: string } = {},
 ): string {
   if (denyReads !== undefined && rules.length > 0)
     throw new Error(
       "a profile takes the home's read deny or a caller's own rules, not both: whichever came last would win over the other",
     );
-  const lines = baseProfile({ tls: proxyPort !== undefined, ...(o.keychain ? { keychain: true } : {}) });
+  const t = o.tag;
+  const lines = baseProfile({
+    tls: proxyPort !== undefined,
+    ...(o.keychain ? { keychain: true } : {}),
+    ...(t !== undefined ? { tag: t } : {}),
+  });
   if (proxyPort !== undefined) {
     if (!Number.isInteger(proxyPort) || proxyPort < 1 || proxyPort > 65535) throw new Error("bad proxy port");
     lines.push(`(allow network-outbound (remote ip "localhost:${proxyPort}"))`);
   }
-  if (writes !== undefined) lines.push(...writeScopeRules(writes));
-  if (denyReads !== undefined) lines.push(...readDenyRules(denyReads));
+  if (writes !== undefined) lines.push(...writeScopeRules(writes, t));
+  if (denyReads !== undefined) lines.push(...readDenyRules(denyReads, t));
   lines.push(...rules);
-  if (denyWrites !== undefined) lines.push(...writeDenyRules(denyWrites.dirs, denyWrites.keep));
+  if (denyWrites !== undefined) lines.push(...writeDenyRules(denyWrites.dirs, denyWrites.keep, t));
   return lines.join("\n");
 }
 
@@ -348,7 +460,7 @@ const DEVICE_WRITES = ["/dev/null", "/dev/zero", "/dev/tty", "/dev/dtracehelper"
  * absolute, real (no symlink in it: the caller resolves it), and free of characters a profile string would
  * need escaped.
  */
-export function writeScopeRules(dirs: readonly string[]): string[] {
+export function writeScopeRules(dirs: readonly string[], tag?: string): string[] {
   checkFolders(dirs);
   const allow = [
     ...dirs.map((d) => `(subpath "${d}")`),
@@ -357,9 +469,9 @@ export function writeScopeRules(dirs: readonly string[]): string[] {
   ];
   const git = dirs.map((d) => `(regex #"${gitFoldersUnder(d)}")`);
   return [
-    "(deny file-write*)",
+    `(deny file-write*${denyTag(tag, "write")})`,
     `(allow file-write* ${allow.join(" ")})`,
-    ...(git.length > 0 ? [`(deny file-write* ${git.join(" ")})`] : []),
+    ...(git.length > 0 ? [`(deny file-write* ${git.join(" ")}${denyTag(tag, "git-write")})`] : []),
   ];
 }
 
@@ -370,7 +482,11 @@ export function writeScopeRules(dirs: readonly string[]): string[] {
  * the real path, so the caller passes real paths (and a symlinked folder's link as well). Same folder rules
  * as `writeScopeRules`.
  */
-export function writeDenyRules(dirs: readonly string[], keep: readonly string[] = []): string[] {
+export function writeDenyRules(
+  dirs: readonly string[],
+  keep: readonly string[] = [],
+  tag?: string,
+): string[] {
   checkFolders([...dirs, ...keep]);
   const plain: string[] = [];
   const rules: string[] = [];
@@ -379,10 +495,13 @@ export function writeDenyRules(dirs: readonly string[], keep: readonly string[] 
     if (inside.length === 0) plain.push(`(subpath "${d}")`);
     else
       rules.push(
-        `(deny file-write* (require-all (subpath "${d}") ${inside.map((k) => `(require-not (subpath "${k}"))`).join(" ")}))`,
+        `(deny file-write* (require-all (subpath "${d}") ${inside.map((k) => `(require-not (subpath "${k}"))`).join(" ")})${denyTag(tag, "home-write")})`,
       );
   }
-  return [...(plain.length > 0 ? [`(deny file-write* ${plain.join(" ")})`] : []), ...rules];
+  return [
+    ...(plain.length > 0 ? [`(deny file-write* ${plain.join(" ")}${denyTag(tag, "home-write")})`] : []),
+    ...rules,
+  ];
 }
 
 /**
@@ -445,7 +564,7 @@ export function segmentRegexOk(name: string): boolean {
  * outside every denied folder needs no rule and gets none; no `dirs`, no rules. Same folder rules as
  * `writeScopeRules`.
  */
-export function readDenyRules(d: ReadDeny): string[] {
+export function readDenyRules(d: ReadDeny, tag?: string): string[] {
   const named = d.allowNamed ?? [];
   checkFolders([
     ...d.dirs,
@@ -478,7 +597,7 @@ export function readDenyRules(d: ReadDeny): string[] {
       }
   }
   return [
-    `(deny file-read* file-test-existence process-exec* ${dirs.map((x) => `(subpath "${x}")`).join(" ")})`,
+    `(deny file-read* file-test-existence process-exec* ${dirs.map((x) => `(subpath "${x}")`).join(" ")}${denyTag(tag, "read")})`,
     ...(reads.length > 0 ? [`(allow file-read* file-test-existence ${reads.join(" ")})`] : []),
     ...(runs.length > 0 ? [`(allow process-exec* ${runs.join(" ")})`] : []),
     ...(files.length > 0
@@ -554,6 +673,8 @@ export function macSandbox(o: { sandboxExec?: string; connect?: Connector } = {}
     writeScopes: true,
     async prepare(argv, hosts, options = {}) {
       const writes = options.writes;
+      // A tag only when tags are on and this `sandbox-exec` takes them.
+      const tag = options.tag !== undefined && tagsOn && (await tagSelfTest(exe)) ? options.tag : undefined;
       if (hosts.length === 0) {
         return {
           argv: [
@@ -561,6 +682,7 @@ export function macSandbox(o: { sandboxExec?: string; connect?: Connector } = {}
             "-p",
             seatbeltProfile(undefined, writes, options.rules, options.denyWrites, options.denyReads, {
               ...(options.keychain ? { keychain: true } : {}),
+              ...(tag !== undefined ? { tag } : {}),
             }),
             ...argv,
           ],
@@ -576,6 +698,7 @@ export function macSandbox(o: { sandboxExec?: string; connect?: Connector } = {}
           "-p",
           seatbeltProfile(port, writes, options.rules, options.denyWrites, options.denyReads, {
             ...(options.keychain ? { keychain: true } : {}),
+            ...(tag !== undefined ? { tag } : {}),
           }),
           ...argv,
         ],
