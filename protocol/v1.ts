@@ -894,7 +894,7 @@ export const DaemonStatus = z
           diagnosable: z
             .boolean()
             .describe(
-              "Whether FUSHI can diagnose it: it declares a `check`, or it may run again on its own.",
+              "Whether FUSHI can diagnose it: it declares a `check`, it may run again on its own, or its calls are watched (`config.yaml` `toolHealth.captureCalls`).",
             ),
         }),
       )

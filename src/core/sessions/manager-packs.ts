@@ -7,8 +7,8 @@
 // guard holds it on a card whose text fushid wrote, with the input fushid pinned (`packPinned`: the
 // source's hash and the installed folder's), stored with the approval. Only that approved input runs
 // (`packRequest`), once: the new version swapped in, then fushid restarts to run it on trial. `diagnose`
-// (2026-12-10) asks fushid to look at one tool again (src/core/packs/health.ts), with no card: its answer is
-// fushid's own words.
+// (2026-12-10) asks fushid to look at one tool again (src/core/packs/health.ts), with no card, from any owner
+// session, one that read outside content included: its answer is fushid's own words.
 import { asPackRequest, packRequestKey } from "../packs/install.ts";
 import type { SessionRow } from "../registry/index.ts";
 import type { PublishHold } from "./guard.ts";
@@ -93,13 +93,10 @@ async function request(
     return r.ok ? { ok: true, text: r.text } : { ok: false, reason: r.text };
   }
   if (input.action === "diagnose") {
-    // A conversation that read outside content doesn't have tools re-run on its say-so.
-    if (live.integrity.outside)
-      return {
-        ok: false,
-        reason:
-          "this conversation read outside content (messages from others, alerts, logs or web pages): FUSHI diagnoses a tool only from a clean one. Ask the owner to send `/fushi new`, then ask again",
-      };
+    // Also from a conversation that read outside content (owner decision 2026-12-10): FUSHI re-runs only the
+    // tool's fixed check or this session's own last failed call, exactly as it ran under the manifest still
+    // loaded, once a minute per tool, and answers in its own words only. A re-run gives the session no more
+    // than calling the tool again; refusing it only kept the pack fix from the owner.
     const r = await requests.diagnose(
       input.tool ?? "",
       live.turn?.tools.signal ?? AbortSignal.abort(),

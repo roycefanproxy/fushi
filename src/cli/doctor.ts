@@ -285,7 +285,8 @@ export function programRows(c: Pick<ProgramCheck, "programs">, now: Date): Check
 
 /**
  * Tool health (owner decision 2026-12-10): a warning for each tool out of service, in FUSHI's words (what
- * likely blocked it, the pack fix); one ok line counting the rest, naming the tools FUSHI can't diagnose.
+ * likely blocked it, the pack fix); one ok line counting the rest, naming the tools FUSHI can't diagnose (no
+ * check, not re-runnable, and calls not watched).
  */
 export function toolHealthRows(rows: NonNullable<DaemonStatus["toolHealth"]>): CheckResult[] {
   const name = "tool health";
@@ -302,7 +303,7 @@ export function toolHealthRows(rows: NonNullable<DaemonStatus["toolHealth"]>): C
     level: "ok",
     detail: `${working} working, ${unknown} not checked yet, ${out.length} out of service${
       blind.length > 0
-        ? `; FUSHI can't diagnose ${blind.slice(0, TOOLS_SHOWN).join(", ")}${blind.length > TOOLS_SHOWN ? ` and ${blind.length - TOOLS_SHOWN} more` : ""} (no check, and not re-runnable: a \`check\` in the pack lets it)`
+        ? `; FUSHI can't diagnose ${blind.slice(0, TOOLS_SHOWN).join(", ")}${blind.length > TOOLS_SHOWN ? ` and ${blind.length - TOOLS_SHOWN} more` : ""} (no check, not re-runnable, and its calls aren't watched: a \`check\` in the pack, or \`toolHealth.captureCalls\` on, lets it)`
         : ""
     }`,
   });

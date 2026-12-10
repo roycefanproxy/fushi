@@ -1,21 +1,29 @@
-// The kernel's word on a call's sandbox denials (owner decision 2026-12-10), read only during a diagnosis.
-// Every runner profile names its call and rule in each deny's message (./sandbox.ts `denyTag`), and the
-// kernel's Sandbox line carries that message: `Sandbox: <name>(<pid>) deny(<n>) <op> <target>`, a newline, then
-// `fushi:<nonce> <tag>` (probed 2026-12-10, macOS 26). Those lines are not kept in the log store (`log show`
-// finds only sandboxd's de-duplicated, throttled reports), so a diagnosis starts a `log stream` of its own
-// (`openDenialStream`), waits for its header (the stream is attached once it prints "Filtering the log data";
-// a denial made before it was caught 6 times in 10, after it 20 in 20), re-runs the tool, takes that run's
-// nonce's lines and stops the stream. A call of a tool FUSHI can't otherwise diagnose (no `check`, not safe
-// to run again) gets a stream of its own the same way, around the call itself (`config.yaml`
-// `toolHealth.captureCalls`, default on). A stream keeps only the nonces it was told to expect (each try's,
-// before its child starts) and drops every other line as it arrives. No reader runs between calls. A reader
-// left by a fushid killed hard (no exit hook ran) is stopped at the next start (`sweepLeftoverStreams`).
+// The word of macOS's sandbox on a call's denials (owner decision 2026-12-10), read only during a diagnosis
+// or around a watched call. Every runner profile names its call and rule in each deny's message (./sandbox.ts
+// `denyTag`), and the denial's line carries that message: `Sandbox: <name>(<pid>) deny(<n>) <op> <target>`, a
+// newline, then `fushi:<nonce> <tag>` (probed 2026-12-10, macOS 26). The line comes from one of two writers,
+// never both (probed 2026-12-10/11, 32 of 32 runs): the kernel itself (process 0, as the Sandbox extension),
+// or sandboxd, to which the kernel hands a program's first denials (two or so in a few minutes, for a program
+// that isn't the system's own); sandboxd then writes a violation report that starts with the same two lines,
+// as root, under `com.apple.sandbox.reporting`, and the kernel writes no line. A CLI called now and then (the
+// incident's: a node launcher, a native binary, its keyring library's `security` in a forked child) has
+// nearly every denial reported by sandboxd, so a reader that took only the kernel's lines saw none of them.
+// Neither writer's lines are kept for `log show` in full (the kernel's not at all, sandboxd's throttled), so a
+// diagnosis starts a `log stream` of its own (`openDenialStream`), waits for its header (the stream is attached
+// once it prints "Filtering the log data"; a denial made before it was caught 6 times in 10, after it 20 in
+// 20), re-runs the tool, takes that run's nonce's lines and stops the stream. A call of a tool FUSHI can't
+// otherwise diagnose (no `check`, not safe to run again) gets a stream of its own the same way, around the call
+// itself (`config.yaml` `toolHealth.captureCalls`, default on). A stream keeps only the nonces it was told to
+// expect (each try's, before its child starts) and drops every other line as it arrives. No reader runs between
+// calls. A reader left by a fushid killed hard (no exit hook ran) is stopped at the next start
+// (`sweepLeftoverStreams`).
 //
-// A line that came is the kernel's: only the kernel (process 0) writes as the Sandbox extension, and a nonce
-// is new for each try, so it is this call's and this rule's. A line that didn't come proves nothing: the
-// kernel's report budget is shared with the whole Mac, and about 1 line in 10 never came in the probes. The
-// stream is a child in its own process group, stopped when the diagnosis ends, when its header doesn't come,
-// and when fushid exits.
+// A line that came is the sandbox's: only the kernel (process 0) writes as the Sandbox extension, and only root's
+// sandboxd writes as /usr/libexec/sandboxd (a copy a tool or the owner runs isn't root); a nonce is new for each
+// try, so it is this call's and this rule's. sandboxd's report goes on with fields of its own (`Process:` and
+// the rest), none of which is read. A line that didn't come proves nothing: the probes lost about 1 line in 10
+// when only the kernel's were read. The stream is a child in its own process group, stopped when the diagnosis
+// ends, when its header doesn't come, and when fushid exits.
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -23,7 +31,7 @@ import { type StreamingChild, spawnProcess, spawnStreaming } from "../process/sp
 import type { Secrets } from "../secrets/file.ts";
 import { DENY_TAGS, type DenyTag, TAG_NONCE } from "./sandbox.ts";
 
-/** One denial the kernel reported for a tagged profile. */
+/** One denial the sandbox reported for a tagged profile (the kernel's line, or sandboxd's report). */
 export interface Denial {
   nonce: string;
   tag: DenyTag;
@@ -38,9 +46,9 @@ const MESSAGE = /^fushi:([0-9a-f]{12}) ([a-z-]+)$/;
 const TARGET_MAX = 512;
 
 /**
- * A kernel Sandbox line's denial, or undefined when it isn't one of FUSHI's tagged lines. The message is the
- * last line that starts `fushi:`; the target is everything between the operation and it (a path may hold
- * spaces or a newline), bounded.
+ * A kernel Sandbox line's denial (or the same two lines at the head of sandboxd's report: `reportHead`), or
+ * undefined when it isn't one of FUSHI's tagged lines. The message is the last line that starts `fushi:`; the
+ * target is everything between the operation and it (a path may hold spaces or a newline), bounded.
  */
 export function parseDenial(eventMessage: string): Denial | undefined {
   const i = eventMessage.lastIndexOf("\nfushi:");
@@ -59,7 +67,20 @@ export function parseDenial(eventMessage: string): Denial | undefined {
   };
 }
 
-/** One ndjson record of `log stream`: a denial when it is the kernel's tagged Sandbox line. */
+/** Where sandboxd is: its violation reports are written by root's copy of it, there. */
+export const SANDBOXD = "/usr/libexec/sandboxd";
+const REPORTING = { subsystem: "com.apple.sandbox.reporting", category: "violation" };
+/**
+ * The kernel's two lines at the head of sandboxd's report: up to the first tag line that its own `Process:`
+ * field follows. A target can't move that end later (a tag line in it comes earlier), and one that ends it
+ * early carries a nonce no call expects, so its line is dropped.
+ */
+const REPORT_HEAD = /^([\s\S]*?\nfushi:[0-9a-f]{12} [a-z-]+)\nProcess: /;
+
+/**
+ * One ndjson record of `log stream`: a denial when it is the kernel's tagged Sandbox line, or sandboxd's
+ * violation report of one (`reportHead`).
+ */
 export function denialOfRecord(line: string): Denial | undefined {
   let j: unknown;
   try {
@@ -68,29 +89,55 @@ export function denialOfRecord(line: string): Denial | undefined {
     return undefined;
   }
   if (typeof j !== "object" || j === null) return undefined;
-  const r = j as { processID?: unknown; senderImagePath?: unknown; eventMessage?: unknown };
-  // The kernel only: no process can write a line as process 0 through the Sandbox extension.
-  if (r.processID !== 0) return undefined;
-  if (typeof r.senderImagePath !== "string" || !r.senderImagePath.endsWith("/Sandbox")) return undefined;
+  const r = j as {
+    processID?: unknown;
+    userID?: unknown;
+    processImagePath?: unknown;
+    senderImagePath?: unknown;
+    subsystem?: unknown;
+    category?: unknown;
+    eventMessage?: unknown;
+  };
   if (typeof r.eventMessage !== "string") return undefined;
-  return parseDenial(r.eventMessage);
+  // The kernel: no process can write a line as process 0 through the Sandbox extension.
+  if (r.processID === 0 && typeof r.senderImagePath === "string" && r.senderImagePath.endsWith("/Sandbox"))
+    return parseDenial(r.eventMessage);
+  // sandboxd's report: root's sandboxd, in its own reporting subsystem (a copy run by anyone else isn't root).
+  if (
+    r.userID === 0 &&
+    r.processImagePath === SANDBOXD &&
+    r.senderImagePath === SANDBOXD &&
+    r.subsystem === REPORTING.subsystem &&
+    r.category === REPORTING.category
+  ) {
+    const head = REPORT_HEAD.exec(r.eventMessage)?.[1];
+    return head === undefined ? undefined : parseDenial(head);
+  }
+  return undefined;
 }
 
-/** The `log stream` filter: the kernel's Sandbox lines that carry one of FUSHI's tags. */
-export const STREAM_PREDICATE =
-  'processID == 0 AND senderImagePath ENDSWITH "/Sandbox" AND eventMessage CONTAINS "fushi:"';
+/** The kernel's lines (process 0, the Sandbox extension). */
+const KERNEL_LINES = 'processID == 0 AND senderImagePath ENDSWITH "/Sandbox"';
+/** sandboxd's violation reports. */
+const SANDBOXD_REPORTS = `processImagePath == "${SANDBOXD}" AND subsystem == "${REPORTING.subsystem}" AND category == "${REPORTING.category}"`;
+
+/** The `log stream` filter: the kernel's Sandbox lines and sandboxd's violation reports that carry one of FUSHI's tags. */
+export const STREAM_PREDICATE = `((${KERNEL_LINES}) OR (${SANDBOXD_REPORTS})) AND eventMessage CONTAINS "fushi:"`;
+/** The filter v0.3.29 ran (the kernel's lines only): a reader it left is this install's too (`leftoverStreams`). */
+const PREVIOUS_PREDICATE = `${KERNEL_LINES} AND eventMessage CONTAINS "fushi:"`;
 
 /** A per-install reader ID: 16 lower-case hex characters. */
 export const READER_ID = /^[0-9a-f]{16}$/;
 
 /**
- * This install's filter: `STREAM_PREDICATE` and a clause no kernel line fails (they carry no subsystem), naming
- * this install's reader ID, so a reader's command line is this install's alone (`leftoverStreams`).
+ * This install's filter: `STREAM_PREDICATE` and a clause none of its lines fails (the kernel's carry no
+ * subsystem, sandboxd's its own), naming this install's reader ID, so a reader's command line is this install's
+ * alone (`leftoverStreams`).
  */
-export function streamPredicate(id?: string): string {
-  if (id === undefined) return STREAM_PREDICATE;
+export function streamPredicate(id?: string, base: string = STREAM_PREDICATE): string {
+  if (id === undefined) return base;
   if (!READER_ID.test(id)) throw new Error("bad reader id");
-  return `${STREAM_PREDICATE} AND subsystem != "fushi.${id}"`;
+  return `${base} AND subsystem != "fushi.${id}"`;
 }
 
 /** A reader's argv: what `openDenialStream` runs (`log` may be a test's stand-in). */
@@ -101,6 +148,14 @@ export function streamArgv(id?: string, log: string = LOG): string[] {
 /** A reader's own command line, as `ps` shows it. */
 export function streamCommand(id?: string): string {
   return streamArgv(id).join(" ");
+}
+
+/** This install's readers' command lines: this release's, and the previous release's (left before an upgrade). */
+function streamCommands(id: string): string[] {
+  return [
+    streamCommand(id),
+    [LOG, "stream", "--style", "ndjson", "--predicate", streamPredicate(id, PREVIOUS_PREDICATE)].join(" "),
+  ];
 }
 
 /**
@@ -312,7 +367,8 @@ export function openDenialStream(
 /**
  * Readers a fushid killed hard (SIGKILL: no exit hook runs) left behind, from `ps -axo pid=,ppid=,uid=,command=`:
  * this user's, adopted by launchd (ppid 1), running exactly this install's reader command (`streamCommand`
- * with its ID), and recorded by the fushid that started them (`recorded`). Anything else, a reader the owner
+ * with its ID, or the previous release's filter with it), and recorded by the fushid that started them
+ * (`recorded`). Anything else, a reader the owner
  * started with the same filter included, is left alone. Such a leftover would end by itself at its next
  * matching line (its pipe is gone); fushid stops it at start instead (`sweepLeftoverStreams`).
  */
@@ -322,14 +378,14 @@ export function leftoverStreams(
   id: string,
   recorded: ReadonlySet<number>,
 ): number[] {
-  const command = streamCommand(id);
+  const commands = streamCommands(id);
   const out: number[] = [];
   for (const line of psText.split("\n")) {
     const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s(.*)$/.exec(line);
     if (!m) continue;
     const pid = Number(m[1]);
     if (Number(m[2]) !== 1 || Number(m[3]) !== uid || !recorded.has(pid)) continue;
-    if ((m[4] as string).trim() !== command) continue;
+    if (!commands.includes((m[4] as string).trim())) continue;
     out.push(pid);
   }
   return out;

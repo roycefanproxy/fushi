@@ -83,7 +83,88 @@ describe("denials: the kernel's tagged lines", () => {
     assert.equal(denialOfRecord(record(m, { senderImagePath: "/usr/lib/libSystem.B.dylib" })), undefined);
     assert.equal(denialOfRecord("not json"), undefined);
   });
+
+  it("sandboxd's violation report counts too (the kernel hands it a program's first denials instead of writing its own line): root's sandboxd, its reporting subsystem; the report's own fields are never the target", () => {
+    // As sandboxd wrote it for a CLI's native binary whose child was denied `security` (macOS 26, 2026-12-10).
+    assert.deepEqual(denialOfRecord(sandboxdRecord(report("process-exec* /usr/bin/security", "keychain"))), {
+      nonce: "0123456789ab",
+      tag: "keychain",
+      op: "process-exec*",
+      target: "/usr/bin/security",
+    });
+    // A target with spaces or a newline stays whole, and stops at the report's own fields.
+    assert.equal(
+      denialOfRecord(sandboxdRecord(report("file-write-create /Users/x/My Docs/a\nb", "write")))?.target,
+      "/Users/x/My Docs/a\nb",
+    );
+    // Not sandboxd's report: a copy of it the owner (or a tool) ran, another subsystem or category, another
+    // program, or the kernel's sender with no kernel process.
+    const r = report("process-exec* /usr/bin/security", "keychain");
+    for (const over of [
+      { userID: 501 },
+      { subsystem: "com.apple.sandbox" },
+      { category: "default" },
+      { processImagePath: "/tmp/sandboxd", senderImagePath: "/tmp/sandboxd" },
+      { senderImagePath: "/usr/lib/libSystem.B.dylib" },
+    ])
+      assert.equal(denialOfRecord(sandboxdRecord(r, over)), undefined, JSON.stringify(over));
+    // A report with no tag line before its fields is no denial.
+    assert.equal(
+      denialOfRecord(
+        sandboxdRecord("Sandbox: cli(1) deny(1) process-exec* /usr/bin/security\nProcess: cli [1]"),
+      ),
+      undefined,
+    );
+  });
+
+  it("the reader's filter takes sandboxd's violation reports as well as the kernel's lines", () => {
+    assert.match(
+      streamPredicate(),
+      /processImagePath == "\/usr\/libexec\/sandboxd" AND subsystem == "com\.apple\.sandbox\.reporting" AND category == "violation"/,
+    );
+    assert.match(streamPredicate(), /processID == 0 AND senderImagePath ENDSWITH "\/Sandbox"/);
+    assert.match(streamPredicate(), /\) AND eventMessage CONTAINS "fushi:"$/);
+  });
 });
+
+/** sandboxd's violation report as `log stream --style ndjson` gives it: the kernel's line, then the report. */
+function report(denied: string, tag: string): string {
+  return [
+    `Sandbox: acme-cli(91713) deny(1) ${denied}`,
+    `fushi:0123456789ab ${tag}`,
+    "Process:         acme-cli [91713]",
+    "Path:            /opt/acme/lib/acme-cli/bin/acme-cli",
+    "Load Address:    0",
+    "Identifier:      a.out",
+    "Version:         ??? (???)",
+    "Code Type:       unknown (Native)",
+    "Parent Process:  acme-cli [91712]",
+    "Responsible:     /usr/local/bin/node",
+    "User ID:         501",
+    "",
+    "Date/Time:       2026-12-10 23:23:08.011 GMT+8",
+    "OS Version:      macOS 26.6.2 (25G83)",
+    "Release Type:    User",
+    "Report Version:  8",
+    "",
+    `MetaData: {"operation":"${denied.split(" ")[0]}","message":"fushi:0123456789ab ${tag}","platform_binary":"no","process":"acme-cli","uid":501,"errno":1}`,
+    "",
+    "Failed to symbolicate: NULL symbolicator",
+  ].join("\n");
+}
+const SANDBOXD = "/usr/libexec/sandboxd";
+const sandboxdRecord = (eventMessage: string, over: Record<string, unknown> = {}) =>
+  JSON.stringify({
+    eventMessage,
+    processID: 407,
+    userID: 0,
+    processImagePath: SANDBOXD,
+    senderImagePath: SANDBOXD,
+    subsystem: "com.apple.sandbox.reporting",
+    category: "violation",
+    messageType: "Error",
+    ...over,
+  });
 
 describe("denials: the profile's tags", () => {
   it("a nonce is 12 hex characters; a tag is a fixed message, and nothing else is accepted", () => {
@@ -282,6 +363,48 @@ describe("denials: a watched call's own reader (tool health, owner decision 2026
     return Number(readFileSync(log.pidFile, "utf8"));
   };
 
+  it("a call whose only line is sandboxd's report (a program's first denial) gets FUSHI's words naming keychain: true", async () => {
+    const log = fakeLog({
+      lines: [sandboxdRecord(report("process-exec* /usr/bin/security", "keychain"))],
+      delayMs: 100,
+    });
+    const h = health(log.path);
+    const watch = await h.watchCall(blind, new AbortController().signal);
+    assert.ok(watch);
+    let captured: Awaited<ReturnType<typeof watch.finish>>;
+    try {
+      watch.tagged("0123456789ab");
+      await new Promise((r) => setTimeout(r, 400));
+      captured = await watch.finish("failed");
+    } finally {
+      watch.close();
+    }
+    assert.deepEqual(
+      captured.map((d) => `${d.tag} ${d.op} ${d.target}`),
+      ["keychain process-exec* /usr/bin/security"],
+    );
+    const served = await h.afterCall(
+      blind,
+      {},
+      {
+        tool: "doc_read",
+        dataClass: "docs",
+        outcome: "failed",
+        text: "",
+        truncated: false,
+        exitCode: 1,
+        timedOut: false,
+        reason: "exited with code 1: keychain access blocked; move your key into a plain file",
+      },
+      { tool: "doc_read", outcome: "failed", nonces: ["0123456789ab"], deniedHosts: [], stopped: false },
+      { owner: true, signal: new AbortController().signal },
+      captured,
+    );
+    assert.match(served.reason ?? "", /^likely a FUSHI setup problem, not your input/);
+    assert.match(served.reason ?? "", /its pack needs keychain: true/);
+    assert.doesNotMatch(served.reason ?? "", /plain file/);
+  });
+
   it("the reader stops with the call", async () => {
     const log = fakeLog();
     const watch = await health(log.path).watchCall(blind, new AbortController().signal);
@@ -352,6 +475,10 @@ describe("denials: readers a hard-killed fushid left", () => {
       "garbage",
     ].join("\n");
     assert.deepEqual(leftoverStreams(ps, uid, ID, new Set([4242, 4241, 4243, 4244, 4245, 4246])), [4242]);
+    // A reader the previous release left (its filter took the kernel's lines only) is this install's too.
+    const previous = `/usr/bin/log stream --style ndjson --predicate processID == 0 AND senderImagePath ENDSWITH "/Sandbox" AND eventMessage CONTAINS "fushi:" AND subsystem != "fushi.${ID}"`;
+    assert.deepEqual(leftoverStreams(`  4247     1   501 ${previous}`, uid, ID, new Set([4247])), [4247]);
+    assert.notEqual(streamCommand(ID), previous);
     // The ID's clause is one no kernel line fails (they carry no subsystem).
     assert.match(streamPredicate(ID), / AND subsystem != "fushi\.0123456789abcdef"$/);
     assert.throws(() => streamPredicate('x" OR 1'), /bad reader id/);

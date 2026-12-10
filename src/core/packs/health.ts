@@ -8,9 +8,10 @@
 // - free on every call (src/core/manifests/run.ts `RunSignals`): the hosts the call's proxy refused, and
 //   whether its program was denied its start (the wrapper's exit 71);
 // - a diagnosis (src/core/manifests/denials.ts): a `log stream` started for it alone, the tool re-run (its
-//   `check`, or the same call when the tool is re-runnable: `rerunnable`), that run's tagged kernel lines read,
-//   the stream stopped. A run that failed with no line is re-run once (about 1 line in 10 never comes), never
-//   more. No log reader runs otherwise, and a session never reads the system log.
+//   `check`, or the same call when the tool is re-runnable: `rerunnable`), that run's tagged sandbox lines read
+//   (the kernel's, or sandboxd's reports in their place), the stream stopped. A run that failed with no line
+//   is re-run once (a line can be lost), never more. A tool with neither is judged on its own watched calls
+//   (`watchCall`). No log reader runs otherwise, and a session never reads the system log.
 // A diagnosis runs on a tool's first failure in its current health state (at most once per
 // `AUTO_EVERY_MS` per tool), at load for a check that fails, and when the owner asks (`pack_request
 // diagnose`, owner sessions only, once a minute per tool). Checks run at load (so after an install or an
@@ -98,7 +99,7 @@ export interface ToolHealthReport {
   since?: string;
   /** FUSHI's line for it (`pack_request show`'s). */
   words: string;
-  /** Whether FUSHI can diagnose it: it has a check or is re-runnable. */
+  /** Whether FUSHI can diagnose it: it has a check, is re-runnable, or its calls are watched (`captureCalls`). */
   diagnosable: boolean;
 }
 
@@ -194,7 +195,7 @@ function isFolder(path: string, home: string): boolean {
 }
 
 /**
- * A denial the kernel reported, as FUSHI's block (./denials.ts tags). The session's words come from FUSHI's
+ * A denial the sandbox reported (the kernel or sandboxd), as FUSHI's block (./denials.ts tags). The session's words come from FUSHI's
  * own lists only (the Keychain, a `secretReadDenies` entry, `NEVER_RUN`); a path the tool chose reaches only
  * the owner's notice, and only when plain (`ownerPath`).
  */
@@ -332,7 +333,7 @@ export function signalBlocks(s: RunSignals | undefined): Block[] {
   return out;
 }
 
-/** The Keychain, in FUSHI's words: a kernel line, `security` refused, or the Keychains' files. */
+/** The Keychain, in FUSHI's words: a sandbox line, `security` refused, or the Keychains' files. */
 const KEYCHAIN_BLOCK: Block = {
   kind: "keychain",
   key: "keychain",
@@ -350,7 +351,7 @@ export interface Diagnosis {
   blocks: Block[];
   /** Blocks seen in a run that worked (never a cause). */
   benign: Block[];
-  /** Whether the kernel's lines could be read (the stream attached). */
+  /** Whether the sandbox's lines could be read (the stream attached). */
   watched: boolean;
   runs: number;
   /** A reload replaced the manifest before a run: no verdict. */
@@ -414,7 +415,7 @@ export interface ToolHealthOptions {
 export interface CallWatch {
   /** A try's nonce, before its child starts (run.ts `RunOptions.tagged`). */
   tagged(nonce: string): void;
-  /** The call's kernel lines, once it ended (`outcome`: a failure's are waited for). */
+  /** The call's sandbox lines, once it ended (`outcome`: a failure's are waited for). */
   finish(outcome: ToolResult["outcome"]): Promise<Denial[]>;
   /** Stops the stream. Idempotent; always called, whatever happened. */
   close(): void;
@@ -457,6 +458,11 @@ export class ToolHealth {
     missed: 0,
     lastMiss: undefined as { at: string; why: string } | undefined,
   };
+  /**
+   * Per tool FUSHI judges from its calls: how many were watched and missed, its last failure (whether that call
+   * was watched), and why its last call ran without a reader, in FUSHI's fixed words (`missWords`).
+   */
+  readonly #calls = new Map<string, ToolCalls>();
 
   constructor(o: ToolHealthOptions) {
     this.#o = o;
@@ -581,13 +587,16 @@ export class ToolHealth {
     captured: readonly Denial[] | undefined,
   ): Promise<ToolResult> {
     if (signals?.stopped || result.outcome === "refused") return result;
-    // The call's own kernel lines, when it was watched (`watchCall`): FUSHI's blocks, never the targets' text.
+    // The call's own sandbox lines, when it was watched (`watchCall`): FUSHI's blocks, never the targets' text.
     const watched = (captured ?? []).map((l) => blockOf(l, this.#o.homes));
     if (result.outcome === "ok") {
       // What a working call met in passing is no cause later.
       this.#worked(spec, "call", merge(signalBlocks(signals), watched));
       return result;
     }
+    // A tool judged from its calls: whether this failure was watched decides what FUSHI may say of it later.
+    if (!spec.check && !rerunnable(spec) && this.#watching())
+      this.#callsOf(spec.name).failed = { watched: captured !== undefined, at: this.#now().toISOString() };
     const repos = ctx.repos ?? { repos: [] };
     if (signals?.built)
       this.#lastFailed.set(lastKey(ctx.sessionId, spec.name), {
@@ -663,7 +672,7 @@ export class ToolHealth {
    */
   async watchCall(spec: ToolSpec, signal: AbortSignal): Promise<CallWatch | undefined> {
     if (spec.check || rerunnable(spec) || this.#closed || this.#o.stopped()) return undefined;
-    if (!this.#o.captureCalls?.()) return undefined;
+    if (!this.#watching()) return undefined;
     let opened: DenialStream | { unavailable: string };
     try {
       opened = await this.#o.openStream(
@@ -674,12 +683,17 @@ export class ToolHealth {
       opened = { unavailable: (err as Error).message };
     }
     if ("unavailable" in opened) {
+      const at = this.#now().toISOString();
       this.#capture.missed++;
-      this.#capture.lastMiss = { at: this.#now().toISOString(), why: opened.unavailable.slice(0, 200) };
+      this.#capture.lastMiss = { at, why: opened.unavailable.slice(0, 200) };
+      const c = this.#callsOf(spec.name);
+      c.missed++;
+      c.miss = { at, why: missWords(opened.unavailable) };
       this.#o.log?.(`tool health: ${spec.name}: ran without its log reader (${opened.unavailable})`);
       return undefined;
     }
     this.#capture.watched++;
+    this.#callsOf(spec.name).watched++;
     const stream = opened;
     const nonces: string[] = [];
     return {
@@ -694,6 +708,24 @@ export class ToolHealth {
       },
       close: () => stream.close(),
     };
+  }
+
+  #callsOf(tool: string): ToolCalls {
+    let c = this.#calls.get(tool);
+    if (!c) {
+      c = { watched: 0, missed: 0 };
+      this.#calls.set(tool, c);
+    }
+    return c;
+  }
+
+  /** Whether calls of a tool FUSHI can't otherwise diagnose are watched now (`captureCalls`). */
+  #watching(): boolean {
+    try {
+      return this.#o.captureCalls?.() === true;
+    } catch {
+      return false;
+    }
   }
 
   /** Calls watched and missed since start, for `daemon.status` and doctor. */
@@ -802,7 +834,7 @@ export class ToolHealth {
   /**
    * Re-runs the tool under watch: its check, or the same call exactly as it ran (`built`) when the tool is
    * re-runnable. One deadline covers it all (`DIAGNOSIS_MS`: the stream's start and every run, so a session's
-   * call waits no longer). A run that failed with no block seen runs once more (the kernel's lines are lossy),
+   * call waits no longer). A run that failed with no block seen runs once more (the sandbox's lines are lossy),
    * never again, and never after a timeout or the deadline: those give no verdict.
    */
   async #diagnose(
@@ -827,7 +859,7 @@ export class ToolHealth {
     const stream = "unavailable" in opened ? undefined : opened;
     if (!stream)
       this.#o.log?.(
-        `tool health: ${spec.name}: diagnosed without the kernel's lines (${(opened as { unavailable: string }).unavailable})`,
+        `tool health: ${spec.name}: diagnosed without the sandbox's lines (${(opened as { unavailable: string }).unavailable})`,
       );
     const d: Diagnosis = { via: how.via, blocks: [], benign: [], watched: stream !== undefined, runs: 0 };
     try {
@@ -1070,11 +1102,14 @@ export class ToolHealth {
     const fresh = last && this.#now().getTime() - last.at < LAST_FAILED_MS ? last : undefined;
     const args = fresh?.built;
     if (!spec.check) {
-      if (!rerunnable(spec))
+      if (!rerunnable(spec)) {
+        // Never run again on its own, but its calls are watched: what they showed is FUSHI's answer.
+        if (this.#watching()) return fromCalls(tool, this.#row(tool), this.#calls.get(tool));
         return {
           ok: false,
-          text: `needs the owner's OK: ${tool} declares no check, and FUSHI doesn't run it again on its own (it may change something: it isn't marked idempotent, and it reaches hosts, writes folders or the Keychain). A \`check\` in its pack lets FUSHI diagnose it.`,
+          text: `needs the owner's OK: ${tool} declares no check, and FUSHI doesn't run it again on its own (it may change something: it isn't marked idempotent, and it reaches hosts, writes folders or the Keychain). A \`check\` in its pack, or \`toolHealth.captureCalls\` on, lets FUSHI diagnose it.`,
         };
+      }
       if (args === undefined)
         return {
           ok: false,
@@ -1100,13 +1135,18 @@ export class ToolHealth {
     if (verdict === "worked")
       return {
         ok: true,
-        text: `${tool}: working. ${d.via === "check" ? "Its check" : "The same call"} passed under watch${d.watched ? "" : " (without the kernel's lines)"}.`,
+        text: `${tool}: working. ${d.via === "check" ? "Its check" : "The same call"} passed under watch${d.watched ? "" : " (without the sandbox's lines)"}.`,
       };
     if (verdict === undefined)
-      return {
-        ok: true,
-        text: `${tool}: the re-run failed, and FUSHI's sandbox refused it nothing it could see${d.watched ? "" : " (the kernel's lines couldn't be read)"}: the cause looks outside FUSHI's setup (the input, a login, the service).`,
-      };
+      return d.watched
+        ? {
+            ok: true,
+            text: `${tool}: the re-run failed, and FUSHI's sandbox refused it nothing it could see: the cause looks outside FUSHI's setup (the input, a login, the service).`,
+          }
+        : {
+            ok: false,
+            text: `${tool}: the re-run failed, but FUSHI couldn't read its sandbox's lines (its log reader didn't start), so it can't say what stopped it; \`fushi doctor\` shows the log reader's state.`,
+          };
     const row = this.#enter(spec, verdict.state, verdict.reason, verdict.source);
     return { ok: true, text: `${tool}: ${words(tool, row)}` };
   }
@@ -1192,10 +1232,16 @@ export class ToolHealth {
   /** Each loaded tool's health, for `daemon.status`, doctor and `show`. */
   report(): ToolHealthReport[] {
     const tools = this.#o.tools();
+    const watched = this.#watching();
     const rows = new Map(tools.map((t) => [t.name, toolHealthRow(this.#o.db, t.name)]));
     return tools.slice(0, 200).map((t) => {
       const row = rows.get(t.name);
-      const diagnosable = t.check !== undefined || rerunnable(t);
+      const own = t.check !== undefined || rerunnable(t);
+      // A tool with neither is diagnosed from its own calls while they are watched (`captureCalls`), unless its
+      // last failed call ran without a reader.
+      const calls = this.#calls.get(t.name);
+      const unwatched = watched && calls?.failed?.watched === false;
+      const diagnosable = own || (watched && !unwatched);
       let w = row ? words(t.name, row) : "not checked yet";
       if (!row || row.state === "unknown") {
         const sib = tools.find((o) => {
@@ -1210,7 +1256,8 @@ export class ToolHealth {
         });
         if (sib) w += `; may be the same as ${sib.name} (same program, no keychain)`;
       }
-      if (!diagnosable) w += "; FUSHI can't diagnose it (no check, and it isn't re-runnable)";
+      if (!own)
+        w += `; ${unwatched ? couldntWatch(calls) : watched ? FROM_CALLS : "FUSHI can't diagnose it (no check, it isn't re-runnable, and its calls aren't watched)"}`;
       const pack = this.#o.packOf(t.name);
       return {
         tool: t.name,
@@ -1290,6 +1337,63 @@ function seenHow(tool: string, r: HealthReason, forOwner = false): string {
   if (r.via === "check") return `when FUSHI re-ran ${tool}'s check under watch, ${kept}`;
   if (r.via === "rerun") return `when FUSHI re-ran the same call under watch, ${kept}`;
   return `FUSHI's sandbox kept ${tool} from ${what}`;
+}
+
+/** How a tool with no check, not safe to run again, is diagnosed while its calls are watched. */
+const FROM_CALLS = "diagnosed from its calls (no check, and it isn't re-runnable)";
+
+/** A tool FUSHI judges from its calls, as this fushid saw them (`ToolHealth.#calls`). */
+interface ToolCalls {
+  watched: number;
+  missed: number;
+  /** Its last failed call: whether a reader watched it. */
+  failed?: { watched: boolean; at: string };
+  /** Why its last call ran without a reader, in FUSHI's words (`missWords`). */
+  miss?: { at: string; why: string };
+}
+
+/**
+ * Why a call ran without its reader, in FUSHI's fixed words: never the reader's own error text (a spawn's
+ * message, the stream's exit), which the session would then read.
+ */
+function missWords(unavailable: string): string {
+  if (/no header/.test(unavailable)) return "its log reader didn't attach in time";
+  if (/platform/.test(unavailable)) return "this machine has no sandbox log to read";
+  if (unavailable === "stopped") return "the call was stopped before its log reader attached";
+  return "its log reader couldn't start";
+}
+
+/** A tool whose last failed call ran unwatched: what FUSHI can say, which is nothing about the cause. */
+function couldntWatch(calls: ToolCalls | undefined): string {
+  const miss = calls?.miss;
+  const why = miss ? ` (${miss.why}, at ${miss.at.slice(0, 16).replace("T", " ")})` : "";
+  return `FUSHI couldn't watch its last failed call${why}, so it can't say what stopped it; \`fushi doctor\` shows the log reader's state`;
+}
+
+/**
+ * `pack_request diagnose` of a tool diagnosed from its calls: FUSHI's recorded verdict, nothing run. Its calls
+ * are judged as they end, so there is nothing more to look at. It says a failure looks outside FUSHI's setup
+ * only when its last failed call was watched; one that ran without a reader gets no word on the cause.
+ */
+function fromCalls(
+  tool: string,
+  row: ToolHealthRow,
+  calls: ToolCalls | undefined,
+): { ok: boolean; text: string } {
+  const out = row.state === "setup" || row.state === "failing";
+  if (calls?.failed?.watched === false)
+    return { ok: false, text: `${tool}: ${out ? `${words(tool, row)}; ` : ""}${couldntWatch(calls)}.` };
+  if (out) return { ok: true, text: `${tool}: ${words(tool, row)} (diagnosed from its calls)` };
+  const state = row.state === "working" ? `${words(tool, row)}; ` : "";
+  if (calls?.failed === undefined)
+    return {
+      ok: true,
+      text: `${tool}: ${state}${FROM_CALLS}: no call of it has failed since FUSHI started.`,
+    };
+  return {
+    ok: true,
+    text: `${tool}: ${state}${FROM_CALLS}: none has shown its sandbox refusing it anything FUSHI could see, so a failure of it looks outside FUSHI's setup (the input, a login, the service), though the system log can miss a line.`,
+  };
 }
 
 /** The tool's state in FUSHI's words: `show`, doctor, the audit row. */

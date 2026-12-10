@@ -6,6 +6,7 @@
 // Keychains' folder (of a home made for the test) before either is touched, and once "fixed" the fake CLI
 // skips them. Then one probe per block kind: each profile's tag reaches the kernel's line.
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -338,6 +339,147 @@ describe("tool health on the real sandbox: a tool FUSHI can't otherwise diagnose
     };
     await new Promise((r) => setTimeout(r, 300));
     assert.deepEqual(await mine(), []);
+    await q.hook("PostToolUse", {
+      tool_name: mcpName("doc_read"),
+      tool_input: { doc: "d1" },
+      tool_use_id: "t1",
+      tool_response: res.text,
+    });
+    await finish(h, q, sid);
+  });
+});
+
+describe("tool health on the real sandbox: a CLI whose launcher runs a native binary that asks `security` (the incident's shape)", () => {
+  it("[mac] its FIRST failed call names keychain: true, whether the kernel or sandboxd reports the denial", {
+    skip: NO_REAL_SANDBOX,
+    timeout: 120_000,
+  }, async (t) => {
+    const probe = await openDenialStream()();
+    if ("unavailable" in probe) {
+      t.skip(`no kernel log stream here: ${probe.unavailable}`);
+      return;
+    }
+    probe.close();
+    // As the incident's CLI: a node launcher execs a native binary, whose Keychain lookup runs
+    // /usr/bin/security in a forked child (a Go CLI's keyring library does), and which prints its own advice
+    // when that is refused. The binary is built new for each run, with a name and code of its own: the
+    // kernel hands a program's first denials to sandboxd, whose report is then the only line there is.
+    const dir = join(root, `native-${randomBytes(4).toString("hex")}`);
+    mkdirSync(dir, { recursive: true });
+    const bin = join(dir, `acme-cli-${randomBytes(4).toString("hex")}`);
+    writeFileSync(
+      `${bin}.c`,
+      `#include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+static const char build[] = "${randomBytes(8).toString("hex")}";
+int main(void) {
+  if (build[0] == 0) return 2;
+  pid_t p = fork();
+  if (p < 0) return 3;
+  if (p == 0) {
+    char *args[] = {"/usr/bin/security", "help", NULL};
+    execv(args[0], args);
+    _exit(127);
+  }
+  int st = 0;
+  waitpid(p, &st, 0);
+  if (WIFEXITED(st) && WEXITSTATUS(st) == 127) {
+    fprintf(stderr, "keychain access blocked; move your key into a plain file with --insecure-key-file\\n");
+    return 1;
+  }
+  printf("# The doc\\n");
+  return 0;
+}
+`,
+    );
+    const tools = await spawnProcess(["/usr/bin/xcode-select", "-p"], {
+      env: { kind: "allowlist" },
+      secrets: new Map(),
+      timeoutMs: 10_000,
+    });
+    if (tools.exitCode !== 0) {
+      t.skip("no compiler here (no developer tools)");
+      return;
+    }
+    const cc = await spawnProcess(["/usr/bin/cc", "-O1", "-o", bin, `${bin}.c`], {
+      env: { kind: "allowlist" },
+      secrets: new Map(),
+      timeoutMs: 60_000,
+    });
+    assert.equal(cc.exitCode, 0, cc.stderr.text);
+    const launcher = join(dir, "acme-cli.cjs");
+    writeFileSync(
+      launcher,
+      `const { execFileSync } = require("node:child_process");
+try { execFileSync(${JSON.stringify(bin)}, process.argv.slice(2), { stdio: "inherit" }); }
+catch (e) { process.exit(e.status || 1); }
+`,
+    );
+    // The incident's tool as installed: no check, hosts and writable folders, not idempotent (watched).
+    const manifest = `tools:
+  - name: doc_read
+    description: Read a doc.
+    args:
+      doc: { type: string, maxLen: 100 }
+    command: [${JSON.stringify(program)}, ${JSON.stringify(launcher)}, fetch, "{doc}"]
+    timeoutMs: 20000
+    cap: { bytes: 4096, lines: 100 }
+    dataClass: docs
+    profiles: [owner]
+    hosts: [api.acme.example]
+    writable: ["~/.acme-cli"]
+`;
+    const loaded = ToolSpec.parse({
+      name: "doc_read",
+      description: "Read a doc.",
+      command: [program],
+      timeoutMs: 20_000,
+      cap: { bytes: 4096, lines: 100 },
+      dataClass: "docs",
+      profiles: ["owner"],
+      hosts: ["api.acme.example"],
+      writable: ["~/.acme-cli"],
+    });
+    const db = migratedRegistry(join(root, "r5", "fushi.sqlite"));
+    const told: string[] = [];
+    const health = new ToolHealth({
+      db,
+      audit: new AuditLog(db),
+      notify: (x) => told.push(x),
+      notices: memoryNotices(),
+      version: "v0.3.29",
+      homes,
+      packOf: () => ({ name: "acme" }),
+      tools: () => [loaded],
+      run: async () => {
+        throw new Error("never re-run: it isn't safe to run again");
+      },
+      openStream: openDenialStream(),
+      captureCalls: () => true,
+      stopped: () => false,
+    });
+    const h = harness({
+      manifest,
+      extra: {
+        toolHealth: health,
+        // The real runner, sandbox and reader, with the session's own options.
+        runTool: (spec, args, o) => runTool(spec, args, { ...o, homes, baseEnv, killGraceMs: 200 }),
+      },
+    });
+    const { q, sid } = await started(h, "e1", dm("read the design doc"));
+    await q.pre(mcpName("doc_read"), { doc: "d1" }, "t1");
+    const res = await q.tool("doc_read", { doc: "d1" });
+    assert.equal(res.isError, true);
+    assert.match(
+      res.text,
+      /^failed: likely a FUSHI setup problem, not your input: FUSHI's sandbox kept doc_read from the Keychain/,
+      res.text,
+    );
+    assert.match(res.text, /If it is meant to use the Keychain, its pack needs keychain: true/);
+    assert.doesNotMatch(res.text, /plain file|insecure|move your key/);
+    assert.equal(told.length, 1);
+    assert.equal(health.captureReport().watched, 1);
     await q.hook("PostToolUse", {
       tool_name: mcpName("doc_read"),
       tool_input: { doc: "d1" },

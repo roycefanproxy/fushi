@@ -33,7 +33,7 @@ import { packRequest } from "../src/core/sessions/manager-packs.ts";
 import type { Live } from "../src/core/sessions/manager-types.ts";
 import { mcpName } from "../src/core/sessions/profiles.ts";
 import { migratedRegistry } from "./support/registry.ts";
-import { dm, finish, harness, started } from "./support/sessions-world.ts";
+import { dm, finish, harness, restarted, started } from "./support/sessions-world.ts";
 
 const HOME = "/nonexistent-home/owner";
 const FUSHI = `${HOME}/.fushi`;
@@ -553,12 +553,13 @@ describe("tool health: a failed call", () => {
 });
 
 describe("tool health: the owner's request (`pack_request diagnose`)", () => {
-  it("no check and not re-runnable: needs the owner's OK; no failed call to re-run: nothing to re-run", async () => {
+  it("no check and not re-runnable, its calls not watched: needs the owner's OK; no failed call to re-run: nothing to re-run", async () => {
     const tool = spec({ check: undefined });
-    const w = world({ tools: [tool] });
+    const w = world({ tools: [tool], captureCalls: false });
     const r = await w.health.diagnose("doc_read", new AbortController().signal);
     assert.equal(r.ok, false);
     assert.match(r.text, /^needs the owner's OK/);
+    assert.match(r.text, /A `check` in its pack, or `toolHealth\.captureCalls` on, lets FUSHI diagnose it/);
     assert.equal(w.ran.length, 0);
 
     const free = spec({ check: undefined, hosts: [], writable: undefined });
@@ -567,6 +568,100 @@ describe("tool health: the owner's request (`pack_request diagnose`)", () => {
       (await w2.health.diagnose("doc_read", new AbortController().signal)).text,
       /^nothing to re-run/,
     );
+  });
+
+  it("no check and not re-runnable, its calls watched: FUSHI answers from what its calls showed, running nothing", async () => {
+    const tool = spec({ check: undefined });
+    const w = world({ tools: [tool] });
+    // No call of it has failed yet: nothing to judge, and no claim about a cause.
+    const before = await w.health.diagnose("doc_read", new AbortController().signal, "s1");
+    assert.equal(before.ok, true);
+    assert.match(
+      before.text,
+      /^doc_read: diagnosed from its calls \(no check, and it isn't re-runnable\): no call of it has failed since FUSHI started/,
+    );
+    assert.doesNotMatch(before.text, /outside FUSHI's setup/);
+    // A watched call that met the Keychain: the answer is FUSHI's recorded verdict, with the pack fix.
+    const watch = await w.health.watchCall(tool, new AbortController().signal);
+    assert.ok(watch);
+    w.inject("aaaaaaaaaaaa", [KEYCHAIN_LINE]);
+    watch.tagged("aaaaaaaaaaaa");
+    const captured = await watch.finish("failed");
+    watch.close();
+    await w.health.afterCall(
+      tool,
+      { doc: "d1" },
+      failed(),
+      sig({ built: BUILT }),
+      { ...owner, sessionId: "s1" },
+      captured,
+    );
+    const streams = w.streams();
+    const after = await w.health.diagnose("doc_read", new AbortController().signal, "s1");
+    assert.equal(after.ok, true);
+    assert.match(
+      after.text,
+      /^doc_read: likely out of service since .* \(FUSHI setup\): its sandbox likely keeps it from the Keychain; if it is meant to use the Keychain, its pack needs keychain: true \(diagnosed from its calls\)$/,
+    );
+    assert.doesNotMatch(after.text, /plain file|insecure/);
+    assert.equal(w.ran.length, 0, "nothing run again");
+    assert.equal(w.streams(), streams, "no reader opened");
+  });
+
+  it("a watched call that failed with no block: its answer says the cause looks outside FUSHI's setup", async () => {
+    const tool = spec({ check: undefined });
+    const w = world({ tools: [tool] });
+    const watch = await w.health.watchCall(tool, new AbortController().signal);
+    assert.ok(watch);
+    watch.tagged("aaaaaaaaaaaa");
+    const captured = await watch.finish("failed");
+    watch.close();
+    const plain = failed("exited with code 1: no access to that doc");
+    await w.health.afterCall(tool, { doc: "d1" }, plain, sig(), { ...owner, sessionId: "s1" }, captured);
+    const r = await w.health.diagnose("doc_read", new AbortController().signal, "s1");
+    assert.match(
+      r.text,
+      /^doc_read: diagnosed from its calls \(no check, and it isn't re-runnable\): none has shown its sandbox refusing it anything FUSHI could see, so a failure of it looks outside FUSHI's setup/,
+    );
+    assert.match(w.health.lines()[0] ?? "", /; diagnosed from its calls/);
+    assert.equal(w.health.report()[0]?.diagnosable, true);
+  });
+
+  it("a call that ran unwatched (its log reader didn't start): FUSHI says it couldn't watch it, points to doctor, and claims no cause", async () => {
+    const tool = spec({ check: undefined });
+    const w = world({ tools: [tool], stream: "unavailable" });
+    // The setting is on, but the reader can't start (an account `log stream` refuses, say).
+    assert.equal(await w.health.watchCall(tool, new AbortController().signal), undefined);
+    await w.health.afterCall(tool, { doc: "d1" }, failed(), sig(), { ...owner, sessionId: "s1" }, undefined);
+    const r = await w.health.diagnose("doc_read", new AbortController().signal, "s1");
+    assert.equal(r.ok, false);
+    assert.match(
+      r.text,
+      /^doc_read: FUSHI couldn't watch its last failed call \(its log reader couldn't start, at \d{4}-\d\d-\d\d \d\d:\d\d\), so it can't say what stopped it; `fushi doctor` shows the log reader's state\.$/,
+    );
+    assert.doesNotMatch(r.text, /outside FUSHI's setup|diagnosed from its calls|no kernel log here/);
+    const line = w.health.lines()[0] ?? "";
+    assert.match(line, /; FUSHI couldn't watch its last failed call \(its log reader couldn't start, at /);
+    assert.doesNotMatch(line, /diagnosed from its calls|outside FUSHI's setup/);
+    assert.equal(w.health.report()[0]?.diagnosable, false);
+    assert.equal(w.ran.length, 0);
+  });
+
+  it("a re-run whose log reader didn't start claims no cause when it fails with nothing seen", async () => {
+    const free = spec({ check: undefined, idempotent: true });
+    const w = world({
+      tools: [free],
+      stream: "unavailable",
+      runs: [{ outcome: "failed" }, { outcome: "failed" }],
+    });
+    await w.health.afterCall(free, { doc: "d9" }, failed(), sig({ built: BUILT }), {
+      ...owner,
+      sessionId: "s1",
+    });
+    const r = await w.health.diagnose("doc_read", new AbortController().signal, "s1");
+    assert.match(r.text, /^doc_read: the re-run failed, but FUSHI couldn't read its sandbox's lines/);
+    assert.match(r.text, /`fushi doctor`/);
+    assert.doesNotMatch(r.text, /outside FUSHI's setup/);
   });
 
   it("a re-runnable tool's last failed call is re-run as it was; once a minute per tool", async () => {
@@ -694,17 +789,38 @@ describe("tool health: checks at load, upgrades, show and doctor", () => {
       lines[0] ?? "",
       /^- doc_read: likely out of service since .* \(FUSHI setup\): its sandbox likely keeps it from the Keychain; if it is meant to use the Keychain, its pack needs keychain: true$/,
     );
+    // No check and not safe to run again, but its calls are watched (`toolHealth.captureCalls`, on here).
     assert.match(
       lines[1] ?? "",
-      /^- doc_read_shared: not checked yet; may be the same as doc_read \(same program, no keychain\); FUSHI can't diagnose it/,
+      /^- doc_read_shared: not checked yet; may be the same as doc_read \(same program, no keychain\); diagnosed from its calls \(no check, and it isn't re-runnable\)$/,
     );
+    assert.doesNotMatch(lines[1] ?? "", /can't diagnose/);
     // The owner's notice names the sibling as running the same program without it.
     assert.match(w.told[0] ?? "", /doc_read_shared runs the same program without that too/);
     const rows = toolHealthRows(w.health.report());
     assert.equal(rows[0]?.level, "ok");
-    assert.match(rows[0]?.detail ?? "", /1 out of service; FUSHI can't diagnose doc_read_shared/);
+    assert.match(rows[0]?.detail ?? "", /1 out of service$/);
     assert.equal(rows[1]?.level, "warn");
     assert.match(rows[1]?.detail ?? "", /^doc_read: likely out of service/);
+    assert.deepEqual(
+      w.health.report().map((r) => [r.tool, r.diagnosable]),
+      [
+        ["doc_read", true],
+        ["doc_read_shared", true],
+      ],
+    );
+
+    // With its calls not watched (the setting off), FUSHI can't diagnose it, and says so.
+    const off = world({ tools: [spec(), shared], captureCalls: false });
+    assert.match(
+      off.health.lines()[1] ?? "",
+      /^- doc_read_shared: not checked yet; FUSHI can't diagnose it \(no check, it isn't re-runnable, and its calls aren't watched\)$/,
+    );
+    assert.equal(off.health.report()[1]?.diagnosable, false);
+    assert.match(
+      toolHealthRows(off.health.report())[0]?.detail ?? "",
+      /; FUSHI can't diagnose doc_read_shared \(no check, not re-runnable, and its calls aren't watched/,
+    );
   });
 
   it("at most three notices per tool a day", async () => {
@@ -765,6 +881,61 @@ describe("tool health: a session's call", () => {
     assert.equal(getSession(h.db, sid)?.outsideContent, false);
     assert.equal(w.told.length, 1);
     await finish(h, q, sid);
+  });
+
+  it("a conversation that read outside content: its failed call still gets FUSHI's own diagnosis and words", async () => {
+    const w = world({ runs: [{ outcome: "failed", lines: [KEYCHAIN_LINE] }] });
+    const h = harness({
+      manifest: `tools:
+  - name: log_lines
+    description: Recent log lines for a service.
+    args:
+      service: { type: string, maxLen: 100 }
+    command: [echo, "{service}"]
+    timeoutMs: 1000
+    cap: { bytes: 1000, lines: 10 }
+    dataClass: user-level
+    profiles: [owner]
+  - name: doc_read
+    description: Read a doc.
+    args:
+      doc: { type: string, maxLen: 100 }
+    command: [acme-docs, fetch, "{doc}"]
+    timeoutMs: 10000
+    cap: { bytes: 4096, lines: 100 }
+    dataClass: docs
+    profiles: [owner]
+    hosts: [api.acme.example]
+    check: { args: [auth, status] }
+`,
+      extra: {
+        toolHealth: w.health,
+        runTool: async (s, _args, o) => {
+          o.signals?.(sig({ tool: s.name }));
+          return failed();
+        },
+      },
+    });
+    const { q, sid } = await started(h, "e1", dm("check the logs, then read the design doc"));
+    await q.hook("PostToolUse", {
+      tool_name: mcpName("log_lines"),
+      tool_input: { service: "checkout" },
+      tool_use_id: "l1",
+      tool_response: "",
+    });
+    assert.equal(getSession(h.db, sid)?.outsideContent, true);
+    // Its next call restarts it as the tainted owner.
+    await q.pre("Read", { file_path: "/etc/hosts" }, "r0");
+    const next = await restarted(h, q, sid);
+    const input = { doc: "d1" };
+    assert.equal((await next.pre(mcpName("doc_read"), input, "t1")).permissionDecision, "allow");
+    const res = await next.tool("doc_read", input);
+    assert.match(res.text, /^failed: likely a FUSHI setup problem, not your input/);
+    assert.match(res.text, /its pack needs keychain: true/);
+    assert.doesNotMatch(res.text, /plain file|insecure/);
+    assert.equal(w.ran.length, 1, "the diagnosis ran its check");
+    assert.equal(w.told.length, 1);
+    await finish(h, next, sid);
   });
 });
 
@@ -1267,14 +1438,14 @@ describe("tool health: the review's findings (each fixed)", () => {
     assert.ok(!benign.some((k) => k.startsWith("other:")));
   });
 
-  it("`pack_request diagnose` from a conversation that read outside content is refused", async () => {
-    let asked = 0;
+  it("`pack_request diagnose` from a conversation that read outside content still reaches tool health, for that session's own call (re-running it gives no more than calling the tool again)", async () => {
+    const asked: Array<string | undefined> = [];
     const r = await packRequest(
       {
         packRequests: {
-          diagnose: async () => {
-            asked++;
-            return { ok: true, text: "x" };
+          diagnose: async (_tool: string, _signal: AbortSignal, sessionId?: string) => {
+            asked.push(sessionId);
+            return { ok: true, text: "doc_read: working. The same call passed under watch." };
           },
         } as unknown as PackRequests,
         audit: new AuditLog(migratedRegistry(join(mkdtempSync(join(tmpdir(), "fushi-pr-")), "r.sqlite"))),
@@ -1282,9 +1453,9 @@ describe("tool health: the review's findings (each fixed)", () => {
       { sessionId: "s1", integrity: { outside: true } } as unknown as Live,
       { action: "diagnose", tool: "doc_read" },
     );
-    assert.equal(r.ok, false);
-    assert.match(r.ok ? "" : r.reason, /read outside content/);
-    assert.equal(asked, 0);
+    assert.deepEqual(r, { ok: true, text: "doc_read: working. The same call passed under watch." });
+    // Only the asking session's own call is ever re-run: tool health is told which session asks.
+    assert.deepEqual(asked, ["s1"]);
   });
 });
 
