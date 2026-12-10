@@ -274,11 +274,12 @@ describe("pack requests: reading a request", () => {
       assert.ok("refused" in r, JSON.stringify(input));
       return r.refused;
     };
-    assert.match(refused({ action: "wipe" }), /show, install or diagnose/);
+    assert.match(refused({ action: "wipe" }), /show, install, change or diagnose/);
     assert.match(
       refused({ action: "install", pack: "acme", path: "/tmp/x" }),
-      /only `action`, `pack`, `tool` and `pinned`/,
+      /only `action`, `pack`, `ops`, `tool` and `pinned`/,
     );
+    assert.match(refused({ action: "install", pack: "acme", ops: [] }), /`ops` is for `change`/);
     assert.match(refused({ action: "install", pack: "../x" }), /a pack name/);
     assert.match(refused({ action: "show", pack: "acme" }), /takes nothing else/);
     assert.equal(
@@ -2040,7 +2041,7 @@ describe("pack_request show: everything a session needs, so it never looks itsel
   it("the owner sessions are told to use only these tools, never to look into a pack's folder", () => {
     assert.match(
       OWNER_RULES,
-      /To register or update a pack, use only these two tools: never look into a pack's folder or repo with Bash, git or file reads/,
+      /To register, update or change a pack, use only these two tools: never look into or edit a pack's folder or repo with Bash, git or file tools/,
     );
   });
 });
@@ -2287,7 +2288,7 @@ describe("pack_request in an owner DM session: the guard, the card, the tap", ()
         {} as SessionRow,
         { action: "show" },
       ),
-      "job runs don't install packs",
+      "job runs don't install or change packs",
     );
   });
   it("the tap: a source file removed after the read looked at it: no file name reaches the session", async () => {

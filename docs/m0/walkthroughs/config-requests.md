@@ -95,7 +95,7 @@ No change is planned while an upgrade is under way or on trial, or while an earl
 
 ## 3. Packs, through FUSHI
 
-Code: `src/core/packs/install.ts` (the source, the plan, the swap), `src/core/packs/card.ts` (the card's parts), `src/core/packs/source-dir.ts`, `src/core/packs/refusal-notice.ts` (a refusal's detail, to the owner), `src/core/sessions/manager-packs.ts`, `src/core/config/trial.ts` (a pack folder's record and rollback). Tests: `test/pack-requests.test.ts`.
+Code: `src/core/packs/install.ts` (the source, the plan, the swap), `src/core/packs/change.ts` (a change's operations on the source's files, §3.5), `src/core/packs/card.ts` (the card's parts), `src/core/packs/source-dir.ts`, `src/core/packs/refusal-notice.ts` (a refusal's detail, to the owner), `src/core/sessions/manager-packs.ts`, `src/core/config/trial.ts` (a pack folder's record and rollback). Tests: `test/pack-requests.test.ts`, `test/pack-change.test.ts`.
 
 ### 3.1 Where a pack comes from
 
@@ -158,9 +158,46 @@ A card is shown whole or not at all, as config's: a long line wraps onto `↪` l
 
 On the tap the pinned install runs once: the source must still hash as the card's version and the installed folder as it was; the new version is written to a staging folder beside the packs and checked (a staging folder an earlier tap left goes first); a change record goes first; the packs' live reload (the 15 s watch) is held from here until the restart, so the new tools and policy go live only on the trial; then the old folder moves to `~/.fushi/backups/packs/<name>/<time>` and the staging folder into place, both renames. The newest 3 old versions and the newest 3 rejected ones are kept, never the one the change record names. fushid restarts 15 s later and runs the new version on trial exactly as a config change (§2.4): one start, the folder checked against the card's hash, held after a minute connected; otherwise the old folder goes back (the new one kept as `rejected-<time>` beside the backups; a first install just goes away), and the owner hears why. A swap cut off between its two renames (no folder, the old one in the backups) is put back at the next start. A rollback is recorded `rolled_back` only once the folder hashes as the old version again; otherwise it is recorded `rollback_failed`, and the owner's DM says what is where and to put it back by hand.
 
+### 3.5 Changing a pack (owner decision 2026-12-11)
+
+Diagnosis already named the fix ("if it is meant to use the Keychain, its pack needs `keychain: true`"), but a session couldn't apply it: it may never open or edit a pack's source folder, so the owner had to edit `tools.yaml` by hand, bump the version, then ask for the install. Now a session proposes the edit and fushid makes it, on one card. The rule of 2026-12-04 stands: the **session** never writes or reads a pack's source folder; fushid writes the edit, only on the owner's tap, exactly as the card showed it.
+
+`{action: "change", pack, ops}` takes up to 10 typed operations, as `config_request`'s (`set` or `unset` a key path, `add` or `drop` a list item; values plain JSON, one printable line each, at most 4,000 characters), each with one address:
+
+- `tool`: a key path in that tool's entry (`{"op": "set", "tool": "acme_stats", "path": ["keychain"], "value": true}`), in whichever `tools.yaml` declares it, the pack's own or a skill's. Never by its place in the list. A tool's `name` isn't changed this way: it is how operations find it.
+- `file`: `pack.yaml` or `policy.yaml`, a key path in it. pack.yaml's `name`, `version` and `schemaVersion` aren't among them.
+
+No other file: a skill's `SKILL.md`, a knowledge doc or a script stays the owner's own edit. Values may hold a backtick, `<` or `>` (a policy's named groups), since the card shows every value in a code block.
+
+`show` lists, for each pack whose source is a folder, each loaded tool and the fields it declares (names only, no values), so a session can name the operation without looking into the folder. A tool-health line whose fix its pack can declare (`keychain: true`, `credentials: [~/.netrc]`) ends with the exact `change` that applies it, and the owner sessions' prompt says to propose that, never a hand edit.
+
+It is held to exactly `install`'s rules, which are `config_request change`'s: never in a job run (a job's session isn't offered the tool), never offered to a group or coding session, only on the owner's own message in the DM, only from a session that read no outside content (`/fushi new` otherwise). Planned read-only first, and refused before any card when:
+
+1. the pack is bundled, has no registered source (the refusal points to the `config_request` that registers one), or its source is a skills source (FUSHI pinned that snapshot; a change goes upstream);
+2. the source folder fails `checkPackSource` (§3.1);
+3. an operation names a file other than the three, a tool the source doesn't declare (or declares twice), or a place the file's shape doesn't take;
+4. it changes nothing;
+5. it changes anything no operation named (a YAML alias shares a node): the session hears the kind of file, the owner's notice the places;
+6. the result fails anything an install would refuse (§3.2): the loader's checks in the live load, another pack it would break, a card too long.
+
+The operations are applied to the source's YAML in memory, comments and order kept. The writer reformats some lines it never touched (a flow collection's spacing), so only the lines the edit reached are the writer's; every other line keeps the file's own bytes, and the result must parse exactly as the writer's. Then fushid bumps pack.yaml's `version` itself, a patch release (`2.3.0` → `2.3.1`; a pre-release becomes its release, `2.4.0-rc.1` → `2.4.0`), so the owner never has to. The plan pins the source's files hash before the edit, the installed folder's hash, and the hash of what will be installed.
+
+**One card per change.** First the edit, as a line diff of each source file it changes (`skills/metrics/tools.yaml (+1 −0)`, then `pack.yaml`'s version line); then the install's own card (§3.3), so a widening keeps its warning: `keychain`, `credentials`, `hosts` and `writable` each say what they let the tool reach. A source that already differed from the installed version says so: the install brings those changes too. A source folder inside a git checkout (a `.git` above it) is named: the edit stays **uncommitted** there; FUSHI never commits, the owner does. The title is "Change pack acme?", the button **Apply**; the summary the audit keeps is key paths and versions only (`pack acme: set tools[acme_stats].keychain; version 2.3.0 → 2.3.1`).
+
+**The tap.** The pinned change runs once (a replay finds nothing to change):
+
+1. the source and the installed folder must hash as they did on the card, and the operations must give the card's files; else nothing is written ("changed since the card was made");
+2. the new version is staged in the packs folder, as an install's;
+3. each source file the edit changes is backed up beside it, as a dot-file the loader and every pack hash leave out (`.tools.yaml.pre-change-<time>.bak`, the newest ten kept), only if it is still the bytes the plan read;
+4. the change record goes first (§2.4), naming the source files, their backups and both hashes;
+5. each file is written atomically, only if nothing wrote it since its backup, and the source must then hash as the staged version; a failure undoes the edit, removes the backups and the record, and says only that the source couldn't be written (the error, which names a file, goes to the owner's notice);
+6. then the install's swap, restart and trial (§3.4); a swap that fails undoes the edit too.
+
+**A trial that fails** puts the old version back, as today, and undoes the edit in the source folder: each file that still holds exactly what fushid wrote gets its backup back. A file the owner changed since is left as it is (its backup stays beside it), and so is one already as it was. The same happens when the new version never went in (a start cut off before the swap). The owner's DM says which: "The edit to the pack's source folder … was undone too", or which file was left. Why undo: the edit was made for this install alone; a source left edited would offer the same broken version again at the next install, and the backups keep the edit for the owner. Declining the card changes nothing.
+
 ## 4. What stays the owner's
 
-Secrets (`fushi secret set`), logins (each CLI's own), every place in §2.1's second table, taint settings, and a pack too big for a card.
+Secrets (`fushi secret set`), logins (each CLI's own), every place in §2.1's second table, taint settings, a pack too big for a card, a pack's files other than its tools.yaml, policy.yaml and pack.yaml (§3.5), and committing a change to a pack's source.
 
 ## 5. Decided
 
@@ -172,6 +209,7 @@ Secrets (`fushi secret set`), logins (each CLI's own), every place in §2.1's se
 | 4 | `show` needs the owner's message? | No: it reads the owner's own file and changes nothing |
 | 5 | How does a session find a pack's source? (2026-12-04) | From FUSHI's own tools only: `pack_request` `show` (with each install's record of its source) and fushid's check of a proposed folder. A session never reads the folder: a shell or git read can count as outside content, which blocks the change |
 | 6 | What does a refused install tell the session? (2026-12-04) | The kind of problem and the kind of file only, never the source's text: the owner gets what exactly is wrong from fushid, in a DM notice that marks a session reading it back (§3.2) |
+| 7 | Who edits a pack's source? (2026-12-11) | fushid, on the owner's tap of one card that shows the edit as a diff and the install's changes; the session only proposes typed operations on tools.yaml (by tool name), policy.yaml and pack.yaml, and still never writes or reads the source. fushid bumps the version, never commits, and undoes the edit if the trial fails (§3.5) |
 
 ## 6. Live checks (owner, on the Mac)
 
@@ -181,3 +219,4 @@ Secrets (`fushi secret set`), logins (each CLI's own), every place in §2.1's se
 - [ ] A change made to fail at start (by hand, in the test home) is rolled back and the owner hears why.
 - [ ] "Update the acme pack" (with `packSources.acme` registered) shows the Update card tool by tool, with its files and text changes; Update swaps it in, FUSHI restarts and says the change is in effect; the old folder is under `~/.fushi/backups/packs/acme/`.
 - [ ] A change to a skill's SKILL.md alone shows the Update card with that file's diff, not an empty one.
+- [ ] "Do it for me" after a tool-health finding (`keychain: true`) shows one Change card with the `tools.yaml` diff, the version bump and the Keychain warning; Apply edits the source folder (a `.tools.yaml.pre-change-*.bak` beside it, uncommitted in its checkout), FUSHI restarts, and the tool works.

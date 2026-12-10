@@ -35,12 +35,21 @@
 // first (../config/trial.ts), and fushid restarts to run the new version on trial: if it doesn't come back
 // healthy, the old folder goes back on its own (a swap cut off between its renames, too, at the next start).
 //
+// `change` (owner decision 2026-12-11; ./change.ts) is an install of the registered folder source with
+// typed operations made on its tools.yaml (a tool by its name), policy.yaml or pack.yaml and the version
+// bumped: planned the same way on those files, it shows one card, the edit as a diff of the source's files
+// and then the install's own card. The tap checks the source, the installed folder and the result still hash
+// as the card's, backs each edited file up beside it (a dot-file every pack hash leaves out), records the
+// change with them, writes the edit, and swaps the result in as an install's tap does; a swap that fails, or
+// a trial that rolls back, undoes the edit (../config/trial.ts `undoSourceEdit`). The session never writes
+// the source: fushid does, on the tap.
+//
 // A refusal tells the session only the kind of problem and the kind of file (owner decision 2026-12-04):
 // `pack_request` keeps a session clean, and a source's text (a file's name, a key in policy.yaml, a YAML
 // error's excerpt of a line, the loader's reason quoting any of them) is outside content. What exactly is
 // wrong goes to the owner from fushid itself (`tellOwner`: a notice in the owner's DM, ./refusal-notice.ts),
 // never through the session.
-import { createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -48,9 +57,11 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -59,14 +70,18 @@ import { isDeepStrictEqual } from "node:util";
 import { parse } from "yaml";
 import { z } from "zod";
 import { canonicalJson } from "../canonical.ts";
+import { stampOf } from "../config/load.ts";
 import { type PersonaConfig, SOURCE_ID } from "../config/schema.ts";
 import {
   type ConfigChangeRecord,
   changeRecordFile,
   clearChangeRecord,
   newChangeId,
+  type SourceEdit,
+  undoSourceEdit,
   writeChangeRecord,
 } from "../config/trial.ts";
+import { writeBackupBeside, writeFileAtomic } from "../config/write.ts";
 import { manifestHash, taintHash } from "../manifests/hash.ts";
 import { isPackVersion, PACK_VERSION_MAX, TOOL_NAME, type ToolSpec } from "../manifests/schema.ts";
 import {
@@ -86,6 +101,15 @@ import {
   visibleName,
   wrap,
 } from "./card.ts";
+import {
+  declaredFields,
+  editPack,
+  gitCheckoutOf,
+  type PackOp,
+  packOpsPaths,
+  readPackOps,
+  type SourceFileEdit,
+} from "./change.ts";
 import type { ToolHealth } from "./health.ts";
 import {
   BUNDLED_PACKS,
@@ -133,6 +157,8 @@ export const PACK_RESTART_DELAY_S = 15;
 const PACK_NAME = /^[a-z][a-z0-9-]{0,63}$/;
 /** `show` lists at most this many folders of the packs folder. */
 const SHOW_MAX_PACKS = 50;
+/** `show` lists at most this many tools a `change` can edit. */
+const SHOW_MAX_TOOLS = 100;
 
 /**
  * fushid's record of where an installed version came from: a dot-file in the pack's folder, written into
@@ -218,31 +244,42 @@ export function readInstalledFrom(packDir: string, key: Buffer): InstalledFrom |
 }
 
 export interface PackRequestInput {
-  action: "show" | "install" | "diagnose";
+  action: "show" | "install" | "change" | "diagnose";
   pack?: string;
   /** For `diagnose`: the loaded tool to look at. */
   tool?: string;
-  /** fushid's own: the source's hash and the installed folder's, as the card showed them (ignored when sent). */
-  pinned?: { candidate: string; installed: string };
+  /** For `change` (owner decision 2026-12-11): the operations on the pack's files (./change.ts). */
+  ops?: PackOp[];
+  /**
+   * fushid's own, as the card showed them (ignored when sent): the files to install's hash and the installed
+   * folder's; for `change`, also the source's before the edit.
+   */
+  pinned?: { candidate: string; installed: string; source?: string };
 }
 
 /** A request as fushid reads it, or why it isn't one. */
 export function asPackRequest(input: Record<string, unknown>): PackRequestInput | { refused: string } {
-  if (Object.keys(input).some((k) => k !== "action" && k !== "pack" && k !== "pinned" && k !== "tool"))
-    return { refused: "only `action`, `pack`, `tool` and `pinned`" };
+  if (
+    Object.keys(input).some(
+      (k) => k !== "action" && k !== "pack" && k !== "pinned" && k !== "tool" && k !== "ops",
+    )
+  )
+    return { refused: "only `action`, `pack`, `ops`, `tool` and `pinned`" };
   if (input.action === "show") {
-    if (input.pack !== undefined || input.tool !== undefined) return { refused: "`show` takes nothing else" };
+    if (input.pack !== undefined || input.tool !== undefined || input.ops !== undefined)
+      return { refused: "`show` takes nothing else" };
     return { action: "show" };
   }
   if (input.action === "diagnose") {
-    if (input.pack !== undefined || input.pinned !== undefined)
+    if (input.pack !== undefined || input.pinned !== undefined || input.ops !== undefined)
       return { refused: "`diagnose` takes only `tool`" };
     if (typeof input.tool !== "string" || !TOOL_NAME.test(input.tool))
       return { refused: "`tool` is a loaded tool's name, lower_snake_case" };
     return { action: "diagnose", tool: input.tool };
   }
   if (input.tool !== undefined) return { refused: "`tool` is for `diagnose`" };
-  if (input.action !== "install") return { refused: "`action` is show, install or diagnose" };
+  if (input.action !== "install" && input.action !== "change")
+    return { refused: "`action` is show, install, change or diagnose" };
   if (typeof input.pack !== "string" || !PACK_NAME.test(input.pack))
     return { refused: "`pack` is a pack name: lowercase letters, digits and dashes" };
   const p = input.pinned;
@@ -254,9 +291,18 @@ export function asPackRequest(input: Record<string, unknown>): PackRequestInput 
       ? {
           candidate: (p as { candidate: string }).candidate,
           installed: (p as { installed: string }).installed,
+          ...(input.action === "change" && typeof (p as { source?: unknown }).source === "string"
+            ? { source: (p as { source: string }).source }
+            : {}),
         }
       : undefined;
-  return { action: "install", pack: input.pack, ...(pinned ? { pinned } : {}) };
+  if (input.action === "install") {
+    if (input.ops !== undefined) return { refused: "`ops` is for `change`" };
+    return { action: "install", pack: input.pack, ...(pinned ? { pinned } : {}) };
+  }
+  const ops = readPackOps(input.ops);
+  if ("refused" in ops) return ops;
+  return { action: "change", pack: input.pack, ops, ...(pinned ? { pinned } : {}) };
 }
 
 /** The key an approved request is remembered by: its parsed input, canonical. */
@@ -276,7 +322,14 @@ export interface PackShown {
 }
 
 export interface PackPlan {
-  input: { action: "install"; pack: string; pinned: { candidate: string; installed: string } };
+  input:
+    | { action: "install"; pack: string; pinned: { candidate: string; installed: string } }
+    | {
+        action: "change";
+        pack: string;
+        ops: PackOp[];
+        pinned: { candidate: string; installed: string; source: string };
+      };
   shown: PackShown;
   reasons: string[];
 }
@@ -374,6 +427,19 @@ interface Planned {
   prevLoad?: PackLoad;
   /** Why the installed version didn't load, when it didn't. */
   prevRefused?: string;
+  /** A `change`: the operations, the source's hash before them, and the files they edit. */
+  change?: PlannedChange;
+}
+
+/** A `change` as planned: the edit the card shows and the tap writes into the source folder. */
+interface PlannedChange {
+  ops: PackOp[];
+  /** The source's files hash before the edit. */
+  source: string;
+  edits: SourceFileEdit[];
+  version: { from: string; to: string };
+  /** The git checkout the source folder is in, if any: the edit stays uncommitted there. */
+  git?: string;
 }
 
 export class PackRequests {
@@ -519,6 +585,24 @@ export class PackRequests {
         "The loaded tools' health (FUSHI's own look: a check at load, a failure's diagnosis; `diagnose` with `tool` looks again):",
         ...health,
       );
+    // What a `change` can name (owner decision 2026-12-11): each tool of a pack whose source is a folder, with
+    // the fields it declares as installed. Field names only, never a value: a pack's text stays out.
+    const changeable = live.packs
+      .filter(
+        (x) => !x.bundled && c.packSources[x.name] !== undefined && "dir" in (c.packSources[x.name] ?? {}),
+      )
+      .flatMap((x) =>
+        x.tools.map((t) => `- ${code(t.name)} (pack ${x.name}): ${declaredFields(t).join(", ")}`),
+      );
+    if (changeable.length > 0)
+      out.push(
+        "",
+        "Tools `change` can edit (each in a pack whose source is a folder; the fields it declares as installed, no values). To fix a pack (a tool's declaration such as `keychain`, its policy.yaml or pack.yaml), propose `change` with typed operations, naming a tool by its name: fushid edits the source folder only on the owner's tap of its card, bumps the version and installs it. Never edit a pack's files or tell the owner to edit them by hand:",
+        ...changeable.slice(0, SHOW_MAX_TOOLS),
+        ...(changeable.length > SHOW_MAX_TOOLS
+          ? [`- … and ${changeable.length - SHOW_MAX_TOOLS} more, not listed.`]
+          : []),
+      );
     return { ok: true, text: out.join("\n") };
   }
 
@@ -630,10 +714,11 @@ export class PackRequests {
    * refusal's detail is told to the owner first, so the session hears whether they have it.
    */
   async plan(i: PackRequestInput): Promise<{ ok: true; plan: PackPlan } | Refusal> {
-    if (i.action !== "install" || !i.pack) return { ok: false, reason: "`show` asks nothing" };
+    if ((i.action !== "install" && i.action !== "change") || !i.pack)
+      return { ok: false, reason: "`show` asks nothing" };
     const blocked = this.#o.blocked?.();
     if (blocked) return { ok: false, reason: blocked };
-    const p = this.#read(i.pack);
+    const p = this.#read(i.pack, i.action === "change" ? (i.ops ?? []) : undefined);
     if (!p.ok) return this.#refuse(i.pack, p);
     let c: { ok: true; plan: PackPlan } | Refusal;
     try {
@@ -691,6 +776,7 @@ export class PackRequests {
     i: PackRequestInput,
     who: { approvalId: string; sessionId: string },
   ): Promise<{ ok: boolean; changed: boolean; text: string }> {
+    if (i.action === "change") return this.#runChange(i, who);
     const no = (why: string) => ({
       ok: false,
       changed: false,
@@ -708,6 +794,47 @@ export class PackRequests {
       return no(`the source of pack ${p.name} changed since the card was made`);
     if (p.installed !== i.pinned.installed)
       return no(`the installed pack ${p.name} changed since the card was made`);
+    return this.#swapIn(p, who, no);
+  }
+
+  /**
+   * A `change` as its card pinned it (owner decision 2026-12-11): the source and the installed folder still
+   * hash as they did, and the operations still give the card's files. Then the edit is written into the
+   * source folder (each file backed up beside it first) and the result installed as an install's tap does.
+   */
+  async #runChange(
+    i: PackRequestInput,
+    who: { approvalId: string; sessionId: string },
+  ): Promise<{ ok: boolean; changed: boolean; text: string }> {
+    const no = (why: string) => ({
+      ok: false,
+      changed: false,
+      text: `Not changed: ${why.replace(/\.+$/, "")}. Nothing changed; ask again for a new card.`,
+    });
+    if (!i.pack || !i.ops || !i.pinned?.source) return no("this request isn't the one its card showed");
+    const blocked = this.#o.blocked?.();
+    if (blocked) return no(blocked);
+    const r = this.#read(i.pack, i.ops);
+    if (!r.ok) return no((await this.#refuse(i.pack, r)).reason);
+    const p = r.planned;
+    r.cleanup();
+    if (p.change?.source !== i.pinned.source)
+      return no(`the source of pack ${p.name} changed since the card was made`);
+    if (p.installed !== i.pinned.installed)
+      return no(`the installed pack ${p.name} changed since the card was made`);
+    if (p.candidate !== i.pinned.candidate) return no("the change no longer gives what the card showed");
+    return this.#swapIn(p, who, no);
+  }
+
+  /**
+   * The planned version staged, recorded and swapped in, then the restart. A `change` writes its edit into
+   * the source folder between the record and the swap, and undoes it if the swap fails.
+   */
+  async #swapIn(
+    p: Planned,
+    who: { approvalId: string; sessionId: string },
+    no: (why: string) => { ok: boolean; changed: boolean; text: string },
+  ): Promise<{ ok: boolean; changed: boolean; text: string }> {
     const target = join(this.#o.homeDir, p.name);
     // A staging folder an earlier tap left (cut off before its swap) goes first.
     try {
@@ -758,6 +885,22 @@ export class PackRequests {
     const keep = join(this.#o.backupsDir, p.name);
     const had = existsSync(target);
     const backup = had ? uniqueIn(keep, stamp(now)) : null;
+    // A change: each source file it edits backed up beside it first, so the record can name the backups.
+    let source: { edit: SourceEdit; stamps: string[] } | undefined;
+    if (p.change) {
+      const b = backupSource(p.from, p.change.edits, now);
+      if (!b.ok) {
+        rmSync(staging, { recursive: true, force: true });
+        return no((await this.#refuse(p.name, sourceRefusal(b.error, p.from))).reason);
+      }
+      source = b;
+    }
+    const dropBackups = () => {
+      for (const f of source?.edit.files ?? [])
+        try {
+          unlinkSync(f.backup);
+        } catch {}
+    };
     const record: ConfigChangeRecord = {
       id: newChangeId(now),
       target: "pack",
@@ -766,18 +909,35 @@ export class PackRequests {
       base: p.installed,
       after: p.candidate,
       keep,
-      summary: `pack ${p.name} ${p.prev?.version ?? "(none)"} → ${p.next.version}`,
+      summary:
+        `pack ${p.name} ${p.prev?.version ?? "(none)"} → ${p.next.version}${p.change ? `: ${packOpsPaths(p.change.ops)}` : ""}`.slice(
+          0,
+          300,
+        ),
       approvalId: who.approvalId,
       sessionId: who.sessionId,
       appliedAt: now.toISOString(),
       state: "applied",
+      ...(source ? { source: source.edit } : {}),
     };
     const recordFile = changeRecordFile(this.#o.personaDir);
     try {
       writeChangeRecord(recordFile, record);
     } catch (err) {
       rmSync(staging, { recursive: true, force: true });
+      dropBackups();
       return no(`the change's record couldn't be written: ${(err as Error).message}`);
+    }
+    // The edit into the source folder, exactly the card's: then the source must hash as what is installed.
+    if (p.change && source) {
+      const why = writeSource(source.edit, p.change.edits, source.stamps, p.candidate);
+      if (why !== undefined) {
+        undoSourceEdit({ source: source.edit });
+        dropBackups();
+        rmSync(staging, { recursive: true, force: true });
+        clearChangeRecord(recordFile);
+        return no((await this.#refuse(p.name, sourceRefusal(why, p.from))).reason);
+      }
     }
     // From here to the restart, the live reload is held: the new version runs only on its trial.
     this.#o.watch?.pause();
@@ -794,21 +954,41 @@ export class PackRequests {
       }
     } catch (err) {
       rmSync(staging, { recursive: true, force: true });
+      if (source) {
+        undoSourceEdit({ source: source.edit });
+        dropBackups();
+      }
       clearChangeRecord(recordFile);
       this.#o.watch?.resume();
       return no(`the new version couldn't be swapped in: ${(err as Error).message}`);
     }
     pruneBackups(keep, backup ? [backup] : []);
     this.#o.restart(record);
+    const trial = `FUSHI restarts in about ${PACK_RESTART_DELAY_S} s to load it, then runs it on trial: once FUSHI is back and connected for a minute it holds; if it doesn't come back healthy within 3 minutes, the old version goes back on its own`;
+    if (p.change) {
+      const n = p.change.edits.length;
+      const git = p.change.git;
+      return {
+        ok: true,
+        changed: true,
+        text: `Changed pack ${p.name} in its source folder ${code(tildeOf(p.from))} (${n} file${n === 1 ? "" : "s"}, each one's old copy kept beside it) and installed ${p.next.version}${p.prev ? ` over ${p.prev.version} (the old folder is kept with the pack's backups)` : ""}.${git ? ` The edit stays uncommitted in ${code(tildeOf(git))}, a git checkout: FUSHI doesn't commit it.` : ""} ${trial}, the edit in the source folder is undone, and the owner gets a DM.`,
+      };
+    }
     return {
       ok: true,
       changed: true,
-      text: `Installed pack ${p.name} ${p.next.version}${p.prev ? ` over ${p.prev.version} (the old folder is kept with the pack's backups)` : ""}. FUSHI restarts in about ${PACK_RESTART_DELAY_S} s to load it, then runs it on trial: once FUSHI is back and connected for a minute it holds; if it doesn't come back healthy within 3 minutes, the old version goes back on its own and the owner gets a DM.`,
+      text: `Installed pack ${p.name} ${p.next.version}${p.prev ? ` over ${p.prev.version} (the old folder is kept with the pack's backups)` : ""}. ${trial} and the owner gets a DM.`,
     };
   }
 
-  /** The source read, staged in a scratch folder and loaded there in the live load, against the installed version. */
-  #read(name: string): { ok: true; planned: Planned; cleanup: () => void } | Refusal {
+  /**
+   * The source read, staged in a scratch folder and loaded there in the live load, against the installed
+   * version. With `ops` (a `change`), the files are the source's with the operations made (./change.ts).
+   */
+  #read(
+    name: string,
+    ops?: readonly PackOp[],
+  ): { ok: true; planned: Planned; cleanup: () => void } | Refusal {
     if (BUNDLED_PACKS.has(name))
       return { ok: false, reason: `pack ${name} is bundled with FUSHI: an upgrade brings it` };
     const c = this.#o.config();
@@ -818,6 +998,16 @@ export class PackRequests {
         ok: false,
         reason: `pack ${name} has no source: config.yaml's \`packSources.${name}\` registers one (a \`config_request\`, on the owner's tap)`,
       };
+    if (ops) {
+      // A change edits a folder the owner keeps: never a skills source's snapshot, which FUSHI pinned.
+      if (!("dir" in source))
+        return {
+          ok: false,
+          reason: `pack ${name} comes from skills source ${source.source} at the commit the lock pins: FUSHI changes only a pack whose source is a folder on this machine (change it upstream, then a skills check and an install bring it)`,
+        };
+      const held = this.check(name, source);
+      if (held.state !== "holds") return { ok: false, reason: held.reason };
+    }
     // Where the files are: the owner's folder as registered, or the pinned snapshot's folder (never outside it).
     let from: string;
     let commit: string | undefined;
@@ -879,6 +1069,21 @@ export class PackRequests {
         detail: `the source doesn't read as a pack: ${errorText(err)}`,
       };
     }
+    // A change: the operations made in memory, the version bumped; the source as read is what it pins.
+    let change: PlannedChange | undefined;
+    if (ops) {
+      const e = editPack(files, ops);
+      if (!e.ok) return { ok: false, reason: e.reason, ...(e.detail ? { detail: e.detail } : {}) };
+      const git = gitCheckoutOf(from);
+      change = {
+        ops: [...ops],
+        source: filesHash(files),
+        edits: e.edits,
+        version: e.version,
+        ...(git ? { git } : {}),
+      };
+      files = e.files;
+    }
     // Text a card shows as it is: no file name, skill file, knowledge doc or policy.yaml holds a character
     // the owner can't see and a model reads (tag characters, bidi controls, zero-width ones, …).
     const unseen = invisibleProblem(files);
@@ -903,7 +1108,9 @@ export class PackRequests {
     if (candidate === installed)
       return {
         ok: false,
-        reason: `nothing to change: pack ${name} is installed at the source's version already`,
+        reason: change
+          ? `nothing to change: pack ${name} is installed with this change already`
+          : `nothing to change: pack ${name} is installed at the source's version already`,
       };
     // Loaded by fushid's own loader in the live load, from a scratch copy, the real folders behind every check.
     const tmp = this.#o.tmpDir ?? tmpdir();
@@ -962,6 +1169,7 @@ export class PackRequests {
           ...(prev ? { prev } : {}),
           ...(prevLoad ? { prevLoad } : {}),
           ...(prevRefused ? { prevRefused } : {}),
+          ...(change ? { change } : {}),
         },
       };
     } catch (err) {
@@ -1108,6 +1316,29 @@ export class PackRequests {
       "dir" in p.source
         ? `folder ${code(p.source.dir)}`
         : `${code(p.source.path)} in skills source ${code(p.source.source)} at ${p.commit?.slice(0, 12)}`;
+    // A change (owner decision 2026-12-11): the edit to the source's files first, as a diff of each, whole.
+    const ch = p.change;
+    const changeSummary = ch
+      ? `pack ${p.name}: ${packOpsPaths(ch.ops)}; version ${ch.version.from} → ${ch.version.to}`
+      : undefined;
+    const head = ch
+      ? [
+          ...wrap(`${changeSummary} (FUSHI bumps the version)`),
+          ...wrap(
+            `**The edit to its source** (${where}${ch.git ? `; it stays uncommitted in ${code(tildeOf(ch.git))}, a git checkout: FUSHI never commits` : ""}):`,
+          ),
+          ...ch.edits.flatMap((e) => {
+            const d = textDiff(textOf(e.before), textOf(e.after));
+            return [`${code(e.path)} (+${d.plus} −${d.minus}):`, "```", ...fenced(d.lines), "```"];
+          }),
+          ...(ch.source !== p.installed
+            ? wrap(
+                "⚠ The source already differed from the installed version before this edit: the install below brings those changes too.",
+              )
+            : []),
+          "**Then FUSHI installs the result:**",
+        ]
+      : [];
     const filesChanged = rows.length;
     const summary = `pack ${p.name}: ${p.prev ? `${p.prev.version} → ` : "install "}${p.next.version}; ${added.length} new, ${changed.length} changed, ${removed.length} removed tools; ${filesChanged} file${filesChanged === 1 ? "" : "s"} added, changed or removed`;
 
@@ -1170,6 +1401,7 @@ export class PackRequests {
       ];
       const hiddenPaths = new Set(hidden.map((r) => r.path));
       const lines = [
+        ...head,
         summary,
         `From ${where}.`,
         ...(ws.length > 0 ? ["**Warnings:**", ...ws.flatMap((w) => item(`- ⚠ ${w}`))] : []),
@@ -1270,6 +1502,46 @@ export class PackRequests {
         .slice(0, 5)
         .map((d) => `Doc ${d.id} is left out: ${d.reason.slice(0, 160)}`),
     ];
+    const warned = card.widening
+      ? " It widens what FUSHI can do"
+      : card.warnings > 0
+        ? " Read its warnings"
+        : "";
+    if (ch)
+      return {
+        ok: true,
+        plan: {
+          input: {
+            action: "change",
+            pack: p.name,
+            ops: ch.ops.map((o) => ({
+              op: o.op,
+              ...(o.tool !== undefined ? { tool: o.tool } : o.file !== undefined ? { file: o.file } : {}),
+              path: [...o.path],
+              ...(o.op === "unset" ? {} : { value: o.value }),
+            })),
+            pinned: { candidate: p.candidate, installed: p.installed, source: ch.source },
+          },
+          shown: {
+            kind: "pack_request",
+            title: `Change pack ${p.name}?${warned}`,
+            // Key paths and versions only: the guard's audit keeps it.
+            summary: visible(changeSummary as string).slice(0, 300),
+            detail: card.text,
+            run: "Apply",
+          },
+          reasons: [
+            `Each file FUSHI edits in the source folder is backed up beside it first (a dot-file ending .bak, which the pack leaves out)${p.prev ? "; the old installed folder is kept with the pack's backups" : ""}; the change is audited by its key paths only.`,
+            ...(ch.git
+              ? [
+                  `The edit stays uncommitted in ${tildeOf(ch.git)}, a git checkout: FUSHI never commits. Commit or revert it yourself.`,
+                ]
+              : []),
+            `FUSHI restarts about ${PACK_RESTART_DELAY_S} s after your tap to load it, and runs it on trial: if FUSHI isn't back and connected within 3 minutes, the old version goes back on its own, the edit in the source folder is undone, and you get a DM.`,
+            ...notes.map((n) => visible(n.replace(/[<>]/g, "'")).slice(0, 300)),
+          ],
+        },
+      };
     return {
       ok: true,
       plan: {
@@ -1280,7 +1552,7 @@ export class PackRequests {
         },
         shown: {
           kind: "pack_request",
-          title: `${p.prev ? "Update" : "Install"} pack ${p.name}?${card.widening ? " It widens what FUSHI can do" : card.warnings > 0 ? " Read its warnings" : ""}`,
+          title: `${p.prev ? "Update" : "Install"} pack ${p.name}?${warned}`,
           summary: visible(summary),
           detail: card.text,
           run: p.prev ? "Update" : "Install",
@@ -1295,6 +1567,77 @@ export class PackRequests {
       },
     };
   }
+}
+
+/**
+ * A change's source files backed up beside them (owner decision 2026-12-11): each still the bytes the plan
+ * read, each backup a dot-file (`.<name>.pre-change-<time>.bak`) the pack's hash leaves out. With each file's
+ * stamp, so its write refuses a file written meanwhile. On a failure, the backups made so far go.
+ */
+function backupSource(
+  dir: string,
+  edits: readonly SourceFileEdit[],
+  now: Date,
+): { ok: true; edit: SourceEdit; stamps: string[] } | { ok: false; error: string } {
+  const files: SourceEdit["files"] = [];
+  const stamps: string[] = [];
+  try {
+    for (const e of edits) {
+      const file = join(dir, e.path);
+      const stampNow = stampOf(file);
+      const st = lstatSync(file);
+      if (!st.isFile()) throw new Error(`${e.path} isn't a regular file`);
+      if (!readFileSync(file).equals(e.before)) throw new Error(`${e.path} changed since it was read`);
+      const mode = st.mode & 0o777;
+      const backup = writeBackupBeside(file, e.before, mode, "change", now, { hidden: true });
+      files.push({ path: e.path, backup, base: sha256Of(e.before), after: sha256Of(e.after), mode });
+      stamps.push(stampNow);
+    }
+  } catch (err) {
+    for (const f of files)
+      try {
+        unlinkSync(f.backup);
+      } catch {}
+    return { ok: false, error: errorText(err) };
+  }
+  return { ok: true, edit: { dir, files }, stamps };
+}
+
+/**
+ * Writes a change's files into its source folder, each atomically and only if nothing wrote it since its
+ * backup; then the source must hash as the version being installed. Why not (the caller undoes the edit),
+ * or undefined.
+ */
+function writeSource(
+  edit: SourceEdit,
+  edits: readonly SourceFileEdit[],
+  stamps: readonly string[],
+  candidate: string,
+): string | undefined {
+  try {
+    edits.forEach((e, k) => {
+      const f = edit.files[k] as SourceEdit["files"][number];
+      writeFileAtomic(join(edit.dir, e.path), e.after, f.mode, { unchangedSince: stamps[k] as string });
+    });
+    const now = filesHash(readPackDir(edit.dir, { files: MAX_PACK_FILES, bytes: MAX_PACK_BYTES }));
+    if (now !== candidate) return "the source folder changed while FUSHI wrote the edit";
+  } catch (err) {
+    return errorText(err);
+  }
+  return undefined;
+}
+
+/** A source write's failure: its kind to the session, the error (it names the source's files) to the owner. */
+function sourceRefusal(error: string, dir: string): Refusal {
+  return {
+    ok: false,
+    reason: "the edit couldn't be written into the pack's source folder (nothing there was left changed)",
+    detail: `the edit couldn't be written into ${dir}: ${error}`,
+  };
+}
+
+function sha256Of(b: Buffer): string {
+  return createHash("sha256").update(b).digest("hex");
 }
 
 /** One file the version adds, changes or removes, as the Files list shows it. */

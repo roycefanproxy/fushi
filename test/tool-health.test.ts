@@ -787,8 +787,10 @@ describe("tool health: checks at load, upgrades, show and doctor", () => {
     const lines = w.health.lines();
     assert.match(
       lines[0] ?? "",
-      /^- doc_read: likely out of service since .* \(FUSHI setup\): its sandbox likely keeps it from the Keychain; if it is meant to use the Keychain, its pack needs keychain: true$/,
+      /^- doc_read: likely out of service since .* \(FUSHI setup\): its sandbox likely keeps it from the Keychain; if it is meant to use the Keychain, its pack needs keychain: true; if the owner wants that, `pack_request` `change` applies it on one card: \{"action":"change","pack":"acme","ops":\[\{"op":"set","tool":"doc_read","path":\["keychain"\],"value":true\}\]\}$/,
     );
+    // Doctor's words stay as they were: the `change` is `show`'s, for an owner session.
+    assert.doesNotMatch(w.health.report()[0]?.words ?? "", /pack_request/);
     // No check and not safe to run again, but its calls are watched (`toolHealth.captureCalls`, on here).
     assert.match(
       lines[1] ?? "",

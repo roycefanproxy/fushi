@@ -236,7 +236,8 @@ export interface FushiToolsOptions {
   ): Promise<{ ok: true; text: string } | { ok: false; reason: string }>;
   /**
    * `pack_request` (2026-12-03): `show` the installed packs and the registered sources, or an install from
-   * one on the owner's own message and the owner's tap (the guard holds the call).
+   * one on the owner's own message and the owner's tap (the guard holds the call); `change` (2026-12-11), an
+   * edit of a folder source's tools.yaml, policy.yaml or pack.yaml that fushid writes and installs on the tap.
    */
   packRequest?(
     args: Record<string, unknown>,
@@ -1262,13 +1263,37 @@ export function buildFushiServer(o: FushiToolsOptions): FushiServer {
     tools.push(
       tool(
         "pack_request",
-        "FUSHI's packs: `show` lists each installed pack (its version, folder, whether it loads, and where FUSHI installed it from), each source config.yaml registers (`packSources`) with what its folder holds now against the installed files, for a pack with no source the exact `config_request` change that registers one, and each loaded tool's health (FUSHI's own look); `diagnose` with `tool` has FUSHI re-run that tool under watch (its check, or this conversation's last failed call of it when it may run again on its own; for a tool it never runs again, what its watched calls showed) and say, in its own words, whether its sandbox is what stops it, once a minute per tool; `install` asks the owner, on their own request in this turn only, to install or update one pack from its registered source (the owner's card lists every tool it adds, changes or removes, field by field, and what it widens; nothing changes before their tap; FUSHI then restarts to load it and puts the old version back on its own if it doesn't come back healthy). A pack comes only from its registered source: register one with `config_request` first. fushid checks a source folder itself (its pack.yaml, naming the pack, and its version), so never look into a pack's folder or repo with Bash, git or file reads.",
+        'FUSHI\'s packs: `show` lists each installed pack (its version, folder, whether it loads, and where FUSHI installed it from), each source config.yaml registers (`packSources`) with what its folder holds now against the installed files, for a pack with no source the exact `config_request` change that registers one, each loaded tool\'s health (FUSHI\'s own look), and the fields each tool a `change` can edit declares; `diagnose` with `tool` has FUSHI re-run that tool under watch (its check, or this conversation\'s last failed call of it when it may run again on its own; for a tool it never runs again, what its watched calls showed) and say, in its own words, whether its sandbox is what stops it, once a minute per tool; `install` asks the owner, on their own request in this turn only, to install or update one pack from its registered source (the owner\'s card lists every tool it adds, changes or removes, field by field, and what it widens; nothing changes before their tap; FUSHI then restarts to load it and puts the old version back on its own if it doesn\'t come back healthy); `change` asks the owner, on their own request in this turn only, to change a pack whose source is a folder and install the result, by typed operations on its files: `set` a key path to a value, `unset` it, `add` an item to a list or `drop` one, each in a tool\'s entry named by `tool` (e.g. {"op": "set", "tool": "acme_stats", "path": ["keychain"], "value": true}) or in `file` pack.yaml or policy.yaml. fushid makes the edit itself on the owner\'s tap (one card shows the diff of the source\'s files and the install\'s changes), bumps the version and installs it. A pack comes only from its registered source: register one with `config_request` first. fushid checks a source folder itself (its pack.yaml, naming the pack, and its version), so never look into a pack\'s folder or repo with Bash, git or file reads, and never edit its files.',
         {
-          action: z.enum(["show", "install", "diagnose"]).describe("What to do."),
-          pack: z.string().max(64).optional().describe("For `install`: the pack's name."),
+          action: z.enum(["show", "install", "change", "diagnose"]).describe("What to do."),
+          pack: z.string().max(64).optional().describe("For `install` and `change`: the pack's name."),
           tool: z.string().max(64).optional().describe("For `diagnose`: the loaded tool's name."),
+          ops: z
+            .array(
+              z.object({
+                op: z.enum(["set", "unset", "add", "drop"]),
+                tool: z
+                  .string()
+                  .max(64)
+                  .optional()
+                  .describe(
+                    "The tool whose entry the path is in (by its name), in the tools.yaml that declares it.",
+                  ),
+                file: z.enum(["pack.yaml", "policy.yaml"]).optional().describe("Or the file the path is in."),
+                path: z.array(z.string().max(64)).min(1).max(6).describe("The key path, one key per item."),
+                value: z.unknown().optional().describe("For set, add and drop: plain JSON."),
+              }),
+            )
+            .min(1)
+            .max(10)
+            .optional()
+            .describe("For `change`: the operations, at most 10, applied in order."),
           pinned: z
-            .object({ candidate: z.string().max(64), installed: z.string().max(64) })
+            .object({
+              candidate: z.string().max(64),
+              installed: z.string().max(64),
+              source: z.string().max(64).optional(),
+            })
             .optional()
             .describe("fushid's own: set on the card the owner approved. Leave it out."),
         },

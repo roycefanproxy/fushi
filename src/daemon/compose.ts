@@ -558,7 +558,7 @@ export function compose(o: ComposeOptions): Fushid {
     endTold = true;
     const name = configFileName(r);
     const pack = r.target === "pack";
-    const text =
+    const told =
       r.state === "rollback_failed"
         ? `Your ${name} change (${r.summary}) ended its trial (${r.reason ?? "FUSHI didn't come back healthy with it"}), and the old version could NOT be put back: ${r.failed ?? "the restore failed"}. Put it back by hand, then restart FUSHI.`
         : r.state === "rolled_back"
@@ -566,6 +566,8 @@ export function compose(o: ComposeOptions): Fushid {
           : r.state === "not_written"
             ? `Your ${name} change (${r.summary}) never took effect: the file is still the one before it (${r.reason ?? "it was never written"}). Ask again if you still want it.`
             : `Your ${name} change (${r.summary}) ended its trial without a check: ${r.reason ?? "the file was changed again meanwhile"}.`;
+    // A pack change's edit in its source folder: undone with it, or why not (owner decision 2026-12-11).
+    const text = r.sourceUndo ? `${told} ${r.sourceUndo}` : told;
     audit.write({
       actor: "fushid",
       kind: "config.request",

@@ -274,26 +274,39 @@ function ruleFor(target: ConfigTarget, path: readonly string[]): Changeable | un
   return best;
 }
 
+/** How `valueProblem` reads a value: config's card shows values inline; a pack's shows them in a code block. */
+export interface ValueRules {
+  /** Strings may hold a backtick, `<` or `>` (a pack change's card shows every value inside a code block). */
+  markup?: boolean;
+  /** More keys whose strings name a place or a host: printable ASCII only. */
+  ascii?: ReadonlySet<string>;
+}
+
 /**
  * Why a value isn't one a request may carry, or undefined: plain bounded JSON; strings one printable line
- * without a backtick, `<` or `>` (they would read as code or markup on the card); under a key that names a
- * place, a host or a branch, printable ASCII only.
+ * without a backtick, `<` or `>` (they would read as code or markup on the card; `markup` allows them); under
+ * a key that names a place, a host or a branch, printable ASCII only.
  */
-function valueProblem(v: unknown, key: string | undefined, depth = 0): string | undefined {
+export function valueProblem(
+  v: unknown,
+  key: string | undefined,
+  depth = 0,
+  rules: ValueRules = {},
+): string | undefined {
   if (depth > MAX_DEPTH) return "the value is nested too deep";
   if (v === null || typeof v === "boolean") return undefined;
   if (typeof v === "number") return Number.isFinite(v) ? undefined : "a number must be finite";
   if (typeof v === "string") {
     if (!ONE_LINE.test(v)) return "a value holds a line break or a control character";
-    if (CARD_MARKUP.test(v)) return "a value can't hold a backtick, `<` or `>`";
-    if (key !== undefined && ASCII_KEYS.has(key) && !PRINTABLE_ASCII.test(v))
+    if (!rules.markup && CARD_MARKUP.test(v)) return "a value can't hold a backtick, `<` or `>`";
+    if (key !== undefined && (ASCII_KEYS.has(key) || rules.ascii?.has(key)) && !PRINTABLE_ASCII.test(v))
       return `\`${key}\` takes printable ASCII only`;
     return undefined;
   }
   if (Array.isArray(v)) {
     if (v.length > 200) return "a list of more than 200 items";
     for (const x of v) {
-      const p = valueProblem(x, key, depth + 1);
+      const p = valueProblem(x, key, depth + 1, rules);
       if (p) return p;
     }
     return undefined;
@@ -303,12 +316,56 @@ function valueProblem(v: unknown, key: string | undefined, depth = 0): string | 
     for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
       if (FORBIDDEN_KEYS.has(k) || !ONE_LINE.test(k) || CARD_MARKUP.test(k) || k.length > 64)
         return `\`${k.replace(/[`<>]/g, "?").slice(0, 40)}\` isn't a key`;
-      const p = valueProblem(x, k, depth + 1);
+      const p = valueProblem(x, k, depth + 1, rules);
       if (p) return p;
     }
     return undefined;
   }
   return "a value is plain JSON";
+}
+
+/**
+ * One operation as fushid reads it (`op`, a key path, a value), or why it isn't one: `config_request`'s
+ * and a pack change's. `keys` names the fields an operation may carry beyond `op`, `path` and `value`
+ * (returned in `rest`, unchecked), and `only` the refusal's words for them.
+ */
+export function readOp(
+  raw: unknown,
+  which: string,
+  o: { keys?: readonly string[]; only?: string; rules?: ValueRules } = {},
+): { op: ConfigOp; rest: Record<string, unknown> } | { refused: string } {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return { refused: `${which} isn't one` };
+  const r = raw as Record<string, unknown>;
+  const extra = o.keys ?? [];
+  if (Object.keys(r).some((k) => k !== "op" && k !== "path" && k !== "value" && !extra.includes(k)))
+    return { refused: `${which}: ${o.only ?? "only `op`, `path` and `value`"}` };
+  if (typeof r.op !== "string" || !(CONFIG_OPS as readonly string[]).includes(r.op))
+    return { refused: `${which}: \`op\` is set, unset, add or drop` };
+  if (
+    !Array.isArray(r.path) ||
+    r.path.length === 0 ||
+    r.path.length > MAX_DEPTH ||
+    !r.path.every((s) => typeof s === "string" && SEGMENT.test(s) && !FORBIDDEN_KEYS.has(s))
+  )
+    return { refused: `${which}: \`path\` is a list of 1 to ${MAX_DEPTH} keys (no list positions)` };
+  const rest = Object.fromEntries(extra.filter((k) => k in r).map((k) => [k, r[k]]));
+  const op = r.op as ConfigOpName;
+  if (op === "unset") {
+    if ("value" in r && r.value !== undefined) return { refused: `${which}: \`unset\` takes no value` };
+    return { op: { op, path: [...(r.path as string[])] }, rest };
+  }
+  if (!("value" in r) || r.value === undefined) return { refused: `${which}: \`${op}\` needs a value` };
+  const bad = valueProblem(r.value, (r.path as string[]).at(-1), 0, o.rules);
+  if (bad) return { refused: `${which}: ${bad}` };
+  let json: string;
+  try {
+    json = JSON.stringify(r.value);
+  } catch {
+    return { refused: `${which}: the value isn't plain JSON` };
+  }
+  if (json.length > MAX_VALUE_CHARS)
+    return { refused: `${which}: the value is over ${MAX_VALUE_CHARS} characters` };
+  return { op: { op, path: [...(r.path as string[])], value: JSON.parse(json) as unknown }, rest };
 }
 
 /** A request as fushid reads it, or why it isn't one. */
@@ -327,39 +384,9 @@ export function asConfigRequest(input: Record<string, unknown>): ConfigRequestIn
   if (input.ops.length > MAX_OPS) return { refused: `at most ${MAX_OPS} operations in one request` };
   const ops: ConfigOp[] = [];
   for (const [n, raw] of input.ops.entries()) {
-    const which = `operation ${n + 1}`;
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw))
-      return { refused: `${which} isn't one` };
-    const o = raw as Record<string, unknown>;
-    if (Object.keys(o).some((k) => k !== "op" && k !== "path" && k !== "value"))
-      return { refused: `${which}: only \`op\`, \`path\` and \`value\`` };
-    if (typeof o.op !== "string" || !(CONFIG_OPS as readonly string[]).includes(o.op))
-      return { refused: `${which}: \`op\` is set, unset, add or drop` };
-    if (
-      !Array.isArray(o.path) ||
-      o.path.length === 0 ||
-      o.path.length > MAX_DEPTH ||
-      !o.path.every((s) => typeof s === "string" && SEGMENT.test(s) && !FORBIDDEN_KEYS.has(s))
-    )
-      return { refused: `${which}: \`path\` is a list of 1 to ${MAX_DEPTH} keys (no list positions)` };
-    const op = o.op as ConfigOpName;
-    if (op === "unset") {
-      if ("value" in o && o.value !== undefined) return { refused: `${which}: \`unset\` takes no value` };
-      ops.push({ op, path: [...(o.path as string[])] });
-      continue;
-    }
-    if (!("value" in o) || o.value === undefined) return { refused: `${which}: \`${op}\` needs a value` };
-    const bad = valueProblem(o.value, (o.path as string[]).at(-1));
-    if (bad) return { refused: `${which}: ${bad}` };
-    let json: string;
-    try {
-      json = JSON.stringify(o.value);
-    } catch {
-      return { refused: `${which}: the value isn't plain JSON` };
-    }
-    if (json.length > MAX_VALUE_CHARS)
-      return { refused: `${which}: the value is over ${MAX_VALUE_CHARS} characters` };
-    ops.push({ op, path: [...(o.path as string[])], value: JSON.parse(json) as unknown });
+    const r = readOp(raw, `operation ${n + 1}`);
+    if ("refused" in r) return r;
+    ops.push(r.op);
   }
   const p = input.pinned;
   const pinned =
@@ -971,7 +998,8 @@ function applyOp(target: ConfigTarget, doc: Document, op: ConfigOp): string | un
   return undefined;
 }
 
-function js(node: unknown): unknown {
+/** A YAML node's value as plain JSON (a scalar as it is). */
+export function js(node: unknown): unknown {
   return node !== null && typeof node === "object" && "toJSON" in node
     ? (node as { toJSON(): unknown }).toJSON()
     : node;
@@ -994,7 +1022,12 @@ function repoIndex(doc: Document, id: string): number {
   return isSeq(list) ? list.items.findIndex((it) => isMap(it) && it.get("id") === id) : -1;
 }
 
-function addItem(doc: Document, path: ReadonlyArray<string | number>, value: unknown): string | undefined {
+/** Adds `value` to the list at `path` (made when missing; once: an item already there is left). */
+export function addItem(
+  doc: Document,
+  path: ReadonlyArray<string | number>,
+  value: unknown,
+): string | undefined {
   const seq = doc.getIn(path, true);
   if (seq === undefined) {
     doc.setIn(path, doc.createNode([value]));
@@ -1006,7 +1039,12 @@ function addItem(doc: Document, path: ReadonlyArray<string | number>, value: unk
   return undefined;
 }
 
-function dropItem(doc: Document, path: ReadonlyArray<string | number>, value: unknown): string | undefined {
+/** Drops every item equal to `value` from the list at `path` (none there: nothing). */
+export function dropItem(
+  doc: Document,
+  path: ReadonlyArray<string | number>,
+  value: unknown,
+): string | undefined {
   const seq = doc.getIn(path, true);
   if (seq === undefined) return undefined;
   if (!isSeq(seq)) return "not a list";
@@ -1065,10 +1103,10 @@ function isPlain(x: unknown): x is Record<string, unknown> {
   return x !== null && typeof x === "object" && !Array.isArray(x);
 }
 
-/** The repo list by ID: its path segment per entry. */
-function reposById(l: unknown[]): Map<string, unknown> | undefined {
-  if (!l.every((x) => isPlain(x) && typeof x.id === "string")) return undefined;
-  return new Map(l.map((x) => [(x as { id: string }).id, x]));
+/** A list of entries by their `key` (the repo list by ID): its path segment per entry. */
+function entriesBy(l: unknown[], key: string): Map<string, unknown> | undefined {
+  if (!l.every((x) => isPlain(x) && typeof x[key] === "string")) return undefined;
+  return new Map(l.map((x) => [(x as Record<string, string>)[key] as string, x]));
 }
 
 /**
@@ -1076,17 +1114,31 @@ function reposById(l: unknown[]): Map<string, unknown> | undefined {
  * repo list by entry).
  */
 function changedPaths(target: ConfigTarget, a: unknown, b: unknown, path: string[]): string[][] {
+  return changedKeyPaths(a, b, path, target === "repos" ? { list: "repos", key: "id" } : undefined);
+}
+
+/**
+ * Every place a change touched, as key paths: the deepest differing map keys, a list as a whole; the
+ * top-level list `keyed.list` entry by entry, each by its `keyed.key` (repos.yaml's `repos` by `id`, a
+ * tools.yaml's `tools` by `name`) when every entry has one.
+ */
+export function changedKeyPaths(
+  a: unknown,
+  b: unknown,
+  path: string[],
+  keyed?: { list: string; key: string },
+): string[][] {
   if (isDeepStrictEqual(a, b)) return [];
   if (isPlain(a) && isPlain(b))
     return [...new Set([...Object.keys(a), ...Object.keys(b)])].flatMap((k) =>
-      changedPaths(target, a[k], b[k], [...path, k]),
+      changedKeyPaths(a[k], b[k], [...path, k], keyed),
     );
-  if (target === "repos" && path.join(".") === "repos" && Array.isArray(a) && Array.isArray(b)) {
-    const ma = reposById(a);
-    const mb = reposById(b);
+  if (keyed && path.join(".") === keyed.list && Array.isArray(a) && Array.isArray(b)) {
+    const ma = entriesBy(a, keyed.key);
+    const mb = entriesBy(b, keyed.key);
     if (ma && mb)
       return [...new Set([...ma.keys(), ...mb.keys()])].flatMap((id) =>
-        changedPaths(target, ma.get(id), mb.get(id), ["repos", id]),
+        changedKeyPaths(ma.get(id), mb.get(id), [keyed.list, id], keyed),
       );
   }
   return [path];

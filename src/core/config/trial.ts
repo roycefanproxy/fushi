@@ -57,6 +57,29 @@ export interface ConfigChangeRecord {
   rejected?: string;
   /** State `rollback_failed`: why the old version isn't back, and what is in place instead. */
   failed?: string;
+  /**
+   * A pack change (`pack_request change`, owner decision 2026-12-11): the edit fushid wrote into the pack's
+   * source folder before the install, so a rollback can undo it too (`undoSourceEdit`).
+   */
+  source?: SourceEdit;
+  /** What became of that edit when the change ended without holding, in the owner's words. */
+  sourceUndo?: string;
+}
+
+/** The files a pack change wrote in its source folder: each with its backup beside it and both hashes. */
+export interface SourceEdit {
+  /** The source folder, by the real path fushid read and wrote. */
+  dir: string;
+  files: Array<{
+    /** Relative to `dir`. */
+    path: string;
+    /** The file as it was, beside it (a dot-file the pack's hash leaves out). */
+    backup: string;
+    /** sha256 of the file's bytes before and after the edit. */
+    base: string;
+    after: string;
+    mode: number;
+  }>;
 }
 
 /** What a change wrote, as the owner calls it: `config.yaml`, `repos.yaml`, `pack company`. */
@@ -178,6 +201,52 @@ export function fileState(r: ConfigChangeRecord): "after" | "base" | "other" {
 }
 
 /**
+ * Undoes a pack change's edit in its source folder (owner decision 2026-12-11): each file that still holds
+ * exactly what fushid wrote gets its backup back (written atomically, its mode kept); one that is already as
+ * it was is left; one changed again since is left as it is, and said. The backups stay beside the files.
+ * Returns the owner's words for what happened, or undefined when the change wrote no source. Never throws.
+ */
+export function undoSourceEdit(r: Pick<ConfigChangeRecord, "source">): string | undefined {
+  const e = r.source;
+  if (!e || typeof e.dir !== "string" || !Array.isArray(e.files) || e.files.length === 0) return undefined;
+  const undone: string[] = [];
+  const kept: string[] = [];
+  const failed: string[] = [];
+  for (const f of e.files) {
+    const file = join(e.dir, f.path);
+    try {
+      const now = existsSync(file) ? sha256Bytes(readFileSync(file)) : undefined;
+      if (now === f.base) continue;
+      if (now !== f.after) {
+        kept.push(f.path);
+        continue;
+      }
+      writeFileAtomic(file, readFileSync(f.backup), f.mode);
+      undone.push(f.path);
+    } catch (err) {
+      failed.push(`${f.path} (${(err as Error).message.slice(0, 160)})`);
+    }
+  }
+  const where = `the pack's source folder ${e.dir}`;
+  const parts = [
+    undone.length > 0 || (kept.length === 0 && failed.length === 0)
+      ? `The edit to ${where} was undone too (${undone.length > 0 ? undone.join(", ") : "its files were already as before"}); the edited files' backups stay beside them.`
+      : "",
+    kept.length > 0
+      ? `In ${where}, ${kept.join(", ")} changed again since FUSHI's edit, so FUSHI left ${kept.length === 1 ? "it" : "them"} as ${kept.length === 1 ? "it is" : "they are"} (the file before the edit is kept beside it).`
+      : "",
+    failed.length > 0
+      ? `In ${where}, FUSHI could NOT undo its edit to ${failed.join(", ")}: put the backup beside it back by hand.`
+      : "",
+  ];
+  return parts.filter((x) => x !== "").join(" ");
+}
+
+function sha256Bytes(b: Buffer): string {
+  return createHash("sha256").update(b).digest("hex");
+}
+
+/**
  * Puts the file back as it was before the change: the file as it is now is kept beside it
  * (`<file>.rejected-<time>`), with anything else written to it since, then the backup is written over it
  * (or the file removed, when there was none). A file that is still the one before (the write never
@@ -231,8 +300,11 @@ function rollbackPack(
   try {
     h = hashNow(r);
   } catch {}
+  // A pack change's edit in its source folder goes with the version it made (owner decision 2026-12-11).
+  const undo = undoSourceEdit(r);
+  const withUndo = undo ? { sourceUndo: undo } : {};
   if (h === r.base) {
-    const out: ConfigChangeRecord = { ...r, state: "not_written", reason };
+    const out: ConfigChangeRecord = { ...r, state: "not_written", reason, ...withUndo };
     writeChangeRecord(recordFile, out);
     return out;
   }
@@ -261,13 +333,14 @@ function rollbackPack(
   const back = r.backup === null ? restored === undefined : restored === r.base;
   const out: ConfigChangeRecord =
     error === undefined && back
-      ? { ...r, state: "rolled_back", reason, ...(rejected ? { rejected } : {}) }
+      ? { ...r, state: "rolled_back", reason, ...(rejected ? { rejected } : {}), ...withUndo }
       : {
           ...r,
           state: "rollback_failed",
           reason,
           ...(rejected ? { rejected } : {}),
           failed: packRestoreProblem(r, error, rejected),
+          ...withUndo,
         };
   writeChangeRecord(recordFile, out);
   return out;
@@ -452,9 +525,16 @@ export class ConfigTrial {
   #fileIsTheChange(r: ConfigChangeRecord): boolean {
     const st = fileState(r);
     if (st === "after") return true;
+    // A pack change whose new version never went in: its edit in the source folder goes too.
+    const undo = st === "base" ? undoSourceEdit(r) : undefined;
     const ended: ConfigChangeRecord =
       st === "base"
-        ? { ...r, state: "not_written", reason: "the file is still the one before the change" }
+        ? {
+            ...r,
+            state: "not_written",
+            reason: "the file is still the one before the change",
+            ...(undo ? { sourceUndo: undo } : {}),
+          }
         : {
             ...r,
             state: "edited",

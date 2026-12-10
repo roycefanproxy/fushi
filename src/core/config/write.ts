@@ -84,7 +84,7 @@ export function editYamlFile<T>(
  */
 export function writeFileAtomic(
   file: string,
-  text: string,
+  text: string | Buffer,
   mode: number,
   o: { unchangedSince?: string } = {},
 ): void {
@@ -94,7 +94,8 @@ export function writeFileAtomic(
     try {
       // The old file's mode exactly: `open`'s mode passes through the umask (077 in a coding sandbox).
       fchmodSync(fd, mode);
-      writeSync(fd, text);
+      if (typeof text === "string") writeSync(fd, text);
+      else writeSync(fd, text);
       fsyncSync(fd);
     } finally {
       closeSync(fd);
@@ -113,25 +114,36 @@ export function writeFileAtomic(
 /** Backups of one kind kept beside a file. */
 export const KEEP_BACKUPS = 10;
 
-/** `<file>.pre-<tag>-20261128T101500Z.bak`, beside the file. */
-export function backupName(file: string, tag: string, now: Date): string {
+/**
+ * `<file>.pre-<tag>-20261128T101500Z.bak`, beside the file; `hidden`, a dot-file
+ * (`.<name>.pre-<tag>-….bak`: in a pack's source folder, where the loader and every pack hash leave
+ * dot-files out, so a backup never becomes part of the pack).
+ */
+export function backupName(file: string, tag: string, now: Date, hidden = false): string {
   const ts = now
     .toISOString()
     .replace(/\.\d+Z$/, "Z")
     .replace(/[-:]/g, "");
-  return `${file}.pre-${tag}-${ts}.bak`;
+  return join(dirname(file), `${hidden ? "." : ""}${basename(file)}.pre-${tag}-${ts}.bak`);
 }
 
 /**
  * Writes `text` (the file as read) as a backup beside it with the file's mode, never over another backup
  * (`-1`, `-2`… within one second); the oldest of this tag beyond KEEP_BACKUPS go. Returns its path.
  */
-export function writeBackupBeside(file: string, text: string, mode: number, tag: string, now: Date): string {
-  const first = backupName(file, tag, now);
+export function writeBackupBeside(
+  file: string,
+  text: string | Buffer,
+  mode: number,
+  tag: string,
+  now: Date,
+  o: { hidden?: boolean } = {},
+): string {
+  const first = backupName(file, tag, now, o.hidden);
   let backup = first;
   for (let i = 1; existsSync(backup); i++) backup = first.replace(/\.bak$/, `-${i}.bak`);
   writeFileSync(backup, text, { flag: "wx", mode });
-  const prefix = `${basename(file)}.pre-${tag}-`;
+  const prefix = `${o.hidden ? "." : ""}${basename(file)}.pre-${tag}-`;
   try {
     const old = readdirSync(dirname(file))
       .filter((n) => n.startsWith(prefix) && n.endsWith(".bak"))

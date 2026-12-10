@@ -42,6 +42,7 @@ import type { ToolSpec } from "../manifests/schema.ts";
 import { type Db, putToolHealth, type ToolHealthRow, toolHealthRow } from "../registry/index.ts";
 import { secretReadDenies } from "../sessions/profiles.ts";
 import { toolFolderRefusal } from "../sessions/writescope.ts";
+import { BUNDLED_PACKS } from "./load.ts";
 
 export type HealthState = ToolHealthRow["state"];
 
@@ -1224,9 +1225,21 @@ export class ToolHealth {
     }
   }
 
-  /** Each loaded tool's line for `pack_request show`, FUSHI's words only. */
+  /**
+   * Each loaded tool's line for `pack_request show`, FUSHI's words only; for a setup problem whose fix its
+   * pack can declare, the exact `pack_request change` that applies it (owner decision 2026-12-11).
+   */
   lines(): string[] {
-    return this.report().map((r) => `- ${r.tool}: ${r.words}`);
+    return this.report().map((r) => `- ${r.tool}: ${r.words}${this.#changeLine(r)}`);
+  }
+
+  /** The `pack_request change` that declares a setup problem's fix, as `show` names it; "" when none. */
+  #changeLine(r: ToolHealthReport): string {
+    if (r.state !== "setup" || !r.pack || BUNDLED_PACKS.has(r.pack)) return "";
+    const reason = toolHealthRow(this.#o.db, r.tool)?.reason as HealthReason | undefined;
+    const ops = fixOps(r.tool, reason?.blocks ?? []);
+    if (ops.length === 0) return "";
+    return `; if the owner wants that, \`pack_request\` \`change\` applies it on one card: ${JSON.stringify({ action: "change", pack: r.pack, ops })}`;
   }
 
   /** Each loaded tool's health, for `daemon.status`, doctor and `show`. */
@@ -1328,6 +1341,26 @@ function fixList(tool: string, blocks: readonly Block[], who: "its pack needs" |
         : `if it is meant to ${f.meant}, its pack needs ${f.fix}`,
     )
     .join("; ");
+}
+
+/**
+ * A setup problem's pack fixes as `pack_request change` operations on the tool's entry: the fixes a session
+ * may see (`Block.fix`: `keychain: true`, `credentials: [~/.netrc]`), never the owner's own (a path the tool
+ * chose, a host).
+ */
+export function fixOps(
+  tool: string,
+  blocks: readonly Block[],
+): Array<{ op: "set" | "add"; tool: string; path: string[]; value: unknown }> {
+  const out: Array<{ op: "set" | "add"; tool: string; path: string[]; value: unknown }> = [];
+  for (const b of blocks) {
+    const f = b.fix ?? "";
+    const flag = /^([a-z][A-Za-z]*): true$/.exec(f);
+    const item = /^([a-z][A-Za-z]*): \[([^\]]+)\]$/.exec(f);
+    if (flag) out.push({ op: "set", tool, path: [flag[1] as string], value: true });
+    else if (item) out.push({ op: "add", tool, path: [item[1] as string], value: item[2] as string });
+  }
+  return out;
 }
 
 /** How the problem was seen, in words. */
@@ -1461,7 +1494,7 @@ export function ownerText(
     r.certainty === "blocked"
       ? " No declaration allows that: the tool can't work in FUSHI's sandbox as it is."
       : " No declaration allows that, so if that is what stops it, the tool can't work in FUSHI's sandbox as it is.";
-  return `${lead}: ${tool}${where} failed. ${capital(seenHow(tool, r, true))}${declarable ? ", which its manifest doesn't declare" : ""}.${since}${fixes ? ` ${fixes} in tools.yaml in the pack's source folder${keychain}, then ask me to install the update.` : none}${sib} Until a check or call passes, sessions hear it is ${r.certainty === "blocked" ? "" : "likely "}out of service.`;
+  return `${lead}: ${tool}${where} failed. ${capital(seenHow(tool, r, true))}${declarable ? ", which its manifest doesn't declare" : ""}.${since}${fixes ? ` ${fixes} in tools.yaml in the pack's source folder${keychain}: ask me to make that change (one card shows you the edit, then I install it), or make it yourself and ask me to install the update.` : none}${sib} Until a check or call passes, sessions hear it is ${r.certainty === "blocked" ? "" : "likely "}out of service.`;
 }
 
 const capital = (s: string) => (s === "" ? s : `${s[0]?.toUpperCase()}${s.slice(1)}`);

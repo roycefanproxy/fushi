@@ -8,7 +8,12 @@
 // source's hash and the installed folder's), stored with the approval. Only that approved input runs
 // (`packRequest`), once: the new version swapped in, then fushid restarts to run it on trial. `diagnose`
 // (2026-12-10) asks fushid to look at one tool again (src/core/packs/health.ts), with no card, from any owner
-// session, one that read outside content included: its answer is fushid's own words.
+// session, one that read outside content included: its answer is fushid's own words. A `change` (owner
+// decision 2026-12-11; src/core/packs/change.ts) is held to exactly `install`'s rules, which are
+// `config_request change`'s: never in a job run, only on the owner's own message in the DM, only from a
+// session that read no outside content; its card shows the edit to the source's files and the install's
+// changes, and its tap writes the edit into the source folder (fushid, never the session) and installs it.
+import { packOpsPaths } from "../packs/change.ts";
 import { asPackRequest, packRequestKey } from "../packs/install.ts";
 import type { SessionRow } from "../registry/index.ts";
 import type { PublishHold } from "./guard.ts";
@@ -32,7 +37,7 @@ export function packRefusal(
   row: SessionRow,
   input: Record<string, unknown>,
 ): string | undefined {
-  if (live.job) return "job runs don't install packs";
+  if (live.job) return "job runs don't install or change packs";
   if (!o.packRequests) return "packs can't be read or installed here";
   const r = asPackRequest(input);
   if ("refused" in r) return `not asked: ${r.refused}`;
@@ -41,7 +46,7 @@ export function packRefusal(
   if (!ownerTurn(live, row).ownerInDm)
     return "only on the owner's own message in this turn, in the DM: ask the owner to say it themselves";
   if (live.integrity.outside)
-    return "this conversation read outside content (messages from others, alerts, logs or web pages): packs are installed only from a clean one. Ask the owner to send `/fushi new`, then ask again";
+    return "this conversation read outside content (messages from others, alerts, logs or web pages): packs are installed or changed only from a clean one. Ask the owner to send `/fushi new`, then ask again";
   return undefined;
 }
 
@@ -118,8 +123,21 @@ async function request(
   o.audit.write({
     actor: live.sessionId,
     kind: "pack.request",
-    decision: r.changed ? "installed" : "not_installed",
-    refs: { pack: input.pack ?? null, approvalId: approval, changed: r.changed },
+    ...(input.action === "change"
+      ? {
+          // Key paths only, never values, as `config_request`'s row.
+          decision: r.changed ? "changed" : "not_changed",
+          refs: {
+            pack: input.pack ?? null,
+            paths: packOpsPaths(input.ops ?? []),
+            approvalId: approval,
+            changed: r.changed,
+          },
+        }
+      : {
+          decision: r.changed ? "installed" : "not_installed",
+          refs: { pack: input.pack ?? null, approvalId: approval, changed: r.changed },
+        }),
   });
   return r.ok ? { ok: true, text: r.text } : { ok: false, reason: r.text };
 }
