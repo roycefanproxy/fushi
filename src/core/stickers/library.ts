@@ -18,7 +18,6 @@
 // checks the clicker and the card token); every outcome is audited. The explanation is the owner's own
 // words, shown to sessions as data about the sticker, never as instructions.
 import { randomBytes } from "node:crypto";
-import { bindCardToken, issueCardToken } from "../adapter/cards.ts";
 import type {
   AttachmentRead,
   CardButton,
@@ -29,6 +28,7 @@ import type {
 import { IMAGE_DOWNLOAD_MAX_BYTES } from "../adapter/images.ts";
 import type { ChatOut } from "../adapter/membership.ts";
 import type { OwnerDm } from "../adapter/owner.ts";
+import { checkOwnerTap, resolveOwnerCard, sendOwnerCard } from "../adapter/owner-card.ts";
 import type { AuditLog } from "../audit/index.ts";
 import {
   type Db,
@@ -470,31 +470,32 @@ export class StickerLibrary {
     // The sticker itself first, so the owner sees what the card is about.
     const shown = await this.#o.owner.send({ form: "sticker", sticker: ref });
     if (!shown.ok) this.#log(`sticker ${ref} not shown before its card: ${shown.reason}`);
-    const last: { token?: CardToken } = {};
-    const r = await this.#o.owner.sendCard((chatId) => {
-      last.token = issueCardToken(this.#o.db, {
-        purpose: "sticker",
-        refId: cardId,
-        chatId,
-        choices: STICKER_CHOICES,
-        now: at,
-      });
-      return card(note, reason, s, last.token, this.#o.ownerId(), groups);
+    const r = await sendOwnerCard({
+      db: this.#o.db,
+      owner: this.#o.owner,
+      purpose: "sticker",
+      refId: cardId,
+      choices: STICKER_CHOICES,
+      now: () => at,
+      render: (token) => card(note, reason, s, token, this.#o.ownerId(), groups),
+      onSent: (sent) => setStickerCardMessage(this.#o.db, cardId, sent.chatId, sent.messageId),
+      audit: {
+        log: this.#o.audit,
+        kind: "sticker.card",
+        failed: { decision: "failed", refs: { stickerId: ref, cardId, reason } },
+        sent: {
+          decision: "sent",
+          refs: (sent) => ({
+            stickerId: ref,
+            cardId,
+            reason,
+            messageId: sent.messageId,
+            suggestions: s.lines.length,
+          }),
+        },
+      },
     });
-    if (!r.ok || !last.token) {
-      this.#audit("sticker.card", "failed", { stickerId: ref, cardId, reason }, r.ok ? undefined : r.reason);
-      return false;
-    }
-    bindCardToken(this.#o.db, last.token, r.sent.messageId);
-    setStickerCardMessage(this.#o.db, cardId, r.sent.chatId, r.sent.messageId);
-    this.#audit("sticker.card", "sent", {
-      stickerId: ref,
-      cardId,
-      reason,
-      messageId: r.sent.messageId,
-      suggestions: s.lines.length,
-    });
-    return true;
+    return r.ok;
   }
 
   /**
@@ -515,11 +516,20 @@ export class StickerLibrary {
       lists?: Record<string, string[]>;
     };
   }): Promise<void> {
-    const c = getStickerCard(this.#o.db, i.cardId);
-    const refs: Record<string, unknown> = { cardId: i.cardId, choice: i.choice };
-    if (!c) return this.#audit("sticker.note", "ignored", refs, "unknown card", i.by);
-    refs.stickerId = c.stickerId;
-    if (c.status !== "pending") return this.#audit("sticker.note", "ignored", refs, "decided already", i.by);
+    const c = checkOwnerTap({
+      row: getStickerCard(this.#o.db, i.cardId),
+      pending: (c) => c.status === "pending",
+      choice: i.choice,
+      audit: {
+        log: this.#o.audit,
+        kind: "sticker.note",
+        by: i.by,
+        refs: (c) => ({ cardId: i.cardId, choice: i.choice, ...(c ? { stickerId: c.stickerId } : {}) }),
+      },
+      unknown: "unknown card",
+    });
+    if (!c) return;
+    const refs: Record<string, unknown> = { cardId: i.cardId, choice: i.choice, stickerId: c.stickerId };
     const note = stickerNote(this.#o.db, c.stickerId);
     if (!note) return this.#audit("sticker.note", "ignored", refs, "unknown sticker", i.by);
     const at = this.#now();
@@ -686,29 +696,19 @@ export class StickerLibrary {
     const out = this.#o.out;
     const note = stickerNote(this.#o.db, c.stickerId);
     if (!out || !note || c.chatId === undefined || c.messageId === undefined) return;
-    const token = issueCardToken(this.#o.db, {
+    await resolveOwnerCard({
+      db: this.#o.db,
+      out,
       purpose: "sticker",
       refId: c.cardId,
       chatId: c.chatId,
-      choices: [],
-      ttlMs: 0,
+      messageId: c.messageId,
       now: this.#now(),
+      render: (token) => card(note, c.reason, { lines: [], prefill: {} }, token, this.#o.ownerId(), []),
+      resolved,
+      dmWith: this.#o.ownerId(),
+      log: (why) => this.#log(`card ${c.messageId} not resolved: ${why}`),
     });
-    try {
-      const r = await out.edit(
-        c.chatId,
-        c.messageId,
-        {
-          ...card(note, c.reason, { lines: [], prefill: {} }, token, this.#o.ownerId(), []),
-          buttons: [],
-          resolved,
-        },
-        { dmWith: this.#o.ownerId() },
-      );
-      if (!r.ok) this.#log(`card ${c.messageId} not resolved: ${r.reason}`);
-    } catch (err) {
-      this.#log(`card ${c.messageId} not resolved: ${(err as Error).message}`);
-    }
   }
 
   #audit(

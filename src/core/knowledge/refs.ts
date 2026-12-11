@@ -11,10 +11,10 @@
 // need no question. Make owner-only writes the owner's class override (the registry's
 // `knowledge_class_overrides`), which the library applies to every reader.
 import { randomBytes } from "node:crypto";
-import { bindCardToken, issueCardToken } from "../adapter/cards.ts";
-import type { CardButton, OutboundMessage } from "../adapter/contract.ts";
+import type { CardButton, CardToken, OutboundMessage } from "../adapter/contract.ts";
 import type { ChatOut } from "../adapter/membership.ts";
 import type { OwnerDm } from "../adapter/owner.ts";
+import { resolveOwnerCard, sendOwnerCard } from "../adapter/owner-card.ts";
 import type { AuditLog } from "../audit/index.ts";
 import { memoryNotices, type OnceNotices, withoutCommit } from "../audit/once.ts";
 import type { ResolvedRepo } from "../config/schema.ts";
@@ -617,12 +617,7 @@ export class KnowledgeRefs {
     }
   }
 
-  #card(
-    n: RefNotice,
-    d: Pick<Doc, "title" | "class" | "link">,
-    stat: string,
-    token: ReturnType<typeof issueCardToken>,
-  ) {
+  #card(n: RefNotice, d: Pick<Doc, "title" | "class" | "link">, stat: string, token: CardToken) {
     const cls = d.class === "restricted" ? "restricted" : "group-safe";
     return {
       form: "approval",
@@ -653,26 +648,22 @@ export class KnowledgeRefs {
     const owner = this.#o.owner;
     if (!owner) return;
     const stat = await this.#stat(n);
-    const box: { token?: ReturnType<typeof issueCardToken> } = {};
-    const r = await owner.sendCard((chatId) => {
-      box.token = issueCardToken(this.#o.db, {
-        purpose: "knowledge",
-        refId: n.noticeId,
-        chatId,
-        choices: KNOWLEDGE_CHOICES,
-        ttlMs: NOTICE_TTL_MS,
-        now: this.#now(),
-      });
-      return this.#card(n, d, stat, box.token);
+    const r = await sendOwnerCard({
+      db: this.#o.db,
+      owner,
+      purpose: "knowledge",
+      refId: n.noticeId,
+      choices: KNOWLEDGE_CHOICES,
+      ttlMs: NOTICE_TTL_MS,
+      now: () => this.#now(),
+      render: (token) => this.#card(n, d, stat, token),
+      onSent: (sent) => {
+        this.#o.db
+          .prepare("UPDATE knowledge_ref_notices SET chat_id = ?, message_id = ? WHERE notice_id = ?")
+          .run(sent.chatId, sent.messageId, n.noticeId);
+      },
     });
-    if (!r.ok || !box.token) {
-      this.#o.log?.(`knowledge: notice ${n.noticeId} not sent: ${r.ok ? "no token" : r.reason}`);
-      return;
-    }
-    bindCardToken(this.#o.db, box.token, r.sent.messageId);
-    this.#o.db
-      .prepare("UPDATE knowledge_ref_notices SET chat_id = ?, message_id = ? WHERE notice_id = ?")
-      .run(r.sent.chatId, r.sent.messageId, n.noticeId);
+    if (!r.ok) this.#o.log?.(`knowledge: notice ${n.noticeId} not sent: ${r.reason ?? "no token"}`);
   }
 
   /**
@@ -777,24 +768,21 @@ export class KnowledgeRefs {
     } else return;
     const out = this.#o.out;
     if (!out || !n.chatId || !n.messageId) return;
-    const token = issueCardToken(db, {
+    await resolveOwnerCard({
+      db,
+      out,
       purpose: "knowledge",
       refId: n.noticeId,
       chatId: n.chatId,
-      choices: [],
-      ttlMs: 0,
+      messageId: n.messageId,
       now: at,
+      render: (token) => this.#card(n, doc, "", token),
+      resolved,
+      outcome,
+      dmWith: this.#o.ownerId?.() ?? "",
+      log: (why) => this.#o.log?.(`knowledge: card ${n.messageId} not resolved: ${why}`),
+      quietRefusal: true,
     });
-    try {
-      await out.edit(
-        n.chatId,
-        n.messageId,
-        { ...this.#card(n, doc, "", token), buttons: [], resolved, outcome },
-        { dmWith: this.#o.ownerId?.() ?? "" },
-      );
-    } catch (err) {
-      this.#o.log?.(`knowledge: card ${n.messageId} not resolved: ${(err as Error).message}`);
-    }
   }
 
   #now(): Date {

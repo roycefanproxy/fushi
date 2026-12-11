@@ -30,6 +30,7 @@ import { bindCardToken, issueCardToken } from "../adapter/cards.ts";
 import type { CardButton, CardToken, OutboundMessage } from "../adapter/contract.ts";
 import type { ChatOut, SendOutcome } from "../adapter/membership.ts";
 import type { OwnerDm } from "../adapter/owner.ts";
+import { sendOwnerCard } from "../adapter/owner-card.ts";
 import type { AuditLog } from "../audit/index.ts";
 import type { Paths } from "../config/load.ts";
 import { isLocalRemote, type ResolvedRepo } from "../config/schema.ts";
@@ -1154,19 +1155,16 @@ export class Clones {
           : `${using.length} coding session${using.length === 1 ? "" : "s"} still use${using.length === 1 ? "s" : ""} it`
       }; its repo memory stays.`,
     ];
-    const last: { token?: CardToken } = {};
-    const r = await this.#o.owner.sendCard((chatId) => {
-      last.token = issueCardToken(this.#o.db, {
-        purpose: "repos",
-        refId: cardId,
-        chatId,
-        choices: buttons.map((b) => b.choice),
-        ttlMs: 7 * DAY,
-        now: this.#now(),
-      });
-      return this.#card(`Delete ${row.repoId}'s clone?`, row.repoId, reasons, last.token, buttons);
+    await sendOwnerCard({
+      db: this.#o.db,
+      owner: this.#o.owner,
+      purpose: "repos",
+      refId: cardId,
+      choices: buttons.map((b) => b.choice),
+      ttlMs: 7 * DAY,
+      now: () => this.#now(),
+      render: (token) => this.#card(`Delete ${row.repoId}'s clone?`, row.repoId, reasons, token, buttons),
     });
-    if (r.ok && last.token) bindCardToken(this.#o.db, last.token, r.sent.messageId);
   }
 
   #card(

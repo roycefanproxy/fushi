@@ -25,6 +25,7 @@ import { bindCardToken, issueCardToken } from "../adapter/cards.ts";
 import type { ApprovalOutcome, CardButton, CardToken, OutboundMessage } from "../adapter/contract.ts";
 import type { ChatOut, SendOutcome } from "../adapter/membership.ts";
 import type { OwnerDm } from "../adapter/owner.ts";
+import { sendOwnerCard } from "../adapter/owner-card.ts";
 import type { AuditLog } from "../audit/index.ts";
 import type { ResolvedRepo } from "../config/schema.ts";
 import type { ToolResult } from "../manifests/run.ts";
@@ -439,30 +440,24 @@ export class ApprovalDesk {
     if (current?.status !== "pending") return;
     if (current.kind === "job" && (await this.#sendJobToGroup(current))) return;
     const ttlMs = Math.max(0, Date.parse(current.expiresAt) - this.#now().getTime());
-    const last: { token?: CardToken } = {};
-    let r: SendOutcome;
-    try {
-      r = await this.#o.owner.sendCard((chatId) => {
-        last.token = issueCardToken(this.#o.db, {
-          purpose: "approval",
-          refId: current.approvalId,
-          chatId,
-          choices: current.kind === "job" ? JOB_CHOICES : APPROVAL_CHOICES,
-          hash: current.actionHash,
-          ttlMs,
-          now: this.#now(),
-        });
-        return this.#cardMessage(current, last.token);
-      });
-    } catch (err) {
-      r = { ok: false, reason: (err as Error).message };
-    }
-    if (!r.ok || !last.token) {
-      this.#owed(current, r.ok ? "no token" : r.reason);
-      return;
-    }
-    bindCardToken(this.#o.db, last.token, r.sent.messageId);
-    this.#audit("approval.card", "sent", { approvalId: a.approvalId, messageId: r.sent.messageId });
+    const r = await sendOwnerCard({
+      db: this.#o.db,
+      owner: this.#o.owner,
+      purpose: "approval",
+      refId: current.approvalId,
+      choices: current.kind === "job" ? JOB_CHOICES : APPROVAL_CHOICES,
+      hash: current.actionHash,
+      ttlMs,
+      now: () => this.#now(),
+      render: (token) => this.#cardMessage(current, token),
+      catchThrows: true,
+      audit: {
+        log: this.#o.audit,
+        kind: "approval.card",
+        sent: { decision: "sent", refs: (sent) => ({ approvalId: a.approvalId, messageId: sent.messageId }) },
+      },
+    });
+    if (!r.ok) this.#owed(current, r.reason ?? "no token");
   }
 
   /**

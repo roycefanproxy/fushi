@@ -12,10 +12,10 @@ import { randomBytes } from "node:crypto";
 import { readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, posix } from "node:path";
-import { bindCardToken, issueCardToken } from "../adapter/cards.ts";
-import type { CardButton, OutboundMessage } from "../adapter/contract.ts";
+import type { CardButton, CardToken, OutboundMessage } from "../adapter/contract.ts";
 import type { ChatOut } from "../adapter/membership.ts";
 import type { OwnerDm } from "../adapter/owner.ts";
+import { resolveOwnerCard, sendOwnerCard } from "../adapter/owner-card.ts";
 import type { AuditLog } from "../audit/index.ts";
 import type { PersonaConfig } from "../config/schema.ts";
 import {
@@ -395,7 +395,7 @@ export class SkillSources {
     return { skills, added, removed, scripts, tools, flags, stat };
   }
 
-  #card(o: SkillOffer, token: ReturnType<typeof issueCardToken>): OutboundMessage & { form: "approval" } {
+  #card(o: SkillOffer, token: CardToken): OutboundMessage & { form: "approval" } {
     const s = o.summary;
     const list = (xs: readonly string[], n = 12) =>
       xs.length === 0
@@ -428,36 +428,31 @@ export class SkillSources {
   }
 
   async #sendCard(o: SkillOffer): Promise<void> {
-    const box: { token?: ReturnType<typeof issueCardToken> } = {};
-    const r = await this.#o.owner.sendCard((chatId) => {
-      box.token = issueCardToken(this.#o.db, {
-        purpose: "skills",
-        refId: o.offerId,
-        chatId,
-        choices: SKILLS_CHOICES,
-        ttlMs: 14 * 24 * 3600_000,
-        now: this.#now(),
-      });
-      return this.#card(o, box.token);
-    });
-    if (!r.ok || !box.token) {
-      this.#log(`card for ${o.offerId} not sent: ${r.ok ? "no token" : r.reason}`);
-      return;
-    }
-    bindCardToken(this.#o.db, box.token, r.sent.messageId);
-    setOfferCard(this.#o.db, o.offerId, r.sent.chatId, r.sent.messageId);
-    this.#o.audit.write({
-      actor: "fushid",
-      kind: "skills.offer",
-      decision: "card_sent",
-      refs: {
-        offerId: o.offerId,
-        source: o.sourceId,
-        from: o.fromCommit ?? null,
-        to: o.toCommit,
-        flags: o.summary.flags,
+    const r = await sendOwnerCard({
+      db: this.#o.db,
+      owner: this.#o.owner,
+      purpose: "skills",
+      refId: o.offerId,
+      choices: SKILLS_CHOICES,
+      ttlMs: 14 * 24 * 3600_000,
+      now: () => this.#now(),
+      render: (token) => this.#card(o, token),
+      onSent: (sent) => setOfferCard(this.#o.db, o.offerId, sent.chatId, sent.messageId),
+      audit: {
+        log: this.#o.audit,
+        kind: "skills.offer",
+        sent: {
+          refs: () => ({
+            offerId: o.offerId,
+            source: o.sourceId,
+            from: o.fromCommit ?? null,
+            to: o.toCommit,
+            flags: o.summary.flags,
+          }),
+        },
       },
     });
+    if (!r.ok) this.#log(`card for ${o.offerId} not sent: ${r.reason ?? "no token"}`);
   }
 
   async #resolveCard(
@@ -468,24 +463,21 @@ export class SkillSources {
     const out = this.#o.out;
     const cur = getOffer(this.#o.db, o.offerId) ?? o;
     if (!out || cur.chatId === undefined || cur.messageId === undefined) return;
-    const token = issueCardToken(this.#o.db, {
+    await resolveOwnerCard({
+      db: this.#o.db,
+      out,
       purpose: "skills",
       refId: o.offerId,
       chatId: cur.chatId,
-      choices: [],
-      ttlMs: 0,
+      messageId: cur.messageId,
       now: this.#now(),
+      render: (token) => this.#card(cur, token),
+      resolved,
+      outcome,
+      dmWith: this.#o.ownerId(),
+      log: (why) => this.#log(`card ${cur.messageId} not resolved: ${why}`),
+      quietRefusal: true,
     });
-    try {
-      await out.edit(
-        cur.chatId,
-        cur.messageId,
-        { ...this.#card(cur, token), buttons: [], resolved, outcome },
-        { dmWith: this.#o.ownerId() },
-      );
-    } catch (err) {
-      this.#log(`card ${cur.messageId} not resolved: ${(err as Error).message}`);
-    }
   }
 
   /** The owner's click on an update card (the intake checked the owner and the token). */

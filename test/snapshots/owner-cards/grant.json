@@ -1,0 +1,922 @@
+{
+  "outcomes": [
+    {
+      "requestId": "request_1",
+      "d": {
+        "granted": "session"
+      }
+    },
+    {
+      "requestId": "request_3",
+      "d": {
+        "granted": false,
+        "reason": "Not granted: the session read outside content after this card was sent.",
+        "again": true
+      }
+    },
+    {
+      "requestId": "request_4",
+      "d": {
+        "granted": false,
+        "reason": "The owner said No."
+      }
+    },
+    {
+      "requestId": "request_5",
+      "d": {
+        "granted": "session"
+      }
+    },
+    {
+      "requestId": "request_7",
+      "d": {
+        "granted": false,
+        "reason": "The owner's card couldn't be sent (failed: send timed out)."
+      }
+    },
+    {
+      "requestId": "request_8",
+      "d": {
+        "granted": false,
+        "reason": "The owner's card couldn't be sent (send blew up)."
+      }
+    }
+  ],
+  "scope": [
+    "s1",
+    "s6"
+  ],
+  "sent": [
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-1",
+      "to": "owner",
+      "message": {
+        "form": "approval",
+        "title": "Let this session write in `~/notes`?",
+        "summary": "Session s1 wants to write `~/notes/x.md` (from `Write`). Owner sessions write only their own places unless you grant a folder.",
+        "action": "~/notes",
+        "reasons": [
+          "This folder, this session: until the session ends.",
+          "Always for this folder: every owner session, until you revoke it (`/fushi grants`).",
+          "Always, and its files are mine: the same, and reading the folder keeps a conversation clean (only for a folder whose contents you'd vouch for: what a session copies in reads as yours too).",
+          "A grant covers the folder and everything under it, except git folders and the places that run later as you (shell start-up files, LaunchAgents, SSH and git settings)."
+        ],
+        "token": {
+          "purpose": "grant",
+          "refId": "request_1",
+          "hash": "0f636aed13acb7bdc5ffffed3cbb8a24e704f4f9b898f1743979134d8a30be18",
+          "nonce": "<nonce 1>"
+        },
+        "buttons": [
+          {
+            "label": "This folder, this session",
+            "choice": "session",
+            "style": "primary"
+          },
+          {
+            "label": "Always for this folder",
+            "choice": "always"
+          },
+          {
+            "label": "Always, and its files are mine",
+            "choice": "trusted"
+          },
+          {
+            "label": "No",
+            "choice": "deny",
+            "style": "danger"
+          }
+        ]
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-1",
+      "message": {
+        "form": "approval",
+        "title": "Let this session write in `~/notes`?",
+        "summary": "Session s1 wants to write `~/notes/x.md` (from `Write`). Owner sessions write only their own places unless you grant a folder.",
+        "action": "~/notes",
+        "reasons": [
+          "This folder, this session: until the session ends.",
+          "Always for this folder: every owner session, until you revoke it (`/fushi grants`).",
+          "Always, and its files are mine: the same, and reading the folder keeps a conversation clean (only for a folder whose contents you'd vouch for: what a session copies in reads as yours too).",
+          "A grant covers the folder and everything under it, except git folders and the places that run later as you (shell start-up files, LaunchAgents, SSH and git settings)."
+        ],
+        "token": {
+          "purpose": "grant",
+          "refId": "request_1",
+          "hash": "0f636aed13acb7bdc5ffffed3cbb8a24e704f4f9b898f1743979134d8a30be18",
+          "nonce": "<nonce 2>"
+        },
+        "buttons": [
+          {
+            "label": "This folder, this session",
+            "choice": "session",
+            "style": "primary"
+          },
+          {
+            "label": "Always for this folder",
+            "choice": "always"
+          },
+          {
+            "label": "Always, and its files are mine",
+            "choice": "trusted"
+          },
+          {
+            "label": "No",
+            "choice": "deny",
+            "style": "danger"
+          }
+        ]
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-1",
+      "message": {
+        "form": "approval",
+        "title": "Let this session write in `~/notes`?",
+        "summary": "Session s1 wants to write `~/notes/x.md` (from `Write`). Owner sessions write only their own places unless you grant a folder.",
+        "action": "~/notes",
+        "reasons": [
+          "This folder, this session: until the session ends.",
+          "Always for this folder: every owner session, until you revoke it (`/fushi grants`).",
+          "Always, and its files are mine: the same, and reading the folder keeps a conversation clean (only for a folder whose contents you'd vouch for: what a session copies in reads as yours too).",
+          "A grant covers the folder and everything under it, except git folders and the places that run later as you (shell start-up files, LaunchAgents, SSH and git settings)."
+        ],
+        "token": {
+          "purpose": "grant",
+          "refId": "request_1",
+          "hash": "cdbf4bc23363adcd1b073ae6afc7ed8f8e90a38a0c3052151932759a6ea04b75",
+          "nonce": "<nonce 3>"
+        },
+        "buttons": [],
+        "resolved": "This session may write in ~/notes until it ends",
+        "outcome": "approved"
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-2",
+      "to": "owner",
+      "message": {
+        "form": "approval",
+        "title": "Let this session write in `~/docs`?",
+        "summary": "Session s2 wants to write `~/docs/x.md` (from `Write`). Owner sessions write only their own places unless you grant a folder.",
+        "action": "~/docs",
+        "reasons": [
+          "This folder, this session: until the session ends.",
+          "Always for this folder: every owner session, until you revoke it (`/fushi grants`).",
+          "Always, and its files are mine: the same, and reading the folder keeps a conversation clean (only for a folder whose contents you'd vouch for: what a session copies in reads as yours too).",
+          "A grant covers the folder and everything under it, except git folders and the places that run later as you (shell start-up files, LaunchAgents, SSH and git settings)."
+        ],
+        "token": {
+          "purpose": "grant",
+          "refId": "request_3",
+          "hash": "b55b0cb70aef32689adf9e656c5a1207d778b0876abf04a3b0616238edc7291d",
+          "nonce": "<nonce 4>"
+        },
+        "buttons": [
+          {
+            "label": "This folder, this session",
+            "choice": "session",
+            "style": "primary"
+          },
+          {
+            "label": "Always for this folder",
+            "choice": "always"
+          },
+          {
+            "label": "Always, and its files are mine",
+            "choice": "trusted"
+          },
+          {
+            "label": "No",
+            "choice": "deny",
+            "style": "danger"
+          }
+        ]
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-2",
+      "message": {
+        "form": "approval",
+        "title": "Let this session write in `~/docs`?",
+        "summary": "Session s2 wants to write `~/docs/x.md` (from `Write`). Owner sessions write only their own places unless you grant a folder.",
+        "action": "~/docs",
+        "reasons": [
+          "This folder, this session: until the session ends.",
+          "Always for this folder: every owner session, until you revoke it (`/fushi grants`).",
+          "Always, and its files are mine: the same, and reading the folder keeps a conversation clean (only for a folder whose contents you'd vouch for: what a session copies in reads as yours too).",
+          "A grant covers the folder and everything under it, except git folders and the places that run later as you (shell start-up files, LaunchAgents, SSH and git settings)."
+        ],
+        "token": {
+          "purpose": "grant",
+          "refId": "request_3",
+          "hash": "b95d70ef291d05adec88e56be16d04ab854080318ed1b5f904ff464aaadc9ed4",
+          "nonce": "<nonce 5>"
+        },
+        "buttons": [],
+        "resolved": "Not granted: the session read outside content after this card was sent; it asks again",
+        "outcome": "cancelled"
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-3",
+      "to": "owner",
+      "message": {
+        "form": "approval",
+        "title": "Let this session write in `~/a`?",
+        "summary": "Session s3 wants to write `~/a/x.md` (from `Write`). Owner sessions write only their own places unless you grant a folder.",
+        "action": "~/a",
+        "reasons": [
+          "This folder, this session: until the session ends.",
+          "Always for this folder: every owner session, until you revoke it (`/fushi grants`).",
+          "Always, and its files are mine: the same, and reading the folder keeps a conversation clean (only for a folder whose contents you'd vouch for: what a session copies in reads as yours too).",
+          "A grant covers the folder and everything under it, except git folders and the places that run later as you (shell start-up files, LaunchAgents, SSH and git settings)."
+        ],
+        "token": {
+          "purpose": "grant",
+          "refId": "request_4",
+          "hash": "14a191c18049beeb87ed3b02d9a7b3454b1e162f2b481cab3dd647421215f01e",
+          "nonce": "<nonce 6>"
+        },
+        "buttons": [
+          {
+            "label": "This folder, this session",
+            "choice": "session",
+            "style": "primary"
+          },
+          {
+            "label": "Always for this folder",
+            "choice": "always"
+          },
+          {
+            "label": "Always, and its files are mine",
+            "choice": "trusted"
+          },
+          {
+            "label": "No",
+            "choice": "deny",
+            "style": "danger"
+          }
+        ]
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-4",
+      "to": "owner",
+      "message": {
+        "form": "approval",
+        "title": "Let this session write in `~/a`?",
+        "summary": "Session s6 wants to write `~/a/x.md` (from `Write`). Owner sessions write only their own places unless you grant a folder.",
+        "action": "~/a",
+        "reasons": [
+          "This folder, this session: until the session ends.",
+          "Always for this folder: every owner session, until you revoke it (`/fushi grants`).",
+          "Always, and its files are mine: the same, and reading the folder keeps a conversation clean (only for a folder whose contents you'd vouch for: what a session copies in reads as yours too).",
+          "A grant covers the folder and everything under it, except git folders and the places that run later as you (shell start-up files, LaunchAgents, SSH and git settings)."
+        ],
+        "token": {
+          "purpose": "grant",
+          "refId": "request_5",
+          "hash": "9523505558ae7289f6a85d65edde79920c8893408aae0c648b4100814b58305f",
+          "nonce": "<nonce 8>"
+        },
+        "buttons": [
+          {
+            "label": "This folder, this session",
+            "choice": "session",
+            "style": "primary"
+          },
+          {
+            "label": "Always for this folder",
+            "choice": "always"
+          },
+          {
+            "label": "Always, and its files are mine",
+            "choice": "trusted"
+          },
+          {
+            "label": "No",
+            "choice": "deny",
+            "style": "danger"
+          }
+        ]
+      }
+    }
+  ],
+  "audit": [
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "grant.requested",
+      "decision": "card",
+      "reason": null,
+      "refs": {
+        "requestId": "request_1",
+        "sessionId": "s1",
+        "folder": "<dir>/home/notes",
+        "target": "<dir>/home/notes/x.md",
+        "source": "Write"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "chat.owner_dm",
+      "decision": "recorded",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-1",
+        "form": "approval"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "grant.card",
+      "decision": "sent",
+      "reason": null,
+      "refs": {
+        "requestId": "request_1",
+        "messageId": "fake:sent-1"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-1",
+        "purpose": "grant",
+        "refId": "request_1",
+        "choice": "session"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "grant.granted",
+      "decision": "session",
+      "reason": null,
+      "refs": {
+        "requestId": "request_1",
+        "choice": "session",
+        "sessionId": "s1",
+        "folder": "<dir>/home/notes",
+        "grantId": "grant_2"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "rejected",
+      "reason": "already-used",
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-1",
+        "purpose": "grant",
+        "refId": "request_1",
+        "choice": "session"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "grant.decision",
+      "decision": "ignored",
+      "reason": "decided already",
+      "refs": {
+        "requestId": "request_1",
+        "choice": "always"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "grant.decision",
+      "decision": "ignored",
+      "reason": "unknown request",
+      "refs": {
+        "requestId": "request_nope",
+        "choice": "deny"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "grant.requested",
+      "decision": "card",
+      "reason": null,
+      "refs": {
+        "requestId": "request_3",
+        "sessionId": "s2",
+        "folder": "<dir>/home/docs",
+        "target": "<dir>/home/docs/x.md",
+        "source": "Write"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "grant.card",
+      "decision": "sent",
+      "reason": null,
+      "refs": {
+        "requestId": "request_3",
+        "messageId": "fake:sent-2"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "grant.decision",
+      "decision": "ignored",
+      "reason": "unknown choice",
+      "refs": {
+        "requestId": "request_3",
+        "choice": "bogus"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-2",
+        "purpose": "grant",
+        "refId": "request_3",
+        "choice": "always"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "grant.decision",
+      "decision": "decide_again",
+      "reason": "the session read outside content after this card was sent",
+      "refs": {
+        "requestId": "request_3",
+        "choice": "always",
+        "sessionId": "s2",
+        "folder": "<dir>/home/docs"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "grant.requested",
+      "decision": "card",
+      "reason": null,
+      "refs": {
+        "requestId": "request_4",
+        "sessionId": "s3",
+        "folder": "<dir>/home/a",
+        "target": "<dir>/home/a/x.md",
+        "source": "Write"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "grant.card",
+      "decision": "sent",
+      "reason": null,
+      "refs": {
+        "requestId": "request_4",
+        "messageId": "fake:sent-3"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-3",
+        "purpose": "grant",
+        "refId": "request_4",
+        "choice": "deny"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "grant.decision",
+      "decision": "denied",
+      "reason": null,
+      "refs": {
+        "requestId": "request_4",
+        "choice": "deny",
+        "sessionId": "s3",
+        "folder": "<dir>/home/a"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "grant.requested",
+      "decision": "card",
+      "reason": null,
+      "refs": {
+        "requestId": "request_5",
+        "sessionId": "s6",
+        "folder": "<dir>/home/a",
+        "target": "<dir>/home/a/x.md",
+        "source": "Write"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "grant.card",
+      "decision": "sent",
+      "reason": null,
+      "refs": {
+        "requestId": "request_5",
+        "messageId": "fake:sent-4"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-4",
+        "purpose": "grant",
+        "refId": "request_5",
+        "choice": "session"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "grant.granted",
+      "decision": "session",
+      "reason": null,
+      "refs": {
+        "requestId": "request_5",
+        "choice": "session",
+        "sessionId": "s6",
+        "folder": "<dir>/home/a",
+        "grantId": "grant_6"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "grant.requested",
+      "decision": "card",
+      "reason": null,
+      "refs": {
+        "requestId": "request_7",
+        "sessionId": "s4",
+        "folder": "<dir>/home/b",
+        "target": "<dir>/home/b/x.md",
+        "source": "Write"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "grant.card",
+      "decision": "failed",
+      "reason": "failed: send timed out",
+      "refs": {
+        "requestId": "request_7"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "grant.requested",
+      "decision": "card",
+      "reason": null,
+      "refs": {
+        "requestId": "request_8",
+        "sessionId": "s5",
+        "folder": "<dir>/home/b",
+        "target": "<dir>/home/b/x.md",
+        "source": "Write"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "grant.card",
+      "decision": "failed",
+      "reason": "send blew up",
+      "refs": {
+        "requestId": "request_8"
+      }
+    }
+  ],
+  "cardTokens": [
+    {
+      "nonce": "<nonce 1>",
+      "purpose": "grant",
+      "ref_id": "request_1",
+      "hash": "0f636aed13acb7bdc5ffffed3cbb8a24e704f4f9b898f1743979134d8a30be18",
+      "choices": "[\"session\",\"always\",\"trusted\",\"deny\"]",
+      "chat_id": "",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 2>",
+      "purpose": "grant",
+      "ref_id": "request_1",
+      "hash": "0f636aed13acb7bdc5ffffed3cbb8a24e704f4f9b898f1743979134d8a30be18",
+      "choices": "[\"session\",\"always\",\"trusted\",\"deny\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-1",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": "2026-12-01T09:00:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "session"
+    },
+    {
+      "nonce": "<nonce 3>",
+      "purpose": "grant",
+      "ref_id": "request_1",
+      "hash": "cdbf4bc23363adcd1b073ae6afc7ed8f8e90a38a0c3052151932759a6ea04b75",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 4>",
+      "purpose": "grant",
+      "ref_id": "request_3",
+      "hash": "b55b0cb70aef32689adf9e656c5a1207d778b0876abf04a3b0616238edc7291d",
+      "choices": "[\"session\",\"always\",\"trusted\",\"deny\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-2",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": "2026-12-01T09:00:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "always"
+    },
+    {
+      "nonce": "<nonce 5>",
+      "purpose": "grant",
+      "ref_id": "request_3",
+      "hash": "b95d70ef291d05adec88e56be16d04ab854080318ed1b5f904ff464aaadc9ed4",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 6>",
+      "purpose": "grant",
+      "ref_id": "request_4",
+      "hash": "14a191c18049beeb87ed3b02d9a7b3454b1e162f2b481cab3dd647421215f01e",
+      "choices": "[\"session\",\"always\",\"trusted\",\"deny\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-3",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": "2026-12-01T09:00:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "deny"
+    },
+    {
+      "nonce": "<nonce 7>",
+      "purpose": "grant",
+      "ref_id": "request_4",
+      "hash": "672d3b4182b415f8c3c0998e4af0eaff2ad22f24c734a0b2195f798c0c868ec4",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 8>",
+      "purpose": "grant",
+      "ref_id": "request_5",
+      "hash": "9523505558ae7289f6a85d65edde79920c8893408aae0c648b4100814b58305f",
+      "choices": "[\"session\",\"always\",\"trusted\",\"deny\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-4",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": "2026-12-01T09:00:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "session"
+    },
+    {
+      "nonce": "<nonce 9>",
+      "purpose": "grant",
+      "ref_id": "request_5",
+      "hash": "c4e1f8a85834c4d663e7c23e9535c665d5709119bca05b0d8fe9d4f78b76193e",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 10>",
+      "purpose": "grant",
+      "ref_id": "request_7",
+      "hash": "c929681440d44a47d0e4c1402e3c0629c8ebd1891d5ddbf5aef8a9a84313b278",
+      "choices": "[\"session\",\"always\",\"trusted\",\"deny\"]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 11>",
+      "purpose": "grant",
+      "ref_id": "request_8",
+      "hash": "a09a13091559e887ab0e4889b7e10f224335592b2b871ff4f8fbfebf1d939941",
+      "choices": "[\"session\",\"always\",\"trusted\",\"deny\"]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    }
+  ],
+  "tables": {
+    "write_grant_requests": [
+      {
+        "request_id": "request_1",
+        "session_id": "s1",
+        "folder": "<dir>/home/notes",
+        "target": "<dir>/home/notes/x.md",
+        "source": "Write",
+        "outside_content": 0,
+        "status": "session",
+        "reason": null,
+        "chat_id": "fake:dm",
+        "message_id": "fake:sent-1",
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "decided_at": "2026-12-01T09:00:00.000Z",
+        "decided_by": "fake:owner"
+      },
+      {
+        "request_id": "request_3",
+        "session_id": "s2",
+        "folder": "<dir>/home/docs",
+        "target": "<dir>/home/docs/x.md",
+        "source": "Write",
+        "outside_content": 0,
+        "status": "cancelled",
+        "reason": "marked since the card",
+        "chat_id": "fake:dm",
+        "message_id": "fake:sent-2",
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "decided_at": "2026-12-01T09:00:00.000Z",
+        "decided_by": "fake:owner"
+      },
+      {
+        "request_id": "request_4",
+        "session_id": "s3",
+        "folder": "<dir>/home/a",
+        "target": "<dir>/home/a/x.md",
+        "source": "Write",
+        "outside_content": 0,
+        "status": "denied",
+        "reason": null,
+        "chat_id": "fake:dm",
+        "message_id": "fake:sent-3",
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "decided_at": "2026-12-01T09:00:00.000Z",
+        "decided_by": "fake:owner"
+      },
+      {
+        "request_id": "request_5",
+        "session_id": "s6",
+        "folder": "<dir>/home/a",
+        "target": "<dir>/home/a/x.md",
+        "source": "Write",
+        "outside_content": 0,
+        "status": "session",
+        "reason": null,
+        "chat_id": "fake:dm",
+        "message_id": "fake:sent-4",
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "decided_at": "2026-12-01T09:00:00.000Z",
+        "decided_by": "fake:owner"
+      },
+      {
+        "request_id": "request_7",
+        "session_id": "s4",
+        "folder": "<dir>/home/b",
+        "target": "<dir>/home/b/x.md",
+        "source": "Write",
+        "outside_content": 0,
+        "status": "cancelled",
+        "reason": "card not sent",
+        "chat_id": null,
+        "message_id": null,
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "decided_at": "2026-12-01T09:00:00.000Z",
+        "decided_by": "fushid"
+      },
+      {
+        "request_id": "request_8",
+        "session_id": "s5",
+        "folder": "<dir>/home/b",
+        "target": "<dir>/home/b/x.md",
+        "source": "Write",
+        "outside_content": 0,
+        "status": "cancelled",
+        "reason": "card not sent",
+        "chat_id": null,
+        "message_id": null,
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "decided_at": "2026-12-01T09:00:00.000Z",
+        "decided_by": "fushid"
+      }
+    ],
+    "write_grants": [
+      {
+        "grant_id": "grant_2",
+        "folder": "<dir>/home/notes",
+        "scope": "session",
+        "session_id": "s1",
+        "request_id": "request_1",
+        "granted_at": "2026-12-01T09:00:00.000Z",
+        "granted_by": "fake:owner",
+        "revoked_at": null,
+        "revoked_by": null,
+        "trusted": 0
+      },
+      {
+        "grant_id": "grant_6",
+        "folder": "<dir>/home/a",
+        "scope": "session",
+        "session_id": "s6",
+        "request_id": "request_5",
+        "granted_at": "2026-12-01T09:00:00.000Z",
+        "granted_by": "fake:owner",
+        "revoked_at": null,
+        "revoked_by": null,
+        "trusted": 0
+      }
+    ]
+  },
+  "logs": [
+    "owner DM: recorded fake:dm from a approval sent by the owner's ID",
+    "write grants: card fake:sent-3 not resolved: failed: edit timed out",
+    "write grants: card fake:sent-4 not resolved: edit blew up"
+  ]
+}

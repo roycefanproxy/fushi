@@ -1,0 +1,998 @@
+{
+  "lines": [],
+  "killed": [
+    "s-w2"
+  ],
+  "sent": [
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-1",
+      "to": "owner",
+      "message": {
+        "form": "approval",
+        "title": "\"x\" has been quiet for 7 days",
+        "summary": "repo mono · branch fushi/w1 · brief b-w1",
+        "action": "<dir>/trees/w1",
+        "reasons": [
+          "No turn, no message and no PR change since 2026-12-01 09:00.",
+          "Unanswered, it closes in 3 days (its worktree removed if clean)."
+        ],
+        "token": {
+          "purpose": "coding",
+          "refId": "idle:w1",
+          "hash": "f0460ddc7264f93fd52f136254dbc8f91a3f99fd97aaecee261de4221c62346c",
+          "nonce": "<nonce 1>"
+        },
+        "buttons": [
+          {
+            "label": "Close",
+            "choice": "close",
+            "style": "danger"
+          },
+          {
+            "label": "Keep 7 more days",
+            "choice": "keep"
+          }
+        ]
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-1",
+      "message": {
+        "form": "approval",
+        "title": "\"x\" has been quiet for 7 days",
+        "summary": "repo mono · branch fushi/w1 · brief b-w1",
+        "action": "<dir>/trees/w1",
+        "reasons": [
+          "No turn, no message and no PR change since 2026-12-01 09:00.",
+          "Unanswered, it closes in 3 days (its worktree removed if clean)."
+        ],
+        "token": {
+          "purpose": "coding",
+          "refId": "idle:w1",
+          "hash": "f0460ddc7264f93fd52f136254dbc8f91a3f99fd97aaecee261de4221c62346c",
+          "nonce": "<nonce 2>"
+        },
+        "buttons": [
+          {
+            "label": "Close",
+            "choice": "close",
+            "style": "danger"
+          },
+          {
+            "label": "Keep 7 more days",
+            "choice": "keep"
+          }
+        ]
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-2",
+      "to": "owner",
+      "message": {
+        "form": "approval",
+        "title": "\"x\" has been quiet for 7 days",
+        "summary": "repo mono · branch fushi/w2 · brief b-w2",
+        "action": "<dir>/trees/w2",
+        "reasons": [
+          "No turn, no message and no PR change since 2026-12-01 09:00.",
+          "Unanswered, it closes in 3 days (its worktree removed if clean)."
+        ],
+        "token": {
+          "purpose": "coding",
+          "refId": "idle:w2",
+          "hash": "0e88116375e239183fadf355b7ba89404bb12124dbfadcbe2dbcff43531c4647",
+          "nonce": "<nonce 3>"
+        },
+        "buttons": [
+          {
+            "label": "Close",
+            "choice": "close",
+            "style": "danger"
+          },
+          {
+            "label": "Keep 7 more days",
+            "choice": "keep"
+          }
+        ]
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-1",
+      "message": {
+        "form": "approval",
+        "title": "Coding",
+        "summary": "repo mono · branch fushi/w1 · brief b-w1",
+        "action": "<dir>/trees/w1",
+        "reasons": [],
+        "token": {
+          "purpose": "coding",
+          "refId": "idle:w1",
+          "hash": "7ce73de4d19063f843fd9172034cc509742fa27c964aa3ae502c10fc2268f571",
+          "nonce": "<nonce 4>"
+        },
+        "buttons": [],
+        "resolved": "Kept for 7 more days.",
+        "outcome": "cancelled"
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-1",
+      "message": {
+        "form": "approval",
+        "title": "Coding",
+        "summary": "repo mono · branch fushi/w1 · brief b-w1",
+        "action": "<dir>/trees/w1",
+        "reasons": [],
+        "token": {
+          "purpose": "coding",
+          "refId": "idle:w1",
+          "hash": "7ce73de4d19063f843fd9172034cc509742fa27c964aa3ae502c10fc2268f571",
+          "nonce": "<nonce 5>"
+        },
+        "buttons": [],
+        "resolved": "Kept for 7 more days.",
+        "outcome": "cancelled"
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-2",
+      "message": {
+        "form": "approval",
+        "title": "Coding",
+        "summary": "repo mono · branch fushi/w2 · brief b-w2",
+        "action": "<dir>/trees/w2",
+        "reasons": [],
+        "token": {
+          "purpose": "coding",
+          "refId": "idle:w2",
+          "hash": "8f795ba82b787753c1a184a12e38af521ba693d9178dea15807bf34e52296680",
+          "nonce": "<nonce 6>"
+        },
+        "buttons": [],
+        "resolved": "Kept for 7 more days.",
+        "outcome": "cancelled"
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-2",
+      "message": {
+        "form": "approval",
+        "title": "Coding",
+        "summary": "repo mono · branch fushi/w2 · brief b-w2",
+        "action": "<dir>/trees/w2",
+        "reasons": [],
+        "token": {
+          "purpose": "coding",
+          "refId": "idle:w2",
+          "hash": "8f795ba82b787753c1a184a12e38af521ba693d9178dea15807bf34e52296680",
+          "nonce": "<nonce 7>"
+        },
+        "buttons": [],
+        "resolved": "✓ Closed.",
+        "outcome": "approved"
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-3",
+      "to": "owner",
+      "message": {
+        "form": "approval",
+        "title": "\"x\" has been quiet for 7 days",
+        "summary": "repo mono · branch fushi/w3 · brief b-w3",
+        "action": "<dir>/trees/w3",
+        "reasons": [
+          "No turn, no message and no PR change since 2026-12-08 09:01.",
+          "Unanswered, it closes in 3 days (its worktree removed if clean)."
+        ],
+        "token": {
+          "purpose": "coding",
+          "refId": "idle:w3",
+          "hash": "b3ee8f684372aa862fd3bc1f55c9e87a993fe08f27cf0aba2750e55306262464",
+          "nonce": "<nonce 8>"
+        },
+        "buttons": [
+          {
+            "label": "Close",
+            "choice": "close",
+            "style": "danger"
+          },
+          {
+            "label": "Keep 7 more days",
+            "choice": "keep"
+          }
+        ]
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-4",
+      "to": "owner",
+      "message": {
+        "form": "approval",
+        "title": "\"x\" has been quiet for 7 days",
+        "summary": "repo mono · branch fushi/w4 · brief b-w4",
+        "action": "<dir>/trees/w4",
+        "reasons": [
+          "No turn, no message and no PR change since 2026-12-08 09:01.",
+          "Unanswered, it closes in 3 days (its worktree removed if clean)."
+        ],
+        "token": {
+          "purpose": "coding",
+          "refId": "idle:w4",
+          "hash": "098919fe9a0a27468ba484495af4b88709993c8d5e77c4e29c0a14c120e0f397",
+          "nonce": "<nonce 9>"
+        },
+        "buttons": [
+          {
+            "label": "Close",
+            "choice": "close",
+            "style": "danger"
+          },
+          {
+            "label": "Keep 7 more days",
+            "choice": "keep"
+          }
+        ]
+      }
+    }
+  ],
+  "audit": [
+    {
+      "at": "2026-12-08T09:01:00.000Z",
+      "actor": "fushid",
+      "kind": "chat.owner_dm",
+      "decision": "recorded",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-1",
+        "form": "approval"
+      }
+    },
+    {
+      "at": "2026-12-08T09:01:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-1",
+        "purpose": "coding",
+        "refId": "idle:w1",
+        "choice": "keep"
+      }
+    },
+    {
+      "at": "2026-12-08T09:01:00.000Z",
+      "actor": "fake:owner",
+      "kind": "coding.card",
+      "decision": "keep",
+      "reason": null,
+      "refs": {
+        "worktreeId": "w1",
+        "kind": "idle"
+      }
+    },
+    {
+      "at": "2026-12-08T09:01:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "rejected",
+      "reason": "already-used",
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-1",
+        "purpose": "coding",
+        "refId": "idle:w1",
+        "choice": "keep"
+      }
+    },
+    {
+      "at": "2026-12-08T09:01:00.000Z",
+      "actor": "fake:owner",
+      "kind": "coding.card",
+      "decision": "keep",
+      "reason": null,
+      "refs": {
+        "worktreeId": "w1",
+        "kind": "idle"
+      }
+    },
+    {
+      "at": "2026-12-08T09:01:00.000Z",
+      "actor": "fake:owner",
+      "kind": "coding.card",
+      "decision": "bogus",
+      "reason": null,
+      "refs": {
+        "worktreeId": "w2",
+        "kind": "idle"
+      }
+    },
+    {
+      "at": "2026-12-08T09:01:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-2",
+        "purpose": "coding",
+        "refId": "idle:w2",
+        "choice": "close"
+      }
+    },
+    {
+      "at": "2026-12-08T09:01:00.000Z",
+      "actor": "fake:owner",
+      "kind": "coding.card",
+      "decision": "close",
+      "reason": null,
+      "refs": {
+        "worktreeId": "w2",
+        "kind": "idle"
+      }
+    },
+    {
+      "at": "2026-12-15T09:02:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-3",
+        "purpose": "coding",
+        "refId": "idle:w3",
+        "choice": "keep"
+      }
+    },
+    {
+      "at": "2026-12-15T09:02:00.000Z",
+      "actor": "fake:owner",
+      "kind": "coding.card",
+      "decision": "keep",
+      "reason": null,
+      "refs": {
+        "worktreeId": "w3",
+        "kind": "idle"
+      }
+    },
+    {
+      "at": "2026-12-15T09:02:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-4",
+        "purpose": "coding",
+        "refId": "idle:w4",
+        "choice": "keep"
+      }
+    },
+    {
+      "at": "2026-12-15T09:02:00.000Z",
+      "actor": "fake:owner",
+      "kind": "coding.card",
+      "decision": "keep",
+      "reason": null,
+      "refs": {
+        "worktreeId": "w4",
+        "kind": "idle"
+      }
+    }
+  ],
+  "cardTokens": [
+    {
+      "nonce": "<nonce 1>",
+      "purpose": "coding",
+      "ref_id": "idle:w1",
+      "hash": "f0460ddc7264f93fd52f136254dbc8f91a3f99fd97aaecee261de4221c62346c",
+      "choices": "[\"close\",\"keep\"]",
+      "chat_id": "",
+      "message_id": null,
+      "created_at": "2026-12-08T09:01:00.000Z",
+      "expires_at": "2026-12-15T09:01:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 2>",
+      "purpose": "coding",
+      "ref_id": "idle:w1",
+      "hash": "f0460ddc7264f93fd52f136254dbc8f91a3f99fd97aaecee261de4221c62346c",
+      "choices": "[\"close\",\"keep\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-1",
+      "created_at": "2026-12-08T09:01:00.000Z",
+      "expires_at": "2026-12-15T09:01:00.000Z",
+      "used_at": "2026-12-08T09:01:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "keep"
+    },
+    {
+      "nonce": "<nonce 3>",
+      "purpose": "coding",
+      "ref_id": "idle:w2",
+      "hash": "0e88116375e239183fadf355b7ba89404bb12124dbfadcbe2dbcff43531c4647",
+      "choices": "[\"close\",\"keep\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-2",
+      "created_at": "2026-12-08T09:01:00.000Z",
+      "expires_at": "2026-12-15T09:01:00.000Z",
+      "used_at": "2026-12-08T09:01:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "close"
+    },
+    {
+      "nonce": "<nonce 4>",
+      "purpose": "coding",
+      "ref_id": "idle:w1",
+      "hash": "7ce73de4d19063f843fd9172034cc509742fa27c964aa3ae502c10fc2268f571",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-1",
+      "created_at": "2026-12-08T09:01:00.000Z",
+      "expires_at": "2026-12-08T09:01:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 5>",
+      "purpose": "coding",
+      "ref_id": "idle:w1",
+      "hash": "7ce73de4d19063f843fd9172034cc509742fa27c964aa3ae502c10fc2268f571",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-1",
+      "created_at": "2026-12-08T09:01:00.000Z",
+      "expires_at": "2026-12-08T09:01:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 6>",
+      "purpose": "coding",
+      "ref_id": "idle:w2",
+      "hash": "8f795ba82b787753c1a184a12e38af521ba693d9178dea15807bf34e52296680",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-2",
+      "created_at": "2026-12-08T09:01:00.000Z",
+      "expires_at": "2026-12-08T09:01:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 7>",
+      "purpose": "coding",
+      "ref_id": "idle:w2",
+      "hash": "8f795ba82b787753c1a184a12e38af521ba693d9178dea15807bf34e52296680",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-2",
+      "created_at": "2026-12-08T09:01:00.000Z",
+      "expires_at": "2026-12-08T09:01:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 8>",
+      "purpose": "coding",
+      "ref_id": "idle:w3",
+      "hash": "b3ee8f684372aa862fd3bc1f55c9e87a993fe08f27cf0aba2750e55306262464",
+      "choices": "[\"close\",\"keep\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-3",
+      "created_at": "2026-12-15T09:02:00.000Z",
+      "expires_at": "2026-12-22T09:02:00.000Z",
+      "used_at": "2026-12-15T09:02:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "keep"
+    },
+    {
+      "nonce": "<nonce 9>",
+      "purpose": "coding",
+      "ref_id": "idle:w4",
+      "hash": "098919fe9a0a27468ba484495af4b88709993c8d5e77c4e29c0a14c120e0f397",
+      "choices": "[\"close\",\"keep\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-4",
+      "created_at": "2026-12-15T09:02:00.000Z",
+      "expires_at": "2026-12-22T09:02:00.000Z",
+      "used_at": "2026-12-15T09:02:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "keep"
+    },
+    {
+      "nonce": "<nonce 10>",
+      "purpose": "coding",
+      "ref_id": "idle:w3",
+      "hash": "b6b0ef67df85b656c90b15602e585e14155796e3f80b7116387203a0ee16df15",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-15T09:02:00.000Z",
+      "expires_at": "2026-12-15T09:02:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 11>",
+      "purpose": "coding",
+      "ref_id": "idle:w4",
+      "hash": "ba439780d87223a91dcab919d608705639af9112e572287553c1548e1f711d42",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-15T09:02:00.000Z",
+      "expires_at": "2026-12-15T09:02:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 12>",
+      "purpose": "coding",
+      "ref_id": "idle:w5",
+      "hash": "31248563fb60c9d83b899c261a252f6b6413766482c727d184b4d28eb187d179",
+      "choices": "[\"close\",\"keep\"]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-22T09:03:00.000Z",
+      "expires_at": "2026-12-29T09:03:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 13>",
+      "purpose": "coding",
+      "ref_id": "idle:w6",
+      "hash": "40ee132832f6fa6d6cb30f47d37be330d22c1efa31861f5d080c2ad99e6bc552",
+      "choices": "[\"close\",\"keep\"]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-29T09:04:00.000Z",
+      "expires_at": "2027-01-05T09:04:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    }
+  ],
+  "tables": {
+    "worktrees": [
+      {
+        "worktree_id": "w1",
+        "repo_id": "mono",
+        "brief_id": "b-w1",
+        "approval_id": "a-w1",
+        "drafted_by": null,
+        "session_id": "s-w1",
+        "subject": "fix w1",
+        "path": "<dir>/trees/w1",
+        "branch": "fushi/w1",
+        "base": "master",
+        "base_commit": null,
+        "state": "active",
+        "reason": null,
+        "mr_url": null,
+        "mr_id": null,
+        "mr_state": null,
+        "mr_sha": null,
+        "mr_checked_at": null,
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "last_activity_at": "2026-12-01T09:00:00.000Z",
+        "keep_until": "2026-12-30T09:04:00.000Z",
+        "idle_card_at": null,
+        "removed_at": null,
+        "layout": "clone",
+        "keep_ref": null,
+        "setup_status": null,
+        "setup_note": null
+      },
+      {
+        "worktree_id": "w2",
+        "repo_id": "mono",
+        "brief_id": "b-w2",
+        "approval_id": "a-w2",
+        "drafted_by": null,
+        "session_id": "s-w2",
+        "subject": "fix w2",
+        "path": "<dir>/trees/w2",
+        "branch": "fushi/w2",
+        "base": "master",
+        "base_commit": null,
+        "state": "removed",
+        "reason": null,
+        "mr_url": null,
+        "mr_id": null,
+        "mr_state": null,
+        "mr_sha": null,
+        "mr_checked_at": null,
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "last_activity_at": "2026-12-01T09:00:00.000Z",
+        "keep_until": "2026-12-15T09:01:00.000Z",
+        "idle_card_at": null,
+        "removed_at": null,
+        "layout": "clone",
+        "keep_ref": null,
+        "setup_status": null,
+        "setup_note": null
+      },
+      {
+        "worktree_id": "w3",
+        "repo_id": "mono",
+        "brief_id": "b-w3",
+        "approval_id": "a-w3",
+        "drafted_by": null,
+        "session_id": "s-w3",
+        "subject": "fix w3",
+        "path": "<dir>/trees/w3",
+        "branch": "fushi/w3",
+        "base": "master",
+        "base_commit": null,
+        "state": "active",
+        "reason": null,
+        "mr_url": null,
+        "mr_id": null,
+        "mr_state": null,
+        "mr_sha": null,
+        "mr_checked_at": null,
+        "created_at": "2026-12-08T09:01:00.000Z",
+        "last_activity_at": "2026-12-08T09:01:00.000Z",
+        "keep_until": "2026-12-30T09:04:00.000Z",
+        "idle_card_at": null,
+        "removed_at": null,
+        "layout": "clone",
+        "keep_ref": null,
+        "setup_status": null,
+        "setup_note": null
+      },
+      {
+        "worktree_id": "w4",
+        "repo_id": "mono",
+        "brief_id": "b-w4",
+        "approval_id": "a-w4",
+        "drafted_by": null,
+        "session_id": "s-w4",
+        "subject": "fix w4",
+        "path": "<dir>/trees/w4",
+        "branch": "fushi/w4",
+        "base": "master",
+        "base_commit": null,
+        "state": "active",
+        "reason": null,
+        "mr_url": null,
+        "mr_id": null,
+        "mr_state": null,
+        "mr_sha": null,
+        "mr_checked_at": null,
+        "created_at": "2026-12-08T09:01:00.000Z",
+        "last_activity_at": "2026-12-08T09:01:00.000Z",
+        "keep_until": "2026-12-30T09:04:00.000Z",
+        "idle_card_at": null,
+        "removed_at": null,
+        "layout": "clone",
+        "keep_ref": null,
+        "setup_status": null,
+        "setup_note": null
+      },
+      {
+        "worktree_id": "w5",
+        "repo_id": "mono",
+        "brief_id": "b-w5",
+        "approval_id": "a-w5",
+        "drafted_by": null,
+        "session_id": "s-w5",
+        "subject": "fix w5",
+        "path": "<dir>/trees/w5",
+        "branch": "fushi/w5",
+        "base": "master",
+        "base_commit": null,
+        "state": "active",
+        "reason": null,
+        "mr_url": null,
+        "mr_id": null,
+        "mr_state": null,
+        "mr_sha": null,
+        "mr_checked_at": null,
+        "created_at": "2026-12-15T09:02:00.000Z",
+        "last_activity_at": "2026-12-15T09:02:00.000Z",
+        "keep_until": "2026-12-30T09:04:00.000Z",
+        "idle_card_at": "2026-12-22T09:03:00.000Z",
+        "removed_at": null,
+        "layout": "clone",
+        "keep_ref": null,
+        "setup_status": null,
+        "setup_note": null
+      },
+      {
+        "worktree_id": "w6",
+        "repo_id": "mono",
+        "brief_id": "b-w6",
+        "approval_id": "a-w6",
+        "drafted_by": null,
+        "session_id": "s-w6",
+        "subject": "fix w6",
+        "path": "<dir>/trees/w6",
+        "branch": "fushi/w6",
+        "base": "master",
+        "base_commit": null,
+        "state": "active",
+        "reason": null,
+        "mr_url": null,
+        "mr_id": null,
+        "mr_state": null,
+        "mr_sha": null,
+        "mr_checked_at": null,
+        "created_at": "2026-12-22T09:03:00.000Z",
+        "last_activity_at": "2026-12-22T09:03:00.000Z",
+        "keep_until": null,
+        "idle_card_at": "2026-12-29T09:04:00.000Z",
+        "removed_at": null,
+        "layout": "clone",
+        "keep_ref": null,
+        "setup_status": null,
+        "setup_note": null
+      }
+    ],
+    "sessions": [
+      {
+        "session_id": "s-w1",
+        "chat_id": "fake:dm",
+        "episode_id": "e-w1",
+        "sdk_session_id": null,
+        "profile": "coding",
+        "status": "active",
+        "label": "",
+        "people": "[]",
+        "topic_id": null,
+        "identifiers_seen": "[]",
+        "rolling_summary": "",
+        "outside_content": 0,
+        "outside_sources": "[]",
+        "task": null,
+        "deployed_commit": null,
+        "brief_id": "b-w1",
+        "repo_id": "mono",
+        "worktree_path": null,
+        "branch": null,
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "last_activity_at": "2026-12-01T09:00:00.000Z",
+        "turn": "idle",
+        "stopped_at": null,
+        "stopped_by": null,
+        "cli_pgid": null,
+        "cli_started_at": null,
+        "model": "m",
+        "cwd": "<dir>/trees/w1",
+        "dial": "relaxed",
+        "closed_at": null,
+        "job_id": null,
+        "close_reason": null,
+        "turns": 0,
+        "private_read": null,
+        "cli_groups": null
+      },
+      {
+        "session_id": "s-w2",
+        "chat_id": "fake:dm",
+        "episode_id": "e-w2",
+        "sdk_session_id": null,
+        "profile": "coding",
+        "status": "active",
+        "label": "",
+        "people": "[]",
+        "topic_id": null,
+        "identifiers_seen": "[]",
+        "rolling_summary": "",
+        "outside_content": 0,
+        "outside_sources": "[]",
+        "task": null,
+        "deployed_commit": null,
+        "brief_id": "b-w2",
+        "repo_id": "mono",
+        "worktree_path": null,
+        "branch": null,
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "last_activity_at": "2026-12-01T09:00:00.000Z",
+        "turn": "idle",
+        "stopped_at": null,
+        "stopped_by": null,
+        "cli_pgid": null,
+        "cli_started_at": null,
+        "model": "m",
+        "cwd": "<dir>/trees/w2",
+        "dial": "relaxed",
+        "closed_at": null,
+        "job_id": null,
+        "close_reason": "idle",
+        "turns": 0,
+        "private_read": null,
+        "cli_groups": null
+      },
+      {
+        "session_id": "s-w3",
+        "chat_id": "fake:dm",
+        "episode_id": "e-w3",
+        "sdk_session_id": null,
+        "profile": "coding",
+        "status": "active",
+        "label": "",
+        "people": "[]",
+        "topic_id": null,
+        "identifiers_seen": "[]",
+        "rolling_summary": "",
+        "outside_content": 0,
+        "outside_sources": "[]",
+        "task": null,
+        "deployed_commit": null,
+        "brief_id": "b-w3",
+        "repo_id": "mono",
+        "worktree_path": null,
+        "branch": null,
+        "created_at": "2026-12-08T09:01:00.000Z",
+        "last_activity_at": "2026-12-08T09:01:00.000Z",
+        "turn": "idle",
+        "stopped_at": null,
+        "stopped_by": null,
+        "cli_pgid": null,
+        "cli_started_at": null,
+        "model": "m",
+        "cwd": "<dir>/trees/w3",
+        "dial": "relaxed",
+        "closed_at": null,
+        "job_id": null,
+        "close_reason": null,
+        "turns": 0,
+        "private_read": null,
+        "cli_groups": null
+      },
+      {
+        "session_id": "s-w4",
+        "chat_id": "fake:dm",
+        "episode_id": "e-w4",
+        "sdk_session_id": null,
+        "profile": "coding",
+        "status": "active",
+        "label": "",
+        "people": "[]",
+        "topic_id": null,
+        "identifiers_seen": "[]",
+        "rolling_summary": "",
+        "outside_content": 0,
+        "outside_sources": "[]",
+        "task": null,
+        "deployed_commit": null,
+        "brief_id": "b-w4",
+        "repo_id": "mono",
+        "worktree_path": null,
+        "branch": null,
+        "created_at": "2026-12-08T09:01:00.000Z",
+        "last_activity_at": "2026-12-08T09:01:00.000Z",
+        "turn": "idle",
+        "stopped_at": null,
+        "stopped_by": null,
+        "cli_pgid": null,
+        "cli_started_at": null,
+        "model": "m",
+        "cwd": "<dir>/trees/w4",
+        "dial": "relaxed",
+        "closed_at": null,
+        "job_id": null,
+        "close_reason": null,
+        "turns": 0,
+        "private_read": null,
+        "cli_groups": null
+      },
+      {
+        "session_id": "s-w5",
+        "chat_id": "fake:dm",
+        "episode_id": "e-w5",
+        "sdk_session_id": null,
+        "profile": "coding",
+        "status": "active",
+        "label": "",
+        "people": "[]",
+        "topic_id": null,
+        "identifiers_seen": "[]",
+        "rolling_summary": "",
+        "outside_content": 0,
+        "outside_sources": "[]",
+        "task": null,
+        "deployed_commit": null,
+        "brief_id": "b-w5",
+        "repo_id": "mono",
+        "worktree_path": null,
+        "branch": null,
+        "created_at": "2026-12-15T09:02:00.000Z",
+        "last_activity_at": "2026-12-15T09:02:00.000Z",
+        "turn": "idle",
+        "stopped_at": null,
+        "stopped_by": null,
+        "cli_pgid": null,
+        "cli_started_at": null,
+        "model": "m",
+        "cwd": "<dir>/trees/w5",
+        "dial": "relaxed",
+        "closed_at": null,
+        "job_id": null,
+        "close_reason": null,
+        "turns": 0,
+        "private_read": null,
+        "cli_groups": null
+      },
+      {
+        "session_id": "s-w6",
+        "chat_id": "fake:dm",
+        "episode_id": "e-w6",
+        "sdk_session_id": null,
+        "profile": "coding",
+        "status": "active",
+        "label": "",
+        "people": "[]",
+        "topic_id": null,
+        "identifiers_seen": "[]",
+        "rolling_summary": "",
+        "outside_content": 0,
+        "outside_sources": "[]",
+        "task": null,
+        "deployed_commit": null,
+        "brief_id": "b-w6",
+        "repo_id": "mono",
+        "worktree_path": null,
+        "branch": null,
+        "created_at": "2026-12-22T09:03:00.000Z",
+        "last_activity_at": "2026-12-22T09:03:00.000Z",
+        "turn": "idle",
+        "stopped_at": null,
+        "stopped_by": null,
+        "cli_pgid": null,
+        "cli_started_at": null,
+        "model": "m",
+        "cwd": "<dir>/trees/w6",
+        "dial": "relaxed",
+        "closed_at": null,
+        "job_id": null,
+        "close_reason": null,
+        "turns": 0,
+        "private_read": null,
+        "cli_groups": null
+      }
+    ]
+  },
+  "logs": [
+    "owner DM: recorded fake:dm from a approval sent by the owner's ID",
+    "coding: card idle:w4: edit blew up",
+    "coding: idle card not sent: failed: send timed out",
+    "coding: idle card not sent: send blew up"
+  ]
+}

@@ -1,0 +1,919 @@
+{
+  "opened": [
+    [
+      "fake:stk_a",
+      "real_person",
+      true
+    ],
+    [
+      "fake:stk_a",
+      "real_person",
+      false
+    ],
+    [
+      "fake:stk_b",
+      "owner_asked",
+      true
+    ],
+    [
+      "fake:stk_c",
+      "owner_asked",
+      true
+    ],
+    [
+      "fake:stk_d",
+      "owner_asked",
+      true
+    ],
+    [
+      "fake:stk_e",
+      "owner_asked",
+      false
+    ],
+    [
+      "fake:stk_g",
+      "owner_asked",
+      "threw: send blew up"
+    ]
+  ],
+  "sent": [
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-1",
+      "to": "owner",
+      "message": {
+        "form": "sticker_card",
+        "title": "A sticker shows a real person",
+        "description": "a person waves (stk_a)",
+        "caption": "Bob says hi stk_a",
+        "suggestions": [
+          "Text in the sticker: \"Bob says hi stk_a\"",
+          "First sent by Bob Li in IM team"
+        ],
+        "askPerson": true,
+        "prefill": {
+          "name": "Bob Li",
+          "person": "fake:bob"
+        },
+        "candidates": [
+          "fake:bob",
+          "fake:owner"
+        ],
+        "audience": {
+          "groups": [],
+          "people": [
+            "fake:bob",
+            "fake:owner"
+          ],
+          "allowed": {
+            "groups": [],
+            "people": []
+          }
+        },
+        "token": {
+          "purpose": "sticker",
+          "refId": "stk_card_1",
+          "hash": "b58d1218e68ddbf89b70cf1b8c5d207a729c2e10745e3210a04da3ec9c0569f7",
+          "nonce": "<nonce 1>"
+        },
+        "buttons": [
+          {
+            "label": "Save",
+            "choice": "save",
+            "style": "primary"
+          },
+          {
+            "label": "Not a real person",
+            "choice": "not_person"
+          },
+          {
+            "label": "Skip",
+            "choice": "skip"
+          }
+        ]
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-1",
+      "message": {
+        "form": "sticker_card",
+        "title": "A sticker shows a real person",
+        "description": "a person waves (stk_a)",
+        "caption": "Bob says hi stk_a",
+        "suggestions": [
+          "Text in the sticker: \"Bob says hi stk_a\"",
+          "First sent by Bob Li in IM team"
+        ],
+        "askPerson": true,
+        "prefill": {
+          "name": "Bob Li",
+          "person": "fake:bob"
+        },
+        "candidates": [
+          "fake:bob",
+          "fake:owner"
+        ],
+        "audience": {
+          "groups": [],
+          "people": [
+            "fake:bob",
+            "fake:owner"
+          ],
+          "allowed": {
+            "groups": [],
+            "people": []
+          }
+        },
+        "token": {
+          "purpose": "sticker",
+          "refId": "stk_card_1",
+          "hash": "b58d1218e68ddbf89b70cf1b8c5d207a729c2e10745e3210a04da3ec9c0569f7",
+          "nonce": "<nonce 2>"
+        },
+        "buttons": [
+          {
+            "label": "Save",
+            "choice": "save",
+            "style": "primary"
+          },
+          {
+            "label": "Not a real person",
+            "choice": "not_person"
+          },
+          {
+            "label": "Skip",
+            "choice": "skip"
+          }
+        ]
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-1",
+      "message": {
+        "form": "sticker_card",
+        "title": "A sticker shows a real person",
+        "description": "a person waves (stk_a)",
+        "caption": "Bob says hi stk_a",
+        "suggestions": [],
+        "askPerson": false,
+        "prefill": {},
+        "candidates": [],
+        "token": {
+          "purpose": "sticker",
+          "refId": "stk_card_1",
+          "hash": "06209736e0270d2cec8ff058893f3a7364b275f7c1354629ecc9120a8a32dab6",
+          "nonce": "<nonce 3>"
+        },
+        "buttons": [],
+        "resolved": "Marked: not a real person"
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-2",
+      "to": "owner",
+      "message": {
+        "form": "sticker",
+        "sticker": "fake:stk_b"
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-3",
+      "to": "owner",
+      "message": {
+        "form": "sticker_card",
+        "title": "A note on this sticker",
+        "description": "a person waves (stk_b)",
+        "caption": "Bob says hi stk_b",
+        "suggestions": [
+          "Text in the sticker: \"Bob says hi stk_b\"",
+          "First sent by Bob Li in IM team"
+        ],
+        "askPerson": true,
+        "prefill": {
+          "name": "Bob Li",
+          "person": "fake:bob"
+        },
+        "candidates": [
+          "fake:bob",
+          "fake:owner"
+        ],
+        "audience": {
+          "groups": [],
+          "people": [
+            "fake:bob",
+            "fake:owner"
+          ],
+          "allowed": {
+            "groups": [],
+            "people": []
+          }
+        },
+        "token": {
+          "purpose": "sticker",
+          "refId": "stk_card_2",
+          "hash": "49a5980f7dff2763e57e15f3173724a5141584dce06f51fef9b302039ec0aca8",
+          "nonce": "<nonce 4>"
+        },
+        "buttons": [
+          {
+            "label": "Save",
+            "choice": "save",
+            "style": "primary"
+          },
+          {
+            "label": "Not a real person",
+            "choice": "not_person"
+          },
+          {
+            "label": "Skip",
+            "choice": "skip"
+          }
+        ]
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-4",
+      "to": "owner",
+      "message": {
+        "form": "sticker",
+        "sticker": "fake:stk_c"
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-5",
+      "to": "owner",
+      "message": {
+        "form": "sticker_card",
+        "title": "A note on this sticker",
+        "description": "a person waves (stk_c)",
+        "caption": "Bob says hi stk_c",
+        "suggestions": [
+          "Text in the sticker: \"Bob says hi stk_c\"",
+          "First sent by Bob Li in IM team"
+        ],
+        "askPerson": false,
+        "prefill": {},
+        "candidates": [],
+        "token": {
+          "purpose": "sticker",
+          "refId": "stk_card_3",
+          "hash": "9648e9c49ddec864fd769863486805698b6b8b75518cf55b7c7e31e309d68f69",
+          "nonce": "<nonce 6>"
+        },
+        "buttons": [
+          {
+            "label": "Save",
+            "choice": "save",
+            "style": "primary"
+          },
+          {
+            "label": "Skip",
+            "choice": "skip"
+          }
+        ]
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-6",
+      "to": "owner",
+      "message": {
+        "form": "sticker",
+        "sticker": "fake:stk_d"
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-7",
+      "to": "owner",
+      "message": {
+        "form": "sticker_card",
+        "title": "A note on this sticker",
+        "description": "a person waves (stk_d)",
+        "caption": "Bob says hi stk_d",
+        "suggestions": [
+          "Text in the sticker: \"Bob says hi stk_d\"",
+          "First sent by Bob Li in IM team"
+        ],
+        "askPerson": false,
+        "prefill": {},
+        "candidates": [],
+        "token": {
+          "purpose": "sticker",
+          "refId": "stk_card_4",
+          "hash": "f2ad84476d8341a7bbbf0e310ad9e35c203e296bedd9c63328e874a0ad0e5bd7",
+          "nonce": "<nonce 7>"
+        },
+        "buttons": [
+          {
+            "label": "Save",
+            "choice": "save",
+            "style": "primary"
+          },
+          {
+            "label": "Skip",
+            "choice": "skip"
+          }
+        ]
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-8",
+      "to": "owner",
+      "message": {
+        "form": "sticker",
+        "sticker": "fake:stk_e"
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-9",
+      "to": "owner",
+      "message": {
+        "form": "sticker",
+        "sticker": "fake:stk_g"
+      }
+    }
+  ],
+  "audit": [
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "chat.owner_dm",
+      "decision": "recorded",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-1",
+        "form": "sticker_card"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "sticker.card",
+      "decision": "sent",
+      "reason": null,
+      "refs": {
+        "stickerId": "fake:stk_a",
+        "cardId": "stk_card_1",
+        "reason": "real_person",
+        "messageId": "fake:sent-1",
+        "suggestions": 2
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-1",
+        "purpose": "sticker",
+        "refId": "stk_card_1",
+        "choice": "not_person"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "sticker.note",
+      "decision": "not_person",
+      "reason": null,
+      "refs": {
+        "cardId": "stk_card_1",
+        "choice": "not_person",
+        "stickerId": "fake:stk_a"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "rejected",
+      "reason": "already-used",
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-1",
+        "purpose": "sticker",
+        "refId": "stk_card_1",
+        "choice": "not_person"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "sticker.note",
+      "decision": "ignored",
+      "reason": "decided already",
+      "refs": {
+        "cardId": "stk_card_1",
+        "choice": "skip",
+        "stickerId": "fake:stk_a"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "sticker.note",
+      "decision": "ignored",
+      "reason": "unknown card",
+      "refs": {
+        "cardId": "stk_card_nope",
+        "choice": "skip"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "sticker.card",
+      "decision": "sent",
+      "reason": null,
+      "refs": {
+        "stickerId": "fake:stk_b",
+        "cardId": "stk_card_2",
+        "reason": "owner_asked",
+        "messageId": "fake:sent-3",
+        "suggestions": 2
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "sticker.note",
+      "decision": "ignored",
+      "reason": "unknown choice",
+      "refs": {
+        "cardId": "stk_card_2",
+        "choice": "bogus",
+        "stickerId": "fake:stk_b"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-3",
+        "purpose": "sticker",
+        "refId": "stk_card_2",
+        "choice": "save"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "sticker.note",
+      "decision": "saved",
+      "reason": null,
+      "refs": {
+        "cardId": "stk_card_2",
+        "choice": "save",
+        "stickerId": "fake:stk_b",
+        "named": false,
+        "audienceGroups": 0,
+        "audiencePeople": 0,
+        "audienceUnresolved": 0,
+        "explained": false
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "sticker.card",
+      "decision": "sent",
+      "reason": null,
+      "refs": {
+        "stickerId": "fake:stk_c",
+        "cardId": "stk_card_3",
+        "reason": "owner_asked",
+        "messageId": "fake:sent-5",
+        "suggestions": 2
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "sticker.note",
+      "decision": "ignored",
+      "reason": "unknown sticker",
+      "refs": {
+        "cardId": "stk_card_3",
+        "choice": "bogus",
+        "stickerId": "fake:stk_c"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "sticker.note",
+      "decision": "ignored",
+      "reason": "unknown sticker",
+      "refs": {
+        "cardId": "stk_card_3",
+        "choice": "skip",
+        "stickerId": "fake:stk_c"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "sticker.card",
+      "decision": "sent",
+      "reason": null,
+      "refs": {
+        "stickerId": "fake:stk_d",
+        "cardId": "stk_card_4",
+        "reason": "owner_asked",
+        "messageId": "fake:sent-7",
+        "suggestions": 2
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-7",
+        "purpose": "sticker",
+        "refId": "stk_card_4",
+        "choice": "skip"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "sticker.note",
+      "decision": "skipped",
+      "reason": null,
+      "refs": {
+        "cardId": "stk_card_4",
+        "choice": "skip",
+        "stickerId": "fake:stk_d"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "sticker.card",
+      "decision": "failed",
+      "reason": "failed: send timed out",
+      "refs": {
+        "stickerId": "fake:stk_e",
+        "cardId": "stk_card_5",
+        "reason": "owner_asked"
+      }
+    }
+  ],
+  "cardTokens": [
+    {
+      "nonce": "<nonce 1>",
+      "purpose": "sticker",
+      "ref_id": "stk_card_1",
+      "hash": "b58d1218e68ddbf89b70cf1b8c5d207a729c2e10745e3210a04da3ec9c0569f7",
+      "choices": "[\"save\",\"not_person\",\"skip\"]",
+      "chat_id": "",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 2>",
+      "purpose": "sticker",
+      "ref_id": "stk_card_1",
+      "hash": "b58d1218e68ddbf89b70cf1b8c5d207a729c2e10745e3210a04da3ec9c0569f7",
+      "choices": "[\"save\",\"not_person\",\"skip\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-1",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": "2026-12-01T09:00:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "not_person"
+    },
+    {
+      "nonce": "<nonce 3>",
+      "purpose": "sticker",
+      "ref_id": "stk_card_1",
+      "hash": "06209736e0270d2cec8ff058893f3a7364b275f7c1354629ecc9120a8a32dab6",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 4>",
+      "purpose": "sticker",
+      "ref_id": "stk_card_2",
+      "hash": "49a5980f7dff2763e57e15f3173724a5141584dce06f51fef9b302039ec0aca8",
+      "choices": "[\"save\",\"not_person\",\"skip\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-3",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": "2026-12-01T09:00:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "save"
+    },
+    {
+      "nonce": "<nonce 5>",
+      "purpose": "sticker",
+      "ref_id": "stk_card_2",
+      "hash": "e70c825c3e7174ce33c2ffc8fa94adc75b57f4aa04f5ff399cd9db06c6945fc6",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 6>",
+      "purpose": "sticker",
+      "ref_id": "stk_card_3",
+      "hash": "9648e9c49ddec864fd769863486805698b6b8b75518cf55b7c7e31e309d68f69",
+      "choices": "[\"save\",\"not_person\",\"skip\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-5",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 7>",
+      "purpose": "sticker",
+      "ref_id": "stk_card_4",
+      "hash": "f2ad84476d8341a7bbbf0e310ad9e35c203e296bedd9c63328e874a0ad0e5bd7",
+      "choices": "[\"save\",\"not_person\",\"skip\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-7",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": "2026-12-01T09:00:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "skip"
+    },
+    {
+      "nonce": "<nonce 8>",
+      "purpose": "sticker",
+      "ref_id": "stk_card_4",
+      "hash": "84d689ae74efa4b1a8e6f524f4617d0868efcb4dd932e39b4834b1420e08f1b4",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 9>",
+      "purpose": "sticker",
+      "ref_id": "stk_card_5",
+      "hash": "488b6dbbfa993716b34e3ccae9048f343f37c9868c3cd726b56e7bf5dc6dd0e5",
+      "choices": "[\"save\",\"not_person\",\"skip\"]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 10>",
+      "purpose": "sticker",
+      "ref_id": "stk_card_6",
+      "hash": "295c9925c008306b2e43f60e7e31e03a94c3cecbe23761b7df49227bcbd16f80",
+      "choices": "[\"save\",\"not_person\",\"skip\"]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    }
+  ],
+  "tables": {
+    "stickers": [
+      {
+        "sticker_id": "fake:stk_a",
+        "label": "",
+        "source": "seen",
+        "first_seen_at": "2026-12-01T09:00:00.000Z",
+        "last_seen_at": "2026-12-01T09:00:00.000Z",
+        "times_seen": 1,
+        "description": "a person waves (stk_a)",
+        "caption": "Bob says hi stk_a",
+        "animated": null,
+        "shows_person": 1,
+        "described_at": null,
+        "describe_failures": 0,
+        "explanation": null,
+        "person_state": "not_person",
+        "person_id": null,
+        "person_name": null,
+        "noted_at": "2026-12-01T09:00:00.000Z",
+        "noted_by": "fake:owner",
+        "audience": null
+      },
+      {
+        "sticker_id": "fake:stk_b",
+        "label": "",
+        "source": "seen",
+        "first_seen_at": "2026-12-01T09:00:00.000Z",
+        "last_seen_at": "2026-12-01T09:00:00.000Z",
+        "times_seen": 1,
+        "description": "a person waves (stk_b)",
+        "caption": "Bob says hi stk_b",
+        "animated": null,
+        "shows_person": 1,
+        "described_at": null,
+        "describe_failures": 0,
+        "explanation": null,
+        "person_state": "unlabelled",
+        "person_id": null,
+        "person_name": null,
+        "noted_at": "2026-12-01T09:00:00.000Z",
+        "noted_by": "fake:owner",
+        "audience": null
+      },
+      {
+        "sticker_id": "fake:stk_d",
+        "label": "",
+        "source": "seen",
+        "first_seen_at": "2026-12-01T09:00:00.000Z",
+        "last_seen_at": "2026-12-01T09:00:00.000Z",
+        "times_seen": 1,
+        "description": "a person waves (stk_d)",
+        "caption": "Bob says hi stk_d",
+        "animated": null,
+        "shows_person": 0,
+        "described_at": null,
+        "describe_failures": 0,
+        "explanation": null,
+        "person_state": "skipped",
+        "person_id": null,
+        "person_name": null,
+        "noted_at": "2026-12-01T09:00:00.000Z",
+        "noted_by": "fake:owner",
+        "audience": null
+      },
+      {
+        "sticker_id": "fake:stk_e",
+        "label": "",
+        "source": "seen",
+        "first_seen_at": "2026-12-01T09:00:00.000Z",
+        "last_seen_at": "2026-12-01T09:00:00.000Z",
+        "times_seen": 1,
+        "description": "a person waves (stk_e)",
+        "caption": "Bob says hi stk_e",
+        "animated": null,
+        "shows_person": 0,
+        "described_at": null,
+        "describe_failures": 0,
+        "explanation": null,
+        "person_state": "unlabelled",
+        "person_id": null,
+        "person_name": null,
+        "noted_at": null,
+        "noted_by": null,
+        "audience": null
+      },
+      {
+        "sticker_id": "fake:stk_g",
+        "label": "",
+        "source": "seen",
+        "first_seen_at": "2026-12-01T09:00:00.000Z",
+        "last_seen_at": "2026-12-01T09:00:00.000Z",
+        "times_seen": 1,
+        "description": "a person waves (stk_g)",
+        "caption": "Bob says hi stk_g",
+        "animated": null,
+        "shows_person": 0,
+        "described_at": null,
+        "describe_failures": 0,
+        "explanation": null,
+        "person_state": "unlabelled",
+        "person_id": null,
+        "person_name": null,
+        "noted_at": null,
+        "noted_by": null,
+        "audience": null
+      }
+    ],
+    "sticker_cards": [
+      {
+        "card_id": "stk_card_1",
+        "sticker_id": "fake:stk_a",
+        "reason": "real_person",
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "chat_id": "fake:dm",
+        "message_id": "fake:sent-1",
+        "status": "not_person",
+        "decided_at": "2026-12-01T09:00:00.000Z",
+        "decided_by": "fake:owner"
+      },
+      {
+        "card_id": "stk_card_2",
+        "sticker_id": "fake:stk_b",
+        "reason": "owner_asked",
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "chat_id": "fake:dm",
+        "message_id": "fake:sent-3",
+        "status": "saved",
+        "decided_at": "2026-12-01T09:00:00.000Z",
+        "decided_by": "fake:owner"
+      },
+      {
+        "card_id": "stk_card_3",
+        "sticker_id": "fake:stk_c",
+        "reason": "owner_asked",
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "chat_id": "fake:dm",
+        "message_id": "fake:sent-5",
+        "status": "pending",
+        "decided_at": null,
+        "decided_by": null
+      },
+      {
+        "card_id": "stk_card_4",
+        "sticker_id": "fake:stk_d",
+        "reason": "owner_asked",
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "chat_id": "fake:dm",
+        "message_id": "fake:sent-7",
+        "status": "skipped",
+        "decided_at": "2026-12-01T09:00:00.000Z",
+        "decided_by": "fake:owner"
+      },
+      {
+        "card_id": "stk_card_5",
+        "sticker_id": "fake:stk_e",
+        "reason": "owner_asked",
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "chat_id": null,
+        "message_id": null,
+        "status": "pending",
+        "decided_at": null,
+        "decided_by": null
+      },
+      {
+        "card_id": "stk_card_6",
+        "sticker_id": "fake:stk_g",
+        "reason": "owner_asked",
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "chat_id": null,
+        "message_id": null,
+        "status": "pending",
+        "decided_at": null,
+        "decided_by": null
+      }
+    ]
+  },
+  "logs": [
+    "stickers: sticker fake:stk_a not shown before its card: failed: send timed out",
+    "owner DM: recorded fake:dm from a sticker_card sent by the owner's ID",
+    "stickers: card fake:sent-3 not resolved: failed: edit timed out",
+    "stickers: card fake:sent-7 not resolved: edit blew up"
+  ]
+}

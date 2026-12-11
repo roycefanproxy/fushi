@@ -1,0 +1,719 @@
+{
+  "sent": [
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-1",
+      "to": "owner",
+      "message": {
+        "form": "controls",
+        "state": "stopped",
+        "title": "FUSHI stopped",
+        "status": "09:00 · by you",
+        "lines": [
+          "Nothing was running.",
+          "New messages wait for you; no jobs run."
+        ],
+        "token": {
+          "purpose": "controls",
+          "refId": "stopped:2026-12-01T09:00:00.000Z",
+          "hash": "a9af3a71e5a0bc64deec9d27b228fb415c1b405738ab1fe6a89a4dd5f3626e7b",
+          "nonce": "<nonce 1>"
+        },
+        "buttons": [
+          {
+            "label": "Start FUSHI",
+            "choice": "start",
+            "style": "primary"
+          }
+        ]
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-1",
+      "message": {
+        "form": "controls",
+        "state": "stopped",
+        "title": "FUSHI stopped",
+        "status": "09:00 · by you",
+        "lines": [
+          "Nothing was running.",
+          "New messages wait for you; no jobs run."
+        ],
+        "token": {
+          "purpose": "controls",
+          "refId": "stopped:2026-12-01T09:00:00.000Z",
+          "hash": "a9af3a71e5a0bc64deec9d27b228fb415c1b405738ab1fe6a89a4dd5f3626e7b",
+          "nonce": "<nonce 2>"
+        },
+        "buttons": [
+          {
+            "label": "Start FUSHI",
+            "choice": "start",
+            "style": "primary"
+          }
+        ]
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-1",
+      "message": {
+        "form": "controls",
+        "state": "stopped",
+        "title": "FUSHI stopped",
+        "status": "Stopped 09:00 · ✓ Started at 09:01",
+        "token": {
+          "purpose": "controls",
+          "refId": "stopped:2026-12-01T09:00:00.000Z",
+          "hash": "1b4f521f298d74783b2f5dc6fae56ba7438d9426be5d311aa4be4f8ef9d7175e",
+          "nonce": "<nonce 3>"
+        },
+        "buttons": []
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-2",
+      "to": "owner",
+      "message": {
+        "form": "text",
+        "text": "FUSHI started at 09:01 (stopped 09:00–09:01). Nothing interrupted was resumed."
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-3",
+      "to": "owner",
+      "message": {
+        "form": "controls",
+        "state": "stopped",
+        "title": "FUSHI stopped",
+        "status": "09:02 · by the console",
+        "lines": [
+          "Nothing was running.",
+          "New messages wait for you; no jobs run."
+        ],
+        "token": {
+          "purpose": "controls",
+          "refId": "stopped:2026-12-01T09:02:00.000Z",
+          "hash": "c5ce1c558cbad5e435f0dc2e835dab2ce788b26b4cb5fa9a9de88ed75a38d68d",
+          "nonce": "<nonce 4>"
+        },
+        "buttons": [
+          {
+            "label": "Start FUSHI",
+            "choice": "start",
+            "style": "primary"
+          }
+        ]
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-3",
+      "message": {
+        "form": "controls",
+        "state": "stopped",
+        "title": "FUSHI stopped",
+        "status": "Stopped 09:02 · ✓ Started at 09:03",
+        "token": {
+          "purpose": "controls",
+          "refId": "stopped:2026-12-01T09:02:00.000Z",
+          "hash": "158057c993b8546ceabf02b1ca5b9729a3c866d078565833d7ee0e7385702518",
+          "nonce": "<nonce 5>"
+        },
+        "buttons": []
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-4",
+      "to": "owner",
+      "message": {
+        "form": "text",
+        "text": "FUSHI started at 09:03 by the console (stopped 09:02–09:03). Nothing interrupted was resumed."
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-5",
+      "to": "owner",
+      "message": {
+        "form": "controls",
+        "state": "stopped",
+        "title": "FUSHI stopped",
+        "status": "09:04 · by you",
+        "lines": [
+          "Nothing was running.",
+          "New messages wait for you; no jobs run."
+        ],
+        "token": {
+          "purpose": "controls",
+          "refId": "stopped:2026-12-01T09:04:00.000Z",
+          "hash": "d21a5c954ebae641a7391f9635d037801dc304d2b2b87b595009b0b2589a1f74",
+          "nonce": "<nonce 6>"
+        },
+        "buttons": [
+          {
+            "label": "Start FUSHI",
+            "choice": "start",
+            "style": "primary"
+          }
+        ]
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-6",
+      "to": "owner",
+      "message": {
+        "form": "text",
+        "text": "FUSHI started at 09:05 (stopped 09:04–09:05). Nothing interrupted was resumed."
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-7",
+      "to": "owner",
+      "message": {
+        "form": "controls",
+        "state": "stopped",
+        "title": "FUSHI stopped",
+        "status": "09:06 · by you",
+        "lines": [
+          "Nothing was running.",
+          "New messages wait for you; no jobs run."
+        ],
+        "token": {
+          "purpose": "controls",
+          "refId": "stopped:2026-12-01T09:06:00.000Z",
+          "hash": "c1d1728537e8fabe3e138a7d2a755f512fa5d43c41035d4420b554e59fb6b110",
+          "nonce": "<nonce 8>"
+        },
+        "buttons": [
+          {
+            "label": "Start FUSHI",
+            "choice": "start",
+            "style": "primary"
+          }
+        ]
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-8",
+      "to": "owner",
+      "message": {
+        "form": "text",
+        "text": "FUSHI started at 09:09 (stopped 09:08–09:09). Nothing interrupted was resumed."
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-9",
+      "to": "owner",
+      "message": {
+        "form": "text",
+        "text": "FUSHI started at 09:11 (stopped 09:10–09:11). Nothing interrupted was resumed."
+      }
+    }
+  ],
+  "audit": [
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "killswitch",
+      "decision": "stopped",
+      "reason": null,
+      "refs": {
+        "effects": {
+          "turnsInterrupted": 0,
+          "toolsKilled": 0,
+          "jobRunsInterrupted": 0,
+          "sendsDropped": 0,
+          "approvalsCancelled": 0
+        }
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "chat.owner_dm",
+      "decision": "recorded",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-1",
+        "form": "controls"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "rejected",
+      "reason": "choice-not-offered",
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-1",
+        "purpose": "controls",
+        "refId": "stopped:2026-12-01T09:00:00.000Z",
+        "choice": "stop"
+      }
+    },
+    {
+      "at": "2026-12-01T09:01:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-1",
+        "purpose": "controls",
+        "refId": "stopped:2026-12-01T09:00:00.000Z",
+        "choice": "start"
+      }
+    },
+    {
+      "at": "2026-12-01T09:01:00.000Z",
+      "actor": "fake:owner",
+      "kind": "killswitch",
+      "decision": "started",
+      "reason": null,
+      "refs": {
+        "arrived": []
+      }
+    },
+    {
+      "at": "2026-12-01T09:01:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "rejected",
+      "reason": "already-used",
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-1",
+        "purpose": "controls",
+        "refId": "stopped:2026-12-01T09:00:00.000Z",
+        "choice": "start"
+      }
+    },
+    {
+      "at": "2026-12-01T09:02:00.000Z",
+      "actor": "console",
+      "kind": "killswitch",
+      "decision": "stopped",
+      "reason": null,
+      "refs": {
+        "effects": {
+          "turnsInterrupted": 0,
+          "toolsKilled": 0,
+          "jobRunsInterrupted": 0,
+          "sendsDropped": 0,
+          "approvalsCancelled": 0
+        }
+      }
+    },
+    {
+      "at": "2026-12-01T09:03:00.000Z",
+      "actor": "console",
+      "kind": "killswitch",
+      "decision": "started",
+      "reason": null,
+      "refs": {
+        "arrived": []
+      }
+    },
+    {
+      "at": "2026-12-01T09:03:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "rejected",
+      "reason": "expired",
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-3",
+        "purpose": "controls",
+        "refId": "stopped:2026-12-01T09:02:00.000Z",
+        "choice": "start"
+      }
+    },
+    {
+      "at": "2026-12-01T09:04:00.000Z",
+      "actor": "fake:owner",
+      "kind": "killswitch",
+      "decision": "stopped",
+      "reason": null,
+      "refs": {
+        "effects": {
+          "turnsInterrupted": 0,
+          "toolsKilled": 0,
+          "jobRunsInterrupted": 0,
+          "sendsDropped": 0,
+          "approvalsCancelled": 0
+        }
+      }
+    },
+    {
+      "at": "2026-12-01T09:05:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-5",
+        "purpose": "controls",
+        "refId": "stopped:2026-12-01T09:04:00.000Z",
+        "choice": "start"
+      }
+    },
+    {
+      "at": "2026-12-01T09:05:00.000Z",
+      "actor": "fake:owner",
+      "kind": "killswitch",
+      "decision": "started",
+      "reason": null,
+      "refs": {
+        "arrived": []
+      }
+    },
+    {
+      "at": "2026-12-01T09:06:00.000Z",
+      "actor": "fake:owner",
+      "kind": "killswitch",
+      "decision": "stopped",
+      "reason": null,
+      "refs": {
+        "effects": {
+          "turnsInterrupted": 0,
+          "toolsKilled": 0,
+          "jobRunsInterrupted": 0,
+          "sendsDropped": 0,
+          "approvalsCancelled": 0
+        }
+      }
+    },
+    {
+      "at": "2026-12-01T09:07:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-7",
+        "purpose": "controls",
+        "refId": "stopped:2026-12-01T09:06:00.000Z",
+        "choice": "start"
+      }
+    },
+    {
+      "at": "2026-12-01T09:07:00.000Z",
+      "actor": "fake:owner",
+      "kind": "killswitch",
+      "decision": "started",
+      "reason": null,
+      "refs": {
+        "arrived": []
+      }
+    },
+    {
+      "at": "2026-12-01T09:08:00.000Z",
+      "actor": "fake:owner",
+      "kind": "killswitch",
+      "decision": "stopped",
+      "reason": null,
+      "refs": {
+        "effects": {
+          "turnsInterrupted": 0,
+          "toolsKilled": 0,
+          "jobRunsInterrupted": 0,
+          "sendsDropped": 0,
+          "approvalsCancelled": 0
+        }
+      }
+    },
+    {
+      "at": "2026-12-01T09:09:00.000Z",
+      "actor": "fake:owner",
+      "kind": "killswitch",
+      "decision": "started",
+      "reason": null,
+      "refs": {
+        "arrived": []
+      }
+    },
+    {
+      "at": "2026-12-01T09:10:00.000Z",
+      "actor": "fake:owner",
+      "kind": "killswitch",
+      "decision": "stopped",
+      "reason": null,
+      "refs": {
+        "effects": {
+          "turnsInterrupted": 0,
+          "toolsKilled": 0,
+          "jobRunsInterrupted": 0,
+          "sendsDropped": 0,
+          "approvalsCancelled": 0
+        }
+      }
+    },
+    {
+      "at": "2026-12-01T09:11:00.000Z",
+      "actor": "fake:owner",
+      "kind": "killswitch",
+      "decision": "started",
+      "reason": null,
+      "refs": {
+        "arrived": []
+      }
+    }
+  ],
+  "cardTokens": [
+    {
+      "nonce": "<nonce 1>",
+      "purpose": "controls",
+      "ref_id": "stopped:2026-12-01T09:00:00.000Z",
+      "hash": "a9af3a71e5a0bc64deec9d27b228fb415c1b405738ab1fe6a89a4dd5f3626e7b",
+      "choices": "[\"start\"]",
+      "chat_id": "",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:01:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 2>",
+      "purpose": "controls",
+      "ref_id": "stopped:2026-12-01T09:00:00.000Z",
+      "hash": "a9af3a71e5a0bc64deec9d27b228fb415c1b405738ab1fe6a89a4dd5f3626e7b",
+      "choices": "[\"start\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-1",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-08T09:00:00.000Z",
+      "used_at": "2026-12-01T09:01:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "start"
+    },
+    {
+      "nonce": "<nonce 3>",
+      "purpose": "controls",
+      "ref_id": "stopped:2026-12-01T09:00:00.000Z",
+      "hash": "1b4f521f298d74783b2f5dc6fae56ba7438d9426be5d311aa4be4f8ef9d7175e",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:01:00.000Z",
+      "expires_at": "2026-12-01T09:01:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 4>",
+      "purpose": "controls",
+      "ref_id": "stopped:2026-12-01T09:02:00.000Z",
+      "hash": "c5ce1c558cbad5e435f0dc2e835dab2ce788b26b4cb5fa9a9de88ed75a38d68d",
+      "choices": "[\"start\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-3",
+      "created_at": "2026-12-01T09:02:00.000Z",
+      "expires_at": "2026-12-01T09:03:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 5>",
+      "purpose": "controls",
+      "ref_id": "stopped:2026-12-01T09:02:00.000Z",
+      "hash": "158057c993b8546ceabf02b1ca5b9729a3c866d078565833d7ee0e7385702518",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:03:00.000Z",
+      "expires_at": "2026-12-01T09:03:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 6>",
+      "purpose": "controls",
+      "ref_id": "stopped:2026-12-01T09:04:00.000Z",
+      "hash": "d21a5c954ebae641a7391f9635d037801dc304d2b2b87b595009b0b2589a1f74",
+      "choices": "[\"start\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-5",
+      "created_at": "2026-12-01T09:04:00.000Z",
+      "expires_at": "2026-12-08T09:04:00.000Z",
+      "used_at": "2026-12-01T09:05:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "start"
+    },
+    {
+      "nonce": "<nonce 7>",
+      "purpose": "controls",
+      "ref_id": "stopped:2026-12-01T09:04:00.000Z",
+      "hash": "fd25a0fb7430159957798090c7cbbd0323d5c0aa2762fcbb2c04174dcf576aa7",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:05:00.000Z",
+      "expires_at": "2026-12-01T09:05:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 8>",
+      "purpose": "controls",
+      "ref_id": "stopped:2026-12-01T09:06:00.000Z",
+      "hash": "c1d1728537e8fabe3e138a7d2a755f512fa5d43c41035d4420b554e59fb6b110",
+      "choices": "[\"start\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-7",
+      "created_at": "2026-12-01T09:06:00.000Z",
+      "expires_at": "2026-12-08T09:06:00.000Z",
+      "used_at": "2026-12-01T09:07:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "start"
+    },
+    {
+      "nonce": "<nonce 9>",
+      "purpose": "controls",
+      "ref_id": "stopped:2026-12-01T09:06:00.000Z",
+      "hash": "c2bc3a8c8673921ece04ee6e4ee06341a0e34b9b7dae56d14046cfeb702ccf0d",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:07:00.000Z",
+      "expires_at": "2026-12-01T09:07:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 10>",
+      "purpose": "controls",
+      "ref_id": "stopped:2026-12-01T09:08:00.000Z",
+      "hash": "73600fa63412ee3a1b541bac341acfa69887f3dd881c3034dc6d336ef96578d8",
+      "choices": "[\"start\"]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:08:00.000Z",
+      "expires_at": "2026-12-01T09:09:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 11>",
+      "purpose": "controls",
+      "ref_id": "stopped:2026-12-01T09:10:00.000Z",
+      "hash": "a4e205ffc05035dc1c3a4167e4fbbe4a88533fe1fe888fe903b4b01071018de6",
+      "choices": "[\"start\"]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:10:00.000Z",
+      "expires_at": "2026-12-01T09:11:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    }
+  ],
+  "tables": {
+    "daemon_state": [
+      {
+        "id": 1,
+        "stopped": 0,
+        "changed_at": "2026-12-01T09:11:00.000Z",
+        "changed_by": "fake:owner",
+        "fingerprint_key": null,
+        "adapter": null
+      }
+    ],
+    "command_messages": [
+      {
+        "chat_id": "fake:dm",
+        "message_id": "fake:sent-1",
+        "role": "answer",
+        "at": "2026-12-01T09:00:00.000Z"
+      },
+      {
+        "chat_id": "fake:dm",
+        "message_id": "fake:sent-2",
+        "role": "answer",
+        "at": "2026-12-01T09:01:00.000Z"
+      },
+      {
+        "chat_id": "fake:dm",
+        "message_id": "fake:sent-3",
+        "role": "answer",
+        "at": "2026-12-01T09:02:00.000Z"
+      },
+      {
+        "chat_id": "fake:dm",
+        "message_id": "fake:sent-4",
+        "role": "answer",
+        "at": "2026-12-01T09:03:00.000Z"
+      },
+      {
+        "chat_id": "fake:dm",
+        "message_id": "fake:sent-5",
+        "role": "answer",
+        "at": "2026-12-01T09:04:00.000Z"
+      },
+      {
+        "chat_id": "fake:dm",
+        "message_id": "fake:sent-6",
+        "role": "answer",
+        "at": "2026-12-01T09:05:00.000Z"
+      },
+      {
+        "chat_id": "fake:dm",
+        "message_id": "fake:sent-7",
+        "role": "answer",
+        "at": "2026-12-01T09:06:00.000Z"
+      },
+      {
+        "chat_id": "fake:dm",
+        "message_id": "fake:sent-8",
+        "role": "answer",
+        "at": "2026-12-01T09:09:00.000Z"
+      },
+      {
+        "chat_id": "fake:dm",
+        "message_id": "fake:sent-9",
+        "role": "answer",
+        "at": "2026-12-01T09:11:00.000Z"
+      }
+    ]
+  },
+  "logs": [
+    "owner DM: recorded fake:dm from a controls sent by the owner's ID",
+    "owner commands: stop card fake:sent-5 not edited: failed: edit timed out",
+    "owner commands: failed: edit blew up",
+    "owner commands: stop card not sent: failed: send timed out",
+    "owner commands: failed: send blew up"
+  ]
+}

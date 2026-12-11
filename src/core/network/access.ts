@@ -23,10 +23,10 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { parse as parseYaml } from "yaml";
-import { bindCardToken, issueCardToken } from "../adapter/cards.ts";
-import type { ApprovalOutcome, CardButton, OutboundMessage } from "../adapter/contract.ts";
+import type { ApprovalOutcome, CardButton, CardToken, OutboundMessage } from "../adapter/contract.ts";
 import type { ChatOut } from "../adapter/membership.ts";
 import type { OwnerDm } from "../adapter/owner.ts";
+import { checkOwnerTap, resolveOwnerCard, sendOwnerCard } from "../adapter/owner-card.ts";
 import type { AuditLog } from "../audit/index.ts";
 import { internalHostsKey, PersonaConfig } from "../config/schema.ts";
 import { addInternalHostItem, addPersonaConfigItem } from "../config/write.ts";
@@ -212,51 +212,48 @@ export class HostAccess {
         source: b.source,
         createdAt: now.toISOString(),
       });
-      const last_: { token?: ReturnType<typeof issueCardToken> } = {};
       const limit: CardLimit = credentialed
         ? "credentialed"
         : this.#tainted(b.sessionId)
           ? "tainted"
           : undefined;
-      const r = await this.#o.owner.sendCard((chatId) => {
-        last_.token = issueCardToken(this.#o.db, {
-          purpose: "host",
-          refId: requestId,
-          chatId,
-          choices: limit ? TAINTED_CHOICES : HOST_CHOICES,
-          now,
-        });
-        return card(host, b.source, last_.token, limit, hostsKeyOf(this.#o.configFile));
-      });
-      if (!r.ok || !last_.token) {
-        this.#audit(
-          "network.host_blocked",
-          "card_failed",
-          { ...refs, requestId },
-          r.ok ? undefined : r.reason,
-        );
-        continue;
-      }
-      bindCardToken(this.#o.db, last_.token, r.sent.messageId);
-      setHostRequestCard(this.#o.db, requestId, r.sent.chatId, r.sent.messageId);
-      this.#audit("network.host_blocked", "card_sent", {
-        ...refs,
-        requestId,
-        messageId: r.sent.messageId,
-        ...(credentialed ? { kind: "credentialed" } : {}),
+      await sendOwnerCard({
+        db: this.#o.db,
+        owner: this.#o.owner,
+        purpose: "host",
+        refId: requestId,
+        choices: limit ? TAINTED_CHOICES : HOST_CHOICES,
+        now: () => now,
+        render: (token) => card(host, b.source, token, limit, hostsKeyOf(this.#o.configFile)),
+        onSent: (sent) => setHostRequestCard(this.#o.db, requestId, sent.chatId, sent.messageId),
+        audit: {
+          log: this.#o.audit,
+          kind: "network.host_blocked",
+          failed: { refs: { ...refs, requestId } },
+          sent: {
+            refs: (sent) => ({
+              ...refs,
+              requestId,
+              messageId: sent.messageId,
+              ...(credentialed ? { kind: "credentialed" } : {}),
+            }),
+          },
+        },
       });
     }
   }
 
   /** The owner's click on a host card; the intake already checked the owner and the token. */
   async decide(i: { requestId: string; choice: string; by: string }): Promise<void> {
-    const req = getHostRequest(this.#o.db, i.requestId);
     const refs = { requestId: i.requestId, choice: i.choice };
-    if (!req) return this.#audit("network.host_decision", "ignored", refs, "unknown request", i.by);
-    if (req.status !== "pending")
-      return this.#audit("network.host_decision", "ignored", refs, "decided already", i.by);
-    if (!(HOST_CHOICES as readonly string[]).includes(i.choice))
-      return this.#audit("network.host_decision", "ignored", refs, "unknown choice", i.by);
+    const req = checkOwnerTap({
+      row: getHostRequest(this.#o.db, i.requestId),
+      pending: (r) => r.status === "pending",
+      choice: i.choice,
+      choices: HOST_CHOICES,
+      audit: { log: this.#o.audit, kind: "network.host_decision", by: i.by, refs: () => refs },
+    });
+    if (!req) return;
     const choice = i.choice as HostChoice;
     const at = this.#now();
     const r = { ...refs, host: req.host, sessionId: req.sessionId, source: req.source };
@@ -358,30 +355,20 @@ export class HostAccess {
   async #resolve(req: HostRequest, resolved: string, outcome: ApprovalOutcome): Promise<void> {
     const out = this.#o.out;
     if (!out || req.chatId === undefined || req.messageId === undefined) return;
-    const token = issueCardToken(this.#o.db, {
+    await resolveOwnerCard({
+      db: this.#o.db,
+      out,
       purpose: "host",
       refId: req.requestId,
       chatId: req.chatId,
-      choices: [],
-      ttlMs: 0,
+      messageId: req.messageId,
       now: this.#now(),
+      render: (token) => card(req.host, req.source, token, this.#limit(req), hostsKeyOf(this.#o.configFile)),
+      resolved,
+      outcome,
+      dmWith: this.#o.ownerId(),
+      log: (why) => this.#log(`card ${req.messageId} not resolved: ${why}`),
     });
-    try {
-      const r = await out.edit(
-        req.chatId,
-        req.messageId,
-        {
-          ...card(req.host, req.source, token, this.#limit(req), hostsKeyOf(this.#o.configFile)),
-          buttons: [],
-          resolved,
-          outcome,
-        },
-        { dmWith: this.#o.ownerId() },
-      );
-      if (!r.ok) this.#log(`card ${req.messageId} not resolved: ${r.reason}`);
-    } catch (err) {
-      this.#log(`card ${req.messageId} not resolved: ${(err as Error).message}`);
-    }
   }
 
   #limit(req: HostRequest): CardLimit {
@@ -408,7 +395,7 @@ export class HostAccess {
 function card(
   host: string,
   source: string,
-  token: ReturnType<typeof issueCardToken>,
+  token: CardToken,
   limit: CardLimit,
   hostsKey: string,
 ): OutboundMessage & {

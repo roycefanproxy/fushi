@@ -1,0 +1,755 @@
+{
+  "notes": [
+    [
+      "s1",
+      "The owner denied access to api.vendor.example. Don't retry it; say what you couldn't reach."
+    ],
+    [
+      "s2",
+      "files.vendor.example stays blocked: this session has read outside content, so no host is allowed for it. Say what you couldn't reach."
+    ],
+    [
+      "s3",
+      "login.vendor.example takes the owner's own login: no session's sandbox reaches it, and the owner can't allow it from a card. Use a pack tool for it; don't retry from the shell."
+    ],
+    [
+      "s3",
+      "The owner denied access to login.vendor.example. Don't retry it; say what you couldn't reach."
+    ],
+    [
+      "s6",
+      "The owner denied access to c.vendor.example. Don't retry it; say what you couldn't reach."
+    ]
+  ],
+  "widened": [],
+  "sent": [
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-1",
+      "to": "owner",
+      "message": {
+        "form": "approval",
+        "title": "A session was refused a host",
+        "summary": "A session tried to reach `api.vendor.example` (from `Bash: curl`), which isn't in the internal hosts.",
+        "action": "api.vendor.example",
+        "reasons": [
+          "Allow for sessions: added to sessions.internalHosts in config.yaml as a private host (sessions.hostKinds.private), for every session from now on.",
+          "Allow for this session: this session only, until it ends.",
+          "Allow only a host outsiders can't read: a package registry, code host or SaaS API where others can receive data belongs in sessions.hostKinds.multiTenant, reached through pack tools."
+        ],
+        "token": {
+          "purpose": "host",
+          "refId": "host_1",
+          "hash": "881ea707384ca55ba148c807f7576990b29f5cc4697feb6ea43fa221f7a08aa1",
+          "nonce": "<nonce 1>"
+        },
+        "buttons": [
+          {
+            "label": "Allow for sessions",
+            "choice": "allow_all",
+            "style": "primary"
+          },
+          {
+            "label": "Allow for this session",
+            "choice": "allow_session"
+          },
+          {
+            "label": "Deny",
+            "choice": "deny",
+            "style": "danger"
+          }
+        ]
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-1",
+      "message": {
+        "form": "approval",
+        "title": "A session was refused a host",
+        "summary": "A session tried to reach `api.vendor.example` (from `Bash: curl`), which isn't in the internal hosts.",
+        "action": "api.vendor.example",
+        "reasons": [
+          "Allow for sessions: added to sessions.internalHosts in config.yaml as a private host (sessions.hostKinds.private), for every session from now on.",
+          "Allow for this session: this session only, until it ends.",
+          "Allow only a host outsiders can't read: a package registry, code host or SaaS API where others can receive data belongs in sessions.hostKinds.multiTenant, reached through pack tools."
+        ],
+        "token": {
+          "purpose": "host",
+          "refId": "host_1",
+          "hash": "881ea707384ca55ba148c807f7576990b29f5cc4697feb6ea43fa221f7a08aa1",
+          "nonce": "<nonce 2>"
+        },
+        "buttons": [
+          {
+            "label": "Allow for sessions",
+            "choice": "allow_all",
+            "style": "primary"
+          },
+          {
+            "label": "Allow for this session",
+            "choice": "allow_session"
+          },
+          {
+            "label": "Deny",
+            "choice": "deny",
+            "style": "danger"
+          }
+        ]
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-1",
+      "message": {
+        "form": "approval",
+        "title": "A session was refused a host",
+        "summary": "A session tried to reach `api.vendor.example` (from `Bash: curl`), which isn't in the internal hosts.",
+        "action": "api.vendor.example",
+        "reasons": [
+          "Allow for sessions: added to sessions.internalHosts in config.yaml as a private host (sessions.hostKinds.private), for every session from now on.",
+          "Allow for this session: this session only, until it ends.",
+          "Allow only a host outsiders can't read: a package registry, code host or SaaS API where others can receive data belongs in sessions.hostKinds.multiTenant, reached through pack tools."
+        ],
+        "token": {
+          "purpose": "host",
+          "refId": "host_1",
+          "hash": "d849ae62b06d102a19a97026c37108cee8097709e07db38879e4e8bf125d9a22",
+          "nonce": "<nonce 3>"
+        },
+        "buttons": [],
+        "resolved": "Denied: api.vendor.example",
+        "outcome": "denied"
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-2",
+      "to": "owner",
+      "message": {
+        "form": "approval",
+        "title": "A session was refused a host",
+        "summary": "A session tried to reach `files.vendor.example` (from `Bash: curl`), which isn't in the internal hosts.",
+        "action": "files.vendor.example",
+        "reasons": [
+          "Allow for sessions: added to sessions.internalHosts in config.yaml as a private host (sessions.hostKinds.private), for every session from now on.",
+          "Allow for this session: this session only, until it ends.",
+          "Allow only a host outsiders can't read: a package registry, code host or SaaS API where others can receive data belongs in sessions.hostKinds.multiTenant, reached through pack tools."
+        ],
+        "token": {
+          "purpose": "host",
+          "refId": "host_2",
+          "hash": "ca62e27fcfcddf1a6cbda24791d1d472a9b966ee81f414f4c0286984dd8624c6",
+          "nonce": "<nonce 4>"
+        },
+        "buttons": [
+          {
+            "label": "Allow for sessions",
+            "choice": "allow_all",
+            "style": "primary"
+          },
+          {
+            "label": "Allow for this session",
+            "choice": "allow_session"
+          },
+          {
+            "label": "Deny",
+            "choice": "deny",
+            "style": "danger"
+          }
+        ]
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-2",
+      "message": {
+        "form": "approval",
+        "title": "A session was refused a host",
+        "summary": "A session tried to reach `files.vendor.example` (from `Bash: curl`), which isn't in the internal hosts.",
+        "action": "files.vendor.example",
+        "reasons": [
+          "This session read outside content, so no allow is offered: its sandbox can't be widened for one call, and a lasting allow could carry what it read out.",
+          "If this host is needed, add it to sessions.internalHosts at the terminal, or ask in a fresh session."
+        ],
+        "token": {
+          "purpose": "host",
+          "refId": "host_2",
+          "hash": "f3be4a19ff897d2a75466d3b9d3e99f3e137f6b8f9d1c87695ae7984217a298f",
+          "nonce": "<nonce 5>"
+        },
+        "buttons": [],
+        "resolved": "Not allowed: the session read outside content since this card was sent, so files.vendor.example isn't allowed for it",
+        "outcome": "denied"
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-3",
+      "to": "owner",
+      "message": {
+        "form": "approval",
+        "title": "A session was refused a credentialed host",
+        "summary": "A session tried to reach `login.vendor.example` (from `Bash: curl`), a host that takes your own login.",
+        "action": "login.vendor.example",
+        "reasons": [
+          "It is listed under sessions.hostKinds.credentialed, so no allow is offered: in a session's sandbox, any process could call it with the login a CLI keeps in your home, around every command rule.",
+          "Sessions reach it only through pack tools, which run each call behind their own proxy."
+        ],
+        "token": {
+          "purpose": "host",
+          "refId": "host_3",
+          "hash": "d2f624c27992355217a40dffbd7c45240318c9f0a016b14b58c81cfb482a9722",
+          "nonce": "<nonce 6>"
+        },
+        "buttons": [
+          {
+            "label": "Deny",
+            "choice": "deny",
+            "style": "danger"
+          }
+        ]
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-4",
+      "to": "owner",
+      "message": {
+        "form": "approval",
+        "title": "A session was refused a host",
+        "summary": "A session tried to reach `c.vendor.example` (from `Bash: curl`), which isn't in the internal hosts.",
+        "action": "c.vendor.example",
+        "reasons": [
+          "Allow for sessions: added to sessions.internalHosts in config.yaml as a private host (sessions.hostKinds.private), for every session from now on.",
+          "Allow for this session: this session only, until it ends.",
+          "Allow only a host outsiders can't read: a package registry, code host or SaaS API where others can receive data belongs in sessions.hostKinds.multiTenant, reached through pack tools."
+        ],
+        "token": {
+          "purpose": "host",
+          "refId": "host_4",
+          "hash": "c67aaa78cc4739c208a2bb8f602164fea02bf59f2cfaa8da136082fd3c685c6f",
+          "nonce": "<nonce 8>"
+        },
+        "buttons": [
+          {
+            "label": "Allow for sessions",
+            "choice": "allow_all",
+            "style": "primary"
+          },
+          {
+            "label": "Allow for this session",
+            "choice": "allow_session"
+          },
+          {
+            "label": "Deny",
+            "choice": "deny",
+            "style": "danger"
+          }
+        ]
+      }
+    }
+  ],
+  "audit": [
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "chat.owner_dm",
+      "decision": "recorded",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-1",
+        "form": "approval"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "network.host_blocked",
+      "decision": "card_sent",
+      "reason": null,
+      "refs": {
+        "host": "api.vendor.example",
+        "sessionId": "s1",
+        "source": "Bash: curl",
+        "requestId": "host_1",
+        "messageId": "fake:sent-1"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-1",
+        "purpose": "host",
+        "refId": "host_1",
+        "choice": "deny"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "network.host_allowed",
+      "decision": "denied",
+      "reason": null,
+      "refs": {
+        "requestId": "host_1",
+        "choice": "deny",
+        "host": "api.vendor.example",
+        "sessionId": "s1",
+        "source": "Bash: curl"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "rejected",
+      "reason": "already-used",
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-1",
+        "purpose": "host",
+        "refId": "host_1",
+        "choice": "deny"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "network.host_decision",
+      "decision": "ignored",
+      "reason": "decided already",
+      "refs": {
+        "requestId": "host_1",
+        "choice": "deny"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "network.host_decision",
+      "decision": "ignored",
+      "reason": "unknown request",
+      "refs": {
+        "requestId": "host_nope",
+        "choice": "deny"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "network.host_blocked",
+      "decision": "card_sent",
+      "reason": null,
+      "refs": {
+        "host": "files.vendor.example",
+        "sessionId": "s2",
+        "source": "Bash: curl",
+        "requestId": "host_2",
+        "messageId": "fake:sent-2"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "network.host_decision",
+      "decision": "ignored",
+      "reason": "unknown choice",
+      "refs": {
+        "requestId": "host_2",
+        "choice": "bogus"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-2",
+        "purpose": "host",
+        "refId": "host_2",
+        "choice": "allow_session"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "network.host_allowed",
+      "decision": "refused_tainted",
+      "reason": "the session read outside content",
+      "refs": {
+        "requestId": "host_2",
+        "choice": "allow_session",
+        "host": "files.vendor.example",
+        "sessionId": "s2",
+        "source": "Bash: curl"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "network.host_blocked",
+      "decision": "card_sent",
+      "reason": null,
+      "refs": {
+        "host": "login.vendor.example",
+        "sessionId": "s3",
+        "source": "Bash: curl",
+        "requestId": "host_3",
+        "messageId": "fake:sent-3",
+        "kind": "credentialed"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "rejected",
+      "reason": "choice-not-offered",
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-3",
+        "purpose": "host",
+        "refId": "host_3",
+        "choice": "allow_all"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-3",
+        "purpose": "host",
+        "refId": "host_3",
+        "choice": "deny"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "network.host_allowed",
+      "decision": "denied",
+      "reason": null,
+      "refs": {
+        "requestId": "host_3",
+        "choice": "deny",
+        "host": "login.vendor.example",
+        "sessionId": "s3",
+        "source": "Bash: curl"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "network.host_blocked",
+      "decision": "card_sent",
+      "reason": null,
+      "refs": {
+        "host": "c.vendor.example",
+        "sessionId": "s6",
+        "source": "Bash: curl",
+        "requestId": "host_4",
+        "messageId": "fake:sent-4"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-4",
+        "purpose": "host",
+        "refId": "host_4",
+        "choice": "deny"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "network.host_allowed",
+      "decision": "denied",
+      "reason": null,
+      "refs": {
+        "requestId": "host_4",
+        "choice": "deny",
+        "host": "c.vendor.example",
+        "sessionId": "s6",
+        "source": "Bash: curl"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "network.host_blocked",
+      "decision": "card_failed",
+      "reason": "failed: send timed out",
+      "refs": {
+        "host": "a.vendor.example",
+        "sessionId": "s4",
+        "source": "Bash: curl",
+        "requestId": "host_5"
+      }
+    }
+  ],
+  "cardTokens": [
+    {
+      "nonce": "<nonce 1>",
+      "purpose": "host",
+      "ref_id": "host_1",
+      "hash": "881ea707384ca55ba148c807f7576990b29f5cc4697feb6ea43fa221f7a08aa1",
+      "choices": "[\"allow_all\",\"allow_session\",\"deny\"]",
+      "chat_id": "",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 2>",
+      "purpose": "host",
+      "ref_id": "host_1",
+      "hash": "881ea707384ca55ba148c807f7576990b29f5cc4697feb6ea43fa221f7a08aa1",
+      "choices": "[\"allow_all\",\"allow_session\",\"deny\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-1",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": "2026-12-01T09:00:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "deny"
+    },
+    {
+      "nonce": "<nonce 3>",
+      "purpose": "host",
+      "ref_id": "host_1",
+      "hash": "d849ae62b06d102a19a97026c37108cee8097709e07db38879e4e8bf125d9a22",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 4>",
+      "purpose": "host",
+      "ref_id": "host_2",
+      "hash": "ca62e27fcfcddf1a6cbda24791d1d472a9b966ee81f414f4c0286984dd8624c6",
+      "choices": "[\"allow_all\",\"allow_session\",\"deny\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-2",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": "2026-12-01T09:00:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "allow_session"
+    },
+    {
+      "nonce": "<nonce 5>",
+      "purpose": "host",
+      "ref_id": "host_2",
+      "hash": "f3be4a19ff897d2a75466d3b9d3e99f3e137f6b8f9d1c87695ae7984217a298f",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 6>",
+      "purpose": "host",
+      "ref_id": "host_3",
+      "hash": "d2f624c27992355217a40dffbd7c45240318c9f0a016b14b58c81cfb482a9722",
+      "choices": "[\"deny\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-3",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": "2026-12-01T09:00:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "deny"
+    },
+    {
+      "nonce": "<nonce 7>",
+      "purpose": "host",
+      "ref_id": "host_3",
+      "hash": "fdb58412a7b2477ce5b9121814b9dd66349a3e21582bd6320d266962021fba37",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 8>",
+      "purpose": "host",
+      "ref_id": "host_4",
+      "hash": "c67aaa78cc4739c208a2bb8f602164fea02bf59f2cfaa8da136082fd3c685c6f",
+      "choices": "[\"allow_all\",\"allow_session\",\"deny\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-4",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": "2026-12-01T09:00:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "deny"
+    },
+    {
+      "nonce": "<nonce 9>",
+      "purpose": "host",
+      "ref_id": "host_4",
+      "hash": "5e8dba89f5b1c06a392e3e4a10c52c80b35eecbb7a167713b77e0a1718a5e7fb",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 10>",
+      "purpose": "host",
+      "ref_id": "host_5",
+      "hash": "6d87063e9a38ec713894c1117cda61b984c0acf7f86222565386712d4342fbfd",
+      "choices": "[\"allow_all\",\"allow_session\",\"deny\"]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 11>",
+      "purpose": "host",
+      "ref_id": "host_6",
+      "hash": "f239035c0a31910d0e33ff7ebe52f16646432cd445b77900296e3ed12be877cd",
+      "choices": "[\"allow_all\",\"allow_session\",\"deny\"]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    }
+  ],
+  "tables": {
+    "host_requests": [
+      {
+        "request_id": "host_1",
+        "host": "api.vendor.example",
+        "session_id": "s1",
+        "source": "Bash: curl",
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "chat_id": "fake:dm",
+        "message_id": "fake:sent-1",
+        "status": "denied",
+        "decided_at": "2026-12-01T09:00:00.000Z",
+        "decided_by": "fake:owner"
+      },
+      {
+        "request_id": "host_2",
+        "host": "files.vendor.example",
+        "session_id": "s2",
+        "source": "Bash: curl",
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "chat_id": "fake:dm",
+        "message_id": "fake:sent-2",
+        "status": "denied",
+        "decided_at": "2026-12-01T09:00:00.000Z",
+        "decided_by": "fake:owner"
+      },
+      {
+        "request_id": "host_3",
+        "host": "login.vendor.example",
+        "session_id": "s3",
+        "source": "Bash: curl",
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "chat_id": "fake:dm",
+        "message_id": "fake:sent-3",
+        "status": "denied",
+        "decided_at": "2026-12-01T09:00:00.000Z",
+        "decided_by": "fake:owner"
+      },
+      {
+        "request_id": "host_4",
+        "host": "c.vendor.example",
+        "session_id": "s6",
+        "source": "Bash: curl",
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "chat_id": "fake:dm",
+        "message_id": "fake:sent-4",
+        "status": "denied",
+        "decided_at": "2026-12-01T09:00:00.000Z",
+        "decided_by": "fake:owner"
+      },
+      {
+        "request_id": "host_5",
+        "host": "a.vendor.example",
+        "session_id": "s4",
+        "source": "Bash: curl",
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "chat_id": null,
+        "message_id": null,
+        "status": "pending",
+        "decided_at": null,
+        "decided_by": null
+      },
+      {
+        "request_id": "host_6",
+        "host": "b.vendor.example",
+        "session_id": "s5",
+        "source": "Bash: curl",
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "chat_id": null,
+        "message_id": null,
+        "status": "pending",
+        "decided_at": null,
+        "decided_by": null
+      }
+    ]
+  },
+  "logs": [
+    "owner DM: recorded fake:dm from a approval sent by the owner's ID",
+    "host access: card fake:sent-3 not resolved: failed: edit timed out",
+    "host access: card fake:sent-4 not resolved: edit blew up",
+    "host access: blocked host: send blew up"
+  ]
+}

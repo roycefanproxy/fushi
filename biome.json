@@ -10,7 +10,8 @@
       "!**/*.md",
       "!protocol/v1.schema.json",
       "!test/golden",
-      "!test/fixtures/chat-tools-main.json"
+      "!test/fixtures/chat-tools-main.json",
+      "!test/snapshots"
     ]
   },
   "formatter": {

@@ -3,10 +3,11 @@
 // `details` message, then the time-saved question), the owner's taps on both cards, `/fushi stats [last]`
 // and the console's `stats.report`.
 import { randomBytes } from "node:crypto";
-import { bindCardToken, issueCardToken } from "../adapter/cards.ts";
-import type { CardButton, OutboundMessage } from "../adapter/contract.ts";
+import { issueCardToken } from "../adapter/cards.ts";
+import type { CardButton, CardToken, OutboundMessage } from "../adapter/contract.ts";
 import type { ChatOut } from "../adapter/membership.ts";
 import type { OwnerDm } from "../adapter/owner.ts";
+import { sendOwnerCard } from "../adapter/owner-card.ts";
 import type { AuditLog } from "../audit/index.ts";
 import type { Acl } from "../config/schema.ts";
 import {
@@ -245,35 +246,24 @@ export class UsageReports {
     };
   }
 
-  async #sendCard(
-    card: MetricsCard,
-    build: (token: ReturnType<typeof issueCardToken>) => OutboundMessage,
-  ): Promise<void> {
-    const choices = card.kind === "offer" ? OFFER_CHOICES : SAVED_CHOICES;
-    const box: { token?: ReturnType<typeof issueCardToken> } = {};
-    const r = await this.#o.owner.sendCard((chatId) => {
-      box.token = issueCardToken(this.#o.db, {
-        purpose: "metrics",
-        refId: card.cardId,
-        chatId,
-        choices,
-        ttlMs: card.kind === "offer" ? OFFER_TTL_MS : SAVED_TTL_MS,
-        now: this.#now(),
-      });
-      return build(box.token);
+  async #sendCard(card: MetricsCard, build: (token: CardToken) => OutboundMessage): Promise<void> {
+    const r = await sendOwnerCard({
+      db: this.#o.db,
+      owner: this.#o.owner,
+      purpose: "metrics",
+      refId: card.cardId,
+      choices: card.kind === "offer" ? OFFER_CHOICES : SAVED_CHOICES,
+      ttlMs: card.kind === "offer" ? OFFER_TTL_MS : SAVED_TTL_MS,
+      now: () => this.#now(),
+      render: build,
+      onSent: (sent) => setMetricsCardMessage(this.#o.db, card.cardId, sent.chatId, sent.messageId),
+      audit: {
+        log: this.#o.audit,
+        kind: card.kind === "offer" ? "metrics.offer" : "metrics.saved",
+        sent: { refs: () => ({ cardId: card.cardId, ...(card.week ? { week: card.week } : {}) }) },
+      },
     });
-    if (!r.ok || !box.token) {
-      this.#log(`${card.kind} card not sent: ${r.ok ? "no token" : r.reason}`);
-      return;
-    }
-    bindCardToken(this.#o.db, box.token, r.sent.messageId);
-    setMetricsCardMessage(this.#o.db, card.cardId, r.sent.chatId, r.sent.messageId);
-    this.#o.audit.write({
-      actor: "fushid",
-      kind: card.kind === "offer" ? "metrics.offer" : "metrics.saved",
-      decision: "card_sent",
-      refs: { cardId: card.cardId, ...(card.week ? { week: card.week } : {}) },
-    });
+    if (!r.ok) this.#log(`${card.kind} card not sent: ${r.reason ?? "no token"}`);
   }
 
   async #resolve(card: MetricsCard, resolved: string): Promise<void> {

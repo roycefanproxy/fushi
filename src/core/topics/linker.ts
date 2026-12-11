@@ -10,9 +10,10 @@
 // and `ownerLine` for the owner's topic lines in the DM. Sessions reach it through the topic tools; the
 // owner's commands (`/fushi topics`), card clicks and the setup card's Allow (pending shares) too.
 import { randomBytes } from "node:crypto";
-import { bindCardToken, issueCardToken } from "../adapter/cards.ts";
-import type { CardButton, CardToken, OutboundMessage } from "../adapter/contract.ts";
+import { issueCardToken } from "../adapter/cards.ts";
+import type { CardButton, OutboundMessage } from "../adapter/contract.ts";
 import type { ChatOut, SendOutcome } from "../adapter/membership.ts";
+import { sendOwnerCard } from "../adapter/owner-card.ts";
 import type { AuditLog } from "../audit/index.ts";
 import type { Acl, PersonaConfig } from "../config/schema.ts";
 import {
@@ -1979,27 +1980,19 @@ export class TopicLinker {
     const owner = this.#o.owner;
     if (!owner) return;
     const run = async () => {
-      const last: { token?: CardToken } = {};
-      const r = await owner.sendCard((chatId) => {
-        last.token = issueCardToken(this.#o.db, {
-          purpose: "topic",
-          refId: cardId,
-          chatId,
-          choices: c.buttons.map((b) => b.choice),
-          ttlMs: Math.max(
-            0,
-            Date.parse(getCard(this.#o.db, cardId)?.expiresAt ?? "") - this.#now().getTime(),
-          ),
-          now: this.#now(),
-        });
-        return { form: "approval", ...c, token: last.token };
+      const r = await sendOwnerCard({
+        db: this.#o.db,
+        owner,
+        purpose: "topic",
+        refId: cardId,
+        choices: c.buttons.map((b) => b.choice),
+        ttlMs: () =>
+          Math.max(0, Date.parse(getCard(this.#o.db, cardId)?.expiresAt ?? "") - this.#now().getTime()),
+        now: () => this.#now(),
+        render: (token) => ({ form: "approval", ...c, token }),
+        onSent: (sent) => setCardMessage(this.#o.db, cardId, sent.chatId, sent.messageId),
       });
-      if (!r.ok || !last.token) {
-        this.#o.log?.(`topics: card not sent: ${r.ok ? "no token" : r.reason}`);
-        return;
-      }
-      bindCardToken(this.#o.db, last.token, r.sent.messageId);
-      setCardMessage(this.#o.db, cardId, r.sent.chatId, r.sent.messageId);
+      if (!r.ok) this.#o.log?.(`topics: card not sent: ${r.reason ?? "no token"}`);
     };
     await this.#serial.run(run, (err) => this.#o.log?.(`topics: card failed: ${(err as Error).message}`));
   }

@@ -37,6 +37,7 @@ import { isRunningQuestion, OWNER_COMMAND, type OwnerCommands } from "../adapter
 import type { ChatOut, SendOutcome } from "../adapter/membership.ts";
 import { outsideMembers } from "../adapter/membership.ts";
 import type { OwnerDm } from "../adapter/owner.ts";
+import { sendOwnerCard } from "../adapter/owner-card.ts";
 import type { AuditLog } from "../audit/index.ts";
 import type { Acl, AclChat } from "../config/schema.ts";
 import { type AclChange, writeAcl } from "../config/write.ts";
@@ -1325,18 +1326,15 @@ export class OwnerCommandHandler implements OwnerCommands {
     const lines = [effectsLine(change.effects), "New messages wait for you; no jobs run."];
     if (change.listSkipped > 0) lines.push(`The open away list (${change.listSkipped}) was skipped.`);
     if (change.listSkipped > 0) this.#shownUpTo = 0;
-    const refId = `${STOP_CARD_REF_PREFIX}${change.at}`;
-    let token: ReturnType<typeof issueCardToken> | undefined;
-    const r = await this.#o.owner.sendCard((chatId) => {
-      token = issueCardToken(this.#o.db, {
-        purpose: "controls",
-        refId,
-        chatId,
-        choices: ["start"],
-        ttlMs: STOP_CARD_TTL_MS,
-        now: this.#now(),
-      });
-      return {
+    const r = await sendOwnerCard({
+      db: this.#o.db,
+      owner: this.#o.owner,
+      purpose: "controls",
+      refId: `${STOP_CARD_REF_PREFIX}${change.at}`,
+      choices: ["start"],
+      ttlMs: STOP_CARD_TTL_MS,
+      now: () => this.#now(),
+      render: (token) => ({
         form: "controls",
         state: "stopped",
         title: "FUSHI stopped",
@@ -1344,13 +1342,12 @@ export class OwnerCommandHandler implements OwnerCommands {
         lines,
         token,
         buttons: [{ label: "Start FUSHI", choice: "start", style: "primary" }],
-      };
+      }),
     });
-    if (!r.ok || !token) {
-      this.#log(`stop card not sent: ${r.ok ? "no token" : r.reason}`);
+    if (!r.ok) {
+      this.#log(`stop card not sent: ${r.reason ?? "no token"}`);
       return;
     }
-    bindCardToken(this.#o.db, token, r.sent.messageId);
     this.#answered(r);
   }
 

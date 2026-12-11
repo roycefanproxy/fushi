@@ -12,6 +12,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { bindCardToken, issueCardToken } from "../adapter/cards.ts";
 import type { CardButton, CardToken, OutboundMessage } from "../adapter/contract.ts";
+import { type CardPlace, sendOwnerCard } from "../adapter/owner-card.ts";
 import type { AuditLog } from "../audit/index.ts";
 import type { Db } from "../registry/index.ts";
 import { sessionPlace } from "../sessions/manager-helpers.ts";
@@ -754,19 +755,12 @@ export class Upgrades {
       { label: `Install ${u.toTag} anyway`, choice: "install_anyway", style: "primary" },
       { label: "Cancel", choice: "cancel" },
     ];
-    const last: { token?: CardToken } = {};
-    const r = await this.#o.owner.sendCard((chatId) => {
-      last.token = this.#token(
-        u.id,
-        chatId,
-        buttons.map((b) => b.choice),
-      );
-      return this.#offlineMessage(u, last.token, buttons);
-    });
-    if (r.ok && r.sent && last.token) {
-      bindCardToken(this.#o.db, last.token, r.sent.messageId);
-      update(this.#o.db, u.id, { card_message_id: r.sent.messageId });
-    }
+    await this.#ownerCard(
+      u.id,
+      buttons,
+      (token) => this.#offlineMessage(u, token, buttons),
+      (sent) => update(this.#o.db, u.id, { card_message_id: sent.messageId }),
+    );
   }
 
   #fromName(u: UpgradeRow): string {
@@ -876,6 +870,26 @@ export class Upgrades {
     });
   }
 
+  /** An upgrade card to the owner's DM; `onSent` saves where it landed. A failed send leaves no trace. */
+  async #ownerCard(
+    refId: string,
+    buttons: CardButton[],
+    render: (token: CardToken) => OutboundMessage,
+    onSent?: (sent: CardPlace) => void,
+  ): Promise<void> {
+    await sendOwnerCard({
+      db: this.#o.db,
+      owner: this.#o.owner,
+      purpose: "upgrade",
+      refId,
+      choices: buttons.map((b) => b.choice),
+      ttlMs: CARD_EXPIRY_MS,
+      now: () => this.#now(),
+      render,
+      ...(onSent ? { onSent } : {}),
+    });
+  }
+
   async #sendCard(u: UpgradeRow): Promise<void> {
     const back = u.direction === "back";
     const buttons: CardButton[] = [
@@ -883,19 +897,12 @@ export class Upgrades {
       { label: back ? "Go back now" : "Upgrade now", choice: "now" },
       { label: "Cancel", choice: "cancel" },
     ];
-    const last: { token?: CardToken } = {};
-    const r = await this.#o.owner.sendCard((chatId) => {
-      last.token = this.#token(
-        u.id,
-        chatId,
-        buttons.map((b) => b.choice),
-      );
-      return this.#cardMessage(u, last.token, buttons);
-    });
-    if (r.ok && r.sent && last.token) {
-      bindCardToken(this.#o.db, last.token, r.sent.messageId);
-      update(this.#o.db, u.id, { card_message_id: r.sent.messageId });
-    }
+    await this.#ownerCard(
+      u.id,
+      buttons,
+      (token) => this.#cardMessage(u, token, buttons),
+      (sent) => update(this.#o.db, u.id, { card_message_id: sent.messageId }),
+    );
   }
 
   /** The card edited: the line, and `buttons` (with a fresh token) or none. */
@@ -1104,19 +1111,12 @@ export class Upgrades {
       { label: "Interrupt them", choice: "interrupt", style: "danger" },
       { label: "Keep waiting", choice: "keep_waiting" },
     ];
-    const last: { token?: CardToken } = {};
-    const r = await this.#o.owner.sendCard((chatId) => {
-      last.token = this.#token(
-        `${u.id}:q`,
-        chatId,
-        buttons.map((b) => b.choice),
-      );
-      return this.#question(u, last.token, buttons);
-    });
-    if (r.ok && r.sent && last.token) {
-      bindCardToken(this.#o.db, last.token, r.sent.messageId);
-      update(this.#o.db, u.id, { question_message_id: r.sent.messageId });
-    }
+    await this.#ownerCard(
+      `${u.id}:q`,
+      buttons,
+      (token) => this.#question(u, token, buttons),
+      (sent) => update(this.#o.db, u.id, { question_message_id: sent.messageId }),
+    );
   }
 
   /** A coding session's new turn waits for the upgrade: one line per session (§2.6). */
@@ -1137,24 +1137,15 @@ export class Upgrades {
       { label: "Upgrade now", choice: "now" },
       { label: "Cancel upgrade", choice: "cancel" },
     ];
-    const last: { token?: CardToken } = {};
-    const r = await this.#o.owner.sendCard((chatId) => {
-      last.token = this.#token(
-        `${u.id}:held`,
-        chatId,
-        buttons.map((b) => b.choice),
-      );
-      return {
-        form: "approval",
-        title: `Waiting for the upgrade to ${u.toTag}`,
-        summary: what,
-        action: `${what} The upgrade is ${this.#waitingLine()}.`,
-        reasons: ["New coding work and job runs wait for it; conversation goes on."],
-        token: last.token,
-        buttons,
-      };
-    });
-    if (r.ok && r.sent && last.token) bindCardToken(this.#o.db, last.token, r.sent.messageId);
+    await this.#ownerCard(`${u.id}:held`, buttons, (token) => ({
+      form: "approval",
+      title: `Waiting for the upgrade to ${u.toTag}`,
+      summary: what,
+      action: `${what} The upgrade is ${this.#waitingLine()}.`,
+      reasons: ["New coding work and job runs wait for it; conversation goes on."],
+      token,
+      buttons,
+    }));
   }
 
   // ---- The switch ----

@@ -1,0 +1,863 @@
+{
+  "lines": [
+    "Checking for a new version…",
+    "Checking for a new version…",
+    "Checking for a new version…",
+    "Checking for a new version…",
+    "Cancelled at 09:00. v0.2.0 stays live.",
+    "Checking for a new version…",
+    "No upgrade is waiting."
+  ],
+  "holds": [],
+  "released": [],
+  "restarts": [],
+  "prepares": [
+    "v0.3.0"
+  ],
+  "sent": [
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-1",
+      "to": "owner",
+      "message": {
+        "form": "approval",
+        "title": "GitHub can't be reached: install v0.3.0 anyway?",
+        "summary": "v0.3.0 · bbbbbbb",
+        "action": "Couldn't reach GitHub just now (could not resolve host).\nv0.3.0 (bbbbbbb) is downloaded here: first seen 2026-12-01 07:00, downloaded 2026-12-01 08:00.",
+        "reasons": [
+          "Its checks (annotated, on main, not moved, a published GitHub Release, the schema floor) passed on the last scan of GitHub; a newer release can't be seen until GitHub is back. Live: v0.2.0."
+        ],
+        "token": {
+          "purpose": "upgrade",
+          "refId": "u1",
+          "hash": "8b5be183cffd09da323154729287f7a2eb0772f8c2cea32260ca6ccc2adb0cca",
+          "nonce": "<nonce 1>"
+        },
+        "buttons": [
+          {
+            "label": "Install v0.3.0 anyway",
+            "choice": "install_anyway",
+            "style": "primary"
+          },
+          {
+            "label": "Cancel",
+            "choice": "cancel"
+          }
+        ]
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-1",
+      "message": {
+        "form": "approval",
+        "title": "GitHub can't be reached: install v0.3.0 anyway?",
+        "summary": "v0.3.0 · bbbbbbb",
+        "action": "Couldn't reach GitHub just now (could not resolve host).\nv0.3.0 (bbbbbbb) is downloaded here: first seen 2026-12-01 07:00, downloaded 2026-12-01 08:00.",
+        "reasons": [
+          "Its checks (annotated, on main, not moved, a published GitHub Release, the schema floor) passed on the last scan of GitHub; a newer release can't be seen until GitHub is back. Live: v0.2.0."
+        ],
+        "token": {
+          "purpose": "upgrade",
+          "refId": "u1",
+          "hash": "8b5be183cffd09da323154729287f7a2eb0772f8c2cea32260ca6ccc2adb0cca",
+          "nonce": "<nonce 2>"
+        },
+        "buttons": [
+          {
+            "label": "Install v0.3.0 anyway",
+            "choice": "install_anyway",
+            "style": "primary"
+          },
+          {
+            "label": "Cancel",
+            "choice": "cancel"
+          }
+        ]
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-1",
+      "message": {
+        "form": "approval",
+        "title": "GitHub can't be reached: install v0.3.0 anyway?",
+        "summary": "v0.3.0 · bbbbbbb",
+        "action": "Couldn't reach GitHub just now (could not resolve host).\nv0.3.0 (bbbbbbb) is downloaded here: first seen 2026-12-01 07:00, downloaded 2026-12-01 08:00.",
+        "reasons": [
+          "Its checks (annotated, on main, not moved, a published GitHub Release, the schema floor) passed on the last scan of GitHub; a newer release can't be seen until GitHub is back. Live: v0.2.0."
+        ],
+        "token": {
+          "purpose": "upgrade",
+          "refId": "u1",
+          "hash": "6f18dd188777d40201ec41075efdc15d3b13bbfde7fed768240544c1d36c8c86",
+          "nonce": "<nonce 3>"
+        },
+        "buttons": [],
+        "resolved": "Installing v0.3.0 from the kept download…",
+        "outcome": "approved"
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-2",
+      "to": "owner",
+      "message": {
+        "form": "approval",
+        "title": "Upgrade FUSHI: v0.2.0 → v0.3.0",
+        "summary": "v0.3.0 · bbbbbbb",
+        "action": "Live: v0.2.0 (aaaaaaa) · New: v0.3.0 (bbbbbbb), tagged 2026-11-30, on main\nChanges: GitHub couldn't list them just now.",
+        "reasons": [
+          "Running now: nothing",
+          "Schema: 1 migration (20, expand). v0.2.0 can still run on it.",
+          "Down for about a minute, then on trial for a minute; messages sent meanwhile are answered after."
+        ],
+        "token": {
+          "purpose": "upgrade",
+          "refId": "u1",
+          "hash": "f58fbcbb97b5946914466596eabc508d33bb3e2dc7d778e8691649289044f5be",
+          "nonce": "<nonce 4>"
+        },
+        "buttons": [
+          {
+            "label": "Upgrade when idle",
+            "choice": "when_idle",
+            "style": "primary"
+          },
+          {
+            "label": "Upgrade now",
+            "choice": "now"
+          },
+          {
+            "label": "Cancel",
+            "choice": "cancel"
+          }
+        ]
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-2",
+      "message": {
+        "form": "approval",
+        "title": "Upgrade FUSHI: v0.2.0 → v0.3.0",
+        "summary": "v0.3.0 · bbbbbbb",
+        "action": "Live: v0.2.0 (aaaaaaa) · New: v0.3.0 (bbbbbbb), tagged 2026-11-30, on main\nChanges: GitHub couldn't list them just now.",
+        "reasons": [
+          "Running now: nothing",
+          "Schema: 1 migration (20, expand). v0.2.0 can still run on it.",
+          "Down for about a minute, then on trial for a minute; messages sent meanwhile are answered after."
+        ],
+        "token": {
+          "purpose": "upgrade",
+          "refId": "u1",
+          "hash": "6f18dd188777d40201ec41075efdc15d3b13bbfde7fed768240544c1d36c8c86",
+          "nonce": "<nonce 5>"
+        },
+        "buttons": [],
+        "resolved": "Cancelled at 09:00. v0.2.0 stays live.",
+        "outcome": "cancelled"
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-3",
+      "to": "owner",
+      "message": {
+        "form": "text",
+        "text": "Cancelled at 09:00. v0.2.0 stays live."
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-4",
+      "to": "owner",
+      "message": {
+        "form": "approval",
+        "title": "GitHub can't be reached: install v0.3.0 anyway?",
+        "summary": "v0.3.0 · bbbbbbb",
+        "action": "Couldn't reach GitHub just now (could not resolve host).\nv0.3.0 (bbbbbbb) is downloaded here: first seen 2026-12-01 07:00, downloaded 2026-12-01 08:00.",
+        "reasons": [
+          "Its checks (annotated, on main, not moved, a published GitHub Release, the schema floor) passed on the last scan of GitHub; a newer release can't be seen until GitHub is back. Live: v0.2.0."
+        ],
+        "token": {
+          "purpose": "upgrade",
+          "refId": "u2",
+          "hash": "0329fa57b70ded6397e61a539ace0f1d3b1bdc2e07a7f826a372e32d760e56db",
+          "nonce": "<nonce 6>"
+        },
+        "buttons": [
+          {
+            "label": "Install v0.3.0 anyway",
+            "choice": "install_anyway",
+            "style": "primary"
+          },
+          {
+            "label": "Cancel",
+            "choice": "cancel"
+          }
+        ]
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-5",
+      "to": "owner",
+      "message": {
+        "form": "text",
+        "text": "Cancelled at 09:00. v0.2.0 stays live."
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-6",
+      "to": "owner",
+      "message": {
+        "form": "approval",
+        "title": "GitHub can't be reached: install v0.3.0 anyway?",
+        "summary": "v0.3.0 · bbbbbbb",
+        "action": "Couldn't reach GitHub just now (could not resolve host).\nv0.3.0 (bbbbbbb) is downloaded here: first seen 2026-12-01 07:00, downloaded 2026-12-01 08:00.",
+        "reasons": [
+          "Its checks (annotated, on main, not moved, a published GitHub Release, the schema floor) passed on the last scan of GitHub; a newer release can't be seen until GitHub is back. Live: v0.2.0."
+        ],
+        "token": {
+          "purpose": "upgrade",
+          "refId": "u3",
+          "hash": "18361453b636394ca0de56657e09ff084d0dc92996c63f6b8cab198e91a07d96",
+          "nonce": "<nonce 8>"
+        },
+        "buttons": [
+          {
+            "label": "Install v0.3.0 anyway",
+            "choice": "install_anyway",
+            "style": "primary"
+          },
+          {
+            "label": "Cancel",
+            "choice": "cancel"
+          }
+        ]
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-7",
+      "to": "owner",
+      "message": {
+        "form": "text",
+        "text": "The upgrade check failed: send blew up. Nothing changed."
+      }
+    }
+  ],
+  "audit": [
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "upgrade.requested",
+      "decision": "requested",
+      "reason": null,
+      "refs": {
+        "id": "u1"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "upgrade.offline",
+      "decision": "offered",
+      "reason": null,
+      "refs": {
+        "id": "u1",
+        "to": "v0.3.0"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "chat.owner_dm",
+      "decision": "recorded",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-1",
+        "form": "approval"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "rejected",
+      "reason": "choice-not-offered",
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-1",
+        "purpose": "upgrade",
+        "refId": "u1",
+        "choice": "now"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-1",
+        "purpose": "upgrade",
+        "refId": "u1",
+        "choice": "install_anyway"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "upgrade.card",
+      "decision": "install_anyway",
+      "reason": null,
+      "refs": {
+        "id": "u1"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "upgrade.prepared",
+      "decision": "prepared",
+      "reason": null,
+      "refs": {
+        "id": "u1",
+        "to": "v0.3.0",
+        "schemaFrom": 19,
+        "schemaTo": 20,
+        "floor": 19,
+        "ms": 0
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "rejected",
+      "reason": "already-used",
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-1",
+        "purpose": "upgrade",
+        "refId": "u1",
+        "choice": "install_anyway"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "upgrade.card",
+      "decision": "install_anyway",
+      "reason": null,
+      "refs": {
+        "id": "u1"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "upgrade.card",
+      "decision": "bogus",
+      "reason": null,
+      "refs": {
+        "id": "u1"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-2",
+        "purpose": "upgrade",
+        "refId": "u1",
+        "choice": "cancel"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "upgrade.card",
+      "decision": "cancel",
+      "reason": null,
+      "refs": {
+        "id": "u1"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "upgrade.cancelled",
+      "decision": "cancelled",
+      "reason": null,
+      "refs": {
+        "id": "u1",
+        "by": "owner"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "upgrade.requested",
+      "decision": "requested",
+      "reason": null,
+      "refs": {
+        "id": "u2"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "upgrade.offline",
+      "decision": "offered",
+      "reason": null,
+      "refs": {
+        "id": "u2",
+        "to": "v0.3.0"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-4",
+        "purpose": "upgrade",
+        "refId": "u2",
+        "choice": "cancel"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "upgrade.card",
+      "decision": "cancel",
+      "reason": null,
+      "refs": {
+        "id": "u2"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "upgrade.cancelled",
+      "decision": "cancelled",
+      "reason": null,
+      "refs": {
+        "id": "u2",
+        "by": "owner"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "upgrade.requested",
+      "decision": "requested",
+      "reason": null,
+      "refs": {
+        "id": "u3"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "upgrade.offline",
+      "decision": "offered",
+      "reason": null,
+      "refs": {
+        "id": "u3",
+        "to": "v0.3.0"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-6",
+        "purpose": "upgrade",
+        "refId": "u3",
+        "choice": "cancel"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "upgrade.card",
+      "decision": "cancel",
+      "reason": null,
+      "refs": {
+        "id": "u3"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "upgrade.cancelled",
+      "decision": "cancelled",
+      "reason": null,
+      "refs": {
+        "id": "u3",
+        "by": "owner"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "upgrade.requested",
+      "decision": "requested",
+      "reason": null,
+      "refs": {
+        "id": "u4"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "upgrade.offline",
+      "decision": "offered",
+      "reason": null,
+      "refs": {
+        "id": "u4",
+        "to": "v0.3.0"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "upgrade.cancelled",
+      "decision": "cancelled",
+      "reason": null,
+      "refs": {
+        "id": "u4",
+        "by": "owner"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "upgrade.requested",
+      "decision": "requested",
+      "reason": null,
+      "refs": {
+        "id": "u5"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "upgrade.offline",
+      "decision": "offered",
+      "reason": null,
+      "refs": {
+        "id": "u5",
+        "to": "v0.3.0"
+      }
+    }
+  ],
+  "cardTokens": [
+    {
+      "nonce": "<nonce 1>",
+      "purpose": "upgrade",
+      "ref_id": "u1",
+      "hash": "8b5be183cffd09da323154729287f7a2eb0772f8c2cea32260ca6ccc2adb0cca",
+      "choices": "[\"install_anyway\",\"cancel\"]",
+      "chat_id": "",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 2>",
+      "purpose": "upgrade",
+      "ref_id": "u1",
+      "hash": "8b5be183cffd09da323154729287f7a2eb0772f8c2cea32260ca6ccc2adb0cca",
+      "choices": "[\"install_anyway\",\"cancel\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-1",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": "2026-12-01T09:00:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "install_anyway"
+    },
+    {
+      "nonce": "<nonce 3>",
+      "purpose": "upgrade",
+      "ref_id": "u1",
+      "hash": "6f18dd188777d40201ec41075efdc15d3b13bbfde7fed768240544c1d36c8c86",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-1",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 4>",
+      "purpose": "upgrade",
+      "ref_id": "u1",
+      "hash": "f58fbcbb97b5946914466596eabc508d33bb3e2dc7d778e8691649289044f5be",
+      "choices": "[\"when_idle\",\"now\",\"cancel\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-2",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": "2026-12-01T09:00:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "cancel"
+    },
+    {
+      "nonce": "<nonce 5>",
+      "purpose": "upgrade",
+      "ref_id": "u1",
+      "hash": "6f18dd188777d40201ec41075efdc15d3b13bbfde7fed768240544c1d36c8c86",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-2",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 6>",
+      "purpose": "upgrade",
+      "ref_id": "u2",
+      "hash": "0329fa57b70ded6397e61a539ace0f1d3b1bdc2e07a7f826a372e32d760e56db",
+      "choices": "[\"install_anyway\",\"cancel\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-4",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": "2026-12-01T09:00:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "cancel"
+    },
+    {
+      "nonce": "<nonce 7>",
+      "purpose": "upgrade",
+      "ref_id": "u2",
+      "hash": "f68fba2eb4e1ebbedeb2dfbc72d59ac4aa5f7973119b787691efb822a1c98bde",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 8>",
+      "purpose": "upgrade",
+      "ref_id": "u3",
+      "hash": "18361453b636394ca0de56657e09ff084d0dc92996c63f6b8cab198e91a07d96",
+      "choices": "[\"install_anyway\",\"cancel\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-6",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": "2026-12-01T09:00:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "cancel"
+    },
+    {
+      "nonce": "<nonce 9>",
+      "purpose": "upgrade",
+      "ref_id": "u3",
+      "hash": "ea824562e26bb872cd72b1bfaef5e2d094304daaffdd477da7733198e3405618",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 10>",
+      "purpose": "upgrade",
+      "ref_id": "u4",
+      "hash": "f0d771bbff17c0f363f8e19d4d183d040aeb2cf2da1b59eaf9468285f1799e0b",
+      "choices": "[\"install_anyway\",\"cancel\"]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 11>",
+      "purpose": "upgrade",
+      "ref_id": "u5",
+      "hash": "af5e4c25b81420b248de1eabd7474d0a8569b04bc995187197bbbb3020dea15d",
+      "choices": "[\"install_anyway\",\"cancel\"]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    }
+  ],
+  "tables": {
+    "upgrades": [
+      {
+        "upgrade_id": "u1",
+        "from_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "from_version": "v0.2.0",
+        "to_tag": "v0.3.0",
+        "to_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "direction": "up",
+        "state": "cancelled",
+        "step": null,
+        "reason": "owner",
+        "mode": null,
+        "slot": "<dir>/upg/app/bbbbbbbbbbbb",
+        "prepared": "{\"ok\":true,\"slot\":\"<dir>/upg/app/bbbbbbbbbbbb\",\"commit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"describe\":\"v0.3.0\",\"tag\":\"v0.3.0\",\"schema\":20,\"floor\":19,\"check\":{\"schema\":{\"registry\":19,\"code\":20,\"floor\":19,\"new\":[{\"version\":20,\"name\":\"question cards\",\"kind\":\"expand\"}],\"canRun\":true}},\"tagDate\":\"2026-11-30T08:00:00+08:00\"}",
+        "card_message_id": "fake:sent-2",
+        "question_message_id": null,
+        "drain_deadline": null,
+        "asked_at": null,
+        "requested_at": "2026-12-01T09:00:00.000Z",
+        "switched_at": null,
+        "promoted_at": null,
+        "finished_at": "2026-12-01T09:00:00.000Z",
+        "reported_at": "2026-12-01T09:00:00.000Z"
+      },
+      {
+        "upgrade_id": "u2",
+        "from_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "from_version": "v0.2.0",
+        "to_tag": "v0.3.0",
+        "to_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "direction": "up",
+        "state": "cancelled",
+        "step": "offline",
+        "reason": "owner",
+        "mode": null,
+        "slot": null,
+        "prepared": null,
+        "card_message_id": "fake:sent-4",
+        "question_message_id": null,
+        "drain_deadline": null,
+        "asked_at": null,
+        "requested_at": "2026-12-01T09:00:00.000Z",
+        "switched_at": null,
+        "promoted_at": null,
+        "finished_at": "2026-12-01T09:00:00.000Z",
+        "reported_at": "2026-12-01T09:00:00.000Z"
+      },
+      {
+        "upgrade_id": "u3",
+        "from_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "from_version": "v0.2.0",
+        "to_tag": "v0.3.0",
+        "to_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "direction": "up",
+        "state": "cancelled",
+        "step": "offline",
+        "reason": "owner",
+        "mode": null,
+        "slot": null,
+        "prepared": null,
+        "card_message_id": "fake:sent-6",
+        "question_message_id": null,
+        "drain_deadline": null,
+        "asked_at": null,
+        "requested_at": "2026-12-01T09:00:00.000Z",
+        "switched_at": null,
+        "promoted_at": null,
+        "finished_at": "2026-12-01T09:00:00.000Z",
+        "reported_at": "2026-12-01T09:00:00.000Z"
+      },
+      {
+        "upgrade_id": "u4",
+        "from_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "from_version": "v0.2.0",
+        "to_tag": "v0.3.0",
+        "to_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "direction": "up",
+        "state": "cancelled",
+        "step": "offline",
+        "reason": "owner",
+        "mode": null,
+        "slot": null,
+        "prepared": null,
+        "card_message_id": null,
+        "question_message_id": null,
+        "drain_deadline": null,
+        "asked_at": null,
+        "requested_at": "2026-12-01T09:00:00.000Z",
+        "switched_at": null,
+        "promoted_at": null,
+        "finished_at": "2026-12-01T09:00:00.000Z",
+        "reported_at": "2026-12-01T09:00:00.000Z"
+      },
+      {
+        "upgrade_id": "u5",
+        "from_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "from_version": "v0.2.0",
+        "to_tag": "v0.3.0",
+        "to_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "direction": "up",
+        "state": "failed",
+        "step": "prepare",
+        "reason": "send blew up",
+        "mode": null,
+        "slot": null,
+        "prepared": null,
+        "card_message_id": null,
+        "question_message_id": null,
+        "drain_deadline": null,
+        "asked_at": null,
+        "requested_at": "2026-12-01T09:00:00.000Z",
+        "switched_at": null,
+        "promoted_at": null,
+        "finished_at": "2026-12-01T09:00:00.000Z",
+        "reported_at": "2026-12-01T09:00:00.000Z"
+      }
+    ]
+  },
+  "logs": [
+    "owner DM: recorded fake:dm from a approval sent by the owner's ID",
+    "upgrade: card u3: edit blew up"
+  ]
+}

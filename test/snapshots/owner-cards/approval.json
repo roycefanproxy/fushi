@@ -1,0 +1,808 @@
+{
+  "outcomes": [
+    {
+      "approvalId": "a1",
+      "status": "approved"
+    },
+    {
+      "approvalId": "a2",
+      "status": "denied"
+    },
+    {
+      "approvalId": "a3",
+      "status": "denied"
+    },
+    {
+      "approvalId": "a4",
+      "status": "denied"
+    }
+  ],
+  "notified": 2,
+  "notes": [],
+  "sent": [
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-1",
+      "to": "owner",
+      "message": {
+        "form": "approval",
+        "title": "Approve this action?",
+        "summary": "**Asked by** session s1 (tidy up) in fake:dm\n**Why it needs you:** deletes files\n**Expires** 2026-12-02 09:00 UTC (then it's denied) · a1",
+        "action": "{\n  \"command\": \"rm -rf ~/a\"\n}",
+        "reasons": [],
+        "token": {
+          "purpose": "approval",
+          "refId": "a1",
+          "hash": "39c9f0faf81322aa7036dbca0077a09b1519d27399b174d148ae17abccd07130",
+          "nonce": "<nonce 1>"
+        },
+        "buttons": [
+          {
+            "label": "Approve",
+            "choice": "approve",
+            "style": "primary"
+          },
+          {
+            "label": "Deny",
+            "choice": "deny",
+            "style": "danger"
+          }
+        ]
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-1",
+      "message": {
+        "form": "approval",
+        "title": "Approve this action?",
+        "summary": "**Asked by** session s1 (tidy up) in the owner's DM\n**Why it needs you:** deletes files\n**Expires** 2026-12-02 09:00 UTC (then it's denied) · a1",
+        "action": "{\n  \"command\": \"rm -rf ~/a\"\n}",
+        "reasons": [],
+        "token": {
+          "purpose": "approval",
+          "refId": "a1",
+          "hash": "39c9f0faf81322aa7036dbca0077a09b1519d27399b174d148ae17abccd07130",
+          "nonce": "<nonce 2>"
+        },
+        "buttons": [
+          {
+            "label": "Approve",
+            "choice": "approve",
+            "style": "primary"
+          },
+          {
+            "label": "Deny",
+            "choice": "deny",
+            "style": "danger"
+          }
+        ]
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-1",
+      "message": {
+        "form": "approval",
+        "title": "Approve this action?",
+        "summary": "**Asked by** session s1 (tidy up) in the owner's DM\n**Why it needs you:** deletes files\n**Expires** 2026-12-02 09:00 UTC (then it's denied) · a1",
+        "action": "{\n  \"command\": \"rm -rf ~/a\"\n}",
+        "reasons": [],
+        "token": {
+          "purpose": "approval",
+          "refId": "a1",
+          "hash": "39c9f0faf81322aa7036dbca0077a09b1519d27399b174d148ae17abccd07130",
+          "nonce": "<nonce 3>"
+        },
+        "buttons": [],
+        "resolved": "✓ Approved",
+        "outcome": "approved"
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-2",
+      "to": "owner",
+      "message": {
+        "form": "approval",
+        "title": "Approve this action?",
+        "summary": "**Asked by** session s1 (tidy up) in the owner's DM\n**Why it needs you:** deletes files\n**Expires** 2026-12-02 09:00 UTC (then it's denied) · a2",
+        "action": "{\n  \"command\": \"rm -rf ~/b\"\n}",
+        "reasons": [],
+        "token": {
+          "purpose": "approval",
+          "refId": "a2",
+          "hash": "965d95e6e68cf86760087aa7362dc61fa3e59f92b104aeccfa5b0168b5aebe83",
+          "nonce": "<nonce 4>"
+        },
+        "buttons": [
+          {
+            "label": "Approve",
+            "choice": "approve",
+            "style": "primary"
+          },
+          {
+            "label": "Deny",
+            "choice": "deny",
+            "style": "danger"
+          }
+        ]
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-2",
+      "message": {
+        "form": "approval",
+        "title": "Approve this action?",
+        "summary": "**Asked by** session s1 (tidy up) in the owner's DM\n**Why it needs you:** deletes files\n**Expires** 2026-12-02 09:00 UTC (then it's denied) · a2",
+        "action": "{\n  \"command\": \"rm -rf ~/b\"\n}",
+        "reasons": [],
+        "token": {
+          "purpose": "approval",
+          "refId": "a2",
+          "hash": "965d95e6e68cf86760087aa7362dc61fa3e59f92b104aeccfa5b0168b5aebe83",
+          "nonce": "<nonce 5>"
+        },
+        "buttons": [],
+        "resolved": "✗ Denied on the console",
+        "outcome": "denied"
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-3",
+      "to": "owner",
+      "message": {
+        "form": "approval",
+        "title": "Approve this action?",
+        "summary": "**Asked by** session s1 (tidy up) in the owner's DM\n**Why it needs you:** deletes files\n**Expires** 2026-12-02 09:00 UTC (then it's denied) · a3",
+        "action": "{\n  \"command\": \"rm -rf ~/c\"\n}",
+        "reasons": [],
+        "token": {
+          "purpose": "approval",
+          "refId": "a3",
+          "hash": "96611c0630f41749fbb988c81df72ea2f5979456be4b7e6a9ef75673fd31c04c",
+          "nonce": "<nonce 6>"
+        },
+        "buttons": [
+          {
+            "label": "Approve",
+            "choice": "approve",
+            "style": "primary"
+          },
+          {
+            "label": "Deny",
+            "choice": "deny",
+            "style": "danger"
+          }
+        ]
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-4",
+      "to": "owner",
+      "message": {
+        "form": "approval",
+        "title": "Approve this action?",
+        "summary": "**Asked by** session s1 (tidy up) in the owner's DM\n**Why it needs you:** deletes files\n**Expires** 2026-12-02 09:00 UTC (then it's denied) · a4",
+        "action": "{\n  \"command\": \"rm -rf ~/d\"\n}",
+        "reasons": [],
+        "token": {
+          "purpose": "approval",
+          "refId": "a4",
+          "hash": "9a8487ac249857bb08d6a3b70ee734334709da036c6b48e4982bdf0cdd7add6f",
+          "nonce": "<nonce 8>"
+        },
+        "buttons": [
+          {
+            "label": "Approve",
+            "choice": "approve",
+            "style": "primary"
+          },
+          {
+            "label": "Deny",
+            "choice": "deny",
+            "style": "danger"
+          }
+        ]
+      }
+    }
+  ],
+  "audit": [
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "s1",
+      "kind": "approval.requested",
+      "decision": "pending",
+      "reason": "deletes files",
+      "refs": {
+        "approvalId": "a1",
+        "kind": "risky_action",
+        "actionHash": "39c9f0faf81322aa7036dbca0077a09b1519d27399b174d148ae17abccd07130",
+        "outsideContent": false
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "chat.owner_dm",
+      "decision": "recorded",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-1",
+        "form": "approval"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "approval.card",
+      "decision": "sent",
+      "reason": null,
+      "refs": {
+        "approvalId": "a1",
+        "messageId": "fake:sent-1"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-1",
+        "purpose": "approval",
+        "refId": "a1",
+        "choice": "approve"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "approval.resolved",
+      "decision": "approved",
+      "reason": null,
+      "refs": {
+        "approvalId": "a1",
+        "via": "chat",
+        "sessionId": "s1"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "rejected",
+      "reason": "already-used",
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-1",
+        "purpose": "approval",
+        "refId": "a1",
+        "choice": "approve"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "approval.click",
+      "decision": "rejected",
+      "reason": "approval a1 is already approved",
+      "refs": {
+        "approvalId": "a1",
+        "choice": "deny"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "approval.click",
+      "decision": "rejected",
+      "reason": "no approval a_nope",
+      "refs": {
+        "approvalId": "a_nope",
+        "choice": "approve"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "s1",
+      "kind": "approval.requested",
+      "decision": "pending",
+      "reason": "deletes files",
+      "refs": {
+        "approvalId": "a2",
+        "kind": "risky_action",
+        "actionHash": "965d95e6e68cf86760087aa7362dc61fa3e59f92b104aeccfa5b0168b5aebe83",
+        "outsideContent": false
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "approval.card",
+      "decision": "sent",
+      "reason": null,
+      "refs": {
+        "approvalId": "a2",
+        "messageId": "fake:sent-2"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "approval.click",
+      "decision": "ignored",
+      "reason": "unknown choice",
+      "refs": {
+        "approvalId": "a2",
+        "choice": "bogus"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "console",
+      "kind": "approval.resolved",
+      "decision": "denied",
+      "reason": null,
+      "refs": {
+        "approvalId": "a2",
+        "via": "console",
+        "sessionId": "s1"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "rejected",
+      "reason": "approval-not-pending",
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-2",
+        "purpose": "approval",
+        "refId": "a2",
+        "choice": "approve"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "s1",
+      "kind": "approval.requested",
+      "decision": "pending",
+      "reason": "deletes files",
+      "refs": {
+        "approvalId": "a3",
+        "kind": "risky_action",
+        "actionHash": "96611c0630f41749fbb988c81df72ea2f5979456be4b7e6a9ef75673fd31c04c",
+        "outsideContent": false
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "approval.card",
+      "decision": "sent",
+      "reason": null,
+      "refs": {
+        "approvalId": "a3",
+        "messageId": "fake:sent-3"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-3",
+        "purpose": "approval",
+        "refId": "a3",
+        "choice": "deny"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "approval.resolved",
+      "decision": "denied",
+      "reason": null,
+      "refs": {
+        "approvalId": "a3",
+        "via": "chat",
+        "sessionId": "s1"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "s1",
+      "kind": "approval.requested",
+      "decision": "pending",
+      "reason": "deletes files",
+      "refs": {
+        "approvalId": "a4",
+        "kind": "risky_action",
+        "actionHash": "9a8487ac249857bb08d6a3b70ee734334709da036c6b48e4982bdf0cdd7add6f",
+        "outsideContent": false
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "approval.card",
+      "decision": "sent",
+      "reason": null,
+      "refs": {
+        "approvalId": "a4",
+        "messageId": "fake:sent-4"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-4",
+        "purpose": "approval",
+        "refId": "a4",
+        "choice": "deny"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "approval.resolved",
+      "decision": "denied",
+      "reason": null,
+      "refs": {
+        "approvalId": "a4",
+        "via": "chat",
+        "sessionId": "s1"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "s1",
+      "kind": "approval.requested",
+      "decision": "pending",
+      "reason": "deletes files",
+      "refs": {
+        "approvalId": "a5",
+        "kind": "risky_action",
+        "actionHash": "baa3d105bd81578772ced6c050440bfa62509abcbc0d74c9a075359a2299e194",
+        "outsideContent": false
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "approval.card",
+      "decision": "owed",
+      "reason": "failed: send timed out",
+      "refs": {
+        "approvalId": "a5"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "s1",
+      "kind": "approval.requested",
+      "decision": "pending",
+      "reason": "deletes files",
+      "refs": {
+        "approvalId": "a6",
+        "kind": "risky_action",
+        "actionHash": "664cbbacc1ad4f24d7793ae275c65363bbfb7be10a96f6f4fa15578a89afc6a6",
+        "outsideContent": false
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "approval.card",
+      "decision": "owed",
+      "reason": "send blew up",
+      "refs": {
+        "approvalId": "a6"
+      }
+    }
+  ],
+  "cardTokens": [
+    {
+      "nonce": "<nonce 1>",
+      "purpose": "approval",
+      "ref_id": "a1",
+      "hash": "39c9f0faf81322aa7036dbca0077a09b1519d27399b174d148ae17abccd07130",
+      "choices": "[\"approve\",\"deny\"]",
+      "chat_id": "",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 2>",
+      "purpose": "approval",
+      "ref_id": "a1",
+      "hash": "39c9f0faf81322aa7036dbca0077a09b1519d27399b174d148ae17abccd07130",
+      "choices": "[\"approve\",\"deny\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-1",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": "2026-12-01T09:00:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "approve"
+    },
+    {
+      "nonce": "<nonce 3>",
+      "purpose": "approval",
+      "ref_id": "a1",
+      "hash": "39c9f0faf81322aa7036dbca0077a09b1519d27399b174d148ae17abccd07130",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-1",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 4>",
+      "purpose": "approval",
+      "ref_id": "a2",
+      "hash": "965d95e6e68cf86760087aa7362dc61fa3e59f92b104aeccfa5b0168b5aebe83",
+      "choices": "[\"approve\",\"deny\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-2",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 5>",
+      "purpose": "approval",
+      "ref_id": "a2",
+      "hash": "965d95e6e68cf86760087aa7362dc61fa3e59f92b104aeccfa5b0168b5aebe83",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-2",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 6>",
+      "purpose": "approval",
+      "ref_id": "a3",
+      "hash": "96611c0630f41749fbb988c81df72ea2f5979456be4b7e6a9ef75673fd31c04c",
+      "choices": "[\"approve\",\"deny\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-3",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": "2026-12-01T09:00:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "deny"
+    },
+    {
+      "nonce": "<nonce 7>",
+      "purpose": "approval",
+      "ref_id": "a3",
+      "hash": "96611c0630f41749fbb988c81df72ea2f5979456be4b7e6a9ef75673fd31c04c",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 8>",
+      "purpose": "approval",
+      "ref_id": "a4",
+      "hash": "9a8487ac249857bb08d6a3b70ee734334709da036c6b48e4982bdf0cdd7add6f",
+      "choices": "[\"approve\",\"deny\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-4",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": "2026-12-01T09:00:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "deny"
+    },
+    {
+      "nonce": "<nonce 9>",
+      "purpose": "approval",
+      "ref_id": "a4",
+      "hash": "9a8487ac249857bb08d6a3b70ee734334709da036c6b48e4982bdf0cdd7add6f",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 10>",
+      "purpose": "approval",
+      "ref_id": "a5",
+      "hash": "baa3d105bd81578772ced6c050440bfa62509abcbc0d74c9a075359a2299e194",
+      "choices": "[\"approve\",\"deny\"]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 11>",
+      "purpose": "approval",
+      "ref_id": "a6",
+      "hash": "664cbbacc1ad4f24d7793ae275c65363bbfb7be10a96f6f4fa15578a89afc6a6",
+      "choices": "[\"approve\",\"deny\"]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-02T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    }
+  ],
+  "tables": {
+    "approvals": [
+      {
+        "approval_id": "a1",
+        "kind": "risky_action",
+        "session_id": "s1",
+        "chat_id": "fake:dm",
+        "requested_by": null,
+        "reason": "deletes files",
+        "action": "{\"kind\":\"tool_call\",\"tool\":\"Bash\",\"input\":{\"command\":\"rm -rf ~/a\"}}",
+        "action_hash": "39c9f0faf81322aa7036dbca0077a09b1519d27399b174d148ae17abccd07130",
+        "risk_reasons": "[]",
+        "outside_content": 0,
+        "brief_id": null,
+        "status": "approved",
+        "requested_at": "2026-12-01T09:00:00.000Z",
+        "expires_at": "2026-12-02T09:00:00.000Z",
+        "decided_at": "2026-12-01T09:00:00.000Z",
+        "decided_via": "chat",
+        "resolved_reason": null
+      },
+      {
+        "approval_id": "a2",
+        "kind": "risky_action",
+        "session_id": "s1",
+        "chat_id": "fake:dm",
+        "requested_by": null,
+        "reason": "deletes files",
+        "action": "{\"kind\":\"tool_call\",\"tool\":\"Bash\",\"input\":{\"command\":\"rm -rf ~/b\"}}",
+        "action_hash": "965d95e6e68cf86760087aa7362dc61fa3e59f92b104aeccfa5b0168b5aebe83",
+        "risk_reasons": "[]",
+        "outside_content": 0,
+        "brief_id": null,
+        "status": "denied",
+        "requested_at": "2026-12-01T09:00:00.000Z",
+        "expires_at": "2026-12-02T09:00:00.000Z",
+        "decided_at": "2026-12-01T09:00:00.000Z",
+        "decided_via": "console",
+        "resolved_reason": null
+      },
+      {
+        "approval_id": "a3",
+        "kind": "risky_action",
+        "session_id": "s1",
+        "chat_id": "fake:dm",
+        "requested_by": null,
+        "reason": "deletes files",
+        "action": "{\"kind\":\"tool_call\",\"tool\":\"Bash\",\"input\":{\"command\":\"rm -rf ~/c\"}}",
+        "action_hash": "96611c0630f41749fbb988c81df72ea2f5979456be4b7e6a9ef75673fd31c04c",
+        "risk_reasons": "[]",
+        "outside_content": 0,
+        "brief_id": null,
+        "status": "denied",
+        "requested_at": "2026-12-01T09:00:00.000Z",
+        "expires_at": "2026-12-02T09:00:00.000Z",
+        "decided_at": "2026-12-01T09:00:00.000Z",
+        "decided_via": "chat",
+        "resolved_reason": null
+      },
+      {
+        "approval_id": "a4",
+        "kind": "risky_action",
+        "session_id": "s1",
+        "chat_id": "fake:dm",
+        "requested_by": null,
+        "reason": "deletes files",
+        "action": "{\"kind\":\"tool_call\",\"tool\":\"Bash\",\"input\":{\"command\":\"rm -rf ~/d\"}}",
+        "action_hash": "9a8487ac249857bb08d6a3b70ee734334709da036c6b48e4982bdf0cdd7add6f",
+        "risk_reasons": "[]",
+        "outside_content": 0,
+        "brief_id": null,
+        "status": "denied",
+        "requested_at": "2026-12-01T09:00:00.000Z",
+        "expires_at": "2026-12-02T09:00:00.000Z",
+        "decided_at": "2026-12-01T09:00:00.000Z",
+        "decided_via": "chat",
+        "resolved_reason": null
+      },
+      {
+        "approval_id": "a5",
+        "kind": "risky_action",
+        "session_id": "s1",
+        "chat_id": "fake:dm",
+        "requested_by": null,
+        "reason": "deletes files",
+        "action": "{\"kind\":\"tool_call\",\"tool\":\"Bash\",\"input\":{\"command\":\"rm -rf ~/e\"}}",
+        "action_hash": "baa3d105bd81578772ced6c050440bfa62509abcbc0d74c9a075359a2299e194",
+        "risk_reasons": "[]",
+        "outside_content": 0,
+        "brief_id": null,
+        "status": "pending",
+        "requested_at": "2026-12-01T09:00:00.000Z",
+        "expires_at": "2026-12-02T09:00:00.000Z",
+        "decided_at": null,
+        "decided_via": null,
+        "resolved_reason": null
+      },
+      {
+        "approval_id": "a6",
+        "kind": "risky_action",
+        "session_id": "s1",
+        "chat_id": "fake:dm",
+        "requested_by": null,
+        "reason": "deletes files",
+        "action": "{\"kind\":\"tool_call\",\"tool\":\"Bash\",\"input\":{\"command\":\"rm -rf ~/f\"}}",
+        "action_hash": "664cbbacc1ad4f24d7793ae275c65363bbfb7be10a96f6f4fa15578a89afc6a6",
+        "risk_reasons": "[]",
+        "outside_content": 0,
+        "brief_id": null,
+        "status": "pending",
+        "requested_at": "2026-12-01T09:00:00.000Z",
+        "expires_at": "2026-12-02T09:00:00.000Z",
+        "decided_at": null,
+        "decided_via": null,
+        "resolved_reason": null
+      }
+    ]
+  },
+  "logs": [
+    "owner DM: recorded fake:dm from a approval sent by the owner's ID",
+    "approvals: click on a1 not decided: approval a1 is already approved",
+    "approvals: click on a_nope not decided: no approval a_nope",
+    "approvals: card of a3 not edited: failed: edit timed out",
+    "approvals: card of a4 not edited: edit blew up"
+  ]
+}

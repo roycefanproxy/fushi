@@ -27,6 +27,7 @@ import { bindCardToken, issueCardToken } from "../adapter/cards.ts";
 import type { CardButton, CardToken, OutboundMessage } from "../adapter/contract.ts";
 import type { ChatOut, SendOutcome } from "../adapter/membership.ts";
 import type { OwnerDm } from "../adapter/owner.ts";
+import { sendOwnerCard } from "../adapter/owner-card.ts";
 import { type Brief, renderBrief } from "../approvals/brief.ts";
 import type { CodingStarter } from "../approvals/desk.ts";
 import type { AuditLog } from "../audit/index.ts";
@@ -1812,28 +1813,18 @@ export class CodingDesk implements CodingStarter {
   ): Promise<void> {
     const cardId = `${kind}:${row.worktreeId}${extra ? `:${extra}` : ""}`;
     const buttons = CARD_BUTTONS[kind];
-    const last: { token?: CardToken } = {};
-    let r: SendOutcome;
-    try {
-      r = await this.#o.owner.sendCard((chatId) => {
-        last.token = issueCardToken(this.#o.db, {
-          purpose: "coding",
-          refId: cardId,
-          chatId,
-          choices: buttons.map((b) => b.choice),
-          ttlMs: CARD_TTL_MS,
-          now: this.#now(),
-        });
-        return this.#cardMessage(title, row, reasons, last.token, buttons);
-      });
-    } catch (err) {
-      r = { ok: false, reason: (err as Error).message };
-    }
-    if (!r.ok || !last.token) {
-      this.#log(`coding: ${kind} card not sent: ${r.ok ? "no token" : r.reason}`);
-      return;
-    }
-    bindCardToken(this.#o.db, last.token, r.sent.messageId);
+    const r = await sendOwnerCard({
+      db: this.#o.db,
+      owner: this.#o.owner,
+      purpose: "coding",
+      refId: cardId,
+      choices: buttons.map((b) => b.choice),
+      ttlMs: CARD_TTL_MS,
+      now: () => this.#now(),
+      render: (token) => this.#cardMessage(title, row, reasons, token, buttons),
+      catchThrows: true,
+    });
+    if (!r.ok) this.#log(`coding: ${kind} card not sent: ${r.reason ?? "no token"}`);
   }
 
   #cardMessage(

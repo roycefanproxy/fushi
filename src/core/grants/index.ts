@@ -18,10 +18,10 @@
 // a running process; where it can't, the process restarts with the new list after the turn).
 import { randomBytes } from "node:crypto";
 import { resolve } from "node:path";
-import { bindCardToken, issueCardToken } from "../adapter/cards.ts";
 import type { ApprovalOutcome, CardButton, CardToken, OutboundMessage } from "../adapter/contract.ts";
 import type { ChatOut } from "../adapter/membership.ts";
 import type { OwnerDm } from "../adapter/owner.ts";
+import { checkOwnerTap, resolveOwnerCard, sendOwnerCard } from "../adapter/owner-card.ts";
 import type { AuditLog } from "../audit/index.ts";
 import {
   type Db,
@@ -217,48 +217,45 @@ export class WriteGrants {
   async #send(requestId: string): Promise<void> {
     const req = getGrantRequest(this.#o.db, requestId);
     if (req?.status !== "pending") return;
-    const last: { token?: CardToken } = {};
-    let r: Awaited<ReturnType<OwnerDm["sendCard"]>>;
-    try {
-      r = await this.#o.owner.sendCard((chatId) => {
-        last.token = issueCardToken(this.#o.db, {
-          purpose: "grant",
-          refId: requestId,
-          chatId,
-          choices: GRANT_CHOICES,
-          now: this.#now(),
-        });
-        return card(req, this.#o.home, last.token);
-      });
-    } catch (err) {
-      r = { ok: false, reason: (err as Error).message };
-    }
-    if (!r.ok || !last.token) {
-      const why = r.ok ? "no token" : r.reason;
-      this.#audit("grant.card", "failed", { requestId }, why);
-      this.#finish(
-        requestId,
-        "cancelled",
-        "fushid",
-        { granted: false, reason: `The owner's card couldn't be sent (${why}).` },
-        "card not sent",
-      );
-      return;
-    }
-    bindCardToken(this.#o.db, last.token, r.sent.messageId);
-    setGrantRequestCard(this.#o.db, requestId, r.sent.chatId, r.sent.messageId);
-    this.#audit("grant.card", "sent", { requestId, messageId: r.sent.messageId });
+    const r = await sendOwnerCard({
+      db: this.#o.db,
+      owner: this.#o.owner,
+      purpose: "grant",
+      refId: requestId,
+      choices: GRANT_CHOICES,
+      now: () => this.#now(),
+      render: (token) => card(req, this.#o.home, token),
+      catchThrows: true,
+      onSent: (sent) => setGrantRequestCard(this.#o.db, requestId, sent.chatId, sent.messageId),
+      audit: {
+        log: this.#o.audit,
+        kind: "grant.card",
+        sent: { decision: "sent", refs: (sent) => ({ requestId, messageId: sent.messageId }) },
+      },
+    });
+    if (r.ok) return;
+    const why = r.reason ?? "no token";
+    this.#audit("grant.card", "failed", { requestId }, why);
+    this.#finish(
+      requestId,
+      "cancelled",
+      "fushid",
+      { granted: false, reason: `The owner's card couldn't be sent (${why}).` },
+      "card not sent",
+    );
   }
 
   /** The owner's tap on a grant card; the intake already checked the owner and the token. */
   async decide(i: { requestId: string; choice: string; by: string }): Promise<void> {
-    const req = getGrantRequest(this.#o.db, i.requestId);
     const refs = { requestId: i.requestId, choice: i.choice };
-    if (!req) return this.#audit("grant.decision", "ignored", refs, "unknown request", i.by);
-    if (req.status !== "pending")
-      return this.#audit("grant.decision", "ignored", refs, "decided already", i.by);
-    if (!(GRANT_CHOICES as readonly string[]).includes(i.choice))
-      return this.#audit("grant.decision", "ignored", refs, "unknown choice", i.by);
+    const req = checkOwnerTap({
+      row: getGrantRequest(this.#o.db, i.requestId),
+      pending: (r) => r.status === "pending",
+      choice: i.choice,
+      choices: GRANT_CHOICES,
+      audit: { log: this.#o.audit, kind: "grant.decision", by: i.by, refs: () => refs },
+    });
+    if (!req) return;
     const choice = i.choice as GrantChoice;
     // "Always, and its files are mine": an always grant the owner also trusts (safeguards §4).
     const scope: "session" | "always" = choice === "session" ? "session" : "always";
@@ -440,25 +437,20 @@ export class WriteGrants {
     const out = this.#o.out;
     const fresh = getGrantRequest(this.#o.db, req.requestId) ?? req;
     if (!out || fresh.chatId === undefined || fresh.messageId === undefined) return;
-    const token = issueCardToken(this.#o.db, {
+    await resolveOwnerCard({
+      db: this.#o.db,
+      out,
       purpose: "grant",
       refId: fresh.requestId,
       chatId: fresh.chatId,
-      choices: [],
-      ttlMs: 0,
+      messageId: fresh.messageId,
       now: this.#now(),
+      render: (token) => card(fresh, this.#o.home, token),
+      resolved,
+      outcome,
+      dmWith: this.#o.ownerId(),
+      log: (why) => this.#log(`card ${fresh.messageId} not resolved: ${why}`),
     });
-    try {
-      const r = await out.edit(
-        fresh.chatId,
-        fresh.messageId,
-        { ...card(fresh, this.#o.home, token), buttons: [], resolved, outcome },
-        { dmWith: this.#o.ownerId() },
-      );
-      if (!r.ok) this.#log(`card ${fresh.messageId} not resolved: ${r.reason}`);
-    } catch (err) {
-      this.#log(`card ${fresh.messageId} not resolved: ${(err as Error).message}`);
-    }
   }
 
   #audit(

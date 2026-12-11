@@ -1,0 +1,1008 @@
+{
+  "notes": [],
+  "sent": [
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-1",
+      "to": "owner",
+      "message": {
+        "form": "approval",
+        "title": "Delete P1 release prep for good?",
+        "summary": "2 entries, 1 chats. One audit row stays.",
+        "action": "This can't be undone.",
+        "reasons": [],
+        "buttons": [
+          {
+            "label": "Delete",
+            "choice": "delete",
+            "style": "danger"
+          },
+          {
+            "label": "Cancel",
+            "choice": "cancel"
+          }
+        ],
+        "token": {
+          "purpose": "topic",
+          "refId": "card1",
+          "hash": "91fd90110796c293ce86b0d3099fdc9f566f0311ac9675ac4d193d418ffef2a1",
+          "nonce": "<nonce 1>"
+        }
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-1",
+      "message": {
+        "form": "approval",
+        "title": "Delete P1 release prep for good?",
+        "summary": "2 entries, 1 chats. One audit row stays.",
+        "action": "This can't be undone.",
+        "reasons": [],
+        "buttons": [
+          {
+            "label": "Delete",
+            "choice": "delete",
+            "style": "danger"
+          },
+          {
+            "label": "Cancel",
+            "choice": "cancel"
+          }
+        ],
+        "token": {
+          "purpose": "topic",
+          "refId": "card1",
+          "hash": "91fd90110796c293ce86b0d3099fdc9f566f0311ac9675ac4d193d418ffef2a1",
+          "nonce": "<nonce 2>"
+        }
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-1",
+      "message": {
+        "form": "approval",
+        "title": "Topic",
+        "summary": "Not deleted.",
+        "action": "",
+        "reasons": [],
+        "token": {
+          "purpose": "topic",
+          "refId": "card1",
+          "hash": "1be6182ef939b9585681a98ea6dbc6e9a00143244553135d9f79dd2c4e233720",
+          "nonce": "<nonce 3>"
+        },
+        "buttons": [],
+        "resolved": "Not deleted.",
+        "outcome": "denied"
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-2",
+      "to": "owner",
+      "message": {
+        "form": "text",
+        "text": "Project P2: billing cleanup."
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-3",
+      "to": "owner",
+      "message": {
+        "form": "text",
+        "text": "Archived P2."
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-4",
+      "to": "owner",
+      "message": {
+        "form": "approval",
+        "title": "Delete P2 billing cleanup for good?",
+        "summary": "2 entries, 1 chats. One audit row stays.",
+        "action": "This can't be undone.",
+        "reasons": [],
+        "buttons": [
+          {
+            "label": "Delete",
+            "choice": "delete",
+            "style": "danger"
+          },
+          {
+            "label": "Cancel",
+            "choice": "cancel"
+          }
+        ],
+        "token": {
+          "purpose": "topic",
+          "refId": "card2",
+          "hash": "b993edb9a77b9aa6b9bc24dadc0bedbc5d2ffa8a7628ac4b170da9a20df08087",
+          "nonce": "<nonce 4>"
+        }
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-4",
+      "message": {
+        "form": "approval",
+        "title": "Topic",
+        "summary": "Not deleted.",
+        "action": "",
+        "reasons": [],
+        "token": {
+          "purpose": "topic",
+          "refId": "card2",
+          "hash": "2cc90150d749543f1a82dd5648deb2c43c1b4c3320d3ce5b58ef7f387ba93ee8",
+          "nonce": "<nonce 5>"
+        },
+        "buttons": [],
+        "resolved": "Not deleted.",
+        "outcome": "denied"
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-5",
+      "to": "owner",
+      "message": {
+        "form": "text",
+        "text": "Project P3: old migration."
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-6",
+      "to": "owner",
+      "message": {
+        "form": "text",
+        "text": "Archived P3."
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-7",
+      "to": "owner",
+      "message": {
+        "form": "approval",
+        "title": "Delete P3 old migration for good?",
+        "summary": "2 entries, 1 chats. One audit row stays.",
+        "action": "This can't be undone.",
+        "reasons": [],
+        "buttons": [
+          {
+            "label": "Delete",
+            "choice": "delete",
+            "style": "danger"
+          },
+          {
+            "label": "Cancel",
+            "choice": "cancel"
+          }
+        ],
+        "token": {
+          "purpose": "topic",
+          "refId": "card3",
+          "hash": "14b6959c39d43a0512bfa293f7607b02e848975a60288b8aa4360e54cd1e17e7",
+          "nonce": "<nonce 6>"
+        }
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-8",
+      "to": "owner",
+      "message": {
+        "form": "text",
+        "text": "Reopened P3."
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-7",
+      "message": {
+        "form": "approval",
+        "title": "Topic",
+        "summary": "Not deleted: it isn't archived.",
+        "action": "",
+        "reasons": [],
+        "token": {
+          "purpose": "topic",
+          "refId": "card3",
+          "hash": "44e9a1465e0b03a83251829e96c23f2bbebd03127d257b0acec8c23b4df033c8",
+          "nonce": "<nonce 7>"
+        },
+        "buttons": [],
+        "resolved": "Not deleted: it isn't archived.",
+        "outcome": "denied"
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-9",
+      "to": "owner",
+      "message": {
+        "form": "text",
+        "text": "Project P4: late card."
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-10",
+      "to": "owner",
+      "message": {
+        "form": "text",
+        "text": "Archived P4."
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-11",
+      "to": "owner",
+      "message": {
+        "form": "approval",
+        "title": "Delete P4 late card for good?",
+        "summary": "2 entries, 1 chats. One audit row stays.",
+        "action": "This can't be undone.",
+        "reasons": [],
+        "buttons": [
+          {
+            "label": "Delete",
+            "choice": "delete",
+            "style": "danger"
+          },
+          {
+            "label": "Cancel",
+            "choice": "cancel"
+          }
+        ],
+        "token": {
+          "purpose": "topic",
+          "refId": "card4",
+          "hash": "d43a8cbde5e519a58979be49c4704ded9386f2ab22424771f24c2a4d5667571e",
+          "nonce": "<nonce 8>"
+        }
+      }
+    },
+    {
+      "op": "edit",
+      "chat": "dm",
+      "messageId": "sent-11",
+      "message": {
+        "form": "approval",
+        "title": "Topic",
+        "summary": "✗ Expired.",
+        "action": "",
+        "reasons": [],
+        "token": {
+          "purpose": "topic",
+          "refId": "card4",
+          "hash": "69b3c8faf91663743d526eb7798c5cd7b25089b11d4694ff4d70964d2e34389b",
+          "nonce": "<nonce 9>"
+        },
+        "buttons": [],
+        "resolved": "✗ Expired.",
+        "outcome": "cancelled"
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-12",
+      "to": "owner",
+      "message": {
+        "form": "text",
+        "text": "Project P5: failing cards."
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-13",
+      "to": "owner",
+      "message": {
+        "form": "text",
+        "text": "Archived P5."
+      }
+    },
+    {
+      "op": "create",
+      "chat": "dm",
+      "messageId": "sent-14",
+      "to": "owner",
+      "message": {
+        "form": "approval",
+        "title": "Delete P5 failing cards for good?",
+        "summary": "2 entries, 1 chats. One audit row stays.",
+        "action": "This can't be undone.",
+        "reasons": [],
+        "buttons": [
+          {
+            "label": "Delete",
+            "choice": "delete",
+            "style": "danger"
+          },
+          {
+            "label": "Cancel",
+            "choice": "cancel"
+          }
+        ],
+        "token": {
+          "purpose": "topic",
+          "refId": "card5",
+          "hash": "e1391a5a78b6bb995150122d43a606393901f91af164f7a018cfb4253d660fbc",
+          "nonce": "<nonce 10>"
+        }
+      }
+    }
+  ],
+  "audit": [
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "topic.created",
+      "decision": "owner",
+      "reason": null,
+      "refs": {
+        "topicId": "P1",
+        "kind": "project",
+        "chatIds": [
+          "fake:dm"
+        ]
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "topic.archived",
+      "decision": "owner",
+      "reason": null,
+      "refs": {
+        "topicId": "P1"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "chat.owner_dm",
+      "decision": "recorded",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-1",
+        "form": "approval"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-1",
+        "purpose": "topic",
+        "refId": "card1",
+        "choice": "cancel"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "topic.card",
+      "decision": "cancel",
+      "reason": null,
+      "refs": {
+        "cardId": "card1",
+        "kind": "delete"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "rejected",
+      "reason": "already-used",
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-1",
+        "purpose": "topic",
+        "refId": "card1",
+        "choice": "cancel"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "topic.card",
+      "decision": "ignored",
+      "reason": null,
+      "refs": {
+        "cardId": "card1",
+        "choice": "delete"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "topic.card",
+      "decision": "ignored",
+      "reason": null,
+      "refs": {
+        "cardId": "card_nope",
+        "choice": "delete"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "topic.created",
+      "decision": "owner",
+      "reason": null,
+      "refs": {
+        "topicId": "P2",
+        "kind": "project",
+        "chatIds": [
+          "fake:dm"
+        ]
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "topic.archived",
+      "decision": "owner",
+      "reason": null,
+      "refs": {
+        "topicId": "P2"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "topic.card",
+      "decision": "bogus",
+      "reason": null,
+      "refs": {
+        "cardId": "card2",
+        "kind": "delete"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "topic.created",
+      "decision": "owner",
+      "reason": null,
+      "refs": {
+        "topicId": "P3",
+        "kind": "project",
+        "chatIds": [
+          "fake:dm"
+        ]
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "topic.archived",
+      "decision": "owner",
+      "reason": null,
+      "refs": {
+        "topicId": "P3"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "topic.reopened",
+      "decision": "owner",
+      "reason": null,
+      "refs": {
+        "topicId": "P3"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-7",
+        "purpose": "topic",
+        "refId": "card3",
+        "choice": "delete"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "topic.card",
+      "decision": "delete",
+      "reason": null,
+      "refs": {
+        "cardId": "card3",
+        "kind": "delete"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "topic.created",
+      "decision": "owner",
+      "reason": null,
+      "refs": {
+        "topicId": "P4",
+        "kind": "project",
+        "chatIds": [
+          "fake:dm"
+        ]
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "topic.archived",
+      "decision": "owner",
+      "reason": null,
+      "refs": {
+        "topicId": "P4"
+      }
+    },
+    {
+      "at": "2026-12-09T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "topic.created",
+      "decision": "owner",
+      "reason": null,
+      "refs": {
+        "topicId": "P5",
+        "kind": "project",
+        "chatIds": [
+          "fake:dm"
+        ]
+      }
+    },
+    {
+      "at": "2026-12-09T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "topic.archived",
+      "decision": "owner",
+      "reason": null,
+      "refs": {
+        "topicId": "P5"
+      }
+    },
+    {
+      "at": "2026-12-09T09:00:00.000Z",
+      "actor": "fake:owner",
+      "kind": "chat.card_click",
+      "decision": "accepted",
+      "reason": null,
+      "refs": {
+        "chatId": "fake:dm",
+        "messageId": "fake:sent-14",
+        "purpose": "topic",
+        "refId": "card5",
+        "choice": "cancel"
+      }
+    },
+    {
+      "at": "2026-12-09T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "topic.card",
+      "decision": "cancel",
+      "reason": null,
+      "refs": {
+        "cardId": "card5",
+        "kind": "delete"
+      }
+    }
+  ],
+  "cardTokens": [
+    {
+      "nonce": "<nonce 1>",
+      "purpose": "topic",
+      "ref_id": "card1",
+      "hash": "91fd90110796c293ce86b0d3099fdc9f566f0311ac9675ac4d193d418ffef2a1",
+      "choices": "[\"delete\",\"cancel\"]",
+      "chat_id": "",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:10:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 2>",
+      "purpose": "topic",
+      "ref_id": "card1",
+      "hash": "91fd90110796c293ce86b0d3099fdc9f566f0311ac9675ac4d193d418ffef2a1",
+      "choices": "[\"delete\",\"cancel\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-1",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:10:00.000Z",
+      "used_at": "2026-12-01T09:00:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "cancel"
+    },
+    {
+      "nonce": "<nonce 3>",
+      "purpose": "topic",
+      "ref_id": "card1",
+      "hash": "1be6182ef939b9585681a98ea6dbc6e9a00143244553135d9f79dd2c4e233720",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 4>",
+      "purpose": "topic",
+      "ref_id": "card2",
+      "hash": "b993edb9a77b9aa6b9bc24dadc0bedbc5d2ffa8a7628ac4b170da9a20df08087",
+      "choices": "[\"delete\",\"cancel\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-4",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:10:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 5>",
+      "purpose": "topic",
+      "ref_id": "card2",
+      "hash": "2cc90150d749543f1a82dd5648deb2c43c1b4c3320d3ce5b58ef7f387ba93ee8",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 6>",
+      "purpose": "topic",
+      "ref_id": "card3",
+      "hash": "14b6959c39d43a0512bfa293f7607b02e848975a60288b8aa4360e54cd1e17e7",
+      "choices": "[\"delete\",\"cancel\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-7",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:10:00.000Z",
+      "used_at": "2026-12-01T09:00:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "delete"
+    },
+    {
+      "nonce": "<nonce 7>",
+      "purpose": "topic",
+      "ref_id": "card3",
+      "hash": "44e9a1465e0b03a83251829e96c23f2bbebd03127d257b0acec8c23b4df033c8",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 8>",
+      "purpose": "topic",
+      "ref_id": "card4",
+      "hash": "d43a8cbde5e519a58979be49c4704ded9386f2ab22424771f24c2a4d5667571e",
+      "choices": "[\"delete\",\"cancel\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-11",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "expires_at": "2026-12-01T09:10:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 9>",
+      "purpose": "topic",
+      "ref_id": "card4",
+      "hash": "69b3c8faf91663743d526eb7798c5cd7b25089b11d4694ff4d70964d2e34389b",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-09T09:00:00.000Z",
+      "expires_at": "2026-12-09T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 10>",
+      "purpose": "topic",
+      "ref_id": "card5",
+      "hash": "e1391a5a78b6bb995150122d43a606393901f91af164f7a018cfb4253d660fbc",
+      "choices": "[\"delete\",\"cancel\"]",
+      "chat_id": "fake:dm",
+      "message_id": "fake:sent-14",
+      "created_at": "2026-12-09T09:00:00.000Z",
+      "expires_at": "2026-12-09T09:10:00.000Z",
+      "used_at": "2026-12-09T09:00:00.000Z",
+      "used_by": "fake:owner",
+      "used_choice": "cancel"
+    },
+    {
+      "nonce": "<nonce 11>",
+      "purpose": "topic",
+      "ref_id": "card5",
+      "hash": "1bb35b0b2557586d45468fcb214c4c065e7ae74b4adda1a6c0c6d530e5623a1c",
+      "choices": "[]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-09T09:00:00.000Z",
+      "expires_at": "2026-12-09T09:00:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 12>",
+      "purpose": "topic",
+      "ref_id": "card6",
+      "hash": "3a4093bce0c1754d5c078de32b604b9c23ee8cbb3d28899a556a7c9841cdddf0",
+      "choices": "[\"delete\",\"cancel\"]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-09T09:00:00.000Z",
+      "expires_at": "2026-12-09T09:10:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    },
+    {
+      "nonce": "<nonce 13>",
+      "purpose": "topic",
+      "ref_id": "card7",
+      "hash": "cb887b3be6a7a02952847eabff263868ccfdb0964623ebdc1d3cb5474675e9ef",
+      "choices": "[\"delete\",\"cancel\"]",
+      "chat_id": "fake:dm",
+      "message_id": null,
+      "created_at": "2026-12-09T09:00:00.000Z",
+      "expires_at": "2026-12-09T09:10:00.000Z",
+      "used_at": null,
+      "used_by": null,
+      "used_choice": null
+    }
+  ],
+  "tables": {
+    "topics": [
+      {
+        "topic_id": "P1",
+        "title": "release prep",
+        "anchor_id": null,
+        "status": "open",
+        "merged_into": null,
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "updated_at": "2026-12-01T09:00:00.000Z",
+        "long_running": 1,
+        "summary": "status open",
+        "last_active_at": "2026-12-01T09:00:00.000Z",
+        "kind": "project",
+        "created_via": "owner",
+        "labels": "[]",
+        "resolved_at": null,
+        "archived_at": "2026-12-01T09:00:00.000Z",
+        "nudged_at": null,
+        "deleting": 0
+      },
+      {
+        "topic_id": "P2",
+        "title": "billing cleanup",
+        "anchor_id": null,
+        "status": "open",
+        "merged_into": null,
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "updated_at": "2026-12-01T09:00:00.000Z",
+        "long_running": 1,
+        "summary": "status open",
+        "last_active_at": "2026-12-01T09:00:00.000Z",
+        "kind": "project",
+        "created_via": "owner",
+        "labels": "[]",
+        "resolved_at": null,
+        "archived_at": "2026-12-01T09:00:00.000Z",
+        "nudged_at": null,
+        "deleting": 0
+      },
+      {
+        "topic_id": "P3",
+        "title": "old migration",
+        "anchor_id": null,
+        "status": "open",
+        "merged_into": null,
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "updated_at": "2026-12-01T09:00:00.000Z",
+        "long_running": 1,
+        "summary": "status open",
+        "last_active_at": "2026-12-01T09:00:00.000Z",
+        "kind": "project",
+        "created_via": "owner",
+        "labels": "[]",
+        "resolved_at": null,
+        "archived_at": null,
+        "nudged_at": null,
+        "deleting": 0
+      },
+      {
+        "topic_id": "P4",
+        "title": "late card",
+        "anchor_id": null,
+        "status": "open",
+        "merged_into": null,
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "updated_at": "2026-12-01T09:00:00.000Z",
+        "long_running": 1,
+        "summary": "status open",
+        "last_active_at": "2026-12-01T09:00:00.000Z",
+        "kind": "project",
+        "created_via": "owner",
+        "labels": "[]",
+        "resolved_at": null,
+        "archived_at": "2026-12-01T09:00:00.000Z",
+        "nudged_at": null,
+        "deleting": 0
+      },
+      {
+        "topic_id": "P5",
+        "title": "failing cards",
+        "anchor_id": null,
+        "status": "open",
+        "merged_into": null,
+        "created_at": "2026-12-09T09:00:00.000Z",
+        "updated_at": "2026-12-09T09:00:00.000Z",
+        "long_running": 1,
+        "summary": "status open",
+        "last_active_at": "2026-12-09T09:00:00.000Z",
+        "kind": "project",
+        "created_via": "owner",
+        "labels": "[]",
+        "resolved_at": null,
+        "archived_at": "2026-12-09T09:00:00.000Z",
+        "nudged_at": null,
+        "deleting": 0
+      }
+    ],
+    "topic_cards": [
+      {
+        "card_id": "card1",
+        "kind": "delete",
+        "payload": "{\"topicId\":\"P1\"}",
+        "episode_id": null,
+        "status": "decided",
+        "choice": "cancel",
+        "chat_id": "fake:dm",
+        "message_id": "fake:sent-1",
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "expires_at": "2026-12-01T09:10:00.000Z",
+        "decided_at": "2026-12-01T09:00:00.000Z"
+      },
+      {
+        "card_id": "card2",
+        "kind": "delete",
+        "payload": "{\"topicId\":\"P2\"}",
+        "episode_id": null,
+        "status": "decided",
+        "choice": "bogus",
+        "chat_id": "fake:dm",
+        "message_id": "fake:sent-4",
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "expires_at": "2026-12-01T09:10:00.000Z",
+        "decided_at": "2026-12-01T09:00:00.000Z"
+      },
+      {
+        "card_id": "card3",
+        "kind": "delete",
+        "payload": "{\"topicId\":\"P3\"}",
+        "episode_id": null,
+        "status": "decided",
+        "choice": "delete",
+        "chat_id": "fake:dm",
+        "message_id": "fake:sent-7",
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "expires_at": "2026-12-01T09:10:00.000Z",
+        "decided_at": "2026-12-01T09:00:00.000Z"
+      },
+      {
+        "card_id": "card4",
+        "kind": "delete",
+        "payload": "{\"topicId\":\"P4\"}",
+        "episode_id": null,
+        "status": "expired",
+        "choice": null,
+        "chat_id": "fake:dm",
+        "message_id": "fake:sent-11",
+        "created_at": "2026-12-01T09:00:00.000Z",
+        "expires_at": "2026-12-01T09:10:00.000Z",
+        "decided_at": "2026-12-09T09:00:00.000Z"
+      },
+      {
+        "card_id": "card5",
+        "kind": "delete",
+        "payload": "{\"topicId\":\"P5\"}",
+        "episode_id": null,
+        "status": "decided",
+        "choice": "cancel",
+        "chat_id": "fake:dm",
+        "message_id": "fake:sent-14",
+        "created_at": "2026-12-09T09:00:00.000Z",
+        "expires_at": "2026-12-09T09:10:00.000Z",
+        "decided_at": "2026-12-09T09:00:00.000Z"
+      },
+      {
+        "card_id": "card6",
+        "kind": "delete",
+        "payload": "{\"topicId\":\"P5\"}",
+        "episode_id": null,
+        "status": "pending",
+        "choice": null,
+        "chat_id": null,
+        "message_id": null,
+        "created_at": "2026-12-09T09:00:00.000Z",
+        "expires_at": "2026-12-09T09:10:00.000Z",
+        "decided_at": null
+      },
+      {
+        "card_id": "card7",
+        "kind": "delete",
+        "payload": "{\"topicId\":\"P5\"}",
+        "episode_id": null,
+        "status": "pending",
+        "choice": null,
+        "chat_id": null,
+        "message_id": null,
+        "created_at": "2026-12-09T09:00:00.000Z",
+        "expires_at": "2026-12-09T09:10:00.000Z",
+        "decided_at": null
+      }
+    ]
+  },
+  "logs": [
+    "topics: notice not sent: failed: send timed out",
+    "topics: notice not sent: failed: send timed out",
+    "owner DM: recorded fake:dm from a approval sent by the owner's ID",
+    "topics: card fake:sent-14 not resolved: failed: edit timed out",
+    "topics: card not sent: failed: send timed out",
+    "topics: card failed: send blew up"
+  ]
+}

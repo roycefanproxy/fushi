@@ -5,10 +5,10 @@
 // moves the episode's recordings with it; the owner's quote-reply on the card sets its `truth` (the last
 // wins) and makes it ready. Owner-only, single-use tokens, as every card (the intake checks both).
 import { randomBytes } from "node:crypto";
-import { bindCardToken, issueCardToken } from "../adapter/cards.ts";
 import type { CardButton, CardToken, OutboundMessage } from "../adapter/contract.ts";
 import type { ChatOut } from "../adapter/membership.ts";
 import type { OwnerDm } from "../adapter/owner.ts";
+import { resolveOwnerCard, sendOwnerCard } from "../adapter/owner-card.ts";
 import type { AuditLog } from "../audit/index.ts";
 import type { Acl } from "../config/schema.ts";
 import {
@@ -198,30 +198,26 @@ export class EvalCards {
   }
 
   async #send(card: EvalCard): Promise<void> {
-    const box: { token?: CardToken } = {};
-    const r = await this.#o.owner.sendCard((chatId) => {
-      box.token = issueCardToken(this.#o.db, {
-        purpose: "evals",
-        refId: card.cardId,
-        chatId,
-        choices: CHOICES,
-        ttlMs: EVAL_CARD_TTL_MS,
-        now: this.#now(),
-      });
-      return this.#message(card, box.token);
+    const r = await sendOwnerCard({
+      db: this.#o.db,
+      owner: this.#o.owner,
+      purpose: "evals",
+      refId: card.cardId,
+      choices: CHOICES,
+      ttlMs: EVAL_CARD_TTL_MS,
+      now: () => this.#now(),
+      render: (token) => this.#message(card, token),
+      onSent: (sent) => markEvalCardSent(this.#o.db, card.cardId, sent.chatId, sent.messageId, this.#now()),
+      audit: {
+        log: this.#o.audit,
+        kind: "eval.card_sent",
+        sent: {
+          decision: "sent",
+          refs: () => ({ cardId: card.cardId, episodeId: card.episodeId, via: card.via }),
+        },
+      },
     });
-    if (!r.ok || !box.token) {
-      this.#log(`card not sent: ${r.ok ? "no token" : r.reason}`);
-      return;
-    }
-    bindCardToken(this.#o.db, box.token, r.sent.messageId);
-    markEvalCardSent(this.#o.db, card.cardId, r.sent.chatId, r.sent.messageId, this.#now());
-    this.#o.audit.write({
-      actor: "fushid",
-      kind: "eval.card_sent",
-      decision: "sent",
-      refs: { cardId: card.cardId, episodeId: card.episodeId, via: card.via },
-    });
+    if (!r.ok) this.#log(`card not sent: ${r.reason ?? "no token"}`);
   }
 
   /** "W · 14:02–14:31 · 3 questions · 7 tool calls recorded · oncall incident". */
@@ -289,21 +285,19 @@ export class EvalCards {
     const cur = getEvalCard(this.#o.db, card.cardId) ?? card;
     const out = this.#o.out;
     if (!out || cur.cardChatId === undefined || cur.messageId === undefined) return;
-    const token = issueCardToken(this.#o.db, {
+    await resolveOwnerCard({
+      db: this.#o.db,
+      out,
       purpose: "evals",
       refId: cur.cardId,
       chatId: cur.cardChatId,
-      choices: [],
-      ttlMs: 0,
+      messageId: cur.messageId,
       now: this.#now(),
+      render: (token) => this.#message(cur, token, resolved, outcome),
+      dmWith: this.#o.acl().owner.id,
+      log: (why) => this.#log(`card ${cur.messageId} not edited: ${why}`),
+      quietRefusal: true,
     });
-    try {
-      await out.edit(cur.cardChatId, cur.messageId, this.#message(cur, token, resolved, outcome), {
-        dmWith: this.#o.acl().owner.id,
-      });
-    } catch (err) {
-      this.#log(`card ${cur.messageId} not edited: ${(err as Error).message}`);
-    }
   }
 
   // ---- The owner's tap (the intake checked the owner and the token) ----

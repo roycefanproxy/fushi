@@ -29,10 +29,10 @@
 // the same session replaces it. Cards and their counts live in this process only: one from before a restart
 // runs nothing (its text is never written down; the audit keeps lengths and hashes).
 import { randomBytes } from "node:crypto";
-import { bindCardToken, issueCardToken } from "../adapter/cards.ts";
 import type { ApprovalOutcome, CardButton, CardToken, OutboundMessage } from "../adapter/contract.ts";
 import type { ChatOut } from "../adapter/membership.ts";
 import type { OwnerDm } from "../adapter/owner.ts";
+import { resolveOwnerCard, sendOwnerCard } from "../adapter/owner-card.ts";
 import type { AuditLog } from "../audit/index.ts";
 import type { Db } from "../registry/db.ts";
 import { ownerContentMark } from "../registry/index.ts";
@@ -603,59 +603,55 @@ export class ResearchCards {
   async #send(cardId: string): Promise<void> {
     const p = this.#pending.get(cardId);
     if (!p) return;
-    const last: { token?: CardToken } = {};
-    let r: Awaited<ReturnType<OwnerDm["sendCard"]>>;
-    try {
-      r = await this.#o.owner.sendCard((chatId) => {
-        last.token = issueCardToken(this.#o.db, {
-          purpose: "research",
-          refId: cardId,
-          chatId,
-          choices: RESEARCH_CARD_CHOICES,
-          ttlMs: Math.max(0, p.expiresAt - this.#now().getTime()),
-          now: this.#now(),
-        });
-        return researchCard(p, last.token, this.#ttl);
-      });
-    } catch (err) {
-      r = { ok: false, reason: (err as Error).message };
-    }
-    if (!r.ok || !last.token) {
-      const why = r.ok ? "no token" : r.reason;
-      this.#pending.delete(cardId);
-      this.#audit("failed", { cardId, sessionId: p.sessionId }, why.slice(0, 200));
-      this.#log(`card ${cardId} not sent: ${why}`);
-      this.#deliver(p, researchUnsentTurn(p.questions.length, why), `research-card-unsent:${cardId}`);
-      return;
-    }
-    bindCardToken(this.#o.db, last.token, r.sent.messageId);
-    p.card = { chatId: r.sent.chatId, messageId: r.sent.messageId };
-    this.#audit("sent", { cardId, sessionId: p.sessionId, messageId: r.sent.messageId });
+    const r = await sendOwnerCard({
+      db: this.#o.db,
+      owner: this.#o.owner,
+      purpose: "research",
+      refId: cardId,
+      choices: RESEARCH_CARD_CHOICES,
+      ttlMs: () => Math.max(0, p.expiresAt - this.#now().getTime()),
+      now: () => this.#now(),
+      render: (token) => researchCard(p, token, this.#ttl),
+      catchThrows: true,
+      onSent: (sent) => {
+        p.card = { chatId: sent.chatId, messageId: sent.messageId };
+      },
+      audit: {
+        log: this.#o.audit,
+        kind: RESEARCH_CARD_AUDIT,
+        sent: {
+          decision: "sent",
+          refs: (sent) => ({ cardId, sessionId: p.sessionId, messageId: sent.messageId }),
+        },
+      },
+    });
+    if (r.ok) return;
+    const why = r.reason ?? "no token";
+    this.#pending.delete(cardId);
+    this.#audit("failed", { cardId, sessionId: p.sessionId }, why.slice(0, 200));
+    this.#log(`card ${cardId} not sent: ${why}`);
+    this.#deliver(p, researchUnsentTurn(p.questions.length, why), `research-card-unsent:${cardId}`);
   }
 
   /** Edits the card to its outcome, with no buttons and a token dead on issue. */
   async #resolveCard(p: Pending, resolved: string, outcome: ApprovalOutcome): Promise<void> {
     const out = this.#o.out;
     if (!out || !p.card) return;
-    const token = issueCardToken(this.#o.db, {
+    const at = p.card;
+    await resolveOwnerCard({
+      db: this.#o.db,
+      out,
       purpose: "research",
       refId: p.cardId,
-      chatId: p.card.chatId,
-      choices: [],
-      ttlMs: 0,
+      chatId: at.chatId,
+      messageId: at.messageId,
       now: this.#now(),
+      render: (token) => researchCard(p, token, this.#ttl),
+      resolved,
+      outcome,
+      dmWith: this.#o.ownerId(),
+      log: (why) => this.#log(`card ${at.messageId} not resolved: ${why}`),
     });
-    try {
-      const r = await out.edit(
-        p.card.chatId,
-        p.card.messageId,
-        { ...researchCard(p, token, this.#ttl), buttons: [], resolved, outcome },
-        { dmWith: this.#o.ownerId() },
-      );
-      if (!r.ok) this.#log(`card ${p.card.messageId} not resolved: ${r.reason}`);
-    } catch (err) {
-      this.#log(`card ${p.card.messageId} not resolved: ${(err as Error).message}`);
-    }
   }
 
   async #tell(text: string): Promise<void> {
