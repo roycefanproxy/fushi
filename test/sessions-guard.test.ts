@@ -369,6 +369,44 @@ describe("sessions: profiles", () => {
     assert.ok(group.toolNames().includes("acme_stats") && !group.toolNames().includes("restart_pod"));
   });
 
+  it("a risky manifest tool's card is fushid's own: who it acts as, then each argument whole; too long, refused", async () => {
+    const manifest = `tools:
+  - name: doc_note
+    description: Add a note to a doc.
+    args:
+      doc: { type: pattern, regex: "[A-Za-z0-9]{3,32}", maxLen: 32 }
+      content: { type: string, maxLen: 9000, noNewlines: false, noFileRef: true }
+    command: [echo, --as=bot, "--doc={doc}", "--content={content}"]
+    timeoutMs: 1000
+    cap: { bytes: 1000, lines: 10 }
+    dataClass: user-level
+    profiles: [owner]
+    risky: true
+`;
+    const h = harness({ manifest });
+    const { q } = await started(h, "e1", dm("add a note"));
+    const long = await q.pre("mcp__fushi__doc_note", { doc: "AbCd", content: "x\n".repeat(4000) }, "n0");
+    assert.equal(long.permissionDecision, "deny");
+    assert.match(String(long.permissionDecisionReason), /too long to show whole on its card/);
+    assert.equal(h.approvals.list({ status: "pending" }, undefined, 10).length, 0, "no card for it");
+    const pending = q.pre("mcp__fushi__doc_note", { doc: "AbCd", content: "one\ntwo" }, "n1");
+    await until(() => h.approvals.list({ status: "pending" }, undefined, 10).length === 1);
+    const a = h.approvals.list({ status: "pending" }, undefined, 10)[0]?.item;
+    assert.equal(
+      a?.action.detail,
+      "doc_note acts as --as=bot and reaches no host.\n\ndoc: AbCd\ncontent (7 characters, 2 lines):\n  one\n  two",
+    );
+    assert.equal(a?.action.summary, "doc_note, as --as=bot");
+    h.approvals.decide(a?.approvalId as string, a?.actionHash as string, "approve", "console", "console");
+    const ok = await pending;
+    assert.equal(ok.permissionDecision, "allow");
+    assert.deepEqual(
+      ok.updatedInput,
+      { doc: "AbCd", content: "one\ntwo" },
+      "exactly the input the card showed",
+    );
+  });
+
   it("an aggregate manifest tool's result leaves an owner session clean: no narrowing, no restart (safeguards §10)", async () => {
     const manifest = `tools:
   - name: acme_stats

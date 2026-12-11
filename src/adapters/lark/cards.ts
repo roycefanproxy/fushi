@@ -252,8 +252,48 @@ function panel(title: string, body: string | unknown[]) {
 }
 
 /** A fenced block that can't be closed early by the text inside it. */
-function fenced(text: string): string {
-  return `\`\`\`\n${escapePlain(cut(text)).replace(/```/g, "ˋˋˋ")}\n\`\`\``;
+/**
+ * Text that must be shown whole (an approval's action: what the tap releases) as code blocks, each at most
+ * `MAX_FIELD` characters as sent: measured after escaping (a `<` gains a joiner, so a block of them doubles)
+ * and with its fences. Split between lines; a longer line on its own, split by code point (never between the
+ * halves of a surrogate pair): never cut. The desk bounds the text (8,000 characters).
+ */
+function fencedWhole(text: string): string[] {
+  const esc = (t: string) => escapePlain(t).replace(/```/g, "ˋˋˋ");
+  const room = MAX_FIELD - "```\n\n```".length;
+  const hard = (line: string): string[] => {
+    if (esc(line).length <= room) return [line];
+    const out: string[] = [];
+    let cur = "";
+    let size = 0;
+    for (const ch of line) {
+      const n = esc(ch).length;
+      if (cur !== "" && size + n > room) {
+        out.push(cur);
+        cur = "";
+        size = 0;
+      }
+      cur += ch;
+      size += n;
+    }
+    out.push(cur);
+    return out;
+  };
+  const pieces: string[][] = [[]];
+  let size = 0;
+  for (const line of text.split("\n").flatMap(hard)) {
+    const cur = pieces.at(-1) as string[];
+    const n = esc(line).length;
+    const add = (cur.length > 0 ? 1 : 0) + n;
+    if (cur.length > 0 && size + add > room) {
+      pieces.push([line]);
+      size = n;
+    } else {
+      cur.push(line);
+      size += add;
+    }
+  }
+  return pieces.map((p) => `\`\`\`\n${esc(p.join("\n"))}\n\`\`\``);
 }
 
 export function renderCard(message: CardMessage): object {
@@ -286,7 +326,8 @@ export function renderCard(message: CardMessage): object {
       );
     }
     case "approval": {
-      const elements: unknown[] = [md(mdText(message.summary)), md(fenced(message.action))];
+      // The action whole, in pieces if it must: it is what the tap releases (never cut).
+      const elements: unknown[] = [md(mdText(message.summary)), ...fencedWhole(message.action).map(md)];
       if (message.reasons.length > 0)
         elements.push(md(message.reasons.map((r) => `- ${mdText(r, 300)}`).join("\n")));
       if (message.resolved !== undefined) elements.push(md(`**${mdText(message.resolved, 200)}**`));

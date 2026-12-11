@@ -1214,6 +1214,15 @@ const RUNTIME_PREFIXES = new RegExp(
   ].join("|")})[0-9]*)_`,
 );
 
+/**
+ * Whether `program` is a runtime, a package manager, a shell or a tool whose own namespace changes how it
+ * loads and runs code (`RUNTIME_PREFIXES`, with any version digits: `python3.12`, `node22`, `git`): a tool a
+ * session wrote never runs one (src/core/packs/authored.ts).
+ */
+export function isRuntimeProgram(program: string): boolean {
+  return RUNTIME_PREFIXES.test(programEnvPrefix(program));
+}
+
 /** A program as the loader compares it: its file name, lower case (`/usr/local/bin/Acme` → `acme`). */
 export function programBase(program: string): string {
   return (program.split("/").at(-1) ?? "").toLowerCase();

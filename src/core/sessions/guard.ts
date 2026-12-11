@@ -178,6 +178,17 @@ export interface GuardOptions {
     tool: string,
     input: Record<string, unknown>,
   ): PublishHold | undefined | Promise<PublishHold | undefined>;
+  /**
+   * A risky manifest tool's per-call card (owner decision 2026-12-11, src/core/packs/call-card.ts): fushid's
+   * own rendering of the exact input (who the tool acts as, then each argument whole), `outside` when the
+   * session read outside content; or why the call is refused without a card (too long to show whole);
+   * undefined for any other tool.
+   */
+  riskyCard?(
+    tool: string,
+    input: Record<string, unknown>,
+    outside: boolean,
+  ): PublishShown | { refused: string } | undefined;
   /** An approved call was released with its recorded input (the post path checks it was approved). */
   approvedCall?(tool: string, input: Record<string, unknown>, approvalId: string): void;
   /**
@@ -576,6 +587,12 @@ export class Guard implements ToolHooks {
       this.#audit("guard.risky", "deny", `job_run: ${verdict.reasons.join("; ")}`, { tool, ...who });
       return deny(s.noApprovals);
     }
+    // A risky manifest tool's card is fushid's own, shown whole, or the call is refused (never cut).
+    const card = this.#o.riskyCard?.(tool, input, s.outside());
+    if (card && "refused" in card) {
+      this.#audit("guard.risky", "deny", card.refused.slice(0, 300), { tool, ...who });
+      return deny(card.refused);
+    }
     const requestedBy = s.requestedBy?.();
     this.#audit("guard.risky", "ask", verdict.reasons.join("; "), { tool, ...who });
     const { approval, outcome: decided } = this.#o.approvals.request({
@@ -584,7 +601,7 @@ export class Guard implements ToolHooks {
       chatId: s.chatId,
       ...(requestedBy ? { requestedBy } : {}),
       reason: verdict.reasons[0] ?? "risky",
-      action: { kind: "tool_call", tool, input },
+      action: { kind: "tool_call", tool, input, ...(card ? { publish: card } : {}) },
       riskReasons: verdict.reasons,
       outsideContent: s.outside(),
     });

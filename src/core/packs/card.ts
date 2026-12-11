@@ -10,8 +10,21 @@ export const PACK_LINE_MAX = 400;
 
 export { cutAt, invisibleIn, visible, visibleName } from "./visible.ts";
 
+/** The option names that pick whose identity or which account a program acts as. */
+export const IDENTITY_NAMES: readonly string[] = [
+  "profile",
+  "as",
+  "user",
+  "account",
+  "identity",
+  "role",
+  "context",
+  "tenant",
+  "login",
+];
+
 /** Flags in a command that pick whose identity or which account the program acts as. */
-const IDENTITY_FLAG = /^--?(?:profile|as|user|account|identity|role|context|tenant|login)(?:=|$)/i;
+export const IDENTITY_FLAG = new RegExp(`^--?(?:${IDENTITY_NAMES.join("|")})(?:=|$)`, "i");
 
 /** A line as the card shows it: whole, wrapped at a space (or hard) onto `↪ ` lines past `width`. */
 export function wrap(line: string, width = PACK_LINE_MAX): string[] {
@@ -177,6 +190,7 @@ export function argLoosening(a: unknown, b: unknown): string[] {
     if (more.length > 0) out.push(`values + ${more.map((v) => JSON.stringify(v)).join(", ")}`);
   }
   if (A.noNewlines === true && B.noNewlines === false) out.push("newlines allowed");
+  if (A.noFileRef === true && B.noFileRef !== true) out.push("may start with @ or be - (noFileRef dropped)");
   if (B.functions !== undefined && !isDeepStrictEqual(A.functions, B.functions))
     out.push("functions changed");
   return out;

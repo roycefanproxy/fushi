@@ -101,6 +101,15 @@ const EnumArg = z
   })
   .strict();
 
+/**
+ * `noFileRef: true` (owner decision 2026-12-11): the value may not start with `@`, `/`, `~`, `..` or `file:`,
+ * or be `-`, which many CLIs read as "the contents of this file", a path or "standard input"
+ * (`--content=@notes.md`, `--url=file:///etc/passwd`). Required on every free
+ * text argument of a tool a session wrote (src/core/packs/authored.ts); any pack may declare it. Absent:
+ * no such check, and the spec hashes as before.
+ */
+const NO_FILE_REF = z.boolean().optional();
+
 const PatternArg = z
   .object({
     type: z.literal("pattern"),
@@ -108,6 +117,7 @@ const PatternArg = z
     regex: z.string().min(1).max(500),
     maxLen: z.int().min(1).max(4096),
     default: z.string().optional(),
+    noFileRef: NO_FILE_REF,
     ...common,
   })
   .strict();
@@ -137,6 +147,7 @@ const StringArg = z
     maxLen: z.int().min(1).max(65536),
     noNewlines: z.boolean().default(true),
     default: z.string().optional(),
+    noFileRef: NO_FILE_REF,
     ...common,
   })
   .strict();

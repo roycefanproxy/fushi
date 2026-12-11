@@ -95,7 +95,7 @@ No change is planned while an upgrade is under way or on trial, or while an earl
 
 ## 3. Packs, through FUSHI
 
-Code: `src/core/packs/install.ts` (the source, the plan, the swap), `src/core/packs/change.ts` (a change's operations on the source's files, §3.5), `src/core/commands/fix.ts` (`/fushi fix`, §3.5), `src/core/packs/card.ts` (the card's parts), `src/core/packs/source-dir.ts`, `src/core/packs/refusal-notice.ts` (a refusal's detail, to the owner), `src/core/sessions/manager-packs.ts`, `src/core/config/trial.ts` (a pack folder's record and rollback). Tests: `test/pack-requests.test.ts`, `test/pack-change.test.ts`, `test/fushi-fix.test.ts`.
+Code: `src/core/packs/install.ts` (the source, the plan, the swap), `src/core/packs/change.ts` (a change's operations on the source's files, §3.5; a tool added or removed, §3.6), `src/core/packs/authored.ts` (the rules for a session-written tool, §3.6), `src/core/commands/fix.ts` (`/fushi fix`, §3.5), `src/core/packs/card.ts` (the card's parts), `src/core/packs/source-dir.ts`, `src/core/packs/refusal-notice.ts` (a refusal's detail, to the owner), `src/core/sessions/manager-packs.ts`, `src/core/config/trial.ts` (a pack folder's record and rollback). Tests: `test/pack-requests.test.ts`, `test/pack-change.test.ts`, `test/pack-add-tool.test.ts`, `test/fushi-fix.test.ts`.
 
 ### 3.1 Where a pack comes from
 
@@ -208,9 +208,117 @@ The operations are applied to the source's YAML in memory, comments and order ke
 
 **A trial that fails** puts the old version back, as today, and undoes the edit in the source folder: each file that still holds exactly what fushid wrote gets its backup back. A file the owner changed since is left as it is (its backup stays beside it), and so is one already as it was. The same happens when the new version never went in (a start cut off before the swap). The owner's DM says which: "The edit to the pack's source folder … was undone too", or which file was left. Why undo: the edit was made for this install alone; a source left edited would offer the same broken version again at the next install, and the backups keep the edit for the owner. Declining the card changes nothing.
 
+### 3.6 Adding a tool to a pack (owner decision 2026-12-11)
+
+The owner asked FUSHI to update a doc, and FUSHI had only read tools for docs. Asked to "add write access for yourself", it rightly said `change` edits fields of existing tools only. The owner's decision: FUSHI may add a tool to a pack, on one card. But a session that proposes a tool writes a **command that runs as the owner**. The model may be confused or steered (a clean conversation can still have read a doc or a repo file that steers it), and the owner may tap without reading every field. So a session-written tool is held to rules of its own, each one standing alone.
+
+Code: `src/core/packs/change.ts` (the two operations and the edit), `src/core/packs/authored.ts` (the rules), `src/core/packs/install.ts` (the plan and the card), `src/core/packs/call-card.ts` (a risky tool's per-call card), `src/core/manifests/values.ts` (`noFileRef`). Tests: `test/pack-add-tool.test.ts`.
+
+**What existed.** `change` (§3.5) could already `set` any field of an existing tool, `command` and `dataClass` included, with a warning line. `risky: true` holds every call as an approval bound to the hash of its exact input; the tap releases exactly that input, once; a job run is denied; a risky tool has no `check` and no `retry`, isn't a follow-up's condition and is never re-run by a diagnosis. Its card showed the input as raw JSON, cut without a word at 8,000 characters. The schema refuses shells and wrappers as a program but not interpreters: `python3 -c …` loads. A pack never runs its own files; a script comes only from a pinned skills source.
+
+**Two operations in `change`**, with the same gate, plan, card, tap, version bump, record, backups, trial and undo as §3.5:
+
+- `{"op": "add_tool", "tool": "<new name>", "like": "<tool>", "copy": [...], "value": {...}}`. `like` is a loaded tool of the same pack: the new tool runs its program (`command[0]`). `copy` names which of its `hosts`, `keychain`, `credentials`, `writable` and `env` the new tool takes, each whole. The session never writes a program or a sandbox value, and never sees one: `show` lists fields by name only, and marks the tools that can be a `like`. `value` holds only `description`, `args`, `argv` (the command after the program), `timeoutMs`, `cap`, `okExitCodes`, `output` and `errorTokens`; any other key is refused by name. fushid sets the rest itself: `dataClass: user-level`, `profiles: [owner]`, `risky: true`, `replay: fixture` (default `timeoutMs` 60 s and `cap` 16 KB when left out).
+- `{"op": "remove_tool", "tool": "<name>"}` deletes the tool's entry from whichever tools.yaml declares it; one whose node a YAML alias elsewhere still names is refused (§3.5's alias refusal).
+- One `add_tool` per request, with `remove_tool` operations only beside it: one new tool per card. A request can't remove the tool it adds or its `like`, nor remove a tool twice.
+
+fushid writes the new entry right after its `like` tool, in that tool's tools.yaml, under its own comment (`# Added through FUSHI: proposed by a session, like <tool>.`), fields in a fixed order, short lists and maps in flow style; every other line keeps its bytes. The audit and the change record keep tool names only (`add_tool doc_note like doc_read`), never a value. To undo it later: a `remove_tool` card, or the owner's own edit; the pre-change backup sits beside the file.
+
+**Refused outright**, on the tool as the loader loaded it, before any card:
+
+1. **Program.** The `like` tool's program is refused when it is a shell, a wrapper or an interpreter (the schema's list; the runtimes, package managers and tools whose namespace changes how they load code; programs that run others: `find`, `awk`, `sed`, `make`, `timeout`, `nice`, `ssh`, `tar`, `rsync`, `sqlite3`, editors and pagers, …), git, a `{source:}` script or a role tool; when fushid holds no fingerprint of it; or when its real path is in a folder a session or a loaded tool may write, a temp folder or FUSHI's home (a pack source's limits).
+2. **argv.** Each item is a literal; `--opt={arg}`, a literal option ending in `=` then one placeholder, with or without an `{if:…}` guard before it; or a bare `{arg}`, only for an `enum`, an `int` or a `commit`. So free text never becomes a subcommand or an option name.
+   - A literal is printable ASCII, at most 200 characters. It holds no `/`, `@`, `~`, `..` or `file:` anywhere, and isn't a lone `-`. That rules out `-d@/etc/passwd`, `file=@~/.ssh/id_rsa` and `--src=file:///etc/passwd`, which would send a local file to the copied hosts. There are no exceptions: the worked example's literals hold none of these, and each exception would be a hole to argue for on its own.
+   - Free text never fills an option whose name says it takes a path, a config or a URL. A word inside the name counts (`--outfile`, `--kubeconfig`, `--workdir`, `--cwd`, `--chdir`, `--url`, `--src`, `--dest`, `--target`), and so does a short word as a whole part (`--in`, `--out`, `--uri`, `--script`, but not `--timeout`, `--security` or `--description`). Nor does free text fill a one-letter option (`-f`, `--o`), whose meaning can't be read from its name. These take only an enum, an int, a commit, or a pattern of letters, digits, `_` and `-` that can't be `.` or `..`. Name lists miss names, so the value check below (`noFileRef`) is the one that holds.
+   - An option that may pick an identity is allowed only as an item its `like` tool has, exactly as written (`--as=bot`). That covers a word inside the name (`--run-as-user`, `--impersonate`, `--api-token`, `--auth-header`, `--secret-name`, `--credential`), a short word as a whole part (`--as`, `--app`, `--api-key`), an abbreviation of either (`--a=`, `--prof=`, `--log=`: a CLI may expand it), and any one-dash option whose first letter starts one (`-uadmin`, `-pwork`, `-a`: a letter's meaning and an attached value can't be told apart). Such an option never takes free text.
+   - No `{source:}` anywhere. Enum values are plain words.
+3. **Free text.** Every `string` and `pattern` argument declares `noFileRef: true`, so FUSHI refuses a value that starts with `@`, `/`, `~`, `..` or `file:` (any case), or is `-`, whatever option it fills, and all the arguments' `maxLen` add up to at most 3,500, so a call's card (7,500 characters, multi-line text indented) can show them whole; a call whose card can't is refused.
+4. **Reach and identity.** Only what `copy` took from `like`, nothing new: no host, Keychain, credential, writable folder or environment name of its own. Its identity flags (`--as`, `--profile`, `--user`, …) are unguarded literals, and only ones its `like` tool uses. A `like` acting as `--as=bot` can't model an `--as=user` tool, nor one with no identity flag, since the program's default may be the owner. Nor can it model an identity behind an `{if:…}` guard: for every call the guard doesn't hold, the item drops and the tool runs as the default, while the card says `--as=bot`. Owner sessions only. Never `passthrough`, `role`, `retry`, `idempotent`, `check`, `window` or `fresh`; `timeoutMs` at most 2 min, `cap.bytes` at most 64 KB.
+5. **Name.** Not a loaded tool's or FUSHI's own (the loader refuses those); not within 2 edits of one, `_` left out (`doc_read2`, `post_to_grup`); never holding one of FUSHI's own tool names, `fushi` or `mcp`.
+6. **Descriptions.** The tool's and every argument's: sessions read both. Each is one line of at most 600 characters, and together at most 1,200. None names another tool (a name with `_` as a word; a one-word name such as `reply` only as code or as what to call, use, run or try), holds `mcp__`, or holds a bracketed tag that could pass for FUSHI's own lines (`[fushid]`, `IMPORTANT [FUSHI]: …`).
+7. **Card.** An add's card is shown whole, never as a summary; one past 7,500 characters is refused ("shorten its description or arguments").
+
+**A session's `change` of an existing tool** is held to the same rules, for what it introduces or alters. The owner's own items stand as they are.
+- It keeps the tool's program (`command[0]`). A new program is the owner's own edit: otherwise `set tools[x].command ["node", "--eval={service}"]` would be an ordinary card.
+- It keeps the tool's identity: no identity flag the tool didn't use, none dropped, and no new one behind a guard or a placeholder.
+- Rule 2 applies to each new or changed command item, and to each item that names a new argument or one whose type, pattern or enum values changed. Such an argument passes rule 3 (enum values plain words; `noFileRef` on free text), and an argument that had `noFileRef` keeps it.
+- A changed description, the tool's or an argument's, is checked as a new one (rule 6).
+- A harmless edit stays allowed: an argument's description, a lower `maxLen`, a time limit. A raised `maxLen` is the card's warning line ("accepts more").
+- A session's `change` never lowers a tool's class from `user-level`: that is the owner's own edit, or their clean pin in `sessions.taint`.
+
+A refusal names an existing tool's item by its place only, since its text is the source's.
+
+**`noFileRef`** (any pack may declare it on a `string` or `pattern` argument): fushid refuses a value that starts with `@`, `/`, `~`, `..`, `./` or `file:` (any case), climbs out of a folder (`a/../…`, `…/..`), or is `-`, which many CLIs read as "this file's contents", a path to read, or standard input. Only the start counts: markdown that mentions a path further in goes, and text that starts with `~~` (strikethrough), `...` or `/` needs another first character. A docs CLI's `--content=@~/notes.md` would publish a local file. Dropping it from an argument is a widening line on a card. No installed tool declares it, so none changes.
+
+**The add's card, in this order.** The title: "Add tool doc_note to pack acme? A session wrote it; it acts as --as=bot", button **Add**. Then fushid's own block, before any diff: the full command line; who it acts as and that its `like` tool uses that identity; what it reaches and writes, each copied from `like`, which runs the same program; what the session fills in, free text first with its size; that it asks before each call, owner DM only, and its results mark the conversation (only the owner makes it clean); and "Sessions are told:" with the description whole. Then the edit to the source as a diff, then the install's card (§3.3): the new tool's warning line, clean pins in the pack that lapse, the tool field by field. A removed tool's warning says what calls it fails, and that the owner's taint setting for it applies to nothing.
+
+**Every risky tool's per-call card** is now fushid's own rendering of what the command is built from, not raw JSON:
+- First the tool and its pack, who it acts as and what it reaches. Then each argument as the argv builder checks it: a default the session left out is shown and marked "(the default)", an enum alias is shown as a name FUSHI turns into a value or refuses, and a multi-line text is shown whole, indented under its name.
+- An argument the tool doesn't take, a value it would refuse, or a missing required one is refused before any card, as the builder would refuse it.
+- Every value is written out, so nothing in it can start a line or pass for the card's own text: line breaks, separators, tabs, controls and invisible or bidi characters become `\u{…}` (a key carrying `\nop: append` can't forge a line).
+- "This conversation read outside content: these arguments may have been steered" comes first when it applies, and in the title.
+- A call whose card wouldn't fit is refused, never cut. The limits are 7,500 characters, and 24,000 bytes as a chat sends it, where a character a chat may escape (`<`, `>`, `&`) counts as 4. A card past a chat's 30 KB is one the adapter refuses to send, and the approval would then wait unseen. The chat adapter shows an approval's whole action, in code blocks of at most 4,000 characters each as sent: measured after escaping, which doubles a `<`, and with the fences. Before, it cut a card's action at 4,000 with "…", including a pack card's, which may hold 7,500.
+- No installed tool is risky today. A marked conversation keeps this card, as an upload's: the owner reads the exact text before it goes out.
+
+**What stops each attack.**
+- **Laundering outside content** under a clean class: the class is fushid's, `user-level`; `value` can't carry one, and no later session `change` lowers it.
+- **Arbitrary code:** no program of the session's choice, and no later change of it; free values only in `--opt=` slots, never one named like a path or a config; no literal holding a path, a file reference or a file URL; `noFileRef` on free text. What remains: a literal flag of the program that reads a config or runs code. It is on the card's first line, the sandbox still holds the tool to its `like` tool's reach, and every call asks.
+- **Exfiltration or widening:** only copies; owner only; always risky, each call's arguments shown whole. A later `change` can still widen the tool, each widening on its own warning line, as for any tool.
+- **Shadowing:** near names refused, no remove and re-add of one name, no description (the tool's or an argument's) that names another tool or holds a tag, and since every call asks, steering toward it costs the owner a tap and shows the call.
+- **A changed identity:** identity flags are unguarded literals its `like` tool uses, never abbreviated, and a later change keeps them.
+- **Scripts:** none. A session-written tool runs only its `like` tool's program; no `{source:}`, no new file.
+- **Marked, job and group sessions:** `change`'s gate stands: refused from a conversation that read outside content, in a job run, and never offered to group or coding sessions. `/fushi fix` adds no tools: a new tool's text comes from a model, so no typed command can stand in for it.
+
+**The worked example**: a doc-edit tool that runs as the pack's app, not the owner. The doc's own sharing decides which docs it can edit, its edits show as the app's, and the owner's login needs no edit scope. The session proposes it `like` the group doc reader, which runs the same docs CLI `--as=bot`:
+
+```yaml
+  # Added through FUSHI: proposed by a session, like doc_read_shared.
+  - name: doc_note
+    description: "Edit a doc as the FUSHI app: the doc's own sharing decides which docs it can edit, and edits show as the app's. Each call shows the owner the exact edit first. op: append, str_replace (replace the text find matches with content), block_insert_after or block_replace (content after, or instead of, block blockId). content is markdown."
+    args:
+      doc: { type: pattern, regex: "[A-Za-z0-9]{20,32}", maxLen: 32, noFileRef: true, description: The doc's token. }
+      op: { type: enum, values: [append, str_replace, block_insert_after, block_replace], description: What to do. }
+      content: { type: string, maxLen: 2800, noNewlines: false, noFileRef: true, description: The markdown to write. }
+      find: { type: string, maxLen: 400, noNewlines: false, noFileRef: true, optional: true, description: For str_replace. }
+      blockId: { type: pattern, regex: "[A-Za-z0-9]{10,64}", maxLen: 64, noFileRef: true, optional: true, description: For block_*. }
+    command:
+      - docs-cli
+      - docs
+      - +update
+      - --as=bot
+      - --doc-format=markdown
+      - "--command={op}"
+      - "{if:op=str_replace}--pattern={find}"
+      - "{if:op=block_insert_after|block_replace}--block-id={blockId}"
+      - "--content={content}"
+      - "--jq=[.data.result, .data.updated_blocks_count]"
+      - "--doc={doc}"
+    timeoutMs: 60000
+    cap: { bytes: 4096, lines: 40 }
+    dataClass: user-level
+    profiles: [owner]
+    risky: true
+    replay: fixture
+    hosts: [open.example.com, accounts.example.com]
+    writable: ["~/.docs-cli"]
+```
+
+The session left out the CLI's `overwrite` (it wipes images and comments), its block deletes and moves, and `--reference-map` (which also reads `@file`). The card opens: "A session wrote this tool, like `doc_read_shared`. What it does: ⚠ Runs `docs-cli docs +update --as=bot …`. ⚠ Acts as `--as=bot`, the identity `doc_read_shared` uses. ⚠ Reaches `open.example.com`, `accounts.example.com`; writes `~/.docs-cli`: each copied from `doc_read_shared`, which runs the same program. ⚠ The session fills in: `content` (free text, up to 2800 characters, several lines), `find` (…), `doc` (text matching its pattern, up to 32 characters), `blockId` (…), `op` (one of append, str_replace, block_insert_after, block_replace)." FUSHI's own words name the identity flag and the tool it came from; what `--as=bot` means for this CLI (the pack's app, so the doc's sharing decides) is in the description, shown whole. Each later call: "Run doc_note? doc_note (pack acme), as --as=bot", then `doc`, `op` and the whole `content`.
+
+**The owner's decisions (2026-12-11), each with its price:**
+1. No scripts. A tool that needs logic beyond its CLI's flags waits for the owner's own script in a pinned skills source.
+2. The program is only a `like` tool's, in the same pack. A CLI no tool runs yet needs the owner's first tool by hand.
+3. Reach by copies only, even with a warning. A new host is a second, short `change` card with one widening line.
+4. Always risky. A session-written read tool asks on every call until the owner drops `risky` (a `change` card that says "no longer asks you", or by hand).
+5. Always user-level, and no session `change` lowers a user-level class on any tool (this narrows §3.5). Each call marks the conversation until the owner pins the tool clean.
+6. A session's `change` of any tool's `command` or `args` is held to rules 2 and 3. An owner-written tool on an interpreter, or with a bare text placeholder, can't have its command changed from chat.
+7. A marked conversation keeps the per-call card, with the outside-content line first. A steered conversation can ask to publish, and the owner's read of the exact text is the check.
+8. Every risky tool gets the new per-call card, and a call too long for it is refused instead of cut.
+9. The doc-edit tool acts as the pack's app (`--as=bot`), and a session-written tool acts only as its `like` tool does: the doc's sharing decides what it can touch, and the owner's login needs no edit scope.
+
 ## 4. What stays the owner's
 
-Secrets (`fushi secret set`), logins (each CLI's own), every place in §2.1's second table, taint settings, a pack too big for a card, a pack's files other than its tools.yaml, policy.yaml and pack.yaml (§3.5), and committing a change to a pack's source.
+Secrets (`fushi secret set`), logins (each CLI's own), every place in §2.1's second table, taint settings, a pack too big for a card, a pack's files other than its tools.yaml, policy.yaml and pack.yaml (§3.5), a script for a tool, lowering a tool's class from user-level (§3.6), and committing a change to a pack's source.
 
 ## 5. Decided
 
@@ -224,6 +332,7 @@ Secrets (`fushi secret set`), logins (each CLI's own), every place in §2.1's se
 | 6 | What does a refused install tell the session? (2026-12-04) | The kind of problem and the kind of file only, never the source's text: the owner gets what exactly is wrong from fushid, in a DM notice that marks a session reading it back (§3.2) |
 | 7 | Who edits a pack's source? (2026-12-11) | fushid, on the owner's tap of one card that shows the edit as a diff and the install's changes; the session only proposes typed operations on tools.yaml (by tool name), policy.yaml and pack.yaml, and still never writes or reads the source. fushid bumps the version, never commits, and undoes the edit if the trial fails (§3.5) |
 | 8 | How does a fix reach a pack from a conversation that read outside content? (2026-12-11) | The owner's own `/fushi fix <tool>`: fushid parses it, builds the operations from its own health record only, and shows `change`'s one card with what it saw (which call, when, what exactly was blocked); no session takes part, so the mark doesn't matter (§3.5) |
+| 9 | Can FUSHI add a tool to a pack? (2026-12-11) | Yes, on one card: `change`'s `add_tool` writes a tool `like` an existing one of the same pack (its program, the sandbox fields it copies, its identity flags), always risky, owner only and user-level, held to the rules for a session-written tool; `remove_tool` takes one away. No scripts. Every risky tool's per-call card shows its arguments whole, or the call is refused (§3.6) |
 
 ## 6. Live checks (owner, on the Mac)
 

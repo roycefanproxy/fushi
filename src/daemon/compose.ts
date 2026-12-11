@@ -119,6 +119,7 @@ import { EventHub } from "../core/protocol/hub.ts";
 import {
   chatMessage,
   type Db,
+  fingerprint,
   fingerprintKey,
   getGroup,
   getSession,
@@ -1413,6 +1414,11 @@ export interface RequestsParts {
   writable: () => string[];
   /** The registry's own secret key (`fingerprintKey`): install records are signed with a key from it. */
   registryKey: () => Buffer;
+  /**
+   * Where a program the loaded tools run resolves, as fushid's fingerprint of it records (src/core/packs/
+   * fingerprints.ts); undefined when it has none. A session-written tool runs only such a program.
+   */
+  programPath?: (program: string) => string | undefined;
   reposNotes: (raw: RepoRegistry) => string[];
   hooks: ConfigHooks;
   /**
@@ -1488,6 +1494,7 @@ export function packAndConfigRequests(p: RequestsParts): {
     tellOwner: (r) => refusals.tell(r),
     // Each loaded tool's health in `show`, and `diagnose` (2026-12-10).
     ...(p.packs.health ? { health: p.packs.health } : {}),
+    ...(p.programPath ? { programPath: p.programPath } : {}),
     ...(p.now ? { now: p.now } : {}),
   });
   const configRequests = new ConfigRequests({
@@ -1672,6 +1679,8 @@ function sessionsAndRouting(
       ...repos.current().flatMap((r) => [r.worktreeDir, ...(r.writable ?? [])]),
     ],
     registryKey: () => fingerprintKey(db),
+    // A session-written tool's program (owner decision 2026-12-11): one fushid has fingerprinted.
+    programPath: (program) => fingerprint(db, program)?.path,
     reposNotes: (raw) => {
       const r = checkRegistry(raw, paths, homedir(), (id) => cloneBook.get(id));
       return [...r.refused.map((x) => `${x.repo}: ${x.reason}.`), ...r.notes];

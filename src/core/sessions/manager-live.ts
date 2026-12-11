@@ -12,6 +12,7 @@
 import { join } from "node:path";
 import type { AskOwnerInput } from "../approvals/desk.ts";
 import type { ToolSpec } from "../manifests/schema.ts";
+import { riskyCallCard } from "../packs/call-card.ts";
 import { ranRule, toolTaint } from "../packs/taint.ts";
 import {
   anyFactMark,
@@ -714,6 +715,11 @@ export function guardFor(
     },
     approvals: o.approvals,
     audit: o.audit,
+    // A risky manifest tool's per-call card in fushid's words, shown whole (owner decision 2026-12-11).
+    riskyCard: (tool: string, input: Record<string, unknown>, outside: boolean) => {
+      const spec = server.riskySpecs.get(tool);
+      return spec ? riskyCallCard(spec, o.packOf?.(spec.name), input, outside) : undefined;
+    },
     ...bashLimit(o, profile),
     files,
     // A profile that takes grants at all (its clean definition does); while its mark picks a variant that

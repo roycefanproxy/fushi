@@ -44,6 +44,26 @@ function checkText(raw: unknown, maxLen: number, noNewlines: boolean): Checked {
   return { ok: true, kind: "text", text: raw };
 }
 
+/** What a `noFileRef` value never starts with: `@` (a file's contents), `/`, `~`, `..`, `./` or `file:` (a path). */
+const FILE_LIKE = /^(?:[@/~]|\.\.|\.\/|file:)/i;
+/** A relative path that climbs out of the folder it starts in: `/../` inside it, or `/..` at its end. */
+const CLIMBS = /\/\.\.(?:\/|$)/;
+
+/**
+ * A `noFileRef` argument's value (./args.ts): never one that starts like a file reference or a path (`@…`,
+ * `/…`, `~…`, `..…`, `./…`, `file:…`, any case), climbs out of a folder (`a/../…`, `…/..`) or is `-`, which a
+ * CLI may read as a file, a path or standard input and so put a local file's text where the value goes. A `/`
+ * mid-text goes: markdown that mentions `a/b` or a path further in.
+ */
+function fileRefCheck(c: Checked): Checked {
+  if (!c.ok || c.kind !== "text") return c;
+  return FILE_LIKE.test(c.text) || CLIMBS.test(c.text) || c.text === "-"
+    ? fail(
+        "must not start with @, /, ~, .. or file:, or be -, nor climb out of a folder with /../ (the program could read it as a file, a path or standard input)",
+      )
+    : c;
+}
+
 /** Checks one value against its declared type. Registry membership for `repo` is checked by the builder. */
 export function checkValue(spec: ArgSpec, raw: unknown): Checked {
   switch (spec.type) {
@@ -58,10 +78,12 @@ export function checkValue(spec: ArgSpec, raw: unknown): Checked {
       if (!new RegExp(`^(?:${spec.regex})$`, "u").test(text.text)) {
         return fail(`does not match the allowed pattern ${spec.regex}`);
       }
-      return text;
+      return spec.noFileRef ? fileRefCheck(text) : text;
     }
-    case "string":
-      return checkText(raw, spec.maxLen, spec.noNewlines);
+    case "string": {
+      const text = checkText(raw, spec.maxLen, spec.noNewlines);
+      return spec.noFileRef ? fileRefCheck(text) : text;
+    }
     case "int":
       if (typeof raw !== "number" || !Number.isSafeInteger(raw)) return fail("must be a whole number");
       if (raw < spec.min || raw > spec.max) return fail(`must be between ${spec.min} and ${spec.max}`);

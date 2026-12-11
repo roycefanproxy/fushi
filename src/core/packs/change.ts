@@ -14,10 +14,29 @@
 //
 // The YAML writer reformats some lines it didn't change (a flow collection's spacing): `keepLayout` keeps
 // the original bytes everywhere the change didn't reach, so the card's diff is the edit.
+//
+// A tool added or removed (owner decision 2026-12-11, walkthrough §3.6): `add_tool` names the new tool, a
+// `like` tool of the same pack whose program it runs, the `like` tool's sandbox fields it takes whole (`copy`),
+// and a `value` holding only what a session may write (`ADD_VALUE_KEYS`). fushid writes the entry right after
+// the `like` tool, in that tool's tools.yaml, under its own comment, and sets the rest itself: user-level, owner
+// only, risky, replay fixture. `remove_tool` deletes a tool's entry. The planner then holds the result to the
+// rules for a session-written tool (./authored.ts). A session's `change` never lowers a user-level tool's
+// class: that is the owner's own edit.
 import { lstatSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { type Document, isMap, isSeq, parse, parseDocument, type ToStringOptions } from "yaml";
+import {
+  type Document,
+  isMap,
+  isPair,
+  isScalar,
+  isSeq,
+  type Node,
+  parse,
+  parseDocument,
+  type ToStringOptions,
+  visit,
+} from "yaml";
 import {
   addItem,
   type ConfigOp,
@@ -26,7 +45,9 @@ import {
   dropItem,
   js,
   MAX_OPS,
+  MAX_VALUE_CHARS,
   readOp,
+  valueProblem,
 } from "../config/requests.ts";
 import { isPackVersion, TOOL_NAME, ToolSpec } from "../manifests/schema.ts";
 import { editScript } from "./card.ts";
@@ -45,11 +66,131 @@ const PACK_ASCII = new Set(["credentials", "env"]);
 export const TOOLS_FILE = /^(?:tools\.yaml|skills\/[^/]+\/tools\.yaml)$/;
 
 /** One operation on a pack's files: a key path in a tool's entry (by its name), or in pack.yaml or policy.yaml. */
-export interface PackOp extends ConfigOp {
+export interface FieldOp extends ConfigOp {
   /** The tool whose entry the path is in, in the tools.yaml that declares it. */
   tool?: string;
   /** Or the file the path is in. */
   file?: PackChangeFile;
+}
+
+/** The sandbox fields an added tool may take from its `like` tool, each whole. */
+export const COPY_FIELDS = ["hosts", "keychain", "credentials", "writable", "env"] as const;
+export type CopyField = (typeof COPY_FIELDS)[number];
+
+/** What an added tool's `value` may hold; fushid sets every other field itself. */
+export const ADD_VALUE_KEYS = [
+  "description",
+  "args",
+  "argv",
+  "timeoutMs",
+  "cap",
+  "okExitCodes",
+  "output",
+  "errorTokens",
+] as const;
+
+/** A new tool, written by a session, modelled on `like` (owner decision 2026-12-11). */
+export interface AddToolOp {
+  op: "add_tool";
+  /** The new tool's name. */
+  tool: string;
+  /** A tool of the same pack: the new tool runs its program. */
+  like: string;
+  /** The `like` tool's sandbox fields the new tool takes, each whole. */
+  copy: CopyField[];
+  /** Its description, arguments, `argv` (the command after the program), time limit, cap and output. */
+  value: Record<string, unknown>;
+}
+
+/** A tool's entry deleted from the tools.yaml that declares it. */
+export interface RemoveToolOp {
+  op: "remove_tool";
+  tool: string;
+}
+
+export type PackOp = FieldOp | AddToolOp | RemoveToolOp;
+
+/** Whether `o` is a key path's operation (`set`, `unset`, `add`, `drop`), not a tool added or removed. */
+export function isFieldOp(o: PackOp): o is FieldOp {
+  return o.op !== "add_tool" && o.op !== "remove_tool";
+}
+
+/** Defaults for an added tool's required fields the session left out. */
+const ADDED_DEFAULTS = { timeoutMs: 60_000, cap: { bytes: 16_384, lines: 400 } } as const;
+
+/** An added tool's entry, field by field, in this order: fushid's fields after the session's, copies last. */
+const ADDED_ORDER = [
+  "name",
+  "description",
+  "args",
+  "command",
+  "timeoutMs",
+  "cap",
+  "okExitCodes",
+  "output",
+  "errorTokens",
+  "dataClass",
+  "profiles",
+  "risky",
+  "replay",
+  ...COPY_FIELDS,
+] as const;
+
+/** `add_tool` as fushid reads it, or why it isn't one. */
+function readAddTool(r: Record<string, unknown>, which: string): AddToolOp | { refused: string } {
+  if (Object.keys(r).some((k) => !["op", "tool", "like", "copy", "value"].includes(k)))
+    return {
+      refused: `${which}: \`add_tool\` takes only \`op\`, \`tool\`, \`like\`, \`copy\` and \`value\``,
+    };
+  if (typeof r.tool !== "string" || !TOOL_NAME.test(r.tool))
+    return { refused: `${which}: \`tool\` is the new tool's name, lower_snake_case` };
+  if (typeof r.like !== "string" || !TOOL_NAME.test(r.like) || r.like === r.tool)
+    return {
+      refused: `${which}: \`like\` is an existing tool's name, not the new tool's: the new tool runs its program and may copy its sandbox fields`,
+    };
+  const copy = r.copy ?? [];
+  if (
+    !Array.isArray(copy) ||
+    !copy.every((c) => (COPY_FIELDS as readonly unknown[]).includes(c)) ||
+    new Set(copy).size !== copy.length
+  )
+    return {
+      refused: `${which}: \`copy\` lists hosts, keychain, credentials, writable or env, each once: the \`like\` tool's fields the new tool takes whole`,
+    };
+  const v = r.value;
+  if (typeof v !== "object" || v === null || Array.isArray(v))
+    return { refused: `${which}: \`value\` is the new tool's fields, an object` };
+  const bad = valueProblem(v, undefined, 0, { markup: true, ascii: PACK_ASCII });
+  if (bad) return { refused: `${which}: ${bad}` };
+  const stray = Object.keys(v).find((k) => !(ADD_VALUE_KEYS as readonly string[]).includes(k));
+  if (stray !== undefined)
+    return {
+      refused: `${which}: \`value\` may hold only ${ADD_VALUE_KEYS.slice(0, -1).join(", ")} and ${ADD_VALUE_KEYS.at(-1)}, not \`${stray}\`: fushid sets dataClass, profiles, risky and replay itself, and a sandbox field (hosts, keychain, credentials, writable, env) only by \`copy\` from \`like\``,
+    };
+  const value = v as Record<string, unknown>;
+  if (typeof value.description !== "string" || value.description === "")
+    return {
+      refused: `${which}: \`value.description\` is required: what sessions read to decide when to call the tool`,
+    };
+  if (
+    !Array.isArray(value.argv) ||
+    value.argv.length === 0 ||
+    !value.argv.every((a) => typeof a === "string")
+  )
+    return { refused: `${which}: \`value.argv\` is the command after the program: a list of strings` };
+  if ((value.argv as string[]).some((a) => a.includes("{source:")))
+    return {
+      refused: `${which}: \`value.argv\` runs a script from a skills source, which a session-written tool never does`,
+    };
+  if (JSON.stringify(value).length > MAX_VALUE_CHARS)
+    return { refused: `${which}: the value is over ${MAX_VALUE_CHARS} characters` };
+  return {
+    op: "add_tool",
+    tool: r.tool,
+    like: r.like,
+    copy: copy as CopyField[],
+    value: JSON.parse(JSON.stringify(value)) as Record<string, unknown>,
+  };
 }
 
 /** `change`'s operations as fushid reads them, or why they aren't: each names a `tool` or a `file`, not both. */
@@ -59,6 +200,25 @@ export function readPackOps(raw: unknown): PackOp[] | { refused: string } {
   const out: PackOp[] = [];
   for (const [n, x] of raw.entries()) {
     const which = `operation ${n + 1}`;
+    const kind =
+      typeof x === "object" && x !== null && !Array.isArray(x)
+        ? (x as Record<string, unknown>).op
+        : undefined;
+    if (kind === "add_tool") {
+      const a = readAddTool(x as Record<string, unknown>, which);
+      if ("refused" in a) return a;
+      out.push(a);
+      continue;
+    }
+    if (kind === "remove_tool") {
+      const r = x as Record<string, unknown>;
+      if (Object.keys(r).some((k) => k !== "op" && k !== "tool"))
+        return { refused: `${which}: \`remove_tool\` takes only \`op\` and \`tool\`` };
+      if (typeof r.tool !== "string" || !TOOL_NAME.test(r.tool))
+        return { refused: `${which}: \`tool\` is a tool's name, lower_snake_case` };
+      out.push({ op: "remove_tool", tool: r.tool });
+      continue;
+    }
     const r = readOp(x, which, {
       keys: ["tool", "file"],
       only: "only `op`, `tool` or `file`, `path` and `value`",
@@ -92,19 +252,68 @@ export function readPackOps(raw: unknown): PackOp[] | { refused: string } {
       };
     out.push({ ...r.op, file: file as PackChangeFile });
   }
-  return out;
+  return opsTogether(out) ?? out;
+}
+
+/**
+ * Why these operations can't go in one request, or undefined: one `add_tool` at most, with `remove_tool`
+ * operations only, never removing the tool it adds or its `like`; no tool removed twice.
+ */
+function opsTogether(ops: readonly PackOp[]): { refused: string } | undefined {
+  const adds = ops.filter((o): o is AddToolOp => o.op === "add_tool");
+  if (adds.length > 1) return { refused: "one `add_tool` per request: one new tool per card" };
+  const add = adds[0];
+  if (add && ops.some(isFieldOp))
+    return {
+      refused:
+        "an `add_tool` goes only with `remove_tool` operations: change other tools in a request of their own",
+    };
+  const removed = new Set<string>();
+  for (const [n, o] of ops.entries()) {
+    if (o.op !== "remove_tool") continue;
+    const which = `operation ${n + 1}`;
+    if (add && (o.tool === add.tool || o.tool === add.like))
+      return { refused: `${which}: a request can't remove the tool it adds, or its \`like\`` };
+    if (removed.has(o.tool)) return { refused: `${which}: tool \`${o.tool}\` is removed twice` };
+    removed.add(o.tool);
+  }
+  return undefined;
 }
 
 const VERB: Record<ConfigOpName, string> = { set: "set", unset: "remove", add: "add to", drop: "drop from" };
 
-/** Where an operation is, in words: `tools[acme_stats].keychain`, `policy.yaml id_patterns`. */
+/** Where an operation is, in words: `tools[acme_stats].keychain`, `policy.yaml id_patterns`, `tools[x]`. */
 export function opWhere(o: PackOp): string {
+  if (!isFieldOp(o)) return `tools[${o.tool}]`;
   return o.tool !== undefined ? `tools[${o.tool}].${o.path.join(".")}` : `${o.file} ${o.path.join(".")}`;
 }
 
-/** `set tools[acme_stats].keychain; add to policy.yaml id_patterns`: key paths only, never a value. */
+/**
+ * `set tools[acme_stats].keychain; add to policy.yaml id_patterns; add_tool doc_update like doc_read`: key
+ * paths and tool names only, never a value.
+ */
 export function packOpsPaths(ops: readonly PackOp[]): string {
-  return ops.map((o) => `${VERB[o.op]} ${opWhere(o)}`).join("; ");
+  return ops
+    .map((o) =>
+      o.op === "add_tool"
+        ? `add_tool ${o.tool} like ${o.like}`
+        : o.op === "remove_tool"
+          ? `remove_tool ${o.tool}`
+          : `${VERB[o.op]} ${opWhere(o)}`,
+    )
+    .join("; ");
+}
+
+/** An operation as a request carries it (the input a card pins): `readPackOps` reads it back the same. */
+export function packOpInput(o: PackOp): PackOp {
+  if (o.op === "add_tool") return { op: o.op, tool: o.tool, like: o.like, copy: [...o.copy], value: o.value };
+  if (o.op === "remove_tool") return { op: o.op, tool: o.tool };
+  return {
+    op: o.op,
+    ...(o.tool !== undefined ? { tool: o.tool } : o.file !== undefined ? { file: o.file } : {}),
+    path: [...o.path],
+    ...(o.op === "unset" ? {} : { value: o.value }),
+  };
 }
 
 /** One file the edit changes: its bytes before and after. */
@@ -123,6 +332,15 @@ export interface PackEdit {
   /** The files it changes (pack.yaml for the version always among them). */
   edits: SourceFileEdit[];
   version: { from: string; to: string };
+  /**
+   * Each tool a key path's operation names, its entry as the source says it before and after the edit
+   * (aliases resolved): what a session's change introduces or alters (./authored.ts `changedToolProblem`).
+   */
+  fieldTools: Array<{
+    name: string;
+    before: Record<string, unknown> | undefined;
+    after: Record<string, unknown> | undefined;
+  }>;
 }
 
 /** The kind of file, in a session's words: never a skill's folder name (the source's own text). */
@@ -163,8 +381,8 @@ export function editPack(files: ReadonlyMap<string, Buffer>, ops: readonly PackO
   };
   // Each tool's file: the tools.yaml whose list holds an entry of that name.
   const toolFiles = [...files.keys()].filter((p) => TOOLS_FILE.test(p)).sort((a, b) => rankTools(a, b));
-  const where = (o: PackOp): { file: string; at: Array<string | number> } | EditRefusal => {
-    if (o.file !== undefined) return { file: o.file, at: [...o.path] };
+  /** The tools.yaml declaring tool `name` and its place in the list, as the edit stands; none: undefined. */
+  const locate = (name: string): { file: string; index: number } | EditRefusal | undefined => {
     const hits: Array<{ file: string; index: number }> = [];
     for (const f of toolFiles) {
       const d = open(f);
@@ -172,28 +390,54 @@ export function editPack(files: ReadonlyMap<string, Buffer>, ops: readonly PackO
       const list = d.doc.get("tools", true);
       if (!isSeq(list)) continue;
       list.items.forEach((it, index) => {
-        if (isMap(it) && it.get("name") === o.tool) hits.push({ file: f, index });
+        if (isMap(it) && it.get("name") === name) hits.push({ file: f, index });
       });
     }
-    if (hits.length === 0) return { ok: false, reason: `the pack's source declares no tool \`${o.tool}\`` };
     if (hits.length > 1)
-      return { ok: false, reason: `the pack's source declares tool \`${o.tool}\` more than once` };
-    const hit = hits[0] as { file: string; index: number };
+      return { ok: false, reason: `the pack's source declares tool \`${name}\` more than once` };
+    return hits[0];
+  };
+  const declared = (name: string): { file: string; index: number } | EditRefusal => {
+    const hit = locate(name);
+    return hit ?? { ok: false, reason: `the pack's source declares no tool \`${name}\`` };
+  };
+  const where = (o: FieldOp): { file: string; at: Array<string | number> } | EditRefusal => {
+    if (o.file !== undefined) return { file: o.file, at: [...o.path] };
+    const hit = declared(o.tool as string);
+    if ("ok" in hit) return hit;
     return { file: hit.file, at: ["tools", hit.index, ...o.path] };
   };
   const before = new Map<string, unknown>();
   /** Each file's operations, by their logical paths (a tool's as `tools.<name>.…`) for the alias check. */
   const named = new Map<string, string[][]>();
+  /** The tools key path operations name, by the file that declares each. */
+  const fieldTools = new Map<string, string>();
   for (const [n, o] of ops.entries()) {
+    if (!isFieldOp(o)) {
+      const t = o.op === "add_tool" ? addTool(o, locate, declared, open) : removeTool(o, declared, open);
+      if ("ok" in t) return t;
+      if (!before.has(t.file)) before.set(t.file, t.before);
+      named.set(t.file, [...(named.get(t.file) ?? []), ["tools", o.tool]]);
+      continue;
+    }
     const w = where(o);
     if ("ok" in w) return w;
     const d = open(w.file);
     if ("ok" in d) return d;
     if (!before.has(w.file)) before.set(w.file, d.doc.toJS());
+    const classAt = o.tool !== undefined && o.path[0] === "dataClass" ? w.at.slice(0, 2) : undefined;
+    const was = classAt ? js(d.doc.getIn([...classAt, "dataClass"])) : undefined;
     const why = applyOp(d.doc, w.at, o);
     if (why) return { ok: false, reason: `operation ${n + 1} (\`${opWhere(o)}\`): ${why}` };
+    // A user-level tool's class is lowered only by the owner's own edit (owner decision 2026-12-11).
+    if (classAt && was === "user-level" && js(d.doc.getIn([...classAt, "dataClass"])) !== "user-level")
+      return {
+        ok: false,
+        reason: `operation ${n + 1} (\`${opWhere(o)}\`): a user-level tool's class is lowered only by the owner's own edit (or kept clean by their own pin in config.yaml's sessions.taint)`,
+      };
     const logical = o.tool !== undefined ? ["tools", o.tool, ...o.path] : [...o.path];
     named.set(w.file, [...(named.get(w.file) ?? []), logical]);
+    if (o.tool !== undefined) fieldTools.set(o.tool, w.file);
   }
   // Each edited file as plain JSON. An operation that replaced or removed a node an alias elsewhere still
   // names leaves that alias unresolvable, and the YAML library throws, naming the source's anchor: that is
@@ -262,7 +506,21 @@ export function editPack(files: ReadonlyMap<string, Buffer>, ops: readonly PackO
     out.set(f, buf);
   }
   edits.sort((a, b) => rankTools(a.path, b.path));
-  return { ok: true, files: out, edits, version: { from, to } };
+  const entry = (doc: unknown, name: string) =>
+    ((doc as { tools?: unknown } | undefined)?.tools as Array<Record<string, unknown>> | undefined)?.find(
+      (t) => t?.name === name,
+    );
+  return {
+    ok: true,
+    files: out,
+    edits,
+    version: { from, to },
+    fieldTools: [...fieldTools].map(([name, f]) => ({
+      name,
+      before: entry(before.get(f), name),
+      after: entry(afterOf.get(f), name),
+    })),
+  };
 }
 
 /**
@@ -301,8 +559,100 @@ function startsWith(path: readonly string[], prefix: readonly string[]): boolean
   return prefix.length <= path.length && prefix.every((s, i) => s === path[i]);
 }
 
+type Opened = { text: string; doc: Document } | EditRefusal;
+type Located = { file: string; index: number } | EditRefusal;
+
+/**
+ * `add_tool` made in the document of its `like` tool's tools.yaml: the new entry right after that tool's,
+ * under fushid's comment, its program and the fields `copy` names taken from the `like` tool as the source
+ * says them (aliases resolved), and fushid's own fields. Or why not.
+ */
+function addTool(
+  o: AddToolOp,
+  locate: (name: string) => Located | undefined,
+  declared: (name: string) => Located,
+  open: (path: string) => Opened,
+): { file: string; before: unknown } | EditRefusal {
+  const taken = locate(o.tool);
+  if (taken && "ok" in taken) return taken;
+  if (taken) return { ok: false, reason: `the pack's source declares tool \`${o.tool}\` already` };
+  const at = declared(o.like);
+  if ("ok" in at) return at;
+  const d = open(at.file);
+  if ("ok" in d) return d;
+  const before = d.doc.toJS() as { tools: Array<Record<string, unknown>> };
+  const like = before.tools[at.index] ?? {};
+  const command = like.command;
+  const cant = (why: string): EditRefusal => ({
+    ok: false,
+    reason: `\`like\` tool \`${o.like}\` ${why}: a session-written tool can't be like it`,
+  });
+  if (!Array.isArray(command) || typeof command[0] !== "string") return cant("has no command");
+  if (command.some((c) => typeof c === "string" && c.includes("{source:")))
+    return cant("runs a script from a skills source");
+  if (like.role !== undefined) return cant("serves a role");
+  const entry: Record<string, unknown> = {
+    ...ADDED_DEFAULTS,
+    ...o.value,
+    name: o.tool,
+    command: [command[0], ...(o.value.argv as string[])],
+    dataClass: "user-level",
+    profiles: ["owner"],
+    risky: true,
+    replay: "fixture",
+  };
+  delete entry.argv;
+  for (const f of o.copy) {
+    if (like[f] === undefined)
+      return { ok: false, reason: `\`like\` tool \`${o.like}\` declares no \`${f}\` to copy` };
+    entry[f] = like[f];
+  }
+  const ordered = Object.fromEntries(
+    ADDED_ORDER.filter((k) => entry[k] !== undefined).map((k) => [k, entry[k]]),
+  );
+  const list = d.doc.get("tools", true);
+  if (!isSeq(list)) return { ok: false, reason: "a tools.yaml in the source has no list of tools" };
+  const node = d.doc.createNode(ordered) as Node;
+  flowSmall(node);
+  node.commentBefore = ` Added through FUSHI: proposed by a session, like ${o.like}.`;
+  const next = (list.items[at.index + 1] ?? list.items[at.index]) as Node | undefined;
+  if (next?.spaceBefore) node.spaceBefore = true;
+  list.items.splice(at.index + 1, 0, node);
+  return { file: at.file, before };
+}
+
+/** `remove_tool`: the tool's entry deleted from the tools.yaml that declares it. Or why not. */
+function removeTool(
+  o: RemoveToolOp,
+  declared: (name: string) => Located,
+  open: (path: string) => Opened,
+): { file: string; before: unknown } | EditRefusal {
+  const at = declared(o.tool);
+  if ("ok" in at) return at;
+  const d = open(at.file);
+  if ("ok" in d) return d;
+  const before = d.doc.toJS();
+  const list = d.doc.get("tools", true);
+  if (!isSeq(list)) return { ok: false, reason: "a tools.yaml in the source has no list of tools" };
+  list.items.splice(at.index, 1);
+  return { file: at.file, before };
+}
+
+/** Short collections of plain values written in flow style (`cap: { bytes: 4096, lines: 40 }`), as packs do. */
+function flowSmall(node: Node): void {
+  const small = (n: Node) => JSON.stringify(js(n)).length <= 160;
+  visit(node, {
+    Map(_, m) {
+      if (m.items.every((p) => isPair(p) && isScalar(p.key) && isScalar(p.value)) && small(m)) m.flow = true;
+    },
+    Seq(_, q) {
+      if (q.items.every((x) => isScalar(x)) && small(q)) q.flow = true;
+    },
+  });
+}
+
 /** One operation on the document at `at` (a tool's entry by its index), or why it can't be made. */
-function applyOp(doc: Document, at: ReadonlyArray<string | number>, o: PackOp): string | undefined {
+function applyOp(doc: Document, at: ReadonlyArray<string | number>, o: FieldOp): string | undefined {
   try {
     switch (o.op) {
       case "set":

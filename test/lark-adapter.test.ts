@@ -1289,6 +1289,69 @@ describe("Lark sending", () => {
     await assert.rejects(adapter.unreact(sent.reaction as ReactionHandle), AdapterError);
   });
 
+  it("an approval card's action is shown whole, in pieces past a field's limit, never cut", async () => {
+    const { platform, adapter } = await started();
+    const token: CardToken = { purpose: "approval", refId: "appr_2", hash: HASH, nonce: NONCE };
+    // 7,500 characters: what the desk lets a card hold, past a markdown field's 4,000.
+    const lines = Array.from(
+      { length: 150 },
+      (_, i) => `line ${String(i).padStart(3, "0")} ${"x".repeat(40)}`,
+    );
+    const action = lines.join("\n");
+    await adapter.send(
+      { kind: "dm", personId: "lark:on_owner" },
+      {
+        form: "approval",
+        title: "Run doc_note?",
+        summary: "doc_note",
+        action,
+        reasons: [],
+        token,
+        buttons: [{ label: "Run", choice: "approve", style: "primary" }],
+      },
+    );
+    const card = JSON.parse(lastData(platform).content) as {
+      body: { elements: Array<{ tag: string; content?: string }> };
+    };
+    const shown = card.body.elements
+      .filter((e) => e.tag === "markdown" && e.content?.startsWith("```"))
+      .map((e) => (e.content as string).replace(/^```\n/, "").replace(/\n```$/, ""));
+    assert.ok(shown.length > 1, "more than one piece");
+    assert.ok(shown.every((t) => t.length <= 4000));
+    assert.equal(shown.join("\n"), action, "every line, nothing cut");
+    assert.ok(!shown.some((t) => t.endsWith("…")));
+  });
+
+  it("an approval's pieces are measured escaped: a block of < (which escaping doubles) still fits each element", async () => {
+    const { platform, adapter } = await started();
+    const token: CardToken = { purpose: "approval", refId: "appr_3", hash: HASH, nonce: NONCE };
+    // The worst case: every character is one escaping lengthens (`<` gains a joiner), about 4,000 in all:
+    // one piece by its own length, over the limit twice once escaped (the card stays under 30 KB).
+    const action = Array.from({ length: 80 }, () => "<".repeat(49)).join("\n");
+    await adapter.send(
+      { kind: "dm", personId: "lark:on_owner" },
+      {
+        form: "approval",
+        title: "t",
+        summary: "s",
+        action,
+        reasons: [],
+        token,
+        buttons: [{ label: "Run", choice: "approve" }],
+      },
+    );
+    const card = JSON.parse(lastData(platform).content) as {
+      body: { elements: Array<{ tag: string; content?: string }> };
+    };
+    const blocks = card.body.elements.filter((e) => e.tag === "markdown" && e.content?.startsWith("```"));
+    assert.ok(
+      blocks.every((e) => (e.content as string).length <= 4000),
+      "no element past the limit, escaped",
+    );
+    const shown = blocks.map((e) => (e.content as string).replace(/^```\n/, "").replace(/\n```$/, ""));
+    assert.equal(shown.join("\n").replaceAll("\u2060", ""), action, "every character, nothing cut");
+  });
+
   it("renders cards with buttons that carry the token, and collapsed details", async () => {
     const { platform, adapter } = await started();
     const token: CardToken = { purpose: "approval", refId: "appr_1", hash: HASH, nonce: NONCE };

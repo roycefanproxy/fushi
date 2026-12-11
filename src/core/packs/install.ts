@@ -50,6 +50,12 @@
 // wrong goes to the owner from fushid itself (`tellOwner`: a notice in the owner's DM, ./refusal-notice.ts),
 // never through the session. The owner's own `/fushi fix` (2026-12-11, ../commands/fix.ts) plans and taps a
 // `change` too, with no session (`ForOwner`): its answer goes to the owner alone, so a detail goes with it.
+//
+// A session adds a tool (owner decision 2026-12-11, walkthrough §3.6): `change`'s `add_tool`, a new tool
+// `like` an existing tool of the pack (./change.ts writes it), planned as any change and then held to the
+// rules for a session-written tool (./authored.ts) on the tool as loaded, before any card; a `change` that
+// sets an existing tool's `command` or `args` is held to the command rules too. An add's card opens with what
+// the tool does as whom, in fushid's words, is never a summary, and its button is Add.
 import { createHash, createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   chmodSync,
@@ -85,6 +91,7 @@ import {
 import { writeBackupBeside, writeFileAtomic } from "../config/write.ts";
 import { manifestHash, taintHash } from "../manifests/hash.ts";
 import { isPackVersion, PACK_VERSION_MAX, TOOL_NAME, type ToolSpec } from "../manifests/schema.ts";
+import { addedToolProblem, changedToolProblem, likeProblem, type ToolEntries } from "./authored.ts";
 import {
   argLoosening,
   changedLines,
@@ -103,10 +110,12 @@ import {
   wrap,
 } from "./card.ts";
 import {
+  type AddToolOp,
   declaredFields,
   editPack,
   gitCheckoutOf,
   type PackOp,
+  packOpInput,
   packOpsPaths,
   readPackOps,
   type SourceFileEdit,
@@ -371,6 +380,12 @@ export interface PackRequestsOptions {
   /** How long a refusal waits for the owner's notice to go out (default `TELL_WAIT_MS`). */
   tellWaitMs?: number;
   /**
+   * Where a program a loaded tool runs resolves, as fushid's fingerprints record it (src/core/packs/
+   * fingerprints.ts), or undefined: not fingerprinted. A session-written tool runs only such a program
+   * (./authored.ts); without this, `add_tool` is always refused.
+   */
+  programPath?: (program: string) => string | undefined;
+  /**
    * A refusal's detail for the owner (it quotes the source): fushid sends it to the owner itself, and
    * answers whether the owner has it. The session is told only the refusal's fixed words, then
    * `DETAIL_TO_OWNER` or, when the owner wasn't told, `DETAIL_NOT_SENT`.
@@ -449,6 +464,8 @@ interface PlannedChange {
   version: { from: string; to: string };
   /** The git checkout the source folder is in, if any: the edit stays uncommitted there. */
   git?: string;
+  /** Each tool a key path's operation names, as the source said it before and after the edit. */
+  fieldTools: ToolEntries[];
 }
 
 export class PackRequests {
@@ -601,18 +618,62 @@ export class PackRequests {
         (x) => !x.bundled && c.packSources[x.name] !== undefined && "dir" in (c.packSources[x.name] ?? {}),
       )
       .flatMap((x) =>
-        x.tools.map((t) => `- ${code(t.name)} (pack ${x.name}): ${declaredFields(t).join(", ")}`),
+        x.tools.map(
+          (t) =>
+            `- ${code(t.name)} (pack ${x.name}): ${declaredFields(t).join(", ")}${this.#likeOk(t, x) ? "; can be a `like` for `add_tool`" : ""}`,
+        ),
       );
     if (changeable.length > 0)
       out.push(
         "",
-        "Tools `change` can edit (each in a pack whose source is a folder; the fields it declares as installed, no values). To fix a pack (a tool's declaration such as `keychain`, its policy.yaml or pack.yaml), propose `change` with typed operations, naming a tool by its name: fushid edits the source folder only on the owner's tap of its card, bumps the version and installs it. Never edit a pack's files or tell the owner to edit them by hand:",
+        "Tools `change` can edit (each in a pack whose source is a folder; the fields it declares as installed, no values). To fix a pack (a tool's declaration such as `keychain`, its policy.yaml or pack.yaml), propose `change` with typed operations, naming a tool by its name: fushid edits the source folder only on the owner's tap of its card, bumps the version and installs it. To add a tool the owner asked for, `add_tool` names one marked as a possible `like`, in the same pack (`remove_tool` takes one away). Never edit a pack's files or tell the owner to edit them by hand:",
         ...changeable.slice(0, SHOW_MAX_TOOLS),
         ...(changeable.length > SHOW_MAX_TOOLS
           ? [`- … and ${changeable.length - SHOW_MAX_TOOLS} more, not listed.`]
           : []),
       );
     return { ok: true, text: out.join("\n") };
+  }
+
+  /** Whether loaded tool `t` of pack `pack` can be a session-written tool's `like` (./authored.ts). */
+  #likeOk(t: ToolSpec, pack: LoadedPack): boolean {
+    return (
+      likeProblem(t, {
+        scripts: pack.scripts,
+        programPath: this.#o.programPath?.(t.command[0] ?? ""),
+        limits: this.#o.sourceLimits(),
+      }) === undefined
+    );
+  }
+
+  /**
+   * The rules for a session-written tool (./authored.ts) on the version as loaded: an `add_tool`'s tool
+   * against its `like`; an existing tool a key path's operation changes, by what the change introduces or
+   * alters (its entry before and after, as the source says it).
+   */
+  #authored(change: PlannedChange, next: LoadedPack, load: PackLoad): string | undefined {
+    const others = load.packs.flatMap((x) => x.tools.map((t) => t.name));
+    for (const e of change.fieldTools) {
+      const why = changedToolProblem(e, others);
+      if (why) return why;
+    }
+    for (const o of change.ops) {
+      if (o.op === "add_tool") {
+        const t = next.tools.find((x) => x.name === o.tool);
+        const like = next.tools.find((x) => x.name === o.like);
+        if (!t || !like) return "the new tool didn't load";
+        const why = addedToolProblem({
+          tool: t,
+          like,
+          scripts: next.scripts,
+          others,
+          programPath: this.#o.programPath?.(like.command[0] ?? ""),
+          limits: this.#o.sourceLimits(),
+        });
+        if (why) return why;
+      }
+    }
+    return undefined;
   }
 
   /**
@@ -1099,6 +1160,7 @@ export class PackRequests {
         edits: e.edits,
         version: e.version,
         ...(git ? { git } : {}),
+        fieldTools: e.fieldTools,
       };
       files = e.files;
     }
@@ -1169,6 +1231,12 @@ export class PackRequests {
           detail: scrub(`installing it would make pack ${broken.name} refuse: ${broken.reason}`),
         };
       }
+      // A session-written tool, or a session's change of a tool's command (owner decision 2026-12-11).
+      const authored = change ? this.#authored(change, next, nextLoad) : undefined;
+      if (authored) {
+        cleanup();
+        return { ok: false, reason: authored };
+      }
       return {
         ok: true,
         cleanup,
@@ -1225,6 +1293,11 @@ export class PackRequests {
     for (const n of changed)
       toolWarnings(n, prevTools.get(n) as ToolSpec, nextTools.get(n) as ToolSpec, widens, warns);
     // A clean pin covers its tool's pack, so any change to the pack lapses it, the unchanged tools' too.
+    // A removed tool: what calls it fails, and the owner's taint setting for it applies to nothing.
+    for (const n of removed)
+      warns.push(
+        `Tool ${code(n)} goes: sessions, jobs and follow-ups that call it fail${taint[`${p.name}/${n}`] !== undefined ? ", and your taint setting for it applies to nothing" : ""}${prevTools.get(n)?.role ? `; coding sessions lose the role ${code(prevTools.get(n)?.role as string)}` : ""}.`,
+      );
     const lapsing = [...nextTools.keys()]
       .filter((n) => !added.includes(n) && !changed.includes(n))
       .filter((n) => pinNote(p.name, n, nextTools.get(n) as ToolSpec, taint)?.startsWith("clean pin LAPSES"))
@@ -1357,6 +1430,10 @@ export class PackRequests {
           "**Then FUSHI installs the result:**",
         ]
       : [];
+    // An added tool (owner decision 2026-12-11): what it does as whom first, in fushid's words.
+    const adding = ch?.ops.find((o): o is AddToolOp => o.op === "add_tool");
+    const addedTool = adding ? nextTools.get(adding.tool) : undefined;
+    const authoredBlock = adding && addedTool ? authoredLines(adding, addedTool) : [];
     const filesChanged = rows.length;
     const summary = `pack ${p.name}: ${p.prev ? `${p.prev.version} → ` : "install "}${p.next.version}; ${added.length} new, ${changed.length} changed, ${removed.length} removed tools; ${filesChanged} file${filesChanged === 1 ? "" : "s"} added, changed or removed`;
 
@@ -1419,6 +1496,7 @@ export class PackRequests {
       ];
       const hiddenPaths = new Set(hidden.map((r) => r.path));
       const lines = [
+        ...authoredBlock,
         ...head,
         summary,
         `From ${where}.`,
@@ -1465,6 +1543,12 @@ export class PackRequests {
       b.lines.every((l) => l.length <= PACK_LINE_MAX);
     let brief = false;
     let card = build(false, required);
+    // An added tool's card is shown whole or not at all: a summary would hide its arguments and command.
+    if (!fits(card) && adding)
+      return {
+        ok: false,
+        reason: `the card for a new tool would be too long to show whole (${card.text.length} characters, ${card.warnings} warnings; at most ${PACK_DETAIL_MAX_CHARS} and ${PACK_WIDEN_MAX_LINES}): shorten its description or arguments`,
+      };
     if (!fits(card)) {
       brief = true;
       card = build(true, required);
@@ -1532,21 +1616,19 @@ export class PackRequests {
           input: {
             action: "change",
             pack: p.name,
-            ops: ch.ops.map((o) => ({
-              op: o.op,
-              ...(o.tool !== undefined ? { tool: o.tool } : o.file !== undefined ? { file: o.file } : {}),
-              path: [...o.path],
-              ...(o.op === "unset" ? {} : { value: o.value }),
-            })),
+            ops: ch.ops.map(packOpInput),
             pinned: { candidate: p.candidate, installed: p.installed, source: ch.source },
           },
           shown: {
             kind: "pack_request",
-            title: `Change pack ${p.name}?${warned}`,
+            title:
+              adding && addedTool
+                ? `Add tool ${adding.tool} to pack ${p.name}? A session wrote it; it acts as ${identityFlags(addedTool.command).join(" ") || "its program's default identity"}`
+                : `Change pack ${p.name}?${warned}`,
             // Key paths and versions only: the guard's audit keeps it.
             summary: visible(changeSummary as string).slice(0, 300),
             detail: card.text,
-            run: "Apply",
+            run: adding ? "Add" : "Apply",
           },
           reasons: [
             `Each file FUSHI edits in the source folder is backed up beside it first (a dot-file ending .bak, which the pack leaves out)${p.prev ? "; the old installed folder is kept with the pack's backups" : ""}; the change is audited by its key paths only.`,
@@ -1774,6 +1856,67 @@ function policyOf(files: ReadonlyMap<string, Buffer>): PolicyFile | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * An added tool's opening block (owner decision 2026-12-11): what it runs, who it acts as, what it reaches
+ * and that each was copied from its `like` tool, what the session fills in freely (free text first, with
+ * its size), that each call asks the owner, and the description sessions are told, whole.
+ */
+function authoredLines(op: AddToolOp, t: ToolSpec): string[] {
+  const like = code(op.like);
+  const identity = identityFlags(t.command);
+  const reach = [
+    t.hosts.length > 0
+      ? `Reaches ${t.hosts.map(code).join(", ")}${t.keychain ? " and the login Keychain (FUSHI's own Claude login is there)" : ""}`
+      : t.keychain
+        ? "Reaches the login Keychain (FUSHI's own Claude login is there)"
+        : "Reaches no host",
+    ...(t.credentials ? [`reads your credentials ${t.credentials.map(code).join(", ")}`] : []),
+    ...((t.writable ?? []).length > 0 ? [`writes ${(t.writable ?? []).map(code).join(", ")}`] : []),
+    ...(t.env.length > 0 ? [`passes ${t.env.map(code).join(", ")} from fushid's environment`] : []),
+  ].join("; ");
+  const rank = (type: string) =>
+    type === "string" ? 0 : type === "pattern" ? 1 : type === "expression" ? 2 : 3;
+  const fills = Object.entries(t.args)
+    .map(([k, a], i) => ({ k, a, i }))
+    .sort((x, y) => rank(x.a.type) - rank(y.a.type) || x.i - y.i)
+    .map(({ k, a }) => {
+      const what =
+        a.type === "string"
+          ? `free text, up to ${a.maxLen} characters, ${a.noNewlines ? "one line" : "several lines"}`
+          : a.type === "pattern"
+            ? `text matching its pattern, up to ${a.maxLen} characters`
+            : a.type === "expression"
+              ? `an expression, up to ${a.maxLength} characters`
+              : a.type === "enum"
+                ? `one of ${a.values.join(", ")}`
+                : a.type === "int"
+                  ? `a whole number from ${a.min} to ${a.max}`
+                  : a.type === "duration"
+                    ? `a duration up to ${a.max}`
+                    : a.type === "repo"
+                      ? "a registered repo"
+                      : "a commit hash";
+      return `${code(k)} (${what}${a.optional ? ", optional" : ""})`;
+    });
+  return [
+    `**A session wrote this tool, like ${like}. What it does:**`,
+    ...item(`- ⚠ Runs ${code(t.command.join(" "))}.`),
+    ...item(
+      identity.length > 0
+        ? `- ⚠ Acts as ${identity.map(code).join(" ")}, the identity ${like} uses.`
+        : `- ⚠ Has no identity flag, as ${like} has none: it acts as its program's default identity.`,
+    ),
+    ...item(
+      `- ⚠ ${reach}${op.copy.length > 0 ? `: each copied from ${like}, which runs the same program` : `: it copies nothing from ${like}`}.`,
+    ),
+    ...item(`- ⚠ The session fills in: ${fills.length > 0 ? fills.join(", ") : "nothing (no arguments)"}.`),
+    ...item(
+      "- Asks you before each call, with the exact arguments. Owner DM only. Its results mark the conversation (user-level): only you can make it clean, by editing its class yourself or pinning it in config.yaml's `sessions.taint`.",
+    ),
+    ...item(`- Sessions are told: "${t.description}"`),
+  ];
 }
 
 /** A retrying tool's `writable` folders, as its retry warning ends: it writes them on each try. */
