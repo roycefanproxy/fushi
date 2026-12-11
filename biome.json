@@ -9,7 +9,8 @@
       "!pnpm-lock.yaml",
       "!**/*.md",
       "!protocol/v1.schema.json",
-      "!test/golden"
+      "!test/golden",
+      "!test/fixtures/chat-tools-main.json"
     ]
   },
   "formatter": {
