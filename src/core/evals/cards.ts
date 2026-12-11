@@ -26,6 +26,7 @@ import {
   postponeEvalCard,
   staleEvalCards,
 } from "../registry/index.ts";
+import { Serial } from "../util/serial.ts";
 import type { CaseFile } from "./case.ts";
 import { askedQuestions, cutCase } from "./cut.ts";
 import type { EvalStore } from "./store.ts";
@@ -60,7 +61,7 @@ export interface EvalCardsOptions {
 
 export class EvalCards {
   readonly #o: EvalCardsOptions;
-  #chain: Promise<unknown> = Promise.resolve();
+  readonly #serial = new Serial();
 
   constructor(o: EvalCardsOptions) {
     this.#o = o;
@@ -68,12 +69,6 @@ export class EvalCards {
 
   #now(): Date {
     return this.#o.now?.() ?? new Date();
-  }
-
-  #serial<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.#chain.then(fn, fn);
-    this.#chain = run.catch(() => undefined);
-    return run;
   }
 
   #log(m: string): void {
@@ -90,7 +85,7 @@ export class EvalCards {
 
   /** Resolves once the taps, ticks and causes queued so far are done. */
   idle(): Promise<void> {
-    return this.#chain.then(
+    return this.#serial.idle().then(
       () => undefined,
       () => undefined,
     );
@@ -174,7 +169,7 @@ export class EvalCards {
 
   /** Due cards go out; open ones past their 7 days are edited to Expired. */
   tick(): Promise<void> {
-    return this.#serial(async () => {
+    return this.#serial.run(async () => {
       const now = this.#now();
       for (const card of staleEvalCards(this.#o.db, new Date(now.getTime() - EVAL_CARD_TTL_MS))) {
         if (!decideEvalCard(this.#o.db, card.cardId, { status: "expired", by: "fushid", at: now })) continue;
@@ -314,7 +309,7 @@ export class EvalCards {
   // ---- The owner's tap (the intake checked the owner and the token) ----
 
   click(i: { cardId: string; choice: string; by: string }): Promise<void> {
-    return this.#serial(async () => {
+    return this.#serial.run(async () => {
       const card = getEvalCard(this.#o.db, i.cardId);
       if (card?.status !== "offered") return;
       const at = this.#now();
@@ -422,7 +417,7 @@ export class EvalCards {
    * sub-questions the first time. Audited; the case's card, if it has one, shows the new line.
    */
   setCause(caseId: string, line: string, by: string): Promise<CaseFile> {
-    return this.#serial(async () => {
+    return this.#serial.run(async () => {
       const text = line.replace(/\s+/g, " ").trim().slice(0, CAUSE_MAX_CHARS);
       if (text === "") throw new Error("the cause is one line of text");
       const store = this.#o.store;

@@ -16,6 +16,8 @@ import type { AuditLog } from "../audit/index.ts";
 import type { Db } from "../registry/index.ts";
 import { sessionPlace } from "../sessions/manager-helpers.ts";
 import type { RunningTurn } from "../sessions/manager-types.ts";
+import { hhmm } from "../util/time.ts";
+import { every } from "../util/timers.ts";
 import {
   deployLockHolder,
   linkTarget,
@@ -257,8 +259,6 @@ export interface UpgradesOptions {
   log?: (message: string) => void;
 }
 
-const hhmm = (d: Date) =>
-  `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 const mins = (ms: number) => Math.max(1, Math.round(ms / 60_000));
 const short = (c: string | undefined) => (c ?? "").slice(0, 7);
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
@@ -326,7 +326,7 @@ export function releaseWords(c: ReleaseCheck): string[] {
 export class Upgrades {
   readonly #o: UpgradesOptions;
   readonly #now: () => Date;
-  #timer: unknown;
+  #stopTimer: (() => void) | undefined;
   #hold: string | undefined;
   #lastTagFetch: number | undefined;
   /** The last release check, refreshed after each hourly scan and each `/fushi status`. */
@@ -348,8 +348,10 @@ export class Upgrades {
    * crash or restart left draining cancelled (§2.6), then the tick.
    */
   async atStart(): Promise<void> {
-    const every = this.#o.setInterval ?? ((fn, ms) => setInterval(fn, ms).unref());
-    this.#timer = every(() => void this.tick(), TICK_MS);
+    this.#stopTimer = every(TICK_MS, () => this.tick(), {
+      setInterval: this.#o.setInterval,
+      clearInterval: this.#o.clearInterval,
+    });
   }
 
   /**
@@ -392,9 +394,8 @@ export class Upgrades {
 
   close(): void {
     this.#closed = true;
-    if (this.#timer !== undefined)
-      (this.#o.clearInterval ?? ((h) => clearInterval(h as ReturnType<typeof setInterval>)))(this.#timer);
-    this.#timer = undefined;
+    this.#stopTimer?.();
+    this.#stopTimer = undefined;
   }
 
   /** The open upgrade, for `daemon.status` (a terminal deploy refuses while one is open). */

@@ -71,7 +71,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parse } from "yaml";
@@ -88,9 +88,11 @@ import {
   undoSourceEdit,
   writeChangeRecord,
 } from "../config/trial.ts";
-import { writeBackupBeside, writeFileAtomic } from "../config/write.ts";
+import { unchangedSince, writeBackupBeside, writeFileAtomic } from "../config/write.ts";
 import { manifestHash, taintHash } from "../manifests/hash.ts";
 import { isPackVersion, PACK_VERSION_MAX, TOOL_NAME, type ToolSpec } from "../manifests/schema.ts";
+import { tilde as tildeOf } from "../util/paths.ts";
+import { fileStamp } from "../util/time.ts";
 import { addedToolProblem, changedToolProblem, likeProblem, type ToolEntries } from "./authored.ts";
 import {
   argLoosening,
@@ -963,7 +965,7 @@ export class PackRequests {
     }
     const keep = join(this.#o.backupsDir, p.name);
     const had = existsSync(target);
-    const backup = had ? uniqueIn(keep, stamp(now)) : null;
+    const backup = had ? uniqueIn(keep, fileStamp(now)) : null;
     // A change: each source file it edits backed up beside it first, so the record can name the backups.
     let source: { edit: SourceEdit; stamps: string[] } | undefined;
     if (p.change) {
@@ -1717,7 +1719,8 @@ function writeSource(
   try {
     edits.forEach((e, k) => {
       const f = edit.files[k] as SourceEdit["files"][number];
-      writeFileAtomic(join(edit.dir, e.path), e.after, f.mode, { unchangedSince: stamps[k] as string });
+      const file = join(edit.dir, e.path);
+      writeFileAtomic(file, e.after, f.mode, { beforeRename: unchangedSince(file, stamps[k] as string) });
     });
     const now = filesHash(readPackDir(edit.dir, { files: MAX_PACK_FILES, bytes: MAX_PACK_BYTES }));
     if (now !== candidate) return "the source folder changed while FUSHI wrote the edit";
@@ -2131,12 +2134,6 @@ function registerChange(name: string, source: PackSource | { dir: string }): str
   });
 }
 
-/** `path` with the home folder shown as `~`. */
-function tildeOf(path: string): string {
-  const home = homedir();
-  return path === home ? "~" : path.startsWith(`${home}/`) ? `~${path.slice(home.length)}` : path;
-}
-
 /** A value from a pack inline on the card, as code: no backtick of its own can end it. */
 function code(v: string): string {
   return `\`${v.replace(/`/g, "'")}\``;
@@ -2192,11 +2189,4 @@ function pruneBackups(keep: string, protect: readonly string[]): void {
         if (!kept.has(resolve(keep, n))) rmSync(join(keep, n), { recursive: true, force: true });
     }
   } catch {}
-}
-
-function stamp(now: Date): string {
-  return now
-    .toISOString()
-    .replace(/\.\d+Z$/, "Z")
-    .replace(/[-:]/g, "");
 }

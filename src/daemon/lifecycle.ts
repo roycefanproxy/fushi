@@ -11,6 +11,7 @@
 // switch, `daemon.stop`, is separate: see src/core/killswitch.)
 import type { AuditLog } from "../core/audit/index.ts";
 import type { Secrets } from "../core/secrets/file.ts";
+import { Serial } from "../core/util/serial.ts";
 
 /** The owner-only console socket (T2 provides the real one). */
 export interface ConsoleServer {
@@ -123,7 +124,7 @@ export class Daemon implements LifecycleView {
   readonly #running = new Map<string, ChatAdapter>();
   /** Adapters inside their `start()`: what they report goes into their status; the state settles after. */
   readonly #starting = new Set<string>();
-  #queue: Promise<unknown> = Promise.resolve();
+  readonly #serial = new Serial();
 
   constructor(options: DaemonOptions) {
     this.#o = options;
@@ -156,7 +157,7 @@ export class Daemon implements LifecycleView {
   }
 
   start(): Promise<void> {
-    return this.#serial(async () => {
+    return this.#serial.run(async () => {
       if (this.#s.state !== "down") throw new DaemonStateError(`cannot start while ${this.#s.state}`);
       this.#s.state = "starting";
       try {
@@ -176,7 +177,7 @@ export class Daemon implements LifecycleView {
 
   /** Re-reads the secrets (after `secrets.set`) and starts every adapter that now has what it needs. */
   secretsChanged(): Promise<void> {
-    return this.#serial(async () => {
+    return this.#serial.run(async () => {
       if (!this.#up()) {
         throw new DaemonStateError(`cannot reload secrets while ${this.#s.state}`);
       }
@@ -194,7 +195,7 @@ export class Daemon implements LifecycleView {
   }
 
   stop(): Promise<void> {
-    return this.#serial(async () => {
+    return this.#serial.run(async () => {
       if (this.#s.state === "down") return;
       this.#s.state = "stopping";
       const errors: string[] = [];
@@ -299,11 +300,5 @@ export class Daemon implements LifecycleView {
       ...(reason === undefined ? {} : { reason }),
     };
     this.#o.audit.write(entry);
-  }
-
-  #serial<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.#queue.then(fn, fn);
-    this.#queue = next.catch(() => undefined);
-    return next;
   }
 }

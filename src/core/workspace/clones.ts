@@ -47,6 +47,7 @@ import {
   updateClone,
   worktreesIn,
 } from "../registry/index.ts";
+import { KeyedSerial } from "../util/serial.ts";
 import { type DiskGuard, GIB, gib } from "./disk.ts";
 import { within } from "./repos.ts";
 import type { GitExec, GitResult } from "./worktrees.ts";
@@ -229,7 +230,7 @@ export class Clones {
   readonly #o: ClonesOptions;
   readonly #b: CloneBounds;
   readonly #now: () => Date;
-  readonly #queues = new Map<string, Promise<unknown>>();
+  readonly #queues = new KeyedSerial();
   readonly #fetching = new Map<string, Promise<FetchOutcome>>();
   readonly #fetchControllers = new Map<string, AbortController>();
   /** `fetch origin <sha>` tried once per repo and hash. */
@@ -258,12 +259,12 @@ export class Clones {
         this.#firstClone,
         this.#scheduled,
         ...this.#fetching.values(),
-        ...this.#queues.values(),
+        ...this.#queues.tails(),
       ];
       if (pending.every((p) => p === undefined)) return;
       await Promise.allSettled(pending);
       if (this.#firstClone === undefined && this.#scheduled === undefined && this.#fetching.size === 0) {
-        await Promise.allSettled([...this.#queues.values()]);
+        await Promise.allSettled(this.#queues.tails());
         return;
       }
     }
@@ -279,14 +280,7 @@ export class Clones {
 
   /** One writer at a time per clone: the first clone, fetches, gc, keep refs, tree creation. */
   queue<T>(repoId: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.#queues.get(repoId) ?? Promise.resolve();
-    const next = prev.then(fn, fn);
-    const settled = next.catch(() => undefined);
-    this.#queues.set(repoId, settled);
-    void settled.then(() => {
-      if (this.#queues.get(repoId) === settled) this.#queues.delete(repoId);
-    });
-    return next;
+    return this.#queues.run(repoId, fn);
   }
 
   #git(clone: string, args: readonly string[], timeoutMs: number, extra?: Partial<Parameters<GitExec>[1]>) {

@@ -3,6 +3,8 @@
 // tick was a sleep, which counts for nothing) and how long the chat adapter has stayed connected (a
 // disconnect, or a sleep, starts that count over). `confirm` once connected for `confirmMs`; `giveUp`
 // once awake for `giveUpMs` without that. Either stops the clock.
+import { every } from "../util/timers.ts";
+
 const TICK_MS = 1_000;
 const SLEEP_GAP_MS = 5_000;
 
@@ -18,7 +20,7 @@ export interface AwakeClockOptions {
 
 export class AwakeClock {
   readonly #o: AwakeClockOptions;
-  #timer: unknown;
+  #stopTimer: (() => void) | undefined;
   #running = false;
   #last = 0;
   #awake = 0;
@@ -33,8 +35,10 @@ export class AwakeClock {
   start(): void {
     this.#running = true;
     this.#last = this.#o.now().getTime();
-    const every = this.#o.setInterval ?? ((fn, ms) => setInterval(fn, ms).unref());
-    this.#timer = every(() => this.tick(), TICK_MS);
+    this.#stopTimer = every(TICK_MS, () => this.tick(), {
+      setInterval: this.#o.setInterval,
+      clearInterval: this.#o.clearInterval,
+    });
   }
 
   /** When the chat first connected, or undefined. */
@@ -80,8 +84,7 @@ export class AwakeClock {
 
   stop(): void {
     this.#running = false;
-    if (this.#timer === undefined) return;
-    (this.#o.clearInterval ?? ((h) => clearInterval(h as ReturnType<typeof setInterval>)))(this.#timer);
-    this.#timer = undefined;
+    this.#stopTimer?.();
+    this.#stopTimer = undefined;
   }
 }

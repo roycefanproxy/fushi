@@ -31,6 +31,7 @@
 import type { AuditLog } from "../audit/index.ts";
 import type { Acl } from "../config/schema.ts";
 import { type ChatCursor, type Db, isStopped, listChatCursors, openArrivedList } from "../registry/index.ts";
+import { Serial } from "../util/serial.ts";
 import type { BackfillOutcome, LateArrival } from "./arrivals.ts";
 import type { ChatAdapter, ChatKind, MessageEvent } from "./contract.ts";
 
@@ -423,7 +424,7 @@ export function startBackfill(o: StartBackfillOptions): BackfillTrigger {
   });
   let started = false;
   let droppedAt: Date | undefined;
-  let chain: Promise<void> = Promise.resolve();
+  const serial = new Serial({ onError: (err) => o.log?.(`history read failed: ${(err as Error).message}`) });
   let reads = 0;
   const gaps = new Map<string, Gap>();
   for (const g of openHistoryGaps(o.db))
@@ -438,9 +439,7 @@ export function startBackfill(o: StartBackfillOptions): BackfillTrigger {
   let notice: Promise<void> = Promise.resolve();
 
   const run = (fn: () => Promise<void>) => {
-    chain = chain
-      .then(fn, fn)
-      .catch((err: unknown) => o.log?.(`history read failed: ${(err as Error).message}`));
+    void serial.run(fn);
   };
   const record = (decision: "open" | "told" | "closed", g: Gap, reason?: string) =>
     o.audit?.write({
@@ -654,7 +653,7 @@ export function startBackfill(o: StartBackfillOptions): BackfillTrigger {
 
   return {
     done,
-    idle: () => chain.then(() => notice),
+    idle: () => serial.idle().then(() => notice),
     reading: () => reads > 0,
     gaps: () => [...gaps.values()].map((g) => ({ chatId: g.chatId, told: g.told })),
     disconnected() {

@@ -172,6 +172,7 @@ import type { TopicPolicy } from "../core/topics/policy.ts";
 import { readRelease, type UpgradeState } from "../core/upgrade/files.ts";
 import { Trial, trialExitCode } from "../core/upgrade/trial.ts";
 import { downForSwitch, openUpgrade, takeShutdownWhy, Upgrades } from "../core/upgrade/upgrades.ts";
+import { every } from "../core/util/timers.ts";
 import {
   CloneBook,
   Clones,
@@ -748,14 +749,16 @@ export function compose(o: ComposeOptions): Fushid {
     requested: () => card.changed(),
     resolved: () => card.changed(),
   });
+  // The repeating timers, stopped together when new work stops.
+  const timers: (() => void)[] = [];
+  const repeat = (ms: number, fn: () => unknown) => void timers.push(every(ms, fn));
   // T10: expiry on the wall clock each minute (a timer can fire late after the machine slept). T17: the save
   // cards due (an incident episode quiet for the chat window) go, and open ones past 7 days expire.
-  const sweeper = setInterval(() => {
+  repeat(60_000, () => {
     s.desk.sweep();
     s.researchCards?.sweep();
     void s.evalCards.tick().catch((err: unknown) => log(`evals: tick: ${(err as Error).message}`));
-  }, 60_000);
-  sweeper.unref();
+  });
   // T11: archive, nudges, card and share expiry, hourly and at start; skipped while stopped. Never a delete.
   const topicSweep = () => {
     if (isStopped(db)) return;
@@ -770,40 +773,35 @@ export function compose(o: ComposeOptions): Fushid {
     s.recorder.sweep();
     topicSweep();
   };
-  const topicSweeper = setInterval(hourly, 60 * 60_000);
-  topicSweeper.unref();
+  repeat(60 * 60_000, hourly);
   hourly();
   // T12: the disk guard and the MR watch each minute (a wake checks every MR once), the idle sweep hourly,
   // and at start the worktree rows reconciled (only recorded ones are touched).
-  const codingTick = setInterval(
-    () => void s.coding.tick().catch((err: unknown) => log(`coding: tick: ${(err as Error).message}`)),
+  repeat(
     60_000,
+    () => void s.coding.tick().catch((err: unknown) => log(`coding: tick: ${(err as Error).message}`)),
   );
-  codingTick.unref();
-  const codingSweep = setInterval(
-    () => void s.coding.sweep().catch((err: unknown) => log(`coding: sweep: ${(err as Error).message}`)),
+  repeat(
     60 * 60_000,
+    () => void s.coding.sweep().catch((err: unknown) => log(`coding: sweep: ${(err as Error).message}`)),
   );
-  codingSweep.unref();
   void s.coding.reconcile().catch((err: unknown) => log(`coding: reconcile: ${(err as Error).message}`));
   // Repo clones: reconciled at start (half clones deleted, stray keep refs dropped, every repo due a fetch),
-  // then each minute: first clones, the scheduled fetch, removals; the kill switch stops them.
-  const clonesTick = setInterval(
-    () => void s.clones.tick().catch((err: unknown) => log(`clones: tick: ${(err as Error).message}`)),
+  // then each minute: first clones, the scheduled fetch, removals; the kill switch stops them. (This timer
+  // isn't in `timers`: the shutdown has never stopped it.)
+  every(
     60_000,
+    () => void s.clones.tick().catch((err: unknown) => log(`clones: tick: ${(err as Error).message}`)),
   );
-  clonesTick.unref();
   void s.clones
     .reconcile()
     .then(() => s.clones.tick())
     .catch((err: unknown) => log(`clones: start: ${(err as Error).message}`));
   // Skills and packs: packs, the lock and the list re-read when they change (no restart); every pinned
   // snapshot written at start (then the packs reload so `{source:}` resolves), and the update check hourly.
-  const packWatch = setInterval(() => s.packs.watch(), 15_000);
-  packWatch.unref();
+  repeat(15_000, () => s.packs.watch());
   // CLI version drift: the tools' programs checked hourly too (an update outside FUSHI changes no pack).
-  const programsTick = o.checkPrograms ? setInterval(() => s.packs.programs.tick(), 60 * 60_000) : undefined;
-  programsTick?.unref();
+  if (o.checkPrograms) repeat(60 * 60_000, () => s.packs.programs.tick());
   // Knowledge §2.8: docs read from repos and the service index follow each repo's read commit (a fetch,
   // a clone becoming ready): checked each minute, and once at start.
   const knowledgeTick = () => {
@@ -817,14 +815,12 @@ export function compose(o: ComposeOptions): Fushid {
       .refresh(true)
       .catch((err: unknown) => log(`aliases: refresh: ${(err as Error).message}`));
   };
-  const knowledgeWatch = setInterval(knowledgeTick, 60_000);
-  knowledgeWatch.unref();
+  repeat(60_000, knowledgeTick);
   knowledgeTick();
-  const skillsCheck = setInterval(
-    () => void s.skillSources.tick().catch((err: unknown) => log(`skills: tick: ${(err as Error).message}`)),
+  repeat(
     60 * 60_000,
+    () => void s.skillSources.tick().catch((err: unknown) => log(`skills: tick: ${(err as Error).message}`)),
   );
-  skillsCheck.unref();
   void s.skillSources
     .ensurePinned()
     .then((problems) => {
@@ -1280,19 +1276,13 @@ export function compose(o: ComposeOptions): Fushid {
         alertPoll.stop();
         offActivity();
         offApprovals();
-        clearInterval(sweeper);
+        // All at once: this step is synchronous, so no timer fires between its lines anyway.
+        for (const stop of timers) stop();
         // The scheduler stops first: runs going end `shutdown`; missed slots follow "catch up once".
         s.scheduler.stop();
         s.evals.stop();
-        clearInterval(topicSweeper);
-        clearInterval(codingTick);
-        clearInterval(codingSweep);
-        clearInterval(packWatch);
-        clearInterval(programsTick);
         s.packs.programs.close();
         s.packs.health.close();
-        clearInterval(knowledgeWatch);
-        clearInterval(skillsCheck);
         s.desk.close();
         base.shell?.stop();
         rotator?.stop();

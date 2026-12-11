@@ -18,6 +18,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { SAFE } from "../process/git-safe.ts";
 import { program } from "../process/programs.ts";
 import { spawnProcess } from "../process/spawn.ts";
+import { inside } from "../util/paths.ts";
 import { parseShell, type SimpleCommand, type Word } from "./shell.ts";
 
 /** Runs git in `cwd` with `args`: its exit code and stdout. */
@@ -56,9 +57,6 @@ const untrusted = (why: string): ReadTrust => ({ trusted: false, why });
 
 /** Path segments that hold someone else's code: a repo's dependencies, vendored copies, git's own folder. */
 const VENDORED = new Set(["node_modules", "vendor", "third_party", "bower_components", ".yarn", ".git"]);
-
-const inside = (p: string, dir: string): boolean =>
-  p === dir || p.startsWith(dir.endsWith(sep) ? dir : dir + sep);
 
 function realOf(p: string): string | undefined {
   try {

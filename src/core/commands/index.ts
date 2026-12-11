@@ -76,6 +76,9 @@ import {
   upsertGroup,
 } from "../registry/index.ts";
 import { describeSchedule, slotLabel } from "../scheduler/cron.ts";
+import { Serial } from "../util/serial.ts";
+import { hhmm } from "../util/time.ts";
+import { every } from "../util/timers.ts";
 import { type FixCard, type FixOptions, fixListText, prepareFix, stillFixes } from "./fix.ts";
 import type { JobCommands } from "./jobs.ts";
 import {
@@ -325,7 +328,7 @@ const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? o
 export class OwnerCommandHandler implements OwnerCommands {
   readonly #o: OwnerCommandsOptions;
   readonly #now: () => Date;
-  #chain: Promise<void> = Promise.resolve();
+  readonly #serial = new Serial({ onError: (err) => this.#log(`failed: ${(err as Error).message}`) });
   /** How the kill switch's next change was made, for the confirmation card ("`/fushi stop all` in our DM"). */
   #via: string | undefined;
   /** The highest away-list number shown to the owner in this list (0: none shown yet). */
@@ -334,7 +337,7 @@ export class OwnerCommandHandler implements OwnerCommands {
   readonly #pending = new Map<string, Pending>();
   /** `/fushi fix` cards waiting for a tap, by their token's reference (`fix:<random>`). */
   readonly #fixes = new Map<string, PendingFix>();
-  #sweeper: ReturnType<typeof setInterval> | undefined;
+  #stopSweeper: (() => void) | undefined;
   readonly #offKill: () => void;
   /** Bot-added events waiting to be decided together, and the timer that sends their cards. */
   readonly #added: GroupAdded[] = [];
@@ -347,12 +350,12 @@ export class OwnerCommandHandler implements OwnerCommands {
     this.#now = o.now ?? (() => new Date());
     this.#offKill = o.killSwitch.onChange((_state, change) => {
       if (change.kind === "stopped") {
-        void this.#serial(() => this.#stopped(change));
+        void this.#serial.run(() => this.#stopped(change));
         return;
       }
       // Now, before the card's own listener can queue an edit of the card #started replaces.
       const held = o.controls?.hold();
-      void this.#serial(() => this.#started(change, held));
+      void this.#serial.run(() => this.#started(change, held));
     });
   }
 
@@ -363,43 +366,36 @@ export class OwnerCommandHandler implements OwnerCommands {
       if (this.#addedTimer) {
         clearTimeout(this.#addedTimer);
         this.#addedTimer = undefined;
-        void this.#serial(() => this.#flushAdded());
+        void this.#serial.run(() => this.#flushAdded());
       }
-      c = this.#chain;
+      c = this.#serial.idle();
       await c;
-    } while (c !== this.#chain || this.#addedTimer);
+    } while (c !== this.#serial.idle() || this.#addedTimer);
   }
 
   /** The hourly away-list expiry, until `close()`. */
   startSweeper(ms: number = AWAY_SWEEP_MS): void {
-    if (this.#sweeper) return;
-    this.#sweeper = setInterval(() => void this.#serial(() => this.sweep()), ms);
-    this.#sweeper.unref?.();
+    if (this.#stopSweeper) return;
+    this.#stopSweeper = every(ms, () => this.sweep(), { serial: this.#serial });
   }
 
   close(): void {
-    if (this.#sweeper) clearInterval(this.#sweeper);
-    this.#sweeper = undefined;
+    this.#stopSweeper?.();
+    this.#stopSweeper = undefined;
     // Groups still waiting are recorded as undecided: `/fushi groups` and the next first setup show them.
     if (this.#addedTimer) clearTimeout(this.#addedTimer);
     this.#addedTimer = undefined;
     this.#offKill();
   }
 
-  #serial(fn: () => Promise<void> | void): Promise<void> {
-    const next = this.#chain.then(fn).catch((err: unknown) => this.#log(`failed: ${(err as Error).message}`));
-    this.#chain = next;
-    return next;
-  }
-
   // ─── the intake's hand-offs ────────────────────────────────────────────────
 
   command(i: { event: MessageEvent; text: string; inGroup: boolean }): void {
-    void this.#serial(() => this.#command(i));
+    void this.#serial.run(() => this.#command(i));
   }
 
   stopAll(i: { by: string; via: "controls_card" }): void {
-    void this.#serial(() => {
+    void this.#serial.run(() => {
       if (this.#o.killSwitch.state.stopped) return;
       this.#via = i.via === "controls_card" ? "the controls card" : undefined;
       this.#o.killSwitch.stop(i.by);
@@ -407,7 +403,7 @@ export class OwnerCommandHandler implements OwnerCommands {
   }
 
   startAll(i: { by: string; via: "controls_card" }): void {
-    void this.#serial(() => {
+    void this.#serial.run(() => {
       if (!this.#o.killSwitch.state.stopped) return;
       this.#via = "the controls card";
       this.#o.killSwitch.start(i.by);
@@ -415,7 +411,7 @@ export class OwnerCommandHandler implements OwnerCommands {
   }
 
   nonOwnerClicks(i: { actorId: string; count: number; via: "card" }): void {
-    void this.#serial(async () => {
+    void this.#serial.run(async () => {
       const name = (await this.#personName(i.actorId)) ?? "Someone";
       await this.#say(
         `${name} clicked FUSHI's buttons ${i.count} times; only your clicks count. I won't mention them again.`,
@@ -424,7 +420,7 @@ export class OwnerCommandHandler implements OwnerCommands {
   }
 
   outsideMemberJoined(i: { chatId: string; count: number }): void {
-    void this.#serial(async () => {
+    void this.#serial.run(async () => {
       const place = await this.#place(i.chatId);
       await this.#say(
         `${plural(i.count, "person", "people")} from outside your organisation joined ${place}. FUSHI won't post there while ${i.count === 1 ? "they're a member" : "they're members"}.`,
@@ -433,7 +429,7 @@ export class OwnerCommandHandler implements OwnerCommands {
   }
 
   cardClick(i: Parameters<OwnerCommands["cardClick"]>[0]): void {
-    void this.#serial(() => this.#cardClick(i));
+    void this.#serial.run(() => this.#cardClick(i));
   }
 
   /** Waits SETUP_BATCH_MS for more: three or more at once get one summary card. */
@@ -442,13 +438,13 @@ export class OwnerCommandHandler implements OwnerCommands {
     if (this.#addedTimer) return;
     this.#addedTimer = setTimeout(() => {
       this.#addedTimer = undefined;
-      void this.#serial(() => this.#flushAdded());
+      void this.#serial.run(() => this.#flushAdded());
     }, this.#o.setupBatchMs ?? SETUP_BATCH_MS);
     this.#addedTimer.unref?.();
   }
 
   arrivedWhileAway(summary: AwaySummary): void {
-    void this.#serial(() => this.#arrived(summary));
+    void this.#serial.run(() => this.#arrived(summary));
   }
 
   /**
@@ -457,20 +453,22 @@ export class OwnerCommandHandler implements OwnerCommands {
    */
   historyUnread(n: { chatIds: readonly string[]; unreachable: boolean }): Promise<boolean> {
     let sent = false;
-    return this.#serial(async () => {
-      const names = (await Promise.all(n.chatIds.map((c) => this.#place(c)))).join(", ");
-      const r = await this.#say(
-        n.unreachable
-          ? `I can't reach the chat platform from this machine, so I still can't read back what was sent in ${names} while I was away: the network or a VPN may be down. I'll keep trying and tell you when I've caught up.`
-          : `I still can't read back what was sent in ${names} while I was away, so anything there may be missed. I'll keep trying and tell you when I've caught up.`,
-      );
-      sent = r.ok;
-    }).then(() => sent);
+    return this.#serial
+      .run(async () => {
+        const names = (await Promise.all(n.chatIds.map((c) => this.#place(c)))).join(", ");
+        const r = await this.#say(
+          n.unreachable
+            ? `I can't reach the chat platform from this machine, so I still can't read back what was sent in ${names} while I was away: the network or a VPN may be down. I'll keep trying and tell you when I've caught up.`
+            : `I still can't read back what was sent in ${names} while I was away, so anything there may be missed. I'll keep trying and tell you when I've caught up.`,
+        );
+        sent = r.ok;
+      })
+      .then(() => sent);
   }
 
   /** Chats the owner was told couldn't be read back were read at last; `read` missed messages were found. */
   historyCaughtUp(n: { chatIds: readonly string[]; read: number }): void {
-    void this.#serial(async () => {
+    void this.#serial.run(async () => {
       const names = (await Promise.all(n.chatIds.map((c) => this.#place(c)))).join(", ");
       await this.#say(
         n.read === 0
@@ -482,7 +480,7 @@ export class OwnerCommandHandler implements OwnerCommands {
 
   /** At each connection: groups FUSHI is in that nothing records get a setup card (first setup). */
   connected(): Promise<void> {
-    return this.#serial(() => this.#discoverGroups());
+    return this.#serial.run(() => this.#discoverGroups());
   }
 
   /** Skips an away list left unanswered for 24 hours, and tells the owner. */
@@ -3510,8 +3508,7 @@ export class OwnerCommandHandler implements OwnerCommands {
   }
 }
 
-export const hhmm = (d: Date) =>
-  `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+export { hhmm };
 export const mmdd = (d: Date) =>
   `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 

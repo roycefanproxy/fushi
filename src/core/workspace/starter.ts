@@ -54,6 +54,7 @@ import {
 } from "../registry/index.ts";
 import type { ComposedTurn } from "../sessions/prompt.ts";
 import { appendEntry, finalTopic } from "../topics/store.ts";
+import { Serial } from "../util/serial.ts";
 import { type Clones, keepRef, ago as since } from "./clones.ts";
 import type { CodeHost } from "./codehost.ts";
 import { type DiskGuard, gib } from "./disk.ts";
@@ -182,7 +183,8 @@ export interface TreeFact {
 export class CodingDesk implements CodingStarter {
   readonly #o: CodingDeskOptions;
   readonly #now: () => Date;
-  #chain: Promise<unknown> = Promise.resolve();
+  /** Runs one change at a time (starts, closes, cleanups, the watch), in order. */
+  readonly #serial = new Serial();
   #seq = 0;
   #lastTick: number | undefined;
   #wasStopped = false;
@@ -196,16 +198,9 @@ export class CodingDesk implements CodingStarter {
     this.#now = o.now ?? (() => new Date());
   }
 
-  /** Runs one change at a time (starts, closes, cleanups, the watch), in order. */
-  #serial<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.#chain.then(fn, fn);
-    this.#chain = next.catch(() => undefined);
-    return next;
-  }
-
   /** Waits for what's queued so far (tests). */
   idle(): Promise<unknown> {
-    return this.#chain;
+    return this.#serial.idle();
   }
 
   #id(prefix: string): string {
@@ -220,7 +215,7 @@ export class CodingDesk implements CodingStarter {
 
   /** T10's hook: an approved brief. Returns the owner's line. */
   start(b: { briefId: string; brief: Brief; approvalId: string; sessionId: string }): Promise<string> {
-    return this.#serial(() => this.#start(b));
+    return this.#serial.run(() => this.#start(b));
   }
 
   async #start(b: { briefId: string; brief: Brief; approvalId: string; sessionId: string }): Promise<string> {
@@ -567,7 +562,7 @@ export class CodingDesk implements CodingStarter {
     const current = () => this.#setupRuns.get(worktreeId) === ac;
     try {
       for (;;) {
-        const next = await this.#serial(async () => {
+        const next = await this.#serial.run(async () => {
           const row = getWorktree(this.#o.db, worktreeId);
           const repo = row ? this.#o.repos.get(row.repoId) : undefined;
           if (!current() || !row || !repo || row.setupStatus !== "running") return undefined;
@@ -585,7 +580,7 @@ export class CodingDesk implements CodingStarter {
         const step = steps[i] as SetupStep;
         const scriptsOn = step.kind === "install" && (step.scripts === "on" || note.scriptsOnce === i);
         const r = await this.#runStep(repo, row, step, scriptsOn, ac.signal);
-        const go = await this.#serial(async () => {
+        const go = await this.#serial.run(async () => {
           const now = getWorktree(this.#o.db, worktreeId);
           if (!current() || now?.setupStatus !== "running") return false;
           this.#audit("worktree.setup", r.ok ? "ok" : "failed", {
@@ -641,7 +636,7 @@ export class CodingDesk implements CodingStarter {
       }
     } catch (err) {
       this.#log(`coding: setup of ${worktreeId}: ${(err as Error).message}`);
-      await this.#serial(async () => {
+      await this.#serial.run(async () => {
         const row = getWorktree(this.#o.db, worktreeId);
         if (current() && row?.setupStatus === "running")
           await this.#setupStopped(worktreeId, {
@@ -896,7 +891,7 @@ export class CodingDesk implements CodingStarter {
    * card bound to their hash. Never runs anything by itself.
    */
   requestSetup(sessionId: string): Promise<{ ok: boolean; text: string }> {
-    return this.#serial(() => this.#requestSetup(sessionId));
+    return this.#serial.run(() => this.#requestSetup(sessionId));
   }
 
   async #requestSetup(sessionId: string): Promise<{ ok: boolean; text: string }> {
@@ -971,7 +966,7 @@ export class CodingDesk implements CodingStarter {
 
   /** The upgrade's hold is off: queued briefs start now, if there's room. */
   holdReleased(): void {
-    void this.#serial(() => this.#next());
+    void this.#serial.run(() => this.#next());
   }
 
   /** A coding tree's setup steps run now (the upgrade's idle test waits for them). */
@@ -1006,7 +1001,7 @@ export class CodingDesk implements CodingStarter {
 
   /** `draft_mr` of a coding session: the pack's `change_open_draft`, recorded only when it says draft. */
   draftMr(sessionId: string, a: { title: string; description: string }, signal: AbortSignal) {
-    return this.#serial(() => this.#draftMr(sessionId, a, signal));
+    return this.#serial.run(() => this.#draftMr(sessionId, a, signal));
   }
 
   /**
@@ -1015,7 +1010,7 @@ export class CodingDesk implements CodingStarter {
    * nothing; undefined when it would open one.
    */
   draftCheck(sessionId: string): Promise<string | undefined> {
-    return this.#serial(async () => {
+    return this.#serial.run(async () => {
       const row = worktreeOfSession(this.#o.db, sessionId);
       if (!row || !this.#o.repos.get(row.repoId)) return "this session has no recorded worktree";
       if (row.mrState === "opened" && row.mrUrl) return `The draft PR is already open: ${row.mrUrl}`;
@@ -1109,7 +1104,7 @@ export class CodingDesk implements CodingStarter {
    * and only the commit that card showed (`tip`) is pushed.
    */
   pushBranch(sessionId: string, signal: AbortSignal, tip?: string): Promise<{ ok: boolean; text: string }> {
-    return this.#serial(() => this.#pushBranch(sessionId, signal, tip));
+    return this.#serial.run(() => this.#pushBranch(sessionId, signal, tip));
   }
 
   /**
@@ -1226,17 +1221,19 @@ export class CodingDesk implements CodingStarter {
 
   /** The session manager's close hook: any close of a coding session cleans its worktree up. */
   closed(sessionId: string, by: string): void {
-    void this.#serial(async () => {
-      const row = worktreeOfSession(this.#o.db, sessionId);
-      if (!row || !(row.state === "active" || row.state === "paused")) return;
-      const reason = closeReasonOf(this.#o.db, sessionId) ?? "abandoned";
-      setCloseReason(this.#o.db, sessionId, reason);
-      const s = getSession(this.#o.db, sessionId);
-      if (s) closeEpisodeRow(this.#o.db, s.episodeId, by, this.#now());
-      this.#audit("coding.closed", "closed", { sessionId, reason, via: by });
-      await this.#cleanup(row, reason, by);
-      await this.#next();
-    }).catch((err: unknown) => this.#log(`coding: close of ${sessionId}: ${(err as Error).message}`));
+    void this.#serial
+      .run(async () => {
+        const row = worktreeOfSession(this.#o.db, sessionId);
+        if (!row || !(row.state === "active" || row.state === "paused")) return;
+        const reason = closeReasonOf(this.#o.db, sessionId) ?? "abandoned";
+        setCloseReason(this.#o.db, sessionId, reason);
+        const s = getSession(this.#o.db, sessionId);
+        if (s) closeEpisodeRow(this.#o.db, s.episodeId, by, this.#now());
+        this.#audit("coding.closed", "closed", { sessionId, reason, via: by });
+        await this.#cleanup(row, reason, by);
+        await this.#next();
+      })
+      .catch((err: unknown) => this.#log(`coding: close of ${sessionId}: ${(err as Error).message}`));
   }
 
   /** The worktree's activity (a turn started or ended): the idle sweep counts from here. */
@@ -1395,7 +1392,7 @@ export class CodingDesk implements CodingStarter {
 
   /** Every minute: the disk guard, and the MR watch for MRs due a check. */
   tick(): Promise<void> {
-    return this.#serial(() => this.#tick());
+    return this.#serial.run(() => this.#tick());
   }
 
   async #tick(): Promise<void> {
@@ -1499,7 +1496,7 @@ export class CodingDesk implements CodingStarter {
       void this.#o.dmLine(
         `Disk OK (${gib(d.freeBytes)} free)${rows.length > 0 ? `: ${names} resumed` : ""}.`,
       );
-      void this.#serial(() => this.#next());
+      void this.#serial.run(() => this.#next());
     }
   }
 
@@ -1514,7 +1511,7 @@ export class CodingDesk implements CodingStarter {
 
   /** Hourly: idle cards and closes (Q2), and sessions whose worktree folder is gone. */
   sweep(): Promise<void> {
-    return this.#serial(() => this.#sweep());
+    return this.#serial.run(() => this.#sweep());
   }
 
   async #sweep(): Promise<void> {
@@ -1563,7 +1560,7 @@ export class CodingDesk implements CodingStarter {
    * briefs start while there's room. Nothing it didn't record is touched.
    */
   reconcile(): Promise<void> {
-    return this.#serial(async () => {
+    return this.#serial.run(async () => {
       for (const row of worktreesIn(this.#o.db, ["creating"])) {
         const repo = this.#o.repos.get(row.repoId);
         const brief = this.#brief(row.briefId);
@@ -1671,7 +1668,7 @@ export class CodingDesk implements CodingStarter {
 
   /** Closes one tree as `/fushi coding close <n>` does (a dirty tree gets its keep card). */
   closeTree(worktreeId: string, by: string): Promise<string> {
-    return this.#serial(async () => {
+    return this.#serial.run(async () => {
       const r = this.#listed().find((x) => x.worktreeId === worktreeId);
       return r ? this.#ownerClose(r, by) : `No open coding tree ${worktreeId}.`;
     });
@@ -1679,7 +1676,7 @@ export class CodingDesk implements CodingStarter {
 
   /** `/fushi coding [<n>] | close <n> | keep <n> [days] | mr <n> <url> | done <n>`. */
   command(args: readonly string[], by: string): Promise<string> {
-    return this.#serial(() => this.#command(args, by));
+    return this.#serial.run(() => this.#command(args, by));
   }
 
   async #command(args: readonly string[], by: string): Promise<string> {
@@ -1859,9 +1856,9 @@ export class CodingDesk implements CodingStarter {
 
   /** A coding card's tap (the intake checked the owner and redeemed the token). */
   click(i: { cardId: string; choice: string; by: string }): void {
-    void this.#serial(() => this.#click(i)).catch((err: unknown) =>
-      this.#log(`coding: card ${i.cardId}: ${(err as Error).message}`),
-    );
+    void this.#serial
+      .run(() => this.#click(i))
+      .catch((err: unknown) => this.#log(`coding: card ${i.cardId}: ${(err as Error).message}`));
   }
 
   async #click(i: { cardId: string; choice: string; by: string }): Promise<void> {

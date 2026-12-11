@@ -20,6 +20,7 @@ import {
   type YAMLSeq,
 } from "yaml";
 import { linkTarget, listStates } from "../upgrade/files.ts";
+import { fileStamp } from "../util/time.ts";
 import { PersonaConfig } from "./schema.ts";
 import { ACL_FILE, CONFIG_FILE, type VersionedFile, versionProblem } from "./version.ts";
 import { writeFileAtomic } from "./write.ts";
@@ -267,11 +268,7 @@ export function planMigration(files: { personaConfigFile: string; aclFile: strin
 
 /** `config.yaml.pre-migrate-20261122T101500Z.bak`, beside the file. */
 export function backupName(file: string, now: Date): string {
-  const ts = now
-    .toISOString()
-    .replace(/\.\d+Z$/, "Z")
-    .replace(/[-:]/g, "");
-  return `${file}.pre-migrate-${ts}.bak`;
+  return `${file}.pre-migrate-${fileStamp(now)}.bak`;
 }
 
 /**

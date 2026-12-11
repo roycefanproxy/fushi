@@ -5,6 +5,7 @@
 // at the start of the emptied file. Sizes come from the persona config at each check (live).
 import { copyFileSync, existsSync, renameSync, rmSync, statSync, truncateSync } from "node:fs";
 import { join } from "node:path";
+import { every } from "../core/util/timers.ts";
 
 export const LOG_FILES = ["fushid.out.log", "fushid.err.log"] as const;
 
@@ -41,7 +42,7 @@ export interface LogRotatorOptions {
 
 export class LogRotator {
   readonly #o: LogRotatorOptions;
-  #timer: NodeJS.Timeout | undefined;
+  #stopTimer: (() => void) | undefined;
 
   constructor(options: LogRotatorOptions) {
     this.#o = options;
@@ -66,12 +67,11 @@ export class LogRotator {
 
   start(): void {
     this.check();
-    this.#timer = setInterval(() => this.check(), this.#o.everyMs ?? 10 * 60_000);
-    this.#timer.unref?.();
+    this.#stopTimer = every(this.#o.everyMs ?? 10 * 60_000, () => this.check());
   }
 
   stop(): void {
-    if (this.#timer) clearInterval(this.#timer);
-    this.#timer = undefined;
+    this.#stopTimer?.();
+    this.#stopTimer = undefined;
   }
 }

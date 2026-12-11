@@ -21,6 +21,7 @@ import {
   setMetricsCardMessage,
 } from "../registry/index.ts";
 import { describeSchedule } from "../scheduler/cron.ts";
+import { Serial } from "../util/serial.ts";
 import { reportLines, reportMessage, SAVED_LABEL, windowLabel } from "./report.ts";
 import { type ChatKind, type UsageReport, usageReport, weekBefore, weekStart } from "./stats.ts";
 
@@ -61,7 +62,7 @@ export interface UsageReportsOptions {
 
 export class UsageReports {
   readonly #o: UsageReportsOptions;
-  #chain: Promise<unknown> = Promise.resolve();
+  readonly #serial = new Serial();
 
   constructor(o: UsageReportsOptions) {
     this.#o = o;
@@ -73,12 +74,6 @@ export class UsageReports {
 
   #id(): string {
     return this.#o.newId?.() ?? `mc_${randomBytes(6).toString("hex")}`;
-  }
-
-  #serial<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.#chain.then(fn, fn);
-    this.#chain = run.catch(() => undefined);
-    return run;
   }
 
   #log(m: string): void {
@@ -136,7 +131,7 @@ export class UsageReports {
    * adapter's connection; a card that couldn't be sent is sent at the next one.
    */
   offer(): Promise<void> {
-    return this.#serial(async () => {
+    return this.#serial.run(async () => {
       const dm = this.#o.owner.chatId();
       if (dm === undefined) return;
       let card = offerCard(this.#o.db);
@@ -181,7 +176,7 @@ export class UsageReports {
    * time-saved question for that week (once per week).
    */
   run(slot: Date): Promise<{ ok: true } | { ok: false; error: string }> {
-    return this.#serial(async () => {
+    return this.#serial.run(async () => {
       const tz = this.#o.timeZone();
       const to = weekStart(slot, tz);
       const from = weekBefore(to, tz);
@@ -305,7 +300,7 @@ export class UsageReports {
   // ---- The owner's taps (the intake checked the owner and the token) ----
 
   click(i: { cardId: string; choice: string; by: string }): Promise<void> {
-    return this.#serial(async () => {
+    return this.#serial.run(async () => {
       const card = getMetricsCard(this.#o.db, i.cardId);
       if (card?.status !== "pending") return;
       const at = this.#now();

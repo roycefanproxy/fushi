@@ -4,6 +4,7 @@
 // path, and the guard compares a file tool's target by both forms against the same lists.
 import { realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { inside } from "../util/paths.ts";
 
 /** A path's real path, or `undefined` when it does not exist. */
 export type RealPath = (path: string) => string | undefined;
@@ -22,11 +23,6 @@ const ALIASES: readonly (readonly [string, string])[] = [
   ["/var", "/private/var"],
   ["/etc", "/private/etc"],
 ];
-
-/** `path` is `dir` or inside it. */
-export function inside(path: string, dir: string): boolean {
-  return path === dir || path.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
-}
 
 /** The real path of `path`'s nearest existing ancestor, with the rest of `path` joined on. */
 export function realPathOf(path: string, real: RealPath = fsRealPath): string {

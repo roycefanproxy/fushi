@@ -20,6 +20,7 @@ import type { ToolSpec } from "../manifests/schema.ts";
 import { CHANGE_WARN_DAYS, changeWords, parseRange, satisfies, versionOf } from "../manifests/versions.ts";
 import { type Db, fingerprint, recordFingerprint, type ToolFingerprint } from "../registry/index.ts";
 import type { Secrets } from "../secrets/file.ts";
+import { Serial } from "../util/serial.ts";
 import type { ProgramSetting, ScriptRef } from "./load.ts";
 
 /** Where `program` resolves on `path` (a bare name), or the program itself (absolute); real path. */
@@ -190,7 +191,7 @@ export class ToolFingerprints {
   readonly #notices: OnceNotices;
   readonly #abort = new AbortController();
   readonly #hashes = new Map<string, { key: string; sha: string }>();
-  #queue: Promise<unknown> = Promise.resolve();
+  readonly #serial = new Serial();
   /** A check queued and not started yet: a later call joins it, with the newer load. */
   #pending: { src: ProgramSource; done: Promise<ProgramCheck> } | undefined;
   #last: ProgramCheck | undefined;
@@ -222,12 +223,11 @@ export class ToolFingerprints {
       return this.#pending.done;
     }
     const pending = { src } as { src: ProgramSource; done: Promise<ProgramCheck> };
-    pending.done = this.#queue.then(() => {
+    pending.done = this.#serial.run(() => {
       if (this.#pending === pending) this.#pending = undefined;
       return this.#check(pending.src);
     });
     this.#pending = pending;
-    this.#queue = pending.done.catch(() => {});
     return pending.done;
   }
 

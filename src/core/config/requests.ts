@@ -59,7 +59,7 @@ import {
   writeChangeRecord,
 } from "./trial.ts";
 import { CONFIG_FILE, versionProblem } from "./version.ts";
-import { addInternalHost, issueLine, writeBackupBeside, writeFileAtomic } from "./write.ts";
+import { addInternalHost, issueLine, unchangedSince, writeBackupBeside, writeFileAtomic } from "./write.ts";
 
 export type { ConfigTarget } from "./trial.ts";
 
@@ -574,7 +574,7 @@ export class ConfigRequests {
       return no(`the change's record couldn't be written: ${(err as Error).message}`);
     }
     try {
-      writeFileAtomic(file, c.after, c.mode, { unchangedSince: c.stamp });
+      writeFileAtomic(file, c.after, c.mode, { beforeRename: unchangedSince(file, c.stamp) });
     } catch (err) {
       clearChangeRecord(recordFile);
       return no((err as Error).message);

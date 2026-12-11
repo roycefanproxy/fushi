@@ -11,7 +11,8 @@ import {
   symlinkSync,
   unlinkSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { insideAny } from "../util/paths.ts";
 
 export interface SkillLinks {
   linked: string[];
@@ -19,13 +20,6 @@ export interface SkillLinks {
   removed: string[];
   /** Pack skills a hand-copied skill of the same name shadows. */
   shadowed: string[];
-}
-
-function within(path: string, roots: readonly string[]): boolean {
-  return roots.some((r) => {
-    const rel = relative(resolve(r), path);
-    return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
-  });
 }
 
 /** Makes `skillsDir` hold a link for every pack skill and no stale fushid link. */
@@ -42,7 +36,7 @@ export function linkSkills(
     const st = lstatSync(p);
     if (!st.isSymbolicLink()) continue;
     const target = resolve(dirname(p), readlinkSync(p));
-    if (!within(target, packRoots)) continue;
+    if (!insideAny(target, packRoots)) continue;
     if (want.get(name) === target) continue;
     unlinkSync(p);
     out.removed.push(name);

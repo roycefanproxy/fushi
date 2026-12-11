@@ -18,6 +18,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync
 import { basename, join } from "node:path";
 import { packDirHash } from "../packs/load.ts";
 import { AwakeClock } from "../upgrade/awake.ts";
+import { fileStamp } from "../util/time.ts";
 import { writeFileAtomic } from "./write.ts";
 
 export const CONFIG_TRIAL_CONFIRM_MS = 60_000;
@@ -97,7 +98,7 @@ export function changeRecordFile(personaDir: string): string {
 }
 
 export function newChangeId(now: Date): string {
-  return `cfg-${stamp(now)}-${randomBytes(3).toString("hex")}`;
+  return `cfg-${fileStamp(now)}-${randomBytes(3).toString("hex")}`;
 }
 
 export function sha256(text: string): string {
@@ -175,13 +176,6 @@ function removeFile(file: string): void {
 export function changeOnTrial(recordFile: string): ConfigChangeRecord | undefined {
   const r = readChangeRecord(recordFile);
   return r?.state === "applied" ? r : undefined;
-}
-
-function stamp(now: Date): string {
-  return now
-    .toISOString()
-    .replace(/\.\d+Z$/, "Z")
-    .replace(/[-:]/g, "");
 }
 
 /** The hash of what the change wrote, as it is now (a file's text, a pack folder's files). */
@@ -267,7 +261,7 @@ export function rollbackChange(
   }
   let rejected: string | undefined;
   if (current !== undefined) {
-    rejected = `${r.file}.rejected-${stamp(now)}`;
+    rejected = `${r.file}.rejected-${fileStamp(now)}`;
     copyFileSync(r.file, rejected);
   }
   if (r.backup === null) removeFile(r.file);
@@ -314,7 +308,7 @@ function rollbackPack(
     if (existsSync(r.file)) {
       const keep = r.keep ?? `${r.file}.rejected`;
       mkdirSync(keep, { recursive: true, mode: 0o700 });
-      rejected = join(keep, `rejected-${stamp(now)}`);
+      rejected = join(keep, `rejected-${fileStamp(now)}`);
       renameSync(r.file, rejected);
     }
     if (r.backup !== null) {

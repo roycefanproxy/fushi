@@ -46,6 +46,7 @@ import type { ToolSpec } from "../manifests/schema.ts";
 import { type Db, putToolHealth, type ToolHealthRow, toolHealthRow } from "../registry/index.ts";
 import { secretReadDenies } from "../sessions/profiles.ts";
 import { toolFolderRefusal } from "../sessions/writescope.ts";
+import { tilde } from "../util/paths.ts";
 import { BUNDLED_PACKS } from "./load.ts";
 
 export type HealthState = ToolHealthRow["state"];
@@ -166,11 +167,6 @@ export function checkSpec(spec: ToolSpec): ToolSpec | undefined {
     cap: { bytes: 4096, lines: 40 },
     risky: false,
   };
-}
-
-/** Where a path sits for the owner: `~/…` inside the home. */
-function tilde(p: string, home: string): string {
-  return p === home ? "~" : p.startsWith(`${home}/`) ? `~/${p.slice(home.length + 1)}` : p;
 }
 
 /** One part of a path FUSHI names to the owner: plain characters, at most one space (`Application Support`). */

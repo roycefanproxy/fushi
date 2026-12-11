@@ -29,6 +29,7 @@ import type { OwnerDm } from "../adapter/owner.ts";
 import type { AuditLog } from "../audit/index.ts";
 import { commandLines, type MemberRow, memberTable, STRAGGLER_GRACE_MS } from "../process/tree.ts";
 import type { Db } from "../registry/index.ts";
+import { Serial } from "../util/serial.ts";
 
 export const LEFTOVER_AUDIT = "process.leftover";
 /** A group's record is dropped this long after the first card that listed it (as an approval expires). */
@@ -139,7 +140,7 @@ export class LeftoverCards {
   readonly #setTimer: (fn: () => void, ms: number) => unknown;
   readonly #clearTimer: (handle: unknown) => void;
   readonly #cards = new Map<string, Card>();
-  #chain: Promise<void> = Promise.resolve();
+  readonly #serial = new Serial({ onError: (err) => this.#log((err as Error).message) });
   #timer: unknown;
   #retry: unknown;
 
@@ -165,7 +166,7 @@ export class LeftoverCards {
       entries: groups.map((g, i) => ({ ...g, sessionIds: [...g.sessionIds], key: keyOf(i) })),
     };
     this.#cards.set(card.cardId, card);
-    return this.#enqueue(async () => {
+    return this.#serial.run(async () => {
       this.#expire(card);
       await this.#send(card);
     });
@@ -173,14 +174,14 @@ export class LeftoverCards {
 
   /** The chat adapter (re)connected: a card not sent yet goes now. */
   connected(): Promise<void> {
-    return this.#enqueue(async () => {
+    return this.#serial.run(async () => {
       for (const card of this.#cards.values()) if (!card.sent) await this.#send(card);
     });
   }
 
   /** The owner's click on a leftover card (the intake checked the owner and the token). */
   click(i: { cardId: string; choice: string; by: string; chatId: string; messageId: string }): Promise<void> {
-    return this.#enqueue(async () => {
+    return this.#serial.run(async () => {
       const card = this.#cards.get(i.cardId);
       if (!card) {
         await this.#outOfDate(i);
@@ -427,7 +428,7 @@ export class LeftoverCards {
     const ms = Math.max(0, Math.min(EXPIRY_CHECK_MS, Math.min(...due) - this.#now().getTime()));
     this.#timer = this.#setTimer(() => {
       this.#timer = undefined;
-      void this.#enqueue(async () => {
+      void this.#serial.run(async () => {
         for (const card of this.#cards.values())
           if (card.sent && this.#expire(card)) await this.#render(card);
         this.#arm();
@@ -451,12 +452,6 @@ export class LeftoverCards {
     } catch (err) {
       this.#log(`owner line not sent: ${(err as Error).message}`);
     }
-  }
-
-  #enqueue(fn: () => Promise<void>): Promise<void> {
-    const next = this.#chain.then(fn);
-    this.#chain = next.catch((err: unknown) => this.#log((err as Error).message));
-    return this.#chain;
   }
 
   #audit(decision: string, refs: Record<string, unknown>, actor = "fushid", reason?: string): void {

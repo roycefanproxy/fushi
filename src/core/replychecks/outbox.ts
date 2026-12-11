@@ -32,6 +32,7 @@ import {
   waitingOutbox,
 } from "../registry/index.ts";
 import { offers } from "../sessions/profile-registry.ts";
+import { KeyedSerial } from "../util/serial.ts";
 import { fixedLineOf, withoutFixed } from "./fixed.ts";
 import type { ChatPort } from "./port.ts";
 
@@ -108,7 +109,7 @@ export class Outbox {
   readonly #setTimer: (fn: () => void, ms: number) => unknown;
   /** Per chat: when the last session message was claimed, and the chain that keeps them in order. */
   readonly #lastSession = new Map<string, number>();
-  readonly #chains = new Map<string, Promise<unknown>>();
+  readonly #chains = new KeyedSerial();
   #closed = false;
   #resumed = false;
 
@@ -161,9 +162,8 @@ export class Outbox {
       return { ok: false, reason: row.reason ?? row.status, outboxId: row.outboxId };
     if (o.gapMs === undefined || o.gapMs <= 0) return this.#deliver(row, ["pending"]);
     // Session messages in one chat go in order, each at least the gap after the one before.
-    const before = this.#chains.get(chatId) ?? Promise.resolve();
     const gap = o.gapMs;
-    const mine = before.then(async () => {
+    return this.#chains.run(chatId, async () => {
       const last = this.#lastSession.get(chatId);
       const wait = last === undefined ? 0 : last + gap - this.#now().getTime();
       if (wait > 0) await new Promise<void>((r) => this.#setTimer(r, wait));
@@ -171,12 +171,6 @@ export class Outbox {
       this.#lastSession.set(chatId, this.#now().getTime());
       return r;
     });
-    const tail = mine.catch(() => undefined);
-    this.#chains.set(chatId, tail);
-    void tail.then(() => {
-      if (this.#chains.get(chatId) === tail) this.#chains.delete(chatId);
-    });
-    return mine;
   }
 
   /**

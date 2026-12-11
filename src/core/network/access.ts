@@ -40,6 +40,7 @@ import {
   sessionAllowedHosts,
   setHostRequestCard,
 } from "../registry/index.ts";
+import { Serial } from "../util/serial.ts";
 import {
   checkHostPattern,
   coveredBy,
@@ -109,7 +110,7 @@ export class HostAccess {
   #private: string[];
   readonly #multiTenant: readonly string[];
   readonly #credentialed: readonly string[];
-  #chain: Promise<void> = Promise.resolve();
+  readonly #serial = new Serial({ onError: (err) => this.#log(`blocked host: ${(err as Error).message}`) });
 
   constructor(options: HostAccessOptions) {
     this.#o = options;
@@ -159,9 +160,7 @@ export class HostAccess {
 
   /** A session's sandboxed command was refused these hosts: a card per host not carded within the hour. */
   blocked(b: HostBlocked): Promise<void> {
-    const next = this.#chain.then(() => this.#blocked(b));
-    this.#chain = next.catch((err: unknown) => this.#log(`blocked host: ${(err as Error).message}`));
-    return this.#chain;
+    return this.#serial.run(() => this.#blocked(b));
   }
 
   async #blocked(b: HostBlocked): Promise<void> {

@@ -9,6 +9,7 @@ import { manifestHash } from "../manifests/hash.ts";
 import type { RunRecord } from "../manifests/run.ts";
 import type { ToolSpec } from "../manifests/schema.ts";
 import type { SessionProfile } from "../registry/index.ts";
+import { Serial } from "../util/serial.ts";
 import type { EvalStore, RecordingFile } from "./store.ts";
 import { localDate } from "./store.ts";
 import { isoWithOffset, type ResolvedWindow, resolveWindow } from "./window.ts";
@@ -79,7 +80,7 @@ export interface RecorderOptions {
 export class Recorder {
   readonly #o: RecorderOptions;
   readonly #turnBytes = new WeakMap<object, number>();
-  #chain: Promise<void> = Promise.resolve();
+  readonly #serial = new Serial();
   #toldAt: number | undefined;
 
   constructor(o: RecorderOptions) {
@@ -105,16 +106,16 @@ export class Recorder {
       return undefined;
     }
     return (r) => {
-      const job = () => this.#write(spec, ctx, r);
-      this.#chain = this.#chain.then(job, job).catch((err: unknown) => {
-        this.#log(`recording of ${spec.name} not written: ${(err as Error).message}`);
-      });
+      void this.#serial.run(
+        () => this.#write(spec, ctx, r),
+        (err) => this.#log(`recording of ${spec.name} not written: ${(err as Error).message}`),
+      );
     };
   }
 
   /** Resolves once every queued recording is written (or failed). */
   flush(): Promise<void> {
-    return this.#chain;
+    return this.#serial.idle();
   }
 
   async #write(spec: ToolSpec, ctx: RecordContext, r: RunRecord): Promise<void> {

@@ -37,6 +37,7 @@ import type { AuditLog } from "../audit/index.ts";
 import type { Db } from "../registry/db.ts";
 import { ownerContentMark } from "../registry/index.ts";
 import { secretCheck } from "../replychecks/checks.ts";
+import { Serial } from "../util/serial.ts";
 import { RESEARCH_CARD_LIMITS } from "./model.ts";
 import { questionHash, type ResearchAnswer, type ResearchAsk } from "./researcher.ts";
 
@@ -285,7 +286,7 @@ export class ResearchCards {
   #issued: Array<{ sessionId: string; at: number }> = [];
   /** When the owner last said No to a session's card (the cooldown). */
   readonly #deniedAt = new Map<string, number>();
-  #chain: Promise<void> = Promise.resolve();
+  readonly #serial = new Serial({ onError: (err) => this.#log((err as Error).message) });
 
   constructor(o: ResearchCardsOptions) {
     this.#o = o;
@@ -412,7 +413,7 @@ export class ResearchCards {
   /** A card waiting from now on, sent to the owner's DM. */
   #open(p: Pending): void {
     this.#pending.set(p.cardId, p);
-    this.#enqueue(() => this.#send(p.cardId));
+    void this.#serial.run(() => this.#send(p.cardId));
   }
 
   /**
@@ -519,7 +520,7 @@ export class ResearchCards {
 
   /** Waits for the cards' sends and edits queued so far (tests). */
   idle(): Promise<void> {
-    return this.#chain;
+    return this.#serial.idle();
   }
 
   async #run(p: Pending, by: string): Promise<void> {
@@ -591,7 +592,7 @@ export class ResearchCards {
       undefined,
       by,
     );
-    this.#enqueue(() => this.#resolveCard(p, resolved, outcome));
+    void this.#serial.run(() => this.#resolveCard(p, resolved, outcome));
   }
 
   /** A question's identity in the audit: lengths and hashes, never the text (owner decision). */
@@ -663,11 +664,6 @@ export class ResearchCards {
     } catch (err) {
       this.#log(`owner line not sent: ${(err as Error).message}`);
     }
-  }
-
-  #enqueue(fn: () => Promise<void>): void {
-    const next = this.#chain.then(fn);
-    this.#chain = next.catch((err: unknown) => this.#log((err as Error).message));
   }
 
   #audit(decision: string, refs: Record<string, unknown>, reason?: string, actor = "fushid"): void {

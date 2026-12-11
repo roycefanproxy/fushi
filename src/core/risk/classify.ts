@@ -36,10 +36,11 @@
 // stays: the floor, the `git` rows (destructive pushes, pushes and branch changes outside FUSHI's prefix),
 // `manifest`, `network`, and the command-based `secrets` and `system` rows (Keychain and Kerberos tools,
 // installers, services and settings, `sudo`), which name no path.
-import { basename, dirname, isAbsolute, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { isLoopbackHost, matchesAny } from "../network/hosts.ts";
 import { urlKey } from "../sessions/ruleoftwo.ts";
 import { outsideRunWhy } from "../sessions/writescope.ts";
+import { inside } from "../util/paths.ts";
 import { parseShell, type SimpleCommand, type Word } from "./shell.ts";
 
 /** The URL is one the owner typed in this conversation (`RiskContext.typedUrls`). */
@@ -148,8 +149,6 @@ class Verdict {
     };
   }
 }
-
-const inside = (p: string, dir: string) => p === dir || p.startsWith(dir.endsWith(sep) ? dir : dir + sep);
 
 export function classify(call: ProposedCall, ctx: RiskContext): RiskVerdict {
   const v = new Verdict(ctx.sandboxFiles);

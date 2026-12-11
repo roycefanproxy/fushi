@@ -5,24 +5,12 @@
 // and replaces the file atomically (a temp file in the same folder, fsynced, renamed over it, the file's
 // mode kept). Nothing is written when the result would be invalid: the error names the field. The ACL's
 // hot reload (AclSource, ./load.ts) picks the new file up at the next event by its changed stamp.
-import { randomBytes } from "node:crypto";
-import {
-  closeSync,
-  existsSync,
-  fchmodSync,
-  fsyncSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-  writeSync,
-} from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { type Document, isMap, isSeq, parseDocument } from "yaml";
 import type { z } from "zod";
+import { writeFileAtomic } from "../util/files.ts";
+import { fileStamp } from "../util/time.ts";
 import { stampOf } from "./load.ts";
 import { type Acl, type AclChat, aclSchema, CHAT_HANDLE, PersonaConfig } from "./schema.ts";
 import { ACL_FILE, CONFIG_FILE, type VersionedFile, versionProblem } from "./version.ts";
@@ -76,39 +64,18 @@ export function editYamlFile<T>(
   return { before, after: parsed.data, changed: true };
 }
 
+// The config writers import it from here.
+export { writeFileAtomic };
+
 /**
- * Replaces `file` with `text` atomically: a temp file in the same folder, created with mode `mode` exactly,
- * fsynced, then renamed over it. With `unchangedSince` (the file's stamp when it was read), a file written
- * by anything else meanwhile refuses the rename (ConfigWriteRefused). A failure leaves the old file and no
- * temp file.
+ * For writeFileAtomic's `beforeRename`: a file written by anything else since it was read (its stamp then,
+ * `stamp`) refuses the rename (ConfigWriteRefused).
  */
-export function writeFileAtomic(
-  file: string,
-  text: string | Buffer,
-  mode: number,
-  o: { unchangedSince?: string } = {},
-): void {
-  const tmp = join(dirname(file), `.${basename(file)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
-  try {
-    const fd = openSync(tmp, "wx", mode);
-    try {
-      // The old file's mode exactly: `open`'s mode passes through the umask (077 in a coding sandbox).
-      fchmodSync(fd, mode);
-      if (typeof text === "string") writeSync(fd, text);
-      else writeSync(fd, text);
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    if (o.unchangedSince !== undefined && stampOf(file) !== o.unchangedSince)
+export function unchangedSince(file: string, stamp: string): () => void {
+  return () => {
+    if (stampOf(file) !== stamp)
       throw new ConfigWriteRefused(`${basename(file)} changed while it was being written`);
-    renameSync(tmp, file);
-  } catch (err) {
-    try {
-      unlinkSync(tmp);
-    } catch {}
-    throw err;
-  }
+  };
 }
 
 /** Backups of one kind kept beside a file. */
@@ -120,11 +87,7 @@ export const KEEP_BACKUPS = 10;
  * dot-files out, so a backup never becomes part of the pack).
  */
 export function backupName(file: string, tag: string, now: Date, hidden = false): string {
-  const ts = now
-    .toISOString()
-    .replace(/\.\d+Z$/, "Z")
-    .replace(/[-:]/g, "");
-  return join(dirname(file), `${hidden ? "." : ""}${basename(file)}.pre-${tag}-${ts}.bak`);
+  return join(dirname(file), `${hidden ? "." : ""}${basename(file)}.pre-${tag}-${fileStamp(now)}.bak`);
 }
 
 /**

@@ -32,6 +32,7 @@ import {
   type SkillOffer,
   setOfferCard,
 } from "../registry/index.ts";
+import { Serial } from "../util/serial.ts";
 import type { SourceGit } from "./git.ts";
 import type { ScriptRef } from "./load.ts";
 import { type LockSource, parseSkillEntry, writePin } from "./lock.ts";
@@ -89,7 +90,8 @@ function locationOf(git: string): string {
 
 export class SkillSources {
   readonly #o: SkillSourcesOptions;
-  #chain: Promise<unknown> = Promise.resolve();
+  /** One at a time: checks, pins and materialising never overlap. */
+  readonly #serial = new Serial();
 
   constructor(o: SkillSourcesOptions) {
     this.#o = o;
@@ -97,13 +99,6 @@ export class SkillSources {
 
   #now(): Date {
     return this.#o.now?.() ?? new Date();
-  }
-
-  /** One at a time: checks, pins and materialising never overlap. */
-  #serial<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.#chain.then(fn, fn);
-    this.#chain = run.catch(() => undefined);
-    return run;
   }
 
   #mirror(id: string): string {
@@ -150,7 +145,7 @@ export class SkillSources {
 
   /** Every pin of the lock in force has its snapshot; the problems, for the owner. */
   ensurePinned(): Promise<string[]> {
-    return this.#serial(async () => {
+    return this.#serial.run(async () => {
       const problems: string[] = [];
       for (const [id, commit] of this.#o.lock.current().pins) {
         try {
@@ -180,7 +175,7 @@ export class SkillSources {
    * check`): offered whatever it touches. The line for the owner.
    */
   check(id: string, o: { force?: boolean } = {}): Promise<string> {
-    return this.#serial(async () => {
+    return this.#serial.run(async () => {
       const src = this.#o.config().sources[id];
       if (!src) return `${id}: not a source in the persona config.`;
       const at = this.#now();
@@ -528,7 +523,7 @@ export class SkillSources {
    * for the owner. `offerId`: the card it answers.
    */
   pin(id: string, rev: string, by: string, offerId?: string): Promise<string> {
-    return this.#serial(async () => {
+    return this.#serial.run(async () => {
       const at = this.#now();
       const fail = (why: string) => {
         if (offerId) decideOffer(this.#o.db, offerId, "failed", by, at, why);
@@ -633,7 +628,7 @@ export class SkillSources {
 
   /** Runs `fn` after every check, pin or lock write before it (the lock has one writer at a time). */
   exclusive<T>(fn: () => Promise<T>): Promise<T> {
-    return this.#serial(fn);
+    return this.#serial.run(fn);
   }
 
   /** The source ids in the persona config. */

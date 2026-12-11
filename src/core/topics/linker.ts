@@ -25,6 +25,7 @@ import {
   openSessionOfEpisode,
 } from "../registry/index.ts";
 import { offers, othersAsk, profileDef, type SessionProfile } from "../sessions/profile-registry.ts";
+import { Serial } from "../util/serial.ts";
 import {
   type AlertKeys,
   DEFAULT_WINDOW_MS,
@@ -314,7 +315,7 @@ function words(text: string): Set<string> {
 export class TopicLinker {
   readonly #o: TopicLinkerOptions;
   readonly #now: () => Date;
-  #chain: Promise<void> = Promise.resolve();
+  readonly #serial = new Serial();
   #capNoticeAt = 0;
   /** `/fushi topics` numbering: the last list's topic IDs. */
   #list: string[] = [];
@@ -333,9 +334,9 @@ export class TopicLinker {
   async idle(): Promise<void> {
     let c: Promise<void>;
     do {
-      c = this.#chain;
+      c = this.#serial.idle();
       await c;
-    } while (c !== this.#chain);
+    } while (c !== this.#serial.idle());
   }
 
   // ─── messages ──────────────────────────────────────────────────────────────
@@ -1955,8 +1956,8 @@ export class TopicLinker {
   #say(text: string, notice?: { topicId: string; kind: "link" | "merge"; ref: string }): void {
     const owner = this.#o.owner;
     if (!owner) return;
-    this.#chain = this.#chain
-      .then(async () => {
+    void this.#serial.run(
+      async () => {
         const r = await owner.send({ form: "text", text });
         if (r.ok && notice)
           recordNotice(this.#o.db, {
@@ -1966,8 +1967,9 @@ export class TopicLinker {
             at: this.#now(),
           });
         if (!r.ok) this.#o.log?.(`topics: notice not sent: ${r.reason}`);
-      })
-      .catch((err: unknown) => this.#o.log?.(`topics: notice failed: ${(err as Error).message}`));
+      },
+      (err) => this.#o.log?.(`topics: notice failed: ${(err as Error).message}`),
+    );
   }
 
   async #card(
@@ -1999,11 +2001,7 @@ export class TopicLinker {
       bindCardToken(this.#o.db, last.token, r.sent.messageId);
       setCardMessage(this.#o.db, cardId, r.sent.chatId, r.sent.messageId);
     };
-    const next = this.#chain
-      .then(run)
-      .catch((err: unknown) => this.#o.log?.(`topics: card failed: ${(err as Error).message}`));
-    this.#chain = next;
-    await next;
+    await this.#serial.run(run, (err) => this.#o.log?.(`topics: card failed: ${(err as Error).message}`));
   }
 
   async #resolveCard(c: TopicCardRow, resolved: string): Promise<void> {

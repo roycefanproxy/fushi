@@ -8,6 +8,7 @@
 import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { fileStamp } from "../util/time.ts";
 import { codeFloor, MIGRATIONS, type Migration } from "./migrations.ts";
 
 export class RegistryError extends Error {
@@ -140,10 +141,7 @@ export function backupRegistry(
   at: Date = new Date(),
 ): string {
   ensurePrivateDir(b.dir);
-  const ts = at
-    .toISOString()
-    .replace(/[-:]/g, "")
-    .replace(/\.\d+Z$/, "Z");
+  const ts = fileStamp(at);
   const label = b.label.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 60);
   let file = join(b.dir, `${ts}-pre-${label}.sqlite`);
   for (let i = 1; existsSync(file); i++) file = join(b.dir, `${ts}-pre-${label}-${i}.sqlite`);

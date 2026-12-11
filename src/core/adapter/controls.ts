@@ -38,6 +38,9 @@ import {
   setControlsCardPlacement,
   setControlsCardShown,
 } from "../registry/index.ts";
+import { Serial } from "../util/serial.ts";
+import { hhmm } from "../util/time.ts";
+import { every } from "../util/timers.ts";
 import { bindCardToken, issueCardToken } from "./cards.ts";
 import type { CardToken, ChatAdapter, ControlsState, OutboundMessage } from "./contract.ts";
 import type { ChatOut } from "./membership.ts";
@@ -88,9 +91,6 @@ export interface ControlsView {
   /** ISO 8601: when a newer card replaced this one (state `replaced`). */
   replacedAt?: string;
 }
-
-const hhmm = (d: Date) =>
-  `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 
 /** `1 working · 1 waiting for you · 2 warm` (zero parts left out), or `nothing in progress`. */
 export function sessionsLine(c: Partial<SessionCounts> = {}): string {
@@ -164,7 +164,7 @@ export class ControlsCard {
   readonly #clock: () => number;
   readonly #setTimer: (fn: () => void, ms: number) => unknown;
   readonly #clearTimer: (handle: unknown) => void;
-  #chain: Promise<void> = Promise.resolve();
+  readonly #serial = new Serial({ onError: (err) => this.#log(`failed: ${(err as Error).message}`) });
   /** The pending coalesced refresh. */
   #timer: unknown;
   /** When this process last sent or edited each card, by message ID (`clock`); older than the interval pruned. */
@@ -209,12 +209,12 @@ export class ControlsCard {
    * place. A post while the owner's DM is unknown goes to the owner's ID and records the DM.
    */
   ensure(): Promise<void> {
-    return this.#serial(() => this.#ensure());
+    return this.#serial.run(() => this.#ensure());
   }
 
   /** Now: edits the card in place when what it shows changed (posts this process's card if there is none). */
   refresh(): Promise<void> {
-    return this.#serial(() => this.#refresh(false));
+    return this.#serial.run(() => this.#refresh(false));
   }
 
   /**
@@ -230,7 +230,7 @@ export class ControlsCard {
     if (this.#timer !== undefined) return;
     this.#timer = this.#setTimer(() => {
       this.#timer = undefined;
-      if (!this.#closed) void this.#serial(() => this.#due());
+      if (!this.#closed) void this.#serial.run(() => this.#due());
     }, this.#wait());
   }
 
@@ -269,7 +269,7 @@ export class ControlsCard {
    * CONTROLS_REPOST_RETRY_MS later.
    */
   repost(hold?: ControlsHold): Promise<void> {
-    return this.#serial(async () => {
+    return this.#serial.run(async () => {
       try {
         if (!this.#closed) await this.#repost();
       } finally {
@@ -300,7 +300,7 @@ export class ControlsCard {
     const deadline = new Promise<"late">((resolve) => {
       expire = this.#setTimer(() => resolve("late"), deadlineMs);
     });
-    const work = this.#serial(async () => {
+    const work = this.#serial.run(async () => {
       const adapter = this.#usable();
       const rec = controlsCard(this.#o.db);
       if (!adapter || !rec || rec.personId !== this.#o.acl().owner.id) return;
@@ -320,15 +320,7 @@ export class ControlsCard {
 
   /** Re-issues the card's button before its token expires; returns the stop function. */
   renewEvery(ms: number = CONTROLS_RENEW_MS): () => void {
-    const timer = setInterval(() => void this.#serial(() => this.#refresh(true)), ms);
-    timer.unref();
-    return () => clearInterval(timer);
-  }
-
-  #serial(fn: () => Promise<void>): Promise<void> {
-    const next = this.#chain.then(fn).catch((err: unknown) => this.#log(`failed: ${(err as Error).message}`));
-    this.#chain = next;
-    return next;
+    return every(ms, () => this.#refresh(true), { serial: this.#serial });
   }
 
   #platformInterval(adapter: ChatAdapter | undefined): number {
@@ -427,7 +419,7 @@ export class ControlsCard {
     if (this.#closed || this.#retry !== undefined) return;
     this.#retry = this.#setTimer(() => {
       this.#retry = undefined;
-      if (!this.#closed) void this.#serial(() => this.#retryRepost());
+      if (!this.#closed) void this.#serial.run(() => this.#retryRepost());
     }, CONTROLS_REPOST_RETRY_MS);
   }
 

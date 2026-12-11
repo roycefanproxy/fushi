@@ -17,7 +17,7 @@ import {
   realpathSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
 import { z } from "zod";
@@ -35,6 +35,8 @@ import {
   type ToolSpec,
 } from "../manifests/schema.ts";
 import { secretValueReason } from "../process/envshape.ts";
+import { lstatOf } from "../util/files.ts";
+import { insideAny } from "../util/paths.ts";
 import { cutAt, visibleName } from "./card.ts";
 import { Policy, PolicyFile, usesOldRoomsKey } from "./policy.ts";
 import { fenced, NOTICE_NOT_TO_FUSHI } from "./refusal-notice.ts";
@@ -446,7 +448,7 @@ function stagePack(name: string, o: Loading): Staged {
       });
     for (const t of parsed) {
       const program = t.command[0] ?? "";
-      if (program.includes("/") && (!isAbsolute(program) || inside(resolve(program), noProgramIn)))
+      if (program.includes("/") && (!isAbsolute(program) || insideAny(resolve(program), noProgramIn)))
         throw new PackRefused(
           `${path}: ${t.name} runs a program from inside a pack or a source (run a script with an interpreter: python3 -I {source:<id>}/…)`,
           "tools-program",
@@ -818,21 +820,6 @@ const clip = (s: string, n: number) => (s.length <= n ? s : `${s.slice(0, n - 1)
 
 function* executables(dir: string, paths: Iterable<string>): Generator<string> {
   for (const p of paths) if (((lstatOf(join(dir, p))?.mode ?? 0) & 0o111) !== 0) yield p;
-}
-
-function inside(path: string, roots: readonly string[]): boolean {
-  return roots.some((r) => {
-    const rel = relative(resolve(r), path);
-    return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
-  });
-}
-
-function lstatOf(p: string) {
-  try {
-    return lstatSync(p);
-  } catch {
-    return undefined;
-  }
 }
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;

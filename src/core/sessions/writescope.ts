@@ -9,8 +9,7 @@
 // hooks, a program on the owner's PATH): never writable from a session, for any profile, and never granted.
 import { type Dirent, lstatSync, readdirSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
-
-const inside = (p: string, dir: string) => p === dir || p.startsWith(dir.endsWith(sep) ? dir : dir + sep);
+import { inside } from "../util/paths.ts";
 
 /** Shell start-up and login files under the home folder: each runs when the owner opens a shell. */
 export const SHELL_STARTUP = [

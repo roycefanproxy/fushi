@@ -12,6 +12,7 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import type { Secrets } from "../secrets/file.ts";
 import { type ProfileMark, profileDef, type SessionProfile } from "../sessions/profile-registry.ts";
+import { every } from "../util/timers.ts";
 import type { Dropped, EnvReport } from "./envreport.ts";
 import { anyGlob, credentialName, neverPassed, secretValueReason } from "./envshape.ts";
 
@@ -199,7 +200,7 @@ export class ShellEnv {
   #told = false;
   #stamp = "";
   #shell = "";
-  #timer: NodeJS.Timeout | undefined;
+  #stopTimer: (() => void) | undefined;
   #busy: Promise<void> | undefined;
 
   constructor(options: ShellEnvOptions) {
@@ -269,14 +270,13 @@ export class ShellEnv {
   /** Captures now, then checks the shell's files every minute. */
   start(): Promise<void> {
     this.stop();
-    this.#timer = setInterval(() => void this.refresh(), this.#o.checkEveryMs ?? 60_000);
-    this.#timer.unref?.();
+    this.#stopTimer = every(this.#o.checkEveryMs ?? 60_000, () => this.refresh());
     return this.refresh(true);
   }
 
   stop(): void {
-    if (this.#timer) clearInterval(this.#timer);
-    this.#timer = undefined;
+    this.#stopTimer?.();
+    this.#stopTimer = undefined;
   }
 
   #filtered(): { passed: Record<string, string>; dropped: Dropped[] } | undefined {

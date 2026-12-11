@@ -32,6 +32,7 @@ import type { ToolSpec } from "../manifests/schema.ts";
 import { HandlerError } from "../protocol/server.ts";
 import type { Db } from "../registry/index.ts";
 import { parseInstall } from "../sessions/install.ts";
+import { Serial } from "../util/serial.ts";
 import { type Brief, type BriefAction, CHANGE_HELP, changeBrief, parseBrief } from "./brief.ts";
 import { actionHash } from "./hash.ts";
 import type { Approvals, GroupRequestAction, JobAction, PublishShown } from "./store.ts";
@@ -172,7 +173,7 @@ interface CardRef {
 export class ApprovalDesk {
   readonly #o: ApprovalDeskOptions;
   readonly #now: () => Date;
-  #chain: Promise<void> = Promise.resolve();
+  readonly #serial = new Serial({ onError: (err) => this.#log((err as Error).message) });
   /** Approved group requests whose tool is running, by approval ID. */
   readonly #running = new Map<string, { sessionId: string; abort: AbortController }>();
   readonly #off: () => void;
@@ -182,14 +183,14 @@ export class ApprovalDesk {
     this.#o = options;
     this.#now = options.now ?? (() => new Date());
     this.#off = options.approvals.listen({
-      requested: (a) => void this.#enqueue(() => this.#requested(a)),
+      requested: (a) => void this.#serial.run(() => this.#requested(a)),
       resolved: (a) => {
         if (a.kind === "job") {
           // Create first, then the card shows what it made ("✓ Created j1 · next run …").
-          void this.#enqueue(async () => this.#showOutcome(a, this.#jobOutcome(a)));
+          void this.#serial.run(async () => this.#showOutcome(a, this.#jobOutcome(a)));
           return;
         }
-        void this.#enqueue(() => this.#showOutcome(a));
+        void this.#serial.run(() => this.#showOutcome(a));
         void this.#followUp(a).catch((err: unknown) =>
           this.#log(`${a.approvalId}: ${(err as Error).message}`),
         );
@@ -205,7 +206,7 @@ export class ApprovalDesk {
 
   /** Waits for the card sends and edits queued so far. */
   idle(): Promise<void> {
-    return this.#chain;
+    return this.#serial.idle();
   }
 
   // ---- The group profile's asks ----
@@ -393,7 +394,7 @@ export class ApprovalDesk {
 
   /** The chat adapter (re)connected: the cards still owed go out, and failed edits are made. */
   connected(): Promise<void> {
-    return this.#enqueue(async () => {
+    return this.#serial.run(async () => {
       for (const a of this.#o.approvals.pending()) if (!this.#card(a.approvalId)) await this.#send(a);
       const since = new Date(this.#now().getTime() - EDIT_RETRY_WINDOW_MS).toISOString();
       const rows = this.#o.db
@@ -992,12 +993,6 @@ export class ApprovalDesk {
     } catch (err) {
       this.#log(`owner DM: ${(err as Error).message}`);
     }
-  }
-
-  #enqueue(fn: () => Promise<void>): Promise<void> {
-    const next = this.#chain.then(fn);
-    this.#chain = next.catch((err: unknown) => this.#log((err as Error).message));
-    return this.#chain;
   }
 
   #audit(

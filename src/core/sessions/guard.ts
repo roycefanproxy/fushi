@@ -66,8 +66,9 @@ import {
   webFetchHost,
 } from "../risk/classify.ts";
 import type { ToolAllow, ToolCall, ToolDeny, ToolHooks, ToolRan, ToolWait } from "../runtime/port.ts";
+import { inside } from "../util/paths.ts";
 import { describeToolCall } from "./activity.ts";
-import { type FileScope, fileScopeViolation, inside, realPathOf } from "./fspaths.ts";
+import { type FileScope, fileScopeViolation, realPathOf } from "./fspaths.ts";
 import { profileDef } from "./profile-registry.ts";
 import type { SubagentTools } from "./profiles.ts";
 import { grantFolderFor, neverWritableWhy } from "./writescope.ts";

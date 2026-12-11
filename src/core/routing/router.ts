@@ -96,6 +96,8 @@ import {
 import type { TopicMessage, TopicPrep } from "../topics/linker.ts";
 import { topicRequest } from "../topics/linker.ts";
 import { type AlertKeys, ruleAnchor, type TopicPolicy } from "../topics/policy.ts";
+import { KeyedSerial } from "../util/serial.ts";
+import { every } from "../util/timers.ts";
 import { type AnchorPattern, extractAnchors } from "./anchors.ts";
 import {
   CHAT_IDLE_MINUTES,
@@ -341,12 +343,12 @@ export function askQuestion(p: {
 export class ChatRouter implements Router {
   readonly #o: ChatRouterOptions;
   readonly #now: () => Date;
-  readonly #chains = new Map<string, Promise<unknown>>();
+  readonly #serial = new KeyedSerial();
   #modelRunning = 0;
   /** What the Linker found before a message was placed, for its `routed` call after (by dedup ID). */
   readonly #topicPending = new Map<string, { m: TopicMessage; prep: TopicPrep }>();
   readonly #modelWaiting: Array<() => void> = [];
-  #timer: unknown;
+  #stopTimer: (() => void) | undefined;
 
   constructor(options: ChatRouterOptions) {
     this.#o = options;
@@ -364,7 +366,7 @@ export class ChatRouter implements Router {
 
   /** Routes one message; messages of one chat are routed one at a time, in arrival order. */
   handle(message: RoutedMessage): Promise<RouteResult> {
-    return this.#serial(message.event.chatId, async () => {
+    return this.#serial.run(message.event.chatId, async () => {
       const r = await this.#route(message);
       const pending = this.#topicPending.get(message.event.dedupId);
       this.#topicPending.delete(message.event.dedupId);
@@ -389,9 +391,11 @@ export class ChatRouter implements Router {
       (dedupId !== undefined ? decisionOfEpisodeMessage(this.#o.db, s.episodeId, dedupId) : undefined) ??
       lastDecisionOfEpisode(this.#o.db, s.episodeId);
     if (!last) return "Nothing to move: no message was routed to this thread.";
-    void this.#serial(s.chatId, () => this.#correct(last, reason, undefined)).catch((err: unknown) =>
-      this.#log(`router: correction in ${s.chatId} failed: ${(err as Error).message}`),
-    );
+    void this.#serial
+      .run(s.chatId, () => this.#correct(last, reason, undefined))
+      .catch((err: unknown) =>
+        this.#log(`router: correction in ${s.chatId} failed: ${(err as Error).message}`),
+      );
     return "Noted: the message goes to the thread it belongs to. Don't answer it here.";
   }
 
@@ -435,29 +439,25 @@ export class ChatRouter implements Router {
 
   async #sweepAsks(): Promise<void> {
     const chats = new Set(expiredAsks(this.#o.db, this.#now()).map((a) => a.chatId));
-    for (const chatId of chats) await this.#serial(chatId, () => this.#flushExpired(chatId));
+    for (const chatId of chats) await this.#serial.run(chatId, () => this.#flushExpired(chatId));
   }
 
   /** Checks expired asks every 15 s and sweeps everything every minute, until `stop()`. */
   start(): void {
-    const set =
-      this.#o.setTimer ??
-      ((fn: () => void, ms: number) => {
-        const t = setInterval(fn, ms);
-        t.unref?.();
-        return t;
-      });
     let tick = 0;
-    this.#timer = set(() => {
-      const run = tick++ % FULL_SWEEP_EVERY === 0 ? this.sweep() : this.#sweepAsks();
-      run.catch((err: unknown) => this.#log(`router: sweep failed: ${(err as Error).message}`));
-    }, TICK_MS);
+    this.#stopTimer = every(
+      TICK_MS,
+      () => {
+        const run = tick++ % FULL_SWEEP_EVERY === 0 ? this.sweep() : this.#sweepAsks();
+        run.catch((err: unknown) => this.#log(`router: sweep failed: ${(err as Error).message}`));
+      },
+      { setInterval: this.#o.setTimer, clearInterval: this.#o.clearTimer },
+    );
   }
 
   stop(): void {
-    if (this.#timer === undefined) return;
-    (this.#o.clearTimer ?? ((h) => clearInterval(h as ReturnType<typeof setInterval>)))(this.#timer);
-    this.#timer = undefined;
+    this.#stopTimer?.();
+    this.#stopTimer = undefined;
   }
 
   // ---- The order (walkthrough §3) ----
@@ -1872,17 +1872,6 @@ export class ChatRouter implements Router {
       turn: { ...held.turn, text: `${held.turn.text}\n\n(${note})` },
       at: answer.at,
     };
-  }
-
-  #serial<T>(chatId: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.#chains.get(chatId) ?? Promise.resolve();
-    const next = prev.then(fn, fn);
-    const tail = next.catch(() => undefined);
-    this.#chains.set(chatId, tail);
-    void tail.then(() => {
-      if (this.#chains.get(chatId) === tail) this.#chains.delete(chatId);
-    });
-    return next;
   }
 
   #id(kind: "episode" | "ask"): string {

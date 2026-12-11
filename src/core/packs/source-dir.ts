@@ -14,12 +14,13 @@
 // (both a fixed, bounded pattern); the install card loads the whole pack. When the top holds no pack.yaml
 // naming the pack, the subfolders `<name>` and `packs/<name>` are tried. What a check says to a session is
 // fushid's own wording: no name or text from the folder.
-import { lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { readlinkSync, realpathSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { parse } from "yaml";
 import type { PersonaConfig } from "../config/schema.ts";
 import { isPackVersion, PACK_VERSION_MAX } from "../manifests/schema.ts";
+import { lstatOf } from "../util/files.ts";
 import { readBounded } from "./load.ts";
 import type { SnapshotInfo } from "./sources.ts";
 
@@ -313,14 +314,6 @@ function subfolderHolding(dir: string, name: string): { sub: string; version: st
       return { sub, version: m.version };
   }
   return undefined;
-}
-
-function lstatOf(p: string): ReturnType<typeof lstatSync> | undefined {
-  try {
-    return lstatSync(p);
-  } catch {
-    return undefined;
-  }
 }
 
 /**

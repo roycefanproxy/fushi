@@ -41,6 +41,8 @@ import {
 } from "../registry/index.ts";
 import { realPathOf } from "../sessions/fspaths.ts";
 import { grantRefusal } from "../sessions/writescope.ts";
+import { tilde } from "../util/paths.ts";
+import { Serial } from "../util/serial.ts";
 
 export const GRANT_CHOICES = ["session", "always", "trusted", "deny"] as const;
 export type GrantChoice = (typeof GRANT_CHOICES)[number];
@@ -111,7 +113,7 @@ export class WriteGrants {
     string,
     { outcome: Promise<GrantDecision>; resolve: (d: GrantDecision) => void }
   >();
-  #chain: Promise<void> = Promise.resolve();
+  readonly #serial = new Serial({ onError: (err) => this.#log((err as Error).message) });
 
   constructor(options: WriteGrantsOptions) {
     this.#o = options;
@@ -208,7 +210,7 @@ export class WriteGrants {
       target: a.target,
       source: a.source,
     });
-    this.#enqueue(() => this.#send(requestId));
+    void this.#serial.run(() => this.#send(requestId));
     return { requestId, outcome };
   }
 
@@ -459,11 +461,6 @@ export class WriteGrants {
     }
   }
 
-  #enqueue(fn: () => Promise<void>): void {
-    const next = this.#chain.then(fn);
-    this.#chain = next.catch((err: unknown) => this.#log((err as Error).message));
-  }
-
   #audit(
     kind: string,
     decision: string,
@@ -477,11 +474,6 @@ export class WriteGrants {
   #log(message: string): void {
     this.#o.log?.(`write grants: ${message}`);
   }
-}
-
-/** `path` with the home folder shown as `~`. */
-export function tilde(path: string, home: string): string {
-  return path === home ? "~" : path.startsWith(`${home}/`) ? `~${path.slice(home.length)}` : path;
 }
 
 function card(req: GrantRequest, home: string, token: CardToken): OutboundMessage & { form: "approval" } {

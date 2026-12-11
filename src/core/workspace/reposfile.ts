@@ -7,10 +7,8 @@
 //   - re-parses what it wrote and diffs it against what it meant: exactly the intended change and nothing
 //     else (a new entry has `allow: read` and no `setup`, `writable` or `hosts`). Anything else puts the
 //     old file back and refuses.
-import { randomBytes } from "node:crypto";
 import {
   closeSync,
-  fchmodSync,
   fsyncSync,
   openSync,
   readFileSync,
@@ -24,6 +22,8 @@ import { isDeepStrictEqual } from "node:util";
 import { isMap, isSeq, parse, parseDocument } from "yaml";
 import { stampOf } from "../config/load.ts";
 import { RepoRegistry } from "../config/schema.ts";
+import { ConfigWriteRefused, unchangedSince } from "../config/write.ts";
+import { writeFileAtomic } from "../util/files.ts";
 
 /** A new entry fushid writes: read only, owner-only, nothing that runs or widens a sandbox. */
 export interface NewRepoEntry {
@@ -176,26 +176,12 @@ export function writeRepos(file: string, c: RepoChange, o: { expectStamp?: strin
     const i = checked.error.issues[0];
     return { ok: false, reason: `${i?.path.join(".") || "repos"}: ${i?.message ?? "invalid"}` };
   }
-  const tmp = join(dirname(file), `.${basename(file)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
   try {
-    const fd = openSync(tmp, "wx", mode);
-    try {
-      fchmodSync(fd, mode);
-      writeSync(fd, out);
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
     // Compare and swap: nothing else wrote the file while this edit was made.
-    if (stampOf(file) !== stamp) {
-      unlinkSync(tmp);
-      return { ok: false, reason: "repos.yaml changed while it was being written: ask again" };
-    }
-    renameSync(tmp, file);
+    writeFileAtomic(file, out, mode, { beforeRename: unchangedSince(file, stamp) });
   } catch (err) {
-    try {
-      unlinkSync(tmp);
-    } catch {}
+    if (err instanceof ConfigWriteRefused)
+      return { ok: false, reason: "repos.yaml changed while it was being written: ask again" };
     return { ok: false, reason: `repos.yaml couldn't be written: ${(err as Error).message}` };
   }
   // Read back: exactly what was meant, else the old file goes back.

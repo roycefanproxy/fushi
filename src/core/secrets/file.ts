@@ -1,16 +1,6 @@
 // M0 secret store (T3): an owner-only file, never passed into a session's environment.
-import { randomBytes } from "node:crypto";
-import {
-  chmodSync,
-  lstatSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  type Stats,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
-import { basename, join } from "node:path";
+import { chmodSync, mkdirSync, readFileSync } from "node:fs";
+import { lstatOf, writeFileAtomic } from "../util/files.ts";
 
 export class SecretsError extends Error {
   override name = "SecretsError";
@@ -105,17 +95,7 @@ export function writeSecret(dir: string, file: string, name: string, value: stri
   });
   if (at === -1) lines.push(line);
   else lines[at] = line;
-  const tmp = join(dir, `.${basename(file)}.${randomBytes(6).toString("hex")}.tmp`);
-  try {
-    writeFileSync(tmp, `${lines.join("\n")}\n`, { mode: 0o600, flag: "wx" });
-    chmodSync(tmp, 0o600);
-    renameSync(tmp, file);
-  } catch (err) {
-    try {
-      unlinkSync(tmp);
-    } catch {}
-    throw err;
-  }
+  writeFileAtomic(file, `${lines.join("\n")}\n`, 0o600, { fsync: false });
 }
 
 /**
@@ -155,14 +135,6 @@ function dropRule(secrets: Secrets): (key: string, value: string) => "name" | "v
     if (names.has(upper) || upper.startsWith("FUSHI_SECRET_")) return "name";
     return values.some((v) => value.includes(v)) ? "value" : undefined;
   };
-}
-
-function lstatOf(path: string): Stats | undefined {
-  try {
-    return lstatSync(path);
-  } catch {
-    return undefined;
-  }
 }
 
 function octal(mode: number): string {
