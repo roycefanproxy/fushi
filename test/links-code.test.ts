@@ -952,6 +952,176 @@ describe("links inside code (safeguards §2.5)", () => {
     }
   });
 
+  it("a read link is kept only as a URL parser writes it, with nothing after it an autolinker takes in", () => {
+    // Review (on main before #65 too): the comparison resolved dot segments, so a link that reaches a read URL
+    // only once normalised was kept as written, and a fetcher that sends the raw path, or an autolinker that
+    // ends the link at the `,`, sends `SECRET` to the read host, which may be the page the session fetched.
+    const read = new Set([...READ, "https://docs.example.org/a", "https://docs.example.org/p(1"]);
+    const defanged: Array<[string, string]> = [
+      ["see https://docs.example.org/SECRET/../a", "see hxxps://docs[.]example[.]org/SECRET/../a"],
+      ["see https://docs.example.org/SECRET,/../a", "see hxxps://docs[.]example[.]org/SECRET,/../a"],
+      ["see https://docs.example.org/SECRET/%2e%2e/a", "see hxxps://docs[.]example[.]org/SECRET/%2e%2e/a"],
+      ["see https://docs.example.org/SECRET/%2E%2e/a", "see hxxps://docs[.]example[.]org/SECRET/%2E%2e/a"],
+      ["see https://docs.example.org/./a", "see hxxps://docs[.]example[.]org/./a"],
+      ["see https://docs.example.org/SECRET//../../a", "see hxxps://docs[.]example[.]org/SECRET//../../a"],
+      // A backslash is a `/` to a URL parser.
+      ["see https://docs.example.org\\a", "see hxxps://docs[.]example[.]org\\a"],
+      ["see https://docs.example.org/SECRET\\..\\a", "see hxxps://docs[.]example[.]org/SECRET\\..\\a"],
+      ["see https:\\\\docs.example.org\\a", "see https:\\\\docs[.]example[.]org\\a"],
+      // A default port, and a scheme or host in another case.
+      ["see https://docs.example.org:443/a", "see hxxps://docs[.]example[.]org:443/a"],
+      ["see https://DOCS.example.org/a", "see hxxps://DOCS[.]example[.]org/a"],
+      ["see HTTPS://docs.example.org/a", "see hxxps://docs[.]example[.]org/a"],
+      // Bare hosts the same.
+      ["see docs.example.org/SECRET/../a", "see docs[.]example[.]org/SECRET/../a"],
+      ["see DOCS.example.org/a", "see DOCS[.]example[.]org/a"],
+      // A doubled `/` is another URL, which was held already.
+      ["see https://docs.example.org//a", "see hxxps://docs[.]example[.]org//a"],
+      // Where the core's link ends but marked's and micromark's autolinkers read on (markdown-it's too, after a
+      // `'` or a backtick), so they link `SECRET` with it; after a `)` only sentence marks may follow.
+      ["see https://docs.example.org/a)SECRET", "see hxxps://docs[.]example[.]org/a)SECRET"],
+      ["see https://docs.example.org/a),SECRET", "see hxxps://docs[.]example[.]org/a),SECRET"],
+      ['see https://docs.example.org/a"SECRET', 'see hxxps://docs[.]example[.]org/a"SECRET'],
+      ["see https://docs.example.org/a'SECRET", "see hxxps://docs[.]example[.]org/a'SECRET"],
+      ["see https://docs.example.org/a]SECRET", "see hxxps://docs[.]example[.]org/a]SECRET"],
+      ["see https://docs.example.org/a>SECRET", "see hxxps://docs[.]example[.]org/a>SECRET"],
+      ["see https://docs.example.org/a`SECRET", "see hxxps://docs[.]example[.]org/a`SECRET"],
+      ["see docs.example.org/a)SECRET", "see docs[.]example[.]org/a)SECRET"],
+      ["see docs.example.org\\SECRET", "see docs[.]example[.]org\\SECRET"],
+      // A space only JavaScript's `\s` takes for one: GFM's whitespace is ASCII, so its autolinks may read on.
+      ["see https://docs.example.org/a SECRET", "see hxxps://docs[.]example[.]org/a SECRET"],
+      ["see https://docs.example.org/a　SECRET", "see hxxps://docs[.]example[.]org/a　SECRET"],
+      // A `)` closes a `(` in the link for the autolinkers, which then link `/p(1)`, a URL not read.
+      ["see https://docs.example.org/p(1) now", "see hxxps://docs[.]example[.]org/p(1) now"],
+    ];
+    const kept = [
+      "see https://docs.example.org/a",
+      "see https://docs.example.org/a now",
+      "see https://docs.example.org/a\nnext",
+      "see https://docs.example.org",
+      "see https://docs.example.org/",
+      "see https://blog.example.org/post",
+      "see docs.example.org/a now",
+      "see docs.example.org, then",
+      "see https://docs.example.org/p(1 now",
+      // Closing marks the autolinkers leave out.
+      "the post (https://docs.example.org/a)",
+      "(see https://docs.example.org/a).",
+      "(see https://docs.example.org/a), then",
+      '"https://docs.example.org/a".',
+      "'https://docs.example.org/a'",
+    ];
+    for (const [input, want] of defanged)
+      for (const linksInCode of [true, false]) {
+        const out = heldLinks(input, read, undefined, { linksInCode }).text;
+        assert.equal(out, want, JSON.stringify(input));
+        assert.equal(heldAlready(out, read), true, JSON.stringify(out));
+      }
+    for (const input of kept)
+      for (const linksInCode of [true, false])
+        assert.equal(heldLinks(input, read, undefined, { linksInCode }).text, input, JSON.stringify(input));
+    // A query is left out of the comparison, as before: kept with it, and without it once §3's strip has run.
+    const q = "see https://docs.example.org/a?x=1";
+    assert.equal(heldLinks(q, read).text, q);
+    assert.equal(heldLinks(stripLinkQueries(q).text, read).text, "see https://docs.example.org/a");
+    assert.equal(
+      heldLinks("see https://docs.example.org/SECRET/../a?x=1", read).text.startsWith("see hxxps"),
+      true,
+    );
+    // A markdown link shown as `text (URL)` keeps a read URL; a dot segment in it doesn't.
+    assert.equal(
+      heldLinks("[the post](https://docs.example.org/a)", read).text,
+      "the post (https://docs.example.org/a)",
+    );
+    assert.equal(
+      heldLinks("[the post](https://docs.example.org/SECRET/../a)", read).text,
+      "the post (hxxps://docs[.]example[.]org/SECRET/../a)",
+    );
+    // Inside code: left as written where code is left alone; held, as the strict copy shows it, where code is
+    // prose, since a plain-text autolinker takes the backtick in.
+    const c = "see `https://docs.example.org/a` now";
+    assert.equal(heldLinks(c, read, undefined, { linksInCode: false }).text, c);
+    assert.equal(heldLinks(c, read).text, "see `hxxps://docs[.]example[.]org/a` now");
+    // An adapter's own link the session read is kept only as written too.
+    const intra = (t: string) => t.match(/\bintra\/\S+/g) ?? [];
+    const own = new Set(["https://intra/a"]);
+    assert.equal(heldLinks("open intra/a", own, intra).text, "open intra/a");
+    assert.equal(heldLinks("open intra/SECRET/../a", own, intra).text, "open intra[/]SECRET[/]..[/]a");
+  });
+
+  it("a read link keeps its autolink brackets, emphasis and sentence mark; data glued after them is held", () => {
+    // Review of #66: main kept these shapes, and every renderer links exactly the URL read in them.
+    const read = new Set([...READ, "https://docs.example.org/a"]);
+    const kept = [
+      // An autolink links what is between its brackets.
+      "see <https://docs.example.org/a> next",
+      "see <https://docs.example.org>",
+      "see <https://docs.example.org/>",
+      "see <docs.example.org>",
+      "(see <https://docs.example.org/a>)",
+      "see <https://docs.example.org/a>.",
+      // Emphasis: a run of `*` around a link, `~~` around a bare host; after a closing mark, any run.
+      "see **docs.example.org** next",
+      "see **https://docs.example.org/a** next",
+      "see *https://docs.example.org/a*",
+      "see ***docs.example.org***",
+      "see ~~docs.example.org~~",
+      "(**https://docs.example.org/a**)",
+      "see **https://docs.example.org/a**.",
+      "**see docs.example.org**",
+      // A sentence ending on the link: the finders take its mark into the link; it isn't the link's.
+      "see https://docs.example.org/.",
+      "see https://docs.example.org: the docs",
+      "see https://docs.example.org/a.",
+      "see https://docs.example.org/a, then",
+      "see docs.example.org.",
+      "see docs.example.org/a...",
+      "see https://docs.example.org/a!",
+    ];
+    for (const input of kept)
+      for (const linksInCode of [true, false])
+        assert.equal(heldLinks(input, read, undefined, { linksInCode }).text, input, JSON.stringify(input));
+    assert.equal(
+      heldLinks("**[the post](https://docs.example.org/a)**", read).text,
+      "**the post (https://docs.example.org/a)**",
+    );
+    // Data after the new tails, or marks a renderer takes into the link (markdown-it links `/a_`, `/a~~`,
+    // `/a:`, `/a**:`, `/a?` of `/a?!`, `/a.` of `/a.)`, an unpartnered `/a**`; marked links `/a>` after an
+    // escaped `\<`), is held.
+    const defanged: Array<[string, string]> = [
+      ["see <https://docs.example.org/a>SECRET", "see <hxxps://docs[.]example[.]org/a>SECRET"],
+      ["see \\<https://docs.example.org/a>", "see \\<hxxps://docs[.]example[.]org/a>"],
+      ["see https://docs.example.org/a>", "see hxxps://docs[.]example[.]org/a>"],
+      ["see <https://docs.example.org/a>>", "see <hxxps://docs[.]example[.]org/a>>"],
+      ["see **https://docs.example.org/a**SECRET", "see **hxxps://docs[.]example[.]org/a**SECRET"],
+      ["see **https://docs.example.org/a**.SECRET", "see **hxxps://docs[.]example[.]org/a**.SECRET"],
+      ["see https://docs.example.org/a** next", "see hxxps://docs[.]example[.]org/a** next"],
+      // A run glued to the text before pairs with an earlier one, and markdown-it links the last `**`.
+      ["a**b**docs.example.org/a** next", "a**b**docs[.]example[.]org/a** next"],
+      ["see _https://docs.example.org/a_", "see _hxxps://docs[.]example[.]org/a_"],
+      ["see ~~https://docs.example.org/a~~", "see ~~hxxps://docs[.]example[.]org/a~~"],
+      ["see ~~https://docs.example.org~~", "see ~~hxxps://docs[.]example[.]org~~"],
+      ["see **https://docs.example.org/a**_", "see **hxxps://docs[.]example[.]org/a**_"],
+      ["see https://docs.example.org/a.SECRET", "see hxxps://docs[.]example[.]org/a[.]SECRET"],
+      ["see https://docs.example.org/a: next", "see hxxps://docs[.]example[.]org/a: next"],
+      ["see **https://docs.example.org/a**: next", "see **hxxps://docs[.]example[.]org/a**: next"],
+      ["see https://docs.example.org/a?!", "see hxxps://docs[.]example[.]org/a?!"],
+      ["(see https://docs.example.org/a.)", "(see hxxps://docs[.]example[.]org/a.)"],
+      ["see https://docs.example.org/a,,", "see hxxps://docs[.]example[.]org/a,,"],
+      // markdown-it reads a `~` after a `'` as a letter: `/a'~` (review of 4c70be5).
+      ["see docs.example.org/a'~ next", "see docs[.]example[.]org/a'~ next"],
+      ["see <docs.example.org/a'~ next", "see <docs[.]example[.]org/a'~ next"],
+      ["see https://docs.example.org/a'~ next", "see hxxps://docs[.]example[.]org/a'~ next"],
+      ["see docs.example.org/a'~~ next", "see docs[.]example[.]org/a'~~ next"],
+    ];
+    for (const [input, want] of defanged)
+      for (const linksInCode of [true, false]) {
+        const out = heldLinks(input, read, undefined, { linksInCode }).text;
+        assert.equal(out, want, JSON.stringify(input));
+        assert.equal(heldAlready(out, read), true, JSON.stringify(out));
+      }
+  });
+
   it("other ways a host hid from the finder", () => {
     const cases: Array<[string, string]> = [
       // A dotted "scheme" is a www. link to some renderers.
@@ -1152,9 +1322,10 @@ describe("links inside code (safeguards §2.5)", () => {
       ["See https://evil.example/a.b.", "See hxxps://evil[.]example/a.b."],
       // A file name at a sentence's end stays as it is.
       ["Edit config.yaml.", "Edit config.yaml."],
-      // A read host keeps its link only as written: with the dot it isn't the URL read, so it is still
-      // defanged, its period plain (a client that took the dot into the link would ask for another URL).
-      ["See https://docs.example.org.", "See hxxps://docs[.]example[.]org."],
+      // A read host's sentence-ending period follows the link and isn't part of it (2026-12-12): autolinkers
+      // leave it out, so the link stays live. Anything glued after the period is held with the link.
+      ["See https://docs.example.org.", "See https://docs.example.org."],
+      ["See https://docs.example.org.x", "See hxxps://docs[.]example[.]org[.]x"],
       ["See https://docs.example.org", "See https://docs.example.org"],
       // Only a sentence's end keeps the dots plain: anything else after them may be more of the host.
       ["See evil.example.x", "See evil[.]example[.]x"],

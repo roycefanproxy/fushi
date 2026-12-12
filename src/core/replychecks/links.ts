@@ -219,8 +219,10 @@ export const STRIPPED_NOTE =
 // ---- A marked session's DM replies (safeguards §2.5) ----
 // A path can carry data as well as a query can, so once a session read outside content a link in its DM
 // reply is kept only if the session read that exact URL (the owner's own typed messages, a page it fetched);
-// any other is defanged (`hxxps://example[.]com/…`), so no client fetches it. A markdown link whose text
-// isn't its URL shows as `text (URL)`, so the owner sees every target. Runs after `stripLinkQueries`.
+// any other is defanged (`hxxps://example[.]com/…`), so no client fetches it. Exact means as written: a
+// read link is kept only in the form a URL parser gives it (`keeps`), and only where no autolinker reads
+// more into it than the core does (`KEPT_TAIL`). A markdown link whose text isn't its URL shows as
+// `text (URL)`, so the owner sees every target. Runs after `stripLinkQueries`.
 // A held link's path is scanned too, and a kept one's from where a renderer might end it: a renderer's
 // autolinker can end a link earlier than the core does (at a `,`, a `;`, a `|`) and link what follows.
 // Inside code, where the adapter says its client neither links nor previews code (`linksInCode: false`),
@@ -664,10 +666,81 @@ function sweepSchemes(
 /** What ends a URL's authority: what ends a link (`END`), or its path, query or fragment. */
 const AUTHORITY_END = new RegExp(`[${END}/?#]`);
 
-/** Whether `url` is one the session read (as `linkKey` gives it). */
+/**
+ * Whether `url` is one the session read (as `linkKey` gives it), written as `linkKey` writes it up to its
+ * query or fragment (safeguards §2.5): a bare host with or without its `/`, and nothing a URL parser would
+ * change. `linkKey` resolves dot segments (`/S/../a`, `/./a`, `/%2e%2e/a`), turns `\` into `/`, drops a
+ * default port and lowers a scheme's and a host's case, but a fetcher that sends the path as written, or an
+ * autolinker that ends the link at the `,` of `/S,/../a`, sends `S` to the read host. Such a link is held.
+ */
 function keeps(read: ReadonlySet<string>, url: string): boolean {
   const k = linkKey(url);
-  return k !== undefined && read.has(k);
+  if (k === undefined || !read.has(k)) return false;
+  const q = url.search(/[?#]/);
+  const written = q < 0 ? url : url.slice(0, q);
+  // `${k}/` is only a bare host's (`linkKey` takes no other `/` off).
+  return written === k || written === `${k}/`;
+}
+
+/**
+ * What may follow a link the session read, up to ASCII whitespace or the text's end, in this order, each at
+ * most once (`tailKept` holds each part to where it may stand):
+ * 1. `>`, closing the `<` (not `\<`) right before the link: an autolink links exactly what is between them;
+ * 2. a run of `*` (up to 3), or after a bare host with no path a run of `~` (up to 2): emphasis closing;
+ * 3. a closing `)`, `"` or `'`;
+ * 4. after 1 or 3, a run of `*`, `_` or `~` (up to 3), but no `~` after a quote;
+ * 5. a sentence mark: `.` (up to 3), or one of `,;!?:`.
+ * markdown-it's linkify and the GFM autolinkers (marked, micromark) leave all of these out of the link, so
+ * each links the URL the session read and no more. They take anything else in: marked and micromark link
+ * `https://read.example/a)S` whole, and `]`, `>`, a backtick or `S` after a `)` too, which would send `S` to
+ * the read host. markdown-it takes in a `_` or `~` right after a link (`/a_`, even as emphasis), a `:` after
+ * its path (`/a:`), a run of `*` with no partner before the link, and a mark before another kind (`?!`, `.)`).
+ * GFM's whitespace is ASCII, so a no-break or an ideographic space may not end its autolink: only ASCII
+ * whitespace ends the run. A `)` after a link that holds a `(` closes it for them, so it may not follow one.
+ * Sticky: read at a position.
+ */
+const KEPT_TAIL =
+  /(>)?(\*{1,3}|~{1,2})?([)"'])?(\*{1,3}|_{1,3}|~{1,3})?(\.{1,3}|[,;!?:])?(?:[ \t\n\v\f\r]|$)/y;
+
+/**
+ * Marks a link's end may hold that belong to what follows it (`KEPT_TAIL`): the finders take a sentence's
+ * `.` or `:`, and emphasis, into the link (`https://read.example/a.`, `**https://read.example/a**`).
+ */
+const PEEL = /[.,:;!?*_~]+$/u;
+
+/**
+ * Whether what follows the read link `link`, at `[at, end)` of `text` (`schemed`: with its scheme), is one
+ * `KEPT_TAIL` allows: a `>` only after a `<` right before the link; a run of `*` right after the link only
+ * after the same run right before it, opening emphasis (after the start, a space, `(` or a quote), with no
+ * `*` in the link, or after a link with no path; a `~` run there only after a bare host
+ * with no path; a `:` right after the link or its emphasis only after one with no path; a run after 1 or 3
+ * only, and no `~` run after a quote.
+ */
+function tailKept(text: string, at: number, end: number, link: string, schemed: boolean): boolean {
+  KEPT_TAIL.lastIndex = end;
+  const m = KEPT_TAIL.exec(text);
+  if (!m) return false;
+  const [, angle, emph, close, after, mark] = m;
+  const pathless = !/[/?#\\]/.test(link.replace(/^[a-z][a-z0-9+.-]*:\/\//i, ""));
+  // An escaped `\<` opens no autolink.
+  if (angle !== undefined && (text[at - 1] !== "<" || text[at - 2] === "\\")) return false;
+  if (emph !== undefined && angle === undefined) {
+    // The run before must open emphasis (after the start, a space or an opening mark), so markdown doesn't
+    // pair it with an earlier run: `a**b**docs.example.org/a**` leaves the last `**` to markdown-it's link.
+    const before = text[at - emph.length - 1];
+    const same =
+      text.slice(at - emph.length, at) === emph &&
+      (before === undefined || /[ \t\n\v\f\r("']/.test(before)) &&
+      !link.includes(emph.charAt(0));
+    if (emph.startsWith("~") ? schemed || !pathless : !pathless && !same) return false;
+  }
+  if (close === ")" && link.includes("(")) return false;
+  if (after !== undefined && close === undefined && (angle === undefined || emph !== undefined)) return false;
+  // markdown-it reads a `~` after a `'` as a letter, and links `/a'~`; not after a quote at all.
+  if (after?.startsWith("~") && (close === "'" || close === '"')) return false;
+  // Right after the link or its emphasis, markdown-it reads a `:` into a path.
+  if (mark === ":" && !angle && !close && !pathless) return false;
+  return true;
 }
 
 /**
@@ -788,8 +861,9 @@ function markRuns(sh: Shadow, inCode: ReturnType<typeof codeCursor>, found: Foun
 
 /**
  * Whether the link at `[at, end)` of `text`, starting with `head` (a scheme and host, or a bare host), is
- * one the session read. Only a link on a host it read can be, so the rest of the link is read only then, and
- * only up to a length a read URL could have: a longer one is held.
+ * one the session read (`keeps`), the marks at its end taken as what follows it (`PEEL`), with only what
+ * `KEPT_TAIL` allows after it. Only a link on a host it read can be, so the rest of the link is read only
+ * then, and only up to a length a read URL could have: a longer one is held.
  */
 function readLinks(
   read: ReadonlySet<string>,
@@ -804,9 +878,12 @@ function readLinks(
   }
   const most = 2 * longest + 256;
   return (schemed, head, text, at, end) => {
-    const h = hostOf(schemed ? head : `https://${head}`);
+    // The marks at its end are what follows it, not the link (`PEEL`): a host's too (`https://read.example:`).
+    const bare = head.replace(PEEL, "");
+    const h = hostOf(schemed ? bare : `https://${bare}`);
     if (h === undefined || !hosts.has(h) || end - at > most) return false;
-    const link = text.slice(at, end);
+    const link = text.slice(at, end).replace(PEEL, "");
+    if (!tailKept(text, at, at + link.length, link, schemed)) return false;
     return schemed ? keeps(read, link) : keeps(read, `https://${link}`) || keeps(read, `http://${link}`);
   };
 }
