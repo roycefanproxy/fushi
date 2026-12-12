@@ -800,7 +800,9 @@
         "close_reason": null,
         "turns": 0,
         "private_read": null,
-        "cli_groups": null
+        "cli_groups": null,
+        "outside_kinds": null,
+        "outside_trusted": null
       },
       {
         "session_id": "s-w2",
@@ -837,7 +839,9 @@
         "close_reason": "idle",
         "turns": 0,
         "private_read": null,
-        "cli_groups": null
+        "cli_groups": null,
+        "outside_kinds": null,
+        "outside_trusted": null
       },
       {
         "session_id": "s-w3",
@@ -874,7 +878,9 @@
         "close_reason": null,
         "turns": 0,
         "private_read": null,
-        "cli_groups": null
+        "cli_groups": null,
+        "outside_kinds": null,
+        "outside_trusted": null
       },
       {
         "session_id": "s-w4",
@@ -911,7 +917,9 @@
         "close_reason": null,
         "turns": 0,
         "private_read": null,
-        "cli_groups": null
+        "cli_groups": null,
+        "outside_kinds": null,
+        "outside_trusted": null
       },
       {
         "session_id": "s-w5",
@@ -948,7 +956,9 @@
         "close_reason": null,
         "turns": 0,
         "private_read": null,
-        "cli_groups": null
+        "cli_groups": null,
+        "outside_kinds": null,
+        "outside_trusted": null
       },
       {
         "session_id": "s-w6",
@@ -985,7 +995,9 @@
         "close_reason": null,
         "turns": 0,
         "private_read": null,
-        "cli_groups": null
+        "cli_groups": null,
+        "outside_kinds": null,
+        "outside_trusted": null
       }
     ]
   },

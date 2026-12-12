@@ -221,6 +221,11 @@ export interface IntakeOptions {
   leftovers?: {
     click(i: { cardId: string; choice: string; by: string; chatId: string; messageId: string }): void;
   };
+  /**
+   * The owner's Trust this card (owner decision 2026-12-12): vouch for the images and files they sent, when
+   * those are all that marked the conversation.
+   */
+  trust?: { click(i: { cardId: string; choice: string; by: string }): void };
   /** T12: the coding cards (cleanup of a dirty worktree, an idle session, a failed start). */
   coding?: { click(i: { cardId: string; choice: string; by: string }): void };
   /** T19: the weekly usage report's offer card and its time-saved question. */
@@ -797,6 +802,10 @@ export class Intake {
       if (this.#o.research)
         this.#o.research.click({ cardId: t.refId, choice: event.value.choice, by: event.actorId });
       else this.#log("research cards not wired: research card click ignored");
+    } else if (t.purpose === "trust") {
+      if (this.#o.trust)
+        this.#o.trust.click({ cardId: t.refId, choice: event.value.choice, by: event.actorId });
+      else this.#log("Trust this not wired: trust card click ignored");
     } else if (t.purpose === "leftovers") {
       if (this.#o.leftovers)
         this.#o.leftovers.click({

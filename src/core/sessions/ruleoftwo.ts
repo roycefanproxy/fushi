@@ -58,6 +58,22 @@ export function restartedInput(source: string | undefined): string {
 }
 
 /**
+ * What the process restarted clean by the owner's Trust this is told as a running turn carries on in it
+ * (owner decision 2026-12-12): the limits are off. The owner's request still stands.
+ */
+export function trustedInput(): string {
+  return `[fushid] ${TRUSTED}`;
+}
+
+/** The same, as the next turn's note when no turn was running. */
+export function trustedNote(): string {
+  return TRUSTED;
+}
+
+const TRUSTED =
+  "The owner vouched for the image or file they sent (Trust this), so this conversation is clean again: FUSHI restarted it without the outside-content limits (the web, the network and folder grants are back, and posting works). Anything else you read from now on marks it as usual. Carry on.";
+
+/**
  * fushid's line in the owner's DM when an owner session is first marked (safeguards §4 step 4): what still
  * works, what changed, and how to start clean (owner decision 2026-12-11). A closed template: it names no
  * source, so a session that reads it back isn't marked by it.

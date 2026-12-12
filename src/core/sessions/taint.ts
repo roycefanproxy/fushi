@@ -14,12 +14,13 @@ import { readdirSync, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { AuditLog } from "../audit/index.ts";
 import type { EventHub } from "../protocol/hub.ts";
-import { type Db, updateSession } from "../registry/index.ts";
+import { type Db, getSession, trustedInEpisode, updateSession } from "../registry/index.ts";
 import {
   type ContentSource,
   FILE_READ_TOOLS,
   markOutside,
   type OutsideRules,
+  type OwnerUpload,
   privateSource,
   trustedByConfig,
 } from "../risk/outside.ts";
@@ -53,6 +54,7 @@ export function markLive(
     const after = updateSession(o.db, live.sessionId, {
       outsideContent: live.integrity.outside,
       outsideSources: live.integrity.sources,
+      ...(live.integrity.kinds ? { outsideKinds: live.integrity.kinds } : {}),
     });
     if (before.outside !== live.integrity.outside) emit("session.updated", { session: summaryOf(after) });
   });
@@ -78,6 +80,26 @@ export function markCarried(o: MarkOptions, live: Live, why: readonly (string | 
     .filter((w): w is string => w !== undefined)
     .map((source) => ({ kind: "carried" as const, source }));
   return sources.length > 0 && markLive(o, live, sources);
+}
+
+/**
+ * An image or file the owner sent, read again through fushid's own paths (a quote of it, `chat_history`,
+ * `view_image`; owner decision 2026-12-12, Trust this). A lookup only, never a new upload: `trusted` when the
+ * owner trusted that message in this conversation (it reads clean); the session's own upload when it is one
+ * not trusted yet (it marks as that same upload, so its card still covers it); undefined otherwise (it marks
+ * as before, as something else: a forward's images read as the owner's too). Owner sessions only, never a
+ * job run's.
+ */
+export function uploadReread(
+  o: Pick<MarkOptions, "db">,
+  live: Live,
+  messageId: string | undefined,
+): { trusted: true } | { upload: OwnerUpload } | undefined {
+  if (messageId === undefined || live.profile !== "owner" || live.job) return undefined;
+  const episodeId = getSession(o.db, live.sessionId)?.episodeId;
+  if (episodeId !== undefined && trustedInEpisode(o.db, episodeId).has(messageId)) return { trusted: true };
+  const upload = live.integrity.kinds?.uploads.find((u) => u.messageId === messageId);
+  return upload ? { upload } : undefined;
 }
 
 /** The mark a session's writes carry now: its first source when marked, "" when clean. */

@@ -4,6 +4,7 @@
 import { type ChatLogEntry, historyText } from "../adapter/chatlog.ts";
 import { imagePlaceholder } from "../adapter/images.ts";
 import { chatMessage, fushiLineMark, ownerContentMark, type SessionRow } from "../registry/index.ts";
+import { OWNER_UPLOAD } from "../risk/outside.ts";
 import {
   CHAT_HISTORY_TURN_MAX,
   type Live,
@@ -13,7 +14,7 @@ import {
 } from "./manager-types.ts";
 import { hasChat, inGroup, profileDef } from "./profile-registry.ts";
 import type { QuoteEntry, TurnImage } from "./prompt.ts";
-import { markCarried } from "./taint.ts";
+import { markCarried, markLive, uploadReread } from "./taint.ts";
 
 /** What the chat tools read of the manager's options. */
 export type ChatToolOptions = Pick<
@@ -117,9 +118,26 @@ export async function chatHistory(
   // Safeguards §4: every entry FUSHI can't vouch for marks the session before it reads them: other people's
   // and alerts', the owner's that they didn't type (a forward, an attachment, a card), and FUSHI's own lines
   // unless a session that is clean now wrote them (a marked session may have).
-  const why = r.entries.map((e) => historyMark(o, row.chatId, e));
+  const marks = r.entries.map((e) => historyMark(o, row.chatId, e));
+  // The owner's own uploads read again (Trust this, owner decision 2026-12-12): clean once trusted in this
+  // conversation, else the session's same upload, never a new one; anything else is carried.
+  const again = r.entries.map((e, i) =>
+    marks[i] === OWNER_UPLOAD && e.from === "owner" ? uploadReread(o, live, e.messageId) : undefined,
+  );
+  const why = marks.map((w, i) => {
+    const a = again[i];
+    return a && "trusted" in a ? undefined : w;
+  });
   const outside = why.some((w) => w !== undefined);
-  markCarried(o, live, why);
+  markCarried(
+    o,
+    live,
+    why.map((w, i) => (again[i] ? undefined : w)),
+  );
+  const uploads = again.flatMap((a) =>
+    a && "upload" in a ? [{ kind: "upload" as const, upload: a.upload }] : [],
+  );
+  if (uploads.length > 0) markLive(o, live, uploads);
   see(
     live,
     r.entries.map((e) => e.messageId),
@@ -202,17 +220,22 @@ export async function viewImage(
   const r = await reader.read(row.chatId, a.ref, { actor: row.sessionId, via: "view_image" });
   if (!r.ok) return { ok: false, reason: `${imagePlaceholder(r.failure)} ${r.reason}` };
   // Safeguards §4: an image is never typed text: the owner's (a screenshot) marks as other people's do,
-  // and so does FUSHI's own (none is sent yet; when it is, a session may have made it).
-  const outside = true;
-  markCarried(o, live, [
-    r.source === "alert"
-      ? "alert"
-      : r.source === "person"
-        ? "an image from someone other than the owner"
-        : r.source === "owner"
-          ? "an image or file the owner sent"
-          : "an image FUSHI sent",
-  ]);
+  // and so does FUSHI's own (none is sent yet; when it is, a session may have made it). The owner's upload
+  // read again (Trust this, owner decision 2026-12-12): clean once trusted in this conversation, else the
+  // session's same upload, never a new one.
+  const again = r.source === "owner" ? uploadReread(o, live, r.messageId) : undefined;
+  const outside = !(again && "trusted" in again);
+  if (again && "upload" in again) markLive(o, live, { kind: "upload", upload: again.upload });
+  else if (!again)
+    markCarried(o, live, [
+      r.source === "alert"
+        ? "alert"
+        : r.source === "person"
+          ? "an image from someone other than the owner"
+          : r.source === "owner"
+            ? OWNER_UPLOAD
+            : "an image FUSHI sent",
+    ]);
   see(live, [r.messageId]);
   const from = { owner: "the owner", fushi: "FUSHI (you)", person: "a person", alert: "an alert source" }[
     r.source

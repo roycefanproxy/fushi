@@ -339,7 +339,8 @@ export type CardPurpose =
   | "grant"
   | "knowledge"
   | "research"
-  | "leftovers";
+  | "leftovers"
+  | "trust";
 
 /**
  * What a card button carries back. Only `fushid` makes cards with buttons; the core checks every value
@@ -510,6 +511,12 @@ export type OutboundMessage =
       resolved?: string;
       /** After a decision: how it ended, which colours the card (approved green, denied red, else grey). */
       outcome?: ApprovalOutcome;
+      /**
+       * One of fushid's closed cards (`FIXED_CARDS`, src/core/replychecks/fixed.ts): the outbox records it on
+       * the row, so the card reads back clean, and takes it off before the message is stored or sent. An
+       * adapter never sees it.
+       */
+      fixed?: string;
     }
   | {
       /**

@@ -60,6 +60,7 @@ import {
   lastDecisionOfEpisode,
   lastSessionSummary,
   longRunningTopics,
+  markedProfilesOfEpisode,
   openAskFor,
   openChatEpisode,
   openEpisodes,
@@ -72,7 +73,6 @@ import {
   recordDecision,
   reopenEpisode,
   resolveAsk,
-  type SessionProfile,
   setAskMessage,
   setChatMessageText,
   setEpisodeSummary,
@@ -1396,14 +1396,11 @@ export class ChatRouter implements Router {
     const open = db
       .prepare("SELECT episode_id FROM episodes WHERE chat_id = ? AND status = 'open'")
       .all(chatId) as Array<{ episode_id: string }>;
-    const marked = db.prepare(
-      "SELECT profile FROM sessions WHERE episode_id = ? AND outside_content = 1 AND job_id IS NULL",
-    );
     let n = 0;
     for (const { episode_id } of open) {
       if (openSessionOfEpisode(db, episode_id)?.jobId !== undefined) continue;
-      const profiles = marked.all(episode_id) as Array<{ profile: SessionProfile }>;
-      if (!profiles.some((p) => hasVariant(p.profile))) continue;
+      // Marked now: a session whose every reason the owner has trusted in the conversation isn't.
+      if (!markedProfilesOfEpisode(db, episode_id).some((p) => hasVariant(p))) continue;
       const ep = getEpisode(db, episode_id);
       if (!ep || ep.origin === "coding" || ep.origin === "job") continue;
       this.#close(ep, by, this.#now());

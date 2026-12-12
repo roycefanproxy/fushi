@@ -32,6 +32,8 @@ export interface CardPlace {
 export interface OwnerCardSender {
   sendCard(
     build: (chatId: string) => OutboundMessage,
+    options?: undefined,
+    replyTo?: string,
   ): Promise<{ ok: boolean; sent?: CardPlace; reason?: string }>;
 }
 
@@ -64,6 +66,8 @@ export interface SendOwnerCard {
   render: (token: CardToken) => OutboundMessage;
   /** A throw while building or sending fails the card (its message the reason) instead of propagating. */
   catchThrows?: boolean;
+  /** The DM message the card quote-replies (what it is about), once the owner's DM is known. */
+  replyTo?: string;
   /** Where the card landed, once its token is bound to it: saved on the feature's row. */
   onSent?: (sent: CardPlace) => void;
   audit?: OwnerCardAudit;
@@ -78,19 +82,20 @@ export type OwnerCardSent = { ok: true; sent: CardPlace } | { ok: false; reason:
  */
 export async function sendOwnerCard(o: SendOwnerCard): Promise<OwnerCardSent> {
   const last: { token?: CardToken } = {};
-  const send = () =>
-    o.owner.sendCard((chatId) => {
-      last.token = issueCardToken(o.db, {
-        purpose: o.purpose,
-        refId: o.refId,
-        chatId,
-        choices: o.choices,
-        ...(o.hash === undefined ? {} : { hash: o.hash }),
-        ...(o.ttlMs === undefined ? {} : { ttlMs: typeof o.ttlMs === "function" ? o.ttlMs() : o.ttlMs }),
-        now: o.now(),
-      });
-      return o.render(last.token);
+  const build = (chatId: string) => {
+    last.token = issueCardToken(o.db, {
+      purpose: o.purpose,
+      refId: o.refId,
+      chatId,
+      choices: o.choices,
+      ...(o.hash === undefined ? {} : { hash: o.hash }),
+      ...(o.ttlMs === undefined ? {} : { ttlMs: typeof o.ttlMs === "function" ? o.ttlMs() : o.ttlMs }),
+      now: o.now(),
     });
+    return o.render(last.token);
+  };
+  const send = () =>
+    o.replyTo === undefined ? o.owner.sendCard(build) : o.owner.sendCard(build, undefined, o.replyTo);
   let r: Awaited<ReturnType<OwnerCardSender["sendCard"]>>;
   if (o.catchThrows)
     try {

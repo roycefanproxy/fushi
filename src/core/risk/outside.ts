@@ -4,12 +4,46 @@
 // docs and aggregate tools, the owner's trusted folders and known-local commands on trusted paths keep a
 // session clean. A Bash call or a file read is clean only when the trust check (./trust.ts, run by the
 // session manager) vouched for it (`trusted`); fushid's own tools are judged by `FUSHI_RESULTS`; any other
-// tool is outside content. The mark only goes up. Pure.
+// tool is outside content. The mark only goes up, except by the owner's Trust this (owner decision
+// 2026-12-12): when the only things that marked an owner session are images or files the owner uploaded in
+// the conversation, the owner may vouch for them, and the session goes back to clean. So the mark keeps,
+// beside its sources' words, what kind of thing set it (`MarkKinds`). Pure.
 import { parseShell } from "./shell.ts";
+
+/** The source an image or file the owner sent marks a session with (`ownerContentMark`, `view_image`). */
+export const OWNER_UPLOAD = "an image or file the owner sent";
+
+const INHERITED = "an earlier session of this conversation read outside content (";
+
+/**
+ * An earlier session's mark a new session of the same conversation starts with (`episodeInherited`), named by
+ * its first source; one that is itself inherited isn't wrapped again.
+ */
+export function inheritedSource(first: string): string {
+  return first.startsWith(INHERITED) ? first : `${INHERITED}${first})`;
+}
+
+/**
+ * An image or file the owner uploaded in their DM (owner decision 2026-12-12): FUSHI's own reference to it,
+ * the message that carried it, when fushid took it and whether it was an image, never its name, caption or
+ * bytes. Plain JSON (the session's row and a Trust this card keep it).
+ */
+export interface OwnerUpload {
+  messageId: string;
+  /** When the message reached FUSHI (ISO 8601). */
+  at: string;
+  what: "image" | "file";
+}
 
 export type ContentSource =
   /** A chat message the session receives. */
   | { kind: "message"; senderIsOwner: boolean }
+  /**
+   * An image or file the owner uploaded in their DM: their own message's attachment, never a forward, a
+   * quote, a history read or another person's. It marks like any outside content; it is the one source the
+   * owner may vouch for (Trust this, owner decision 2026-12-12).
+   */
+  | { kind: "upload"; upload: OwnerUpload }
   /** An alert or ticket delivered to the session (for example an alert card in an oncall group). */
   | { kind: "alert" }
   /** A topic entry read into the session; `writtenIn` is the chat kind its author session served. */
@@ -205,6 +239,8 @@ export function outsideSource(source: ContentSource, rules: OutsideRules = {}): 
       return source.writtenIn === "group"
         ? { outside: true, source: "linked topic entry from a group" }
         : { outside: false };
+    case "upload":
+      return { outside: true, source: OWNER_UPLOAD };
     case "brief":
       return { outside: false };
     case "tool":
@@ -331,14 +367,32 @@ function bashSource(input: unknown, rules: OutsideRules): string {
   return `output of ${first?.slice(0, 40) ?? "a command"}`;
 }
 
+/**
+ * What marked a session, by kind, beside the sources' words (owner decision 2026-12-12, Trust this): the
+ * images and files the owner uploaded in the conversation, and whether anything else marked it. `other`
+ * never goes back down, and every source but an upload sets it: an unknown one too (fail closed).
+ */
+export interface MarkKinds {
+  uploads: readonly OwnerUpload[];
+  other: boolean;
+}
+
 export interface SessionIntegrity {
   outside: boolean;
   /** The first few sources, oldest first. */
   sources: readonly string[];
+  /**
+   * What marked it, by kind. Undefined: not known (a row from before this was kept), which counts as
+   * something other than the owner's uploads.
+   */
+  kinds?: MarkKinds;
 }
 
-export const CLEAN: SessionIntegrity = { outside: false, sources: [] };
+export const NO_KINDS: MarkKinds = { uploads: [], other: false };
+export const CLEAN: SessionIntegrity = { outside: false, sources: [], kinds: NO_KINDS };
 const MAX_SOURCES = 10;
+/** The most uploads a mark keeps by kind; one more counts as something else (fail closed). */
+export const MAX_UPLOADS = 20;
 
 /** Returns the session's integrity after it reads `source`. Never goes back down. */
 export function markOutside(
@@ -348,8 +402,35 @@ export function markOutside(
 ): SessionIntegrity {
   const mark = outsideSource(source, rules);
   if (!mark.outside || mark.source === undefined) return state;
-  if (state.sources.includes(mark.source) || state.sources.length >= MAX_SOURCES) {
-    return state.outside ? state : { ...state, outside: true };
-  }
-  return { outside: true, sources: [...state.sources, mark.source] };
+  const kinds = nextKinds(state.kinds, source);
+  const sources =
+    state.sources.includes(mark.source) || state.sources.length >= MAX_SOURCES
+      ? state.sources
+      : [...state.sources, mark.source];
+  if (state.outside && sources === state.sources && kinds === state.kinds) return state;
+  return { outside: true, sources, ...(kinds ? { kinds } : {}) };
+}
+
+/** The kinds after a source that marks: an upload added (once per message), anything else `other`. */
+function nextKinds(k: MarkKinds | undefined, source: ContentSource): MarkKinds | undefined {
+  if (!k) return undefined;
+  if (source.kind !== "upload") return k.other ? k : { uploads: k.uploads, other: true };
+  if (k.uploads.some((u) => u.messageId === source.upload.messageId)) return k;
+  if (k.uploads.length >= MAX_UPLOADS) return k.other ? k : { uploads: k.uploads, other: true };
+  return { uploads: [...k.uploads, { ...source.upload }], other: k.other };
+}
+
+/** The words a mark set only by the owner's uploads may carry: the upload's, or an earlier session's for one. */
+const UPLOAD_SOURCES: ReadonlySet<string> = new Set([OWNER_UPLOAD, inheritedSource(OWNER_UPLOAD)]);
+
+/**
+ * The owner's uploads a Trust this would vouch for (owner decision 2026-12-12): the session is marked, and
+ * every reason it is, by kind and by the sources' words, is an image or file the owner uploaded in the
+ * conversation. Undefined otherwise: anything else marked it, or what marked it isn't known. Pure.
+ */
+export function trustable(state: SessionIntegrity): readonly OwnerUpload[] | undefined {
+  const k = state.kinds;
+  if (!state.outside || !k || k.other || k.uploads.length === 0) return undefined;
+  if (state.sources.length === 0 || !state.sources.every((s) => UPLOAD_SOURCES.has(s))) return undefined;
+  return k.uploads;
 }

@@ -1921,6 +1921,63 @@ CREATE TABLE chat_floors (
 ) STRICT;
 `;
 
+// Migration 35 (Trust this, owner decision 2026-12-12): when the only things that marked an owner session
+// are images or files the owner uploaded in the conversation, the owner may vouch for them on a card, and the
+// session goes back to clean. The session's row keeps what marked it by kind (\`outside_kinds\`, JSON: the
+// owner's uploads, by message ID and time, and whether anything else marked it; NULL for a row from before,
+// which counts as something else) and what the owner trusted (\`outside_trusted\`, JSON: message IDs, who,
+// when, the card; never content). \`outside_content\` still only rises (its trigger is unchanged): it says the
+// session ever read outside content. A session is marked now when it is set and the session holds a source;
+// Trust this empties the sources and kinds, never the column, so a release from before, which reads the
+// column alone, still sees a trusted session as marked. \`trust_cards\` keeps each card's pinned uploads and
+// outcome, and the card token table takes the \`trust\` purpose. Additive: nullable columns, a new table, the
+// token table rebuilt with one more purpose (as migrations 27 and 30 did).
+const v35 = `
+ALTER TABLE sessions ADD COLUMN outside_kinds TEXT CHECK (outside_kinds IS NULL OR json_valid(outside_kinds));
+ALTER TABLE sessions ADD COLUMN outside_trusted TEXT
+  CHECK (outside_trusted IS NULL OR (json_valid(outside_trusted) AND json_type(outside_trusted) = 'array'));
+CREATE TABLE trust_cards (
+  card_id     TEXT PRIMARY KEY,
+  session_id  TEXT NOT NULL,
+  episode_id  TEXT NOT NULL,
+  uploads     TEXT NOT NULL CHECK (json_valid(uploads) AND json_type(uploads) = 'array'),
+  status      TEXT NOT NULL CHECK (status IN ('pending', 'trusted', 'refused', 'cancelled')),
+  chat_id     TEXT,
+  message_id  TEXT,
+  created_at  TEXT NOT NULL,
+  decided_at  TEXT,
+  decided_by  TEXT,
+  reason      TEXT
+) STRICT;
+CREATE INDEX trust_cards_session ON trust_cards (session_id, status);
+CREATE TABLE card_tokens_v35 (
+  nonce        TEXT PRIMARY KEY CHECK (length(nonce) = 32),
+  purpose      TEXT NOT NULL
+                 CHECK (purpose IN ('approval', 'stop', 'setup', 'check', 'controls', 'host', 'sticker', 'topic', 'coding', 'skills', 'metrics', 'evals', 'repos', 'upgrade', 'grant', 'knowledge', 'research', 'leftovers', 'trust')),
+  ref_id       TEXT NOT NULL,
+  hash         TEXT NOT NULL CHECK (length(hash) = 64),
+  choices      TEXT NOT NULL CHECK (json_valid(choices) AND json_type(choices) = 'array'),
+  chat_id      TEXT NOT NULL,
+  message_id   TEXT,
+  created_at   TEXT NOT NULL,
+  expires_at   TEXT NOT NULL,
+  used_at      TEXT,
+  used_by      TEXT,
+  used_choice  TEXT,
+  CHECK ((used_at IS NULL) = (used_by IS NULL) AND (used_at IS NULL) = (used_choice IS NULL))
+) STRICT;
+INSERT INTO card_tokens_v35 SELECT nonce, purpose, ref_id, hash, choices, chat_id, message_id, created_at,
+  expires_at, used_at, used_by, used_choice FROM card_tokens;
+DROP TABLE card_tokens;
+ALTER TABLE card_tokens_v35 RENAME TO card_tokens;
+CREATE INDEX card_tokens_ref ON card_tokens (purpose, ref_id);
+CREATE TRIGGER card_tokens_fixed BEFORE UPDATE OF nonce, purpose, ref_id, hash, choices, chat_id ON card_tokens
+  BEGIN SELECT RAISE(ABORT, 'a card token is fixed once issued'); END;
+CREATE TRIGGER card_tokens_used_once BEFORE UPDATE OF used_at ON card_tokens
+  WHEN OLD.used_at IS NOT NULL
+  BEGIN SELECT RAISE(ABORT, 'a card token is used once'); END;
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, sql: v1 },
   { version: 2, sql: v2 },
@@ -1971,5 +2028,11 @@ export const MIGRATIONS: readonly Migration[] = [
     sql: v34,
     kind: "expand",
     name: "fixed lines read back clean, and a floor at /fushi new",
+  },
+  {
+    version: 35,
+    sql: v35,
+    kind: "expand",
+    name: "what marked a session by kind, and the owner's Trust this",
   },
 ];

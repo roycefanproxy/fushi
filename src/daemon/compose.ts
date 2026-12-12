@@ -164,6 +164,7 @@ import { LeftoverCards } from "../core/sessions/leftovers.ts";
 import { trustedFolders } from "../core/sessions/manager-env.ts";
 import { offers } from "../core/sessions/profile-registry.ts";
 import { FUSHI_TOOLS } from "../core/sessions/profiles.ts";
+import { TrustCards } from "../core/sessions/trust-this.ts";
 import { FRAMES_TIMEOUT_MS, findFfmpeg, StickerFrames } from "../core/stickers/frames.ts";
 import { StickerLibrary } from "../core/stickers/library.ts";
 import { StickerUpdates } from "../core/stickers/update.ts";
@@ -712,6 +713,8 @@ export function compose(o: ComposeOptions): Fushid {
     s.coding.killSwitch(state.stopped);
     // T17: the kill switch stops an eval run (it ends `stopped`, with a partial report).
     if (state.stopped) s.evals.stop();
+    // Trust this (owner decision 2026-12-12): a stop cancels every pending card.
+    if (state.stopped) s.trustCards.stopped();
   });
 
   // 5. The controls card (Stop/Start: the owner's verified click is the kill switch), the intake and the
@@ -1093,6 +1096,8 @@ export function compose(o: ComposeOptions): Fushid {
     ...(s.researchCards ? { research: { click: (i) => void s.researchCards?.click(i) } } : {}),
     // Safeguards §7 step 4: the leftover card: End a group, or Leave them (owner-only, token checked).
     leftovers: { click: (i) => void s.leftovers.click(i) },
+    // Trust this (owner decision 2026-12-12): the owner vouches for what they sent (owner-only, token checked).
+    trust: { click: (i) => void s.trustCards.click(i) },
     startedAt: o.startedAt,
     liveWindowMs,
     ownerDmKnown: () => void card.ensure(),
@@ -2240,9 +2245,23 @@ function sessionsAndRouting(
     drop: (pgid) => sessions.leftoverDecided(pgid),
     log,
   });
+  // Trust this (owner decision 2026-12-12): when only the owner's own uploads marked a DM conversation, the
+  // owner may vouch for them on one card; the session manager re-checks the tap and restarts the session clean.
+  const trustCards = new TrustCards({
+    ...(b.now ? { now: b.now } : {}),
+    db,
+    audit,
+    owner: ownerDm,
+    out: ownerNotices,
+    ownerId: () => acl().owner.id,
+    apply: (t) => sessions.trustUploads(t),
+    line: (m) => ownerDm.send(m),
+    log,
+  });
   const sessions = new SessionManager({
     ...(b.now ? { now: b.now } : {}),
     leftovers,
+    trust: trustCards,
     ...(b.shell ? { sessionEnv: (profile, mark) => b.shell?.forSession(profile, mark) } : {}),
     // T20: sessions run on the module map's runtime (the Claude Agent SDK), behind the runtime port.
     runtime: b.modules.runtime.sessions(),
@@ -2594,6 +2613,7 @@ function sessionsAndRouting(
     researcher,
     researchCards,
     leftovers,
+    trustCards,
     // `/fushi fix` (owner decision 2026-12-11): `pack_request change`'s planner and tap, for the owner's command.
     packRequests,
     // `daemon.status`'s `research`: only where the runtime can research at all.

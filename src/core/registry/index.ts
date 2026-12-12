@@ -322,6 +322,8 @@ export {
   insertSession,
   listSessions,
   liveSessionRows,
+  MARKED_NOW_SQL,
+  markedProfilesOfEpisode,
   type NewSession,
   nextTranscriptSeq,
   nextTurnId,
@@ -334,6 +336,9 @@ export {
   sessionMarkNow,
   sessionsWithGroups,
   type TranscriptRow,
+  type TrustedUpload,
+  trustedAway,
+  trustedInEpisode,
   updateSession,
 } from "./sessions.ts";
 export * from "./skills.ts";
@@ -376,4 +381,5 @@ export {
   stickerWrite,
   stickerWriteUndoneBy,
 } from "./stickers.ts";
+export * from "./trust.ts";
 export * from "./worktrees.ts";

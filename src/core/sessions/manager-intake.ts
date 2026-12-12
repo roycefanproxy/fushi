@@ -16,7 +16,13 @@ import {
   sessionSendsSince,
   takeInbound,
 } from "../registry/index.ts";
-import { type ContentSource, markOutside, privateSource } from "../risk/outside.ts";
+import {
+  type ContentSource,
+  markOutside,
+  OWNER_UPLOAD,
+  type OwnerUpload,
+  privateSource,
+} from "../risk/outside.ts";
 import { isBookkeeping } from "./activity.ts";
 import { see } from "./manager-chat.ts";
 import type { Clock } from "./manager-stream.ts";
@@ -24,7 +30,7 @@ import type { Live, SessionManagerOptions } from "./manager-types.ts";
 import { mcpName } from "./profiles.ts";
 import { type ComposedTurn, type QuoteEntry, shortTime, type TurnImage } from "./prompt.ts";
 import { typedUrls } from "./ruleoftwo.ts";
-import { auditTrusted, type MarkOptions, markPrivate } from "./taint.ts";
+import { auditTrusted, type MarkOptions, markPrivate, uploadReread } from "./taint.ts";
 
 /** What the intake functions read of the manager's options. */
 export type IntakeOptions = Pick<SessionManagerOptions, "db" | "images" | "shutdownWhy">;
@@ -113,8 +119,15 @@ export function takeIn(
           sticker: m.sticker,
         })
       : undefined;
-  if (notTyped !== undefined)
-    live.integrity = markOutside(live.integrity, { kind: "carried", source: notTyped });
+  if (notTyped !== undefined) {
+    // An image or file the owner uploaded in their own DM session is kept by kind, the one source the owner
+    // may vouch for (Trust this, owner decision 2026-12-12); anything else they didn't type is carried.
+    const upload = notTyped === OWNER_UPLOAD ? ownerUpload(live, m) : undefined;
+    live.integrity = markOutside(
+      live.integrity,
+      upload ? { kind: "upload", upload } : { kind: "carried", source: notTyped },
+    );
+  }
   // Safeguards §2.4: the URLs the owner typed (not a forward, a quote or an alert) are the ones a clean owner
   // session fetches with no card.
   if (m.senderIsOwner && !m.alert && !m.scheduled && !isForwardText(m.text) && notTyped === undefined)
@@ -126,7 +139,17 @@ export function takeIn(
     for (const q of m.quoteChain) {
       const why = quoteMark(o, m.chatId, q);
       if (why === undefined) continue;
-      live.integrity = markOutside(live.integrity, { kind: "carried", source: why });
+      // The owner's own upload quoted again (Trust this, owner decision 2026-12-12): clean once trusted in
+      // this conversation, else the session's same upload; anything else is carried.
+      const again =
+        why === OWNER_UPLOAD && q.from === "owner" && q.forward !== true
+          ? uploadReread(o, live, q.messageId)
+          : undefined;
+      if (again && "trusted" in again) continue;
+      live.integrity = markOutside(
+        live.integrity,
+        again ? { kind: "upload", upload: again.upload } : { kind: "carried", source: why },
+      );
       // What marked is shown as data, whoever sent it (prompt.ts `quoteBlock`).
       q.outside = true;
     }
@@ -141,6 +164,23 @@ export function takeIn(
   // session clean (its carried mark, a forward or a quote didn't mark it).
   if (wasClean && !live.integrity.outside) auditTrusted(o, live, source, rules);
   see(live, [...(m.messageId ? [m.messageId] : []), ...(m.quoteChain ?? []).map((q) => q.messageId)]);
+}
+
+/**
+ * The owner's message as an upload FUSHI can name (Trust this, owner decision 2026-12-12): an image or file
+ * the owner sent in their DM, taken by an owner session that isn't a job run, by its message ID and the time
+ * it reached FUSHI. Undefined otherwise (no message ID, a group, another profile): the upload is carried as
+ * any other content the owner didn't type.
+ */
+function ownerUpload(live: Live, m: ComposedTurn): OwnerUpload | undefined {
+  if (live.profile !== "owner" || live.job || m.chatKind !== "dm" || m.messageId === undefined)
+    return undefined;
+  const images =
+    m.contentType === "image" ||
+    (m.contentType === undefined || m.contentType === "text" || m.contentType === "post"
+      ? (m.attachments ?? []).length > 0 && (m.attachments ?? []).every((a) => a.kind === "image")
+      : false);
+  return { messageId: m.messageId, at: m.arrivedAt ?? m.receivedAt, what: images ? "image" : "file" };
 }
 
 /**

@@ -50,7 +50,7 @@ import {
   dropForSession,
   dropWaitingOutbox,
   enqueueInbound,
-  episodeMark,
+  episodeInherited,
   episodePrivateRead,
   finishTaken,
   getSession,
@@ -78,6 +78,7 @@ import {
   sessionsWithGroups,
   sessionsWithQueued,
   takeFollowup,
+  trustedInEpisode,
   updateSession,
 } from "../registry/index.ts";
 import { builtinIdentifiers, compileIdentifiers } from "../replychecks/checks.ts";
@@ -85,6 +86,7 @@ import { fixedText } from "../replychecks/fixed.ts";
 import { linkKey } from "../replychecks/links.ts";
 import { type ReplyOutcome, ReplyPath, type ReplyRequest, type TurnOut } from "../replychecks/path.ts";
 import { SessionReads } from "../replychecks/reads.ts";
+import { CLEAN, type MarkKinds, NO_KINDS, type OwnerUpload, trustable } from "../risk/outside.ts";
 import { runtimeRefusal } from "../runtime/gate.ts";
 import type {
   AgentRuntime,
@@ -173,10 +175,11 @@ import {
   turnContent,
 } from "./prompt.ts";
 import { InputQueue } from "./queue.ts";
-import { markLine, restartedInput, restartRefusal } from "./ruleoftwo.ts";
+import { markLine, restartedInput, restartRefusal, trustedInput, trustedNote } from "./ruleoftwo.ts";
 import { activityLine, inputSummary, progressStep, resultText } from "./stream.ts";
 import { markCarried } from "./taint.ts";
 import { buildFushiServer } from "./tools.ts";
+import type { TrustApplied, TrustTap } from "./trust-this.ts";
 
 export { otherWorktreeAdmins, sessionPlace, summaryOf } from "./manager-helpers.ts";
 export type {
@@ -434,9 +437,11 @@ export class SessionManager implements SessionsForRouter {
       // Safeguards §5: and the private read of an earlier session of its episode.
       const priv = episodePrivateRead(db, spec.episodeId, sessionId);
       const marked =
-        inherited.length > 0 || priv !== undefined
+        inherited.sources.length > 0 || priv !== undefined
           ? updateSession(db, sessionId, {
-              ...(inherited.length > 0 ? { outsideContent: true, outsideSources: inherited } : {}),
+              ...(inherited.sources.length > 0
+                ? { outsideContent: true, outsideSources: inherited.sources, outsideKinds: inherited.kinds }
+                : {}),
               ...(priv !== undefined ? { privateRead: priv } : {}),
             })
           : r;
@@ -482,14 +487,28 @@ export class SessionManager implements SessionsForRouter {
    * session's repo memory, which its process loads, holds a change a marked session made. A brief's mark
    * comes with its first turn (src/core/workspace/starter.ts); a job's with its run's.
    */
-  #startMarks(sessionId: string, spec: StartSpec, coding: CodingPlace | undefined): string[] {
+  #startMarks(
+    sessionId: string,
+    spec: StartSpec,
+    coding: CodingPlace | undefined,
+  ): { sources: string[]; kinds: MarkKinds } {
     const db = this.#o.db;
     const out: string[] = [];
-    const ep = episodeMark(db, spec.episodeId, sessionId);
-    if (ep) out.push(ep);
+    // By kind too (Trust this, owner decision 2026-12-12): an earlier session's own uploads are this one's;
+    // anything else it starts from is something else.
+    let kinds: MarkKinds = NO_KINDS;
+    const ep = episodeInherited(db, spec.episodeId, sessionId);
+    if (ep) {
+      out.push(ep.source);
+      kinds = ep.kinds;
+    }
+    const other = (why: string) => {
+      out.push(why);
+      kinds = { uploads: kinds.uploads, other: true };
+    };
     if (spec.seed?.topicId && (spec.seed.summary || spec.seed.topic)) {
       const t = this.#o.topics?.seedMark?.(spec.seed.topicId);
-      if (t) out.push(`the topic this starts from: ${t}`);
+      if (t) other(`the topic this starts from: ${t}`);
     }
     if (coding) {
       let files: string[] = [];
@@ -497,9 +516,9 @@ export class SessionManager implements SessionsForRouter {
         files = readdirSync(coding.memoryDir).filter((f) => f.endsWith(".md"));
       } catch {}
       const m = repoMemoryMark(db, coding.repoId, files);
-      if (m) out.push(m);
+      if (m) other(m);
     }
-    return out.slice(0, 10);
+    return { sources: out.slice(0, 10), kinds };
   }
 
   sessionOf(episodeId: string): SessionSummary | undefined {
@@ -1246,6 +1265,160 @@ export class SessionManager implements SessionsForRouter {
     });
   }
 
+  // ---- The owner's Trust this (owner decision 2026-12-12) ----
+
+  /**
+   * Offers the owner's Trust this card when every reason the session is marked is an image or file the
+   * owner uploaded in the conversation (`trustable`): an owner session, never a job run's (the card checks
+   * the owner's DM and the kill switch). The card isn't sent twice for the same uploads.
+   */
+  #offerTrust(live: Live): void {
+    const trust = this.#o.trust;
+    if (!trust || live.profile !== "owner" || live.job) return;
+    const uploads = trustable(live.integrity);
+    if (!uploads) return;
+    try {
+      trust.offer({ sessionId: live.sessionId, uploads });
+    } catch (err) {
+      this.#o.log?.(`session ${live.sessionId}: Trust this not offered: ${(err as Error).message}`);
+    }
+  }
+
+  /**
+   * The owner tapped Trust this (the card checked the tap): re-checked against the session now, and applied
+   * at once. The session must be an owner session still open, not a job run's, still marked only by the
+   * owner's uploads, and the card's uploads among them; otherwise nothing changes. Then the trust is
+   * recorded on its row (message IDs, who, when) and those uploads leave its mark. When none is left (every
+   * remaining reason trusted, here or elsewhere in the conversation), the mark goes back to clean and the
+   * session restarts in its clean owner profile, resuming the same conversation (`#restartClean`); until
+   * then it stays restricted by the rest. What it wrote while marked keeps its own marks.
+   */
+  trustUploads(t: TrustTap): TrustApplied {
+    const db = this.#o.db;
+    const row = getSession(db, t.sessionId);
+    if (!row || row.status === "closed" || row.status === "stopped") return { ok: false, why: "gone" };
+    if (row.profile !== "owner" || row.jobId !== undefined) return { ok: false, why: "gone" };
+    const live = this.#live.get(t.sessionId);
+    const integrity = live?.integrity ?? {
+      outside: row.outsideContent,
+      sources: row.outsideSources,
+      ...(row.outsideKinds ? { kinds: row.outsideKinds } : {}),
+    };
+    const now = trustable(integrity);
+    const pinned = new Set(t.uploads.map((u) => u.messageId));
+    if (!now || pinned.size === 0 || ![...pinned].every((id) => now.some((u) => u.messageId === id)))
+      return { ok: false, why: "stale" };
+    const at = this.#now().toISOString();
+    const trusted = [
+      ...row.outsideTrusted,
+      ...t.uploads.map((u: OwnerUpload) => ({
+        messageId: u.messageId,
+        at: u.at,
+        what: u.what,
+        by: t.by,
+        trustedAt: at,
+        cardId: t.cardId,
+      })),
+    ];
+    const already = trustedInEpisode(db, row.episodeId);
+    const remaining = now.filter((u) => !pinned.has(u.messageId) && !already.has(u.messageId));
+    const clean = remaining.length === 0;
+    const kinds: MarkKinds = clean ? NO_KINDS : { uploads: remaining, other: false };
+    this.#o.hub.transaction((emit) => {
+      // The trust beside what is left of the mark. The row's `outside_content` only rises (it says the
+      // session ever read outside content); a session is marked now only while it holds a source, so a
+      // clean one's sources are emptied (registry migration 35).
+      const after = updateSession(db, t.sessionId, {
+        ...(clean ? { outsideSources: [] } : {}),
+        outsideKinds: kinds,
+        outsideTrusted: trusted,
+      });
+      emit("session.updated", { session: summaryOf(after) });
+    });
+    this.#o.audit.write({
+      actor: t.by,
+      kind: "session.trusted",
+      decision: clean ? "clean" : "partial",
+      refs: { sessionId: t.sessionId, cardId: t.cardId, messageIds: t.uploads.map((u) => u.messageId) },
+    });
+    if (live && !clean) live.integrity = { ...integrity, kinds };
+    if (live && clean) {
+      live.integrity = CLEAN;
+      delete live.markLineDue;
+      delete live.narrowDue;
+      delete live.restartDue;
+      void this.#restartClean(live).catch((err: unknown) => {
+        const why = `the clean restart after Trust this failed: ${(err as Error).message.slice(0, 200)}`;
+        this.#o.log?.(`session ${live.sessionId}: ${why}`);
+        try {
+          if (live.agent) this.#close(live, true);
+          if (live.turn) this.#endTurn(live, { ok: false, error: why });
+        } catch (inner) {
+          this.#o.log?.(`session ${live.sessionId}: ending the turn failed: ${(inner as Error).message}`);
+        }
+      });
+    }
+    return { ok: true, clean, remaining };
+  }
+
+  /**
+   * Kill and restart clean, a taint restart in reverse (owner decision 2026-12-12): the process opened in
+   * the tainted variant has its held cards superseded, its tasks stopped and its process tree killed; a
+   * running turn carries on in a new process resumed from the conversation in the clean owner profile (web,
+   * network, grants), told what changed. With no turn running, the next turn opens clean and resumes, and its
+   * note says so. A process already opened clean, or a mark that rose again before the restart, is left as it
+   * is; one that rose while the process was killed reopens it tainted.
+   */
+  async #restartClean(live: Live): Promise<void> {
+    const audit = (decision: string) =>
+      this.#o.audit.write({
+        actor: live.sessionId,
+        kind: "session.restart_clean",
+        decision,
+        refs: { sessionId: live.sessionId },
+      });
+    if (live.integrity.outside) return;
+    if (!live.agent || live.openedOutside !== true) {
+      if (!live.turn) live.notes.push(trustedNote());
+      audit(live.agent ? "already_clean" : "next_turn");
+      return;
+    }
+    this.#supersedeCards(live, "the owner trusted what marked the session, and it restarted clean");
+    if (!(await this.#killProcess(live))) return;
+    const row = getSession(this.#o.db, live.sessionId);
+    if (!row) return;
+    const t = live.turn;
+    live.subagents = 0;
+    if (!t || t.interrupted || row.status === "stopped" || row.status === "closed") {
+      if (!t && !live.integrity.outside) live.notes.push(trustedNote());
+      audit("closed");
+      return;
+    }
+    live.closeAfterTurn = false;
+    if (!row.sdkSessionId) {
+      this.#clearTimer(t.timer);
+      void t.progress?.close("stopped");
+      delete live.turn;
+      live.fresh = true;
+      this.#beginTurn(row, t.messages, { again: t.id });
+      audit("started_over");
+      return;
+    }
+    // The new process opens for the mark as it is now: a call of the old one that marked the session again
+    // while it was killed puts it back in the tainted variant, and the turn hears that instead.
+    this.#open(live, row, row.sdkSessionId);
+    live.input?.push({
+      content: live.integrity.outside ? restartedInput(live.integrity.sources[0]) : trustedInput(),
+    });
+    audit(live.integrity.outside ? "resumed_marked" : "resumed");
+    this.#o.hub.transaction((emit) => {
+      const now = getSession(this.#o.db, live.sessionId);
+      if (now?.status !== "idle") return;
+      const after = updateSession(this.#o.db, live.sessionId, { status: "active" });
+      emit("session.updated", { session: summaryOf(after) });
+    });
+  }
+
   /**
    * The session's cards a call of its waits on: risky actions and memory writes (a brief, a job or a
    * group's request waits on no call, and stays), and folder grants.
@@ -1620,6 +1793,7 @@ export class SessionManager implements SessionsForRouter {
         lastActivityAt: at,
         outsideContent: live.integrity.outside,
         outsideSources: live.integrity.sources,
+        ...(live.integrity.kinds ? { outsideKinds: live.integrity.kinds } : {}),
       });
       if (text !== undefined) this.#entry(emit, live, "user", text);
       emit("session.updated", { session: summaryOf(after) });
@@ -1893,6 +2067,7 @@ export class SessionManager implements SessionsForRouter {
         const after = updateSession(this.#o.db, live.sessionId, {
           outsideContent: live.integrity.outside,
           outsideSources: live.integrity.sources,
+          ...(live.integrity.kinds ? { outsideKinds: live.integrity.kinds } : {}),
         });
         this.#entry(emit, live, "user", f.text ?? "");
         if (after.outsideContent !== row.outsideContent)
@@ -2855,11 +3030,16 @@ export class SessionManager implements SessionsForRouter {
     let failureKind: string | undefined;
     // Safeguards §4 step 4: the turn in which the session was first marked says what changed, once. A job
     // run's lines are held back, so its goes to the owner's DM.
+    // Then, when only the owner's own uploads marked it, the owner's Trust this card (owner decision
+    // 2026-12-12): after the mark line, once per set of uploads.
     const marked = (): Promise<unknown> => {
-      if (!live.markLineDue) return Promise.resolve();
+      if (!live.markLineDue) {
+        this.#offerTrust(live);
+        return Promise.resolve();
+      }
       delete live.markLineDue;
       const line = markLine();
-      if (!live.job) return t.out.line(line);
+      if (!live.job) return t.out.line(line).then(() => this.#offerTrust(live));
       this.#o.ownerLine?.(line);
       return Promise.resolve();
     };

@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { classify, type RiskContext, type RiskVerdict } from "../src/core/risk/classify.ts";
-import { CLEAN, markOutside, outsideSource, privateSource } from "../src/core/risk/outside.ts";
+import {
+  CLEAN,
+  MAX_UPLOADS,
+  markOutside,
+  OWNER_UPLOAD,
+  outsideSource,
+  privateSource,
+  trustable,
+} from "../src/core/risk/outside.ts";
 import { parseShell } from "../src/core/risk/shell.ts";
 
 const HOME = "/Users/owner";
@@ -667,13 +675,58 @@ describe("outside content", () => {
     assert.equal(outsideSource({ kind: "tool", tool: "mcp__other__fetch" }).outside, true);
   });
 
+  it("Trust this (owner decision 2026-12-12): the owner's uploads are kept by kind, anything else is other", () => {
+    const upload = (id: string, what: "image" | "file" = "image") => ({
+      kind: "upload" as const,
+      upload: { messageId: id, at: "2026-12-12T06:02:00.000Z", what },
+    });
+    let s = markOutside(CLEAN, upload("lark:om_1"));
+    assert.deepEqual(s.sources, [OWNER_UPLOAD]);
+    assert.deepEqual(
+      trustable(s)?.map((u) => u.messageId),
+      ["lark:om_1"],
+    );
+    // The same message twice is one upload; another one is added, under the same words.
+    s = markOutside(markOutside(s, upload("lark:om_1")), upload("lark:om_2", "file"));
+    assert.deepEqual(s.sources, [OWNER_UPLOAD]);
+    assert.deepEqual(
+      trustable(s)?.map((u) => [u.messageId, u.what]),
+      [
+        ["lark:om_1", "image"],
+        ["lark:om_2", "file"],
+      ],
+    );
+    // The same words carried another way (a quote, a history read) are something else, and it sticks.
+    const carried = markOutside(s, { kind: "carried", source: OWNER_UPLOAD });
+    assert.deepEqual(carried.sources, [OWNER_UPLOAD]);
+    assert.equal(carried.kinds?.other, true);
+    assert.equal(trustable(carried), undefined);
+    assert.equal(trustable(markOutside(carried, upload("lark:om_3"))), undefined);
+    // What isn't known (a row from before), or words no upload sets, never offer it.
+    assert.equal(trustable({ outside: true, sources: [OWNER_UPLOAD] }), undefined);
+    assert.equal(
+      trustable({ ...s, sources: [OWNER_UPLOAD, "web page (WebFetch)"] }),
+      undefined,
+      "words beside the kinds",
+    );
+    assert.equal(trustable(CLEAN), undefined);
+    // Past the most it keeps by kind, one more is something else (fail closed).
+    let many = CLEAN;
+    for (let i = 0; i <= MAX_UPLOADS; i++) many = markOutside(many, upload(`lark:om_m${i}`));
+    assert.equal(trustable(many), undefined);
+  });
+
   it("the mark only goes up and keeps the first sources", () => {
     let s = markOutside(CLEAN, { kind: "message", senderIsOwner: true });
     assert.deepEqual(s, CLEAN);
     s = markOutside(s, { kind: "alert" });
     s = markOutside(s, { kind: "alert" });
     s = markOutside(s, { kind: "message", senderIsOwner: false });
-    assert.deepEqual(s, { outside: true, sources: ["alert", "message from someone other than the owner"] });
+    assert.deepEqual(s, {
+      outside: true,
+      sources: ["alert", "message from someone other than the owner"],
+      kinds: { uploads: [], other: true },
+    });
     s = markOutside(s, { kind: "message", senderIsOwner: true });
     assert.equal(s.outside, true);
   });

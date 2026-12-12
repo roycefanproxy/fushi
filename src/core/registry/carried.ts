@@ -1,11 +1,21 @@
 // What a session wrote carries its mark (safeguards §4, taint inheritance): the reads that tell whether
 // something a session reads, or starts from, was written by a marked session. Each answers the source the
 // reader is marked with, or undefined when FUSHI can vouch for it. Rows from before the marks were recorded
-// go by the author session's mark now (the mark only goes up, so that errs only towards marking).
-import { isFixedLine } from "../replychecks/fixed.ts";
+// go by the author session's mark now (for those sessions the mark only goes up: the owner's Trust this
+// needs what marked a session by kind, which no session from before migration 35 has, so that errs only
+// towards marking).
+
+import { isClosedTemplate } from "../replychecks/fixed.ts";
+import {
+  inheritedSource,
+  type MarkKinds,
+  OWNER_UPLOAD,
+  type OwnerUpload,
+  trustable,
+} from "../risk/outside.ts";
 import type { Db } from "./db.ts";
 import { outboxSentMessage } from "./outbox.ts";
-import { getSession, sessionMarkNow } from "./sessions.ts";
+import { getSession, kindsOf, MARKED_NOW_SQL, sessionMarkNow, trustedInEpisode } from "./sessions.ts";
 
 /**
  * Why a memory fact is outside content (safeguards §4; migration 21's `author_outside`): a write since the
@@ -72,14 +82,44 @@ export function personMark(db: Db, personId: string): string | undefined {
  * summary seeds the new one, and the episode's label and chat came from it). Undefined: none was.
  */
 export function episodeMark(db: Db, episodeId: string, sessionId: string): string | undefined {
-  const r = db
+  return episodeInherited(db, episodeId, sessionId)?.source;
+}
+
+/**
+ * What a new session of an episode inherits from its earlier sessions' marks (safeguards §4): the source it
+ * starts marked with, named by the first such session's first source, and by kind (Trust this, owner decision
+ * 2026-12-12) the owner's uploads those sessions were marked by, or `other` when any was marked by anything
+ * else or by what isn't known. An earlier session marked only by uploads the owner has since trusted, in any
+ * session of the episode, hands on nothing. Undefined: none hands on a mark.
+ */
+export function episodeInherited(
+  db: Db,
+  episodeId: string,
+  sessionId: string,
+): { source: string; kinds: MarkKinds } | undefined {
+  const rows = db
     .prepare(
-      "SELECT outside_sources FROM sessions WHERE episode_id = ? AND session_id <> ? AND outside_content = 1 ORDER BY created_at LIMIT 1",
+      `SELECT outside_sources, outside_kinds FROM sessions WHERE episode_id = ? AND session_id <> ? AND ${MARKED_NOW_SQL} ORDER BY created_at`,
     )
-    .get(episodeId, sessionId) as { outside_sources: string } | undefined;
-  if (!r) return undefined;
-  const first = (JSON.parse(r.outside_sources) as string[])[0] ?? "outside content";
-  return `an earlier session of this conversation read outside content (${first})`;
+    .all(episodeId, sessionId) as Array<{ outside_sources: string; outside_kinds: string | null }>;
+  if (rows.length === 0) return undefined;
+  const trusted = trustedInEpisode(db, episodeId);
+  let first: string | undefined;
+  const uploads: OwnerUpload[] = [];
+  let other = false;
+  for (const r of rows) {
+    const sources = JSON.parse(r.outside_sources) as string[];
+    const kinds = kindsOf(r.outside_kinds);
+    const own = kinds ? trustable({ outside: true, sources, kinds }) : undefined;
+    const untrusted = own ? own.filter((u) => !trusted.has(u.messageId)) : undefined;
+    if (untrusted && untrusted.length === 0) continue;
+    first ??= sources[0] ?? "outside content";
+    if (untrusted) {
+      for (const u of untrusted) if (!uploads.some((x) => x.messageId === u.messageId)) uploads.push(u);
+    } else other = true;
+  }
+  if (first === undefined) return undefined;
+  return { source: inheritedSource(first), kinds: { uploads, other } };
 }
 
 /**
@@ -123,7 +163,7 @@ export function briefMark(db: Db, approvalId: string): string | undefined {
 export function fushiLineMark(db: Db, chatId: string, messageId: string): string | undefined {
   const row = outboxSentMessage(db, chatId, messageId);
   if (!row) return "a FUSHI message FUSHI can't trace to its session";
-  if (row.fixedLine !== undefined && isFixedLine(row.fixedLine)) return undefined;
+  if (row.fixedLine !== undefined && isClosedTemplate(row.fixedLine)) return undefined;
   if (row.sessionId === undefined) return "a FUSHI message that may quote other text";
   const now = sessionMarkNow(db, row.sessionId);
   return now === undefined ? undefined : `a FUSHI message a marked session wrote (${now})`;
@@ -147,9 +187,9 @@ export function ownerContentMark(m: {
   if (m.contentType === "forward" || m.text.startsWith("[forwarded history")) return "forwarded messages";
   if (m.contentType !== undefined && m.contentType !== "text" && m.contentType !== "post")
     return ["image", "file", "audio", "video", "media"].includes(m.contentType)
-      ? "an image or file the owner sent"
+      ? OWNER_UPLOAD
       : `a ${m.contentType === "shared_chat" ? "shared group" : m.contentType} the owner sent`;
-  if (m.attachments && m.attachments.length > 0) return "an image or file the owner sent";
+  if (m.attachments && m.attachments.length > 0) return OWNER_UPLOAD;
   if (m.sticker !== undefined) return "a sticker the owner sent";
   if (NOT_TYPED.test(m.text)) return "an image, file or card the owner sent";
   return undefined;

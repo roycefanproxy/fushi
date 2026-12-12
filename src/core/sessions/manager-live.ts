@@ -942,7 +942,12 @@ export function newLive(
     profile,
     server,
     guard,
-    integrity: { outside: row.outsideContent, sources: row.outsideSources },
+    // What marked it by kind, as its row keeps it; a row from before that knows none (Trust this, 2026-12-12).
+    integrity: {
+      outside: row.outsideContent,
+      sources: row.outsideSources,
+      ...(row.outsideKinds ? { kinds: row.outsideKinds } : {}),
+    },
     ...(row.privateRead !== undefined ? { privateRead: row.privateRead } : {}),
     notes: [],
     boundaries: 0,

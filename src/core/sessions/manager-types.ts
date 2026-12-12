@@ -36,7 +36,7 @@ import { MESSAGES_PER_TURN, type PlatformChecks, type TurnInfo, type TurnOut } f
 import type { ChatPort } from "../replychecks/port.ts";
 import type { ResearchCardAsk, ResearchCardResult } from "../research/card.ts";
 import type { ResearchAnswer, ResearchAsk } from "../research/researcher.ts";
-import type { RanTool, SessionIntegrity } from "../risk/outside.ts";
+import type { OwnerUpload, RanTool, SessionIntegrity } from "../risk/outside.ts";
 import type { FileStamp } from "../risk/trust.ts";
 import type { AgentRuntime, RuntimeSession, TurnContent, TurnInput } from "../runtime/port.ts";
 import type { Secrets } from "../secrets/file.ts";
@@ -454,6 +454,11 @@ export interface SessionManagerOptions {
    * job run): text, or a closed template, which reads back clean.
    */
   ownerLine?: (line: string | FixedText) => void;
+  /**
+   * The owner's Trust this cards (owner decision 2026-12-12, ./trust-this.ts): offered at a turn's end when
+   * the only things that marked an owner session are images or files the owner uploaded in it.
+   */
+  trust?: { offer(i: { sessionId: string; uploads: readonly OwnerUpload[] }): void };
   /**
    * Why the last fushid shut down cleanly, for the resume note ("an upgrade of FUSHI (v0.2.0 → v0.3.0)");
    * undefined: "a restart".

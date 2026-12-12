@@ -5,6 +5,7 @@ import type { SessionSummary } from "../../../protocol/v1.ts";
 type SessionStatus = SessionSummary["status"];
 type SessionTurn = SessionSummary["turn"];
 
+import { type MarkKinds, type OwnerUpload, trustable } from "../risk/outside.ts";
 import type { SessionProfile } from "../sessions/profile-registry.ts";
 import type { Db } from "./db.ts";
 
@@ -25,6 +26,13 @@ export interface SessionRow {
   rollingSummary: string;
   outsideContent: boolean;
   outsideSources: string[];
+  /**
+   * What marked it, by kind (owner decision 2026-12-12, migration 35): the owner's uploads and whether
+   * anything else did. Undefined for a row from before the column, which counts as something else.
+   */
+  outsideKinds: MarkKinds | undefined;
+  /** The owner's uploads the owner trusted in this session (Trust this): message IDs, who, when; never content. */
+  outsideTrusted: TrustedUpload[];
   /**
    * Safeguards §5: the first internal docs the session read through a pack's manifest tool
    * (`privateSource`), or undefined. Clean or not, its own web questions then go on the
@@ -71,6 +79,8 @@ interface Row {
   rolling_summary: string;
   outside_content: number;
   outside_sources: string;
+  outside_kinds: string | null;
+  outside_trusted: string | null;
   private_read: string | null;
   task: string | null;
   deployed_commit: string | null;
@@ -93,6 +103,124 @@ interface Row {
 }
 
 const u = <T>(v: T | null): T | undefined => v ?? undefined;
+
+/**
+ * Whether a session row is marked now (safeguards §4): its `outside_content` (which only rises) is set and it
+ * holds a source. The owner's Trust this (owner decision 2026-12-12, migration 35) empties the sources, never
+ * the column; every other mark writes its source with it.
+ */
+function markedNow(outsideContent: number, outsideSources: string): boolean {
+  if (outsideContent !== 1) return false;
+  try {
+    const v = JSON.parse(outsideSources) as unknown;
+    return !Array.isArray(v) || v.length > 0;
+  } catch {
+    return true;
+  }
+}
+
+/** The same, in SQL, for a query over `sessions` (a row with no readable sources counts as marked). */
+export const MARKED_NOW_SQL =
+  "(outside_content = 1 AND (NOT json_valid(outside_sources) OR json_type(outside_sources) <> 'array' OR json_array_length(outside_sources) > 0))";
+
+/** The messages whose uploads the owner trusted in the conversation, in any of its sessions (Trust this). */
+export function trustedInEpisode(db: Db, episodeId: string): Set<string> {
+  const rows = db
+    .prepare("SELECT outside_trusted FROM sessions WHERE episode_id = ? AND outside_trusted IS NOT NULL")
+    .all(episodeId) as Array<{ outside_trusted: string }>;
+  const out = new Set<string>();
+  for (const r of rows) for (const t of trustedOf(r.outside_trusted)) out.add(t.messageId);
+  return out;
+}
+
+/**
+ * Whether a marked session's every reason is an upload the owner has trusted somewhere in its conversation
+ * (Trust this, owner decision 2026-12-12): then it counts as clean for what reads it back or starts from it,
+ * though its own row was never changed (an earlier session of the conversation, trusted in a later one).
+ * What isn't known by kind never is.
+ */
+export function trustedAway(
+  db: Db,
+  episodeId: string,
+  sources: readonly string[],
+  kindsText: string | null,
+): boolean {
+  const kinds = kindsOf(kindsText);
+  const own = kinds ? trustable({ outside: true, sources, kinds }) : undefined;
+  if (!own) return false;
+  const trusted = trustedInEpisode(db, episodeId);
+  return own.every((u) => trusted.has(u.messageId));
+}
+
+/**
+ * The profiles of the episode's sessions marked now, its job runs' left out (`/fushi new`'s `closeMarked`):
+ * a session whose every reason the owner has trusted in the conversation isn't (`trustedAway`).
+ */
+export function markedProfilesOfEpisode(db: Db, episodeId: string): SessionProfile[] {
+  const rows = db
+    .prepare(
+      `SELECT profile, outside_sources, outside_kinds FROM sessions WHERE episode_id = ? AND ${MARKED_NOW_SQL} AND job_id IS NULL`,
+    )
+    .all(episodeId) as Array<{
+    profile: SessionProfile;
+    outside_sources: string;
+    outside_kinds: string | null;
+  }>;
+  return rows
+    .filter((r) => !trustedAway(db, episodeId, JSON.parse(r.outside_sources) as string[], r.outside_kinds))
+    .map((r) => r.profile);
+}
+
+/** An upload the owner trusted (Trust this, owner decision 2026-12-12): the item, who and when, the card. */
+export interface TrustedUpload extends OwnerUpload {
+  by: string;
+  trustedAt: string;
+  cardId: string;
+}
+
+const isUpload = (x: unknown): x is OwnerUpload =>
+  typeof x === "object" &&
+  x !== null &&
+  typeof (x as OwnerUpload).messageId === "string" &&
+  typeof (x as OwnerUpload).at === "string" &&
+  ((x as OwnerUpload).what === "image" || (x as OwnerUpload).what === "file");
+
+/** A JSON list of uploads as fushid writes it, or undefined for anything else (fail closed). */
+export function uploadsOf(v: unknown): OwnerUpload[] | undefined {
+  if (!Array.isArray(v) || !v.every(isUpload)) return undefined;
+  return v.map((x: OwnerUpload) => ({ messageId: x.messageId, at: x.at, what: x.what }));
+}
+
+/** The column's kinds, or undefined when it holds none, or anything but what fushid writes (fail closed). */
+export function kindsOf(text: string | null): MarkKinds | undefined {
+  if (text === null) return undefined;
+  try {
+    const v = JSON.parse(text) as { uploads?: unknown; other?: unknown };
+    const uploads = uploadsOf(v.uploads);
+    if (!uploads || typeof v.other !== "boolean") return undefined;
+    return { uploads, other: v.other };
+  } catch {
+    return undefined;
+  }
+}
+
+function trustedOf(text: string | null): TrustedUpload[] {
+  if (text === null) return [];
+  try {
+    const v = JSON.parse(text) as unknown;
+    return Array.isArray(v)
+      ? v.filter(
+          (x): x is TrustedUpload =>
+            isUpload(x) &&
+            typeof (x as TrustedUpload).by === "string" &&
+            typeof (x as TrustedUpload).trustedAt === "string" &&
+            typeof (x as TrustedUpload).cardId === "string",
+        )
+      : [];
+  } catch {
+    return [];
+  }
+}
 
 /** The recorded process groups from their column: whatever isn't a positive pgid with a time is left out. */
 function groupsOf(text: string | null): Array<{ pgid: number; at: number; seen?: number; asked?: number }> {
@@ -135,8 +263,12 @@ const fromRow = (r: Row): SessionRow => ({
   label: r.label,
   topicId: u(r.topic_id),
   rollingSummary: r.rolling_summary,
-  outsideContent: r.outside_content === 1,
-  outsideSources: JSON.parse(r.outside_sources) as string[],
+  outsideContent: markedNow(r.outside_content, r.outside_sources),
+  outsideSources: markedNow(r.outside_content, r.outside_sources)
+    ? (JSON.parse(r.outside_sources) as string[])
+    : [],
+  outsideKinds: kindsOf(r.outside_kinds),
+  outsideTrusted: trustedOf(r.outside_trusted),
   privateRead: u(r.private_read),
   task: u(r.task),
   deployedCommit: u(r.deployed_commit),
@@ -213,15 +345,26 @@ export function getSession(db: Db, sessionId: string): SessionRow | undefined {
 /**
  * A session's outside-content mark as it stands now (safeguards §4): its first source when it is marked,
  * undefined when it is clean. A session the registry doesn't know counts as marked (fail closed). The mark
- * only goes up, so a reader that goes by it for what the session wrote earlier errs only towards marking.
+ * only goes up, so a reader that goes by it for what the session wrote earlier errs only towards marking;
+ * the one way down is the owner's Trust this (owner decision 2026-12-12): a session whose every reason is an
+ * upload the owner trusted in its conversation, there or in a later session of it, is clean here, so FUSHI's
+ * own lines of it, which go by this, read back clean like the conversation that holds them. What else it
+ * wrote keeps the mark recorded when it was written.
  */
 export function sessionMarkNow(db: Db, sessionId: string): string | undefined {
   const r = db
-    .prepare("SELECT outside_content, outside_sources FROM sessions WHERE session_id = ?")
-    .get(sessionId) as { outside_content: number; outside_sources: string } | undefined;
+    .prepare(
+      "SELECT episode_id, outside_content, outside_sources, outside_kinds FROM sessions WHERE session_id = ?",
+    )
+    .get(sessionId) as
+    | { episode_id: string; outside_content: number; outside_sources: string; outside_kinds: string | null }
+    | undefined;
   if (!r) return "text by a session FUSHI no longer knows";
-  if (r.outside_content !== 1) return undefined;
-  return (JSON.parse(r.outside_sources) as string[])[0] ?? "outside content";
+  if (!markedNow(r.outside_content, r.outside_sources)) return undefined;
+  const sources = JSON.parse(r.outside_sources) as string[];
+  // Marked only by uploads the owner has since trusted in the conversation, in this session or a later one.
+  if (trustedAway(db, r.episode_id, sources, r.outside_kinds)) return undefined;
+  return sources[0] ?? "outside content";
 }
 
 /** The episode's session that isn't closed, newest first (an episode has at most one open session). */
@@ -242,6 +385,8 @@ export interface SessionPatch {
   rollingSummary?: string;
   outsideContent?: boolean;
   outsideSources?: readonly string[];
+  outsideKinds?: MarkKinds;
+  outsideTrusted?: readonly TrustedUpload[];
   privateRead?: string;
   task?: string;
   deployedCommit?: string;
@@ -262,6 +407,8 @@ const COLUMNS: Record<keyof SessionPatch, string> = {
   rollingSummary: "rolling_summary",
   outsideContent: "outside_content",
   outsideSources: "outside_sources",
+  outsideKinds: "outside_kinds",
+  outsideTrusted: "outside_trusted",
   privateRead: "private_read",
   task: "task",
   deployedCommit: "deployed_commit",
@@ -290,9 +437,13 @@ export function updateSession(db: Db, sessionId: string, patch: SessionPatch): S
   const values: Array<string | number | null> = [];
   for (const [key, value] of Object.entries(patch) as Array<[keyof SessionPatch, unknown]>) {
     if (value === undefined) continue;
+    // The column only rises (its trigger): a clean session's write leaves it as it is, 0, or set by a mark
+    // the owner's Trust this has since emptied of its sources (migration 35).
+    if (key === "outsideContent" && value === false) continue;
     sets.push(`${COLUMNS[key]} = ?`);
     if (typeof value === "boolean") values.push(value ? 1 : 0);
-    else if (Array.isArray(value)) values.push(JSON.stringify(value));
+    else if (Array.isArray(value) || (typeof value === "object" && value !== null))
+      values.push(JSON.stringify(value));
     else values.push(value as string | number | null);
   }
   if (sets.length > 0) {
