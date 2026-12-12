@@ -790,9 +790,8 @@ export function compose(o: ComposeOptions): Fushid {
   );
   void s.coding.reconcile().catch((err: unknown) => log(`coding: reconcile: ${(err as Error).message}`));
   // Repo clones: reconciled at start (half clones deleted, stray keep refs dropped, every repo due a fetch),
-  // then each minute: first clones, the scheduled fetch, removals; the kill switch stops them. (This timer
-  // isn't in `timers`: the shutdown has never stopped it.)
-  every(
+  // then each minute: first clones, the scheduled fetch, removals; the kill switch stops them.
+  repeat(
     60_000,
     () => void s.clones.tick().catch((err: unknown) => log(`clones: tick: ${(err as Error).message}`)),
   );

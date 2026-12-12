@@ -349,8 +349,8 @@ describe("owner-card flows: the upgrade held notice", () => {
     assert.equal(await a.w.tap(session, "now"), "accepted");
     await wait();
     assert.equal(await a.w.tap(session, "now"), "rejected");
-    // The brief's notice still has a live token: its Cancel comes too late.
-    assert.equal(await a.w.tap(brief, "cancel"), "accepted");
+    // The switch ended both notices (edited to its line, no buttons): the brief's old token is refused.
+    assert.equal(await a.w.tap(brief, "cancel"), "rejected");
     await wait();
 
     const b = upgradeWorld();

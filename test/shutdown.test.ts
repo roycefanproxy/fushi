@@ -190,6 +190,44 @@ describe("fushid's shutdown (compose)", () => {
     again.close();
   });
 
+  it("stops every repeating timer it started, the repo clones' minute tick too", async () => {
+    const { paths } = temp("fst-");
+    const db = openRegistry(paths.registryFile);
+    // The intervals compose sets up as it builds fushid, each with where it was set; cleared ones leave.
+    const started = new Map<unknown, string>();
+    const { setInterval: set, clearInterval: clear } = globalThis;
+    let composing = true;
+    globalThis.setInterval = ((fn: () => void, ms: number) => {
+      const h = set(fn, ms);
+      if (composing) started.set(h, (new Error().stack ?? "").split("\n").slice(2, 5).join(" < "));
+      return h;
+    }) as typeof setInterval;
+    globalThis.clearInterval = ((h: Parameters<typeof clearInterval>[0]) => {
+      started.delete(h);
+      clear(h);
+    }) as typeof clearInterval;
+    try {
+      const fushid = compose({
+        modules: BUILT_IN,
+        paths,
+        config: loadConfig(paths, { adapters: LARK_ADAPTERS }),
+        db,
+        notices: daemonNotices(),
+        startedAt: new Date(),
+        log: () => {},
+        exit: () => {},
+      });
+      composing = false;
+      assert.ok(started.size > 0);
+      const outcome = await fushid.shutdown("console");
+      assert.equal(outcome.ok, true, JSON.stringify(outcome));
+    } finally {
+      globalThis.setInterval = set;
+      globalThis.clearInterval = clear;
+    }
+    assert.deepEqual([...started.values()], [], "still running after the shutdown");
+  });
+
   it("the console's handlers answer `unavailable` once a shutdown began, except daemon.status", async () => {
     const { buildHandlers } = await import("../src/core/protocol/handlers.ts");
     const { KillSwitch } = await import("../src/core/killswitch/index.ts");

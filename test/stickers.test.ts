@@ -919,6 +919,35 @@ describe("sticker library: the owner's real-person card", () => {
     );
   });
 
+  it("a card that isn't sent, refused or thrown, is a failed card: audited, its token dead, nothing thrown", async () => {
+    const s = setup();
+    const a = s.send("stk_cat", "dm-owner", "owner");
+    const open = () => s.lib.ownerCommand({ chatId: f("dm-owner"), parentId: a.messageId });
+    s.adapter.failSends.add("sticker_card");
+    assert.equal(await open(), "The sticker card couldn't be sent.");
+    s.adapter.failSends.delete("sticker_card");
+    s.ownerDm.sendCard = async (build) => {
+      build(f("dm-owner"));
+      throw new Error("send blew up");
+    };
+    assert.equal(await open(), "The sticker card couldn't be sent.");
+    assert.deepEqual(
+      s.audits("sticker.card").map((r) => [r.actor, r.decision, r.reason]),
+      [
+        ["fushid", "failed", "failed: send timed out"],
+        ["fushid", "failed", "send blew up"],
+      ],
+    );
+    // The tokens the two cards carried no longer redeem (a card that reached the chat anyway is dead).
+    const tokens = s.db
+      .prepare("SELECT expires_at FROM card_tokens WHERE purpose = 'sticker'")
+      .all() as Array<{
+      expires_at: string;
+    }>;
+    assert.ok(tokens.length >= 2);
+    for (const t of tokens) assert.ok(Date.parse(t.expires_at) <= Date.now(), t.expires_at);
+  });
+
   it("offers 'Also OK to send in / to': FUSHI's groups without outsiders, and the people it can pick", async () => {
     const s = setup({ reply: PERSON });
     s.lib.sighted(s.send("stk_bob", "team", "bob"));

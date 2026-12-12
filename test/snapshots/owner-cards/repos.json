@@ -118,48 +118,6 @@
       }
     },
     {
-      "op": "edit",
-      "chat": "dm",
-      "messageId": "sent-1",
-      "message": {
-        "form": "approval",
-        "title": "Delete mono's clone?",
-        "summary": "repo mono · not in repos.yaml",
-        "action": "<dir>/repos/mono",
-        "reasons": [],
-        "token": {
-          "purpose": "repos",
-          "refId": "delete:mono",
-          "hash": "a3fcca0b82d0cb2d5f50ae2c5deb94b63f4790b3805c45627bca06e35417a558",
-          "nonce": "<nonce 5>"
-        },
-        "buttons": [],
-        "resolved": "Kept: `/fushi repos` lists it as not registered; it isn't fetched.",
-        "outcome": "cancelled"
-      }
-    },
-    {
-      "op": "edit",
-      "chat": "dm",
-      "messageId": "sent-2",
-      "message": {
-        "form": "approval",
-        "title": "Delete lib's clone?",
-        "summary": "repo lib · not in repos.yaml",
-        "action": "<dir>/repos/lib",
-        "reasons": [],
-        "token": {
-          "purpose": "repos",
-          "refId": "delete:lib",
-          "hash": "0f011b663c8fe1729420ac21cfaf0409566e0821ca0c92150dcaa57b5f4a6528",
-          "nonce": "<nonce 6>"
-        },
-        "buttons": [],
-        "resolved": "Kept: `/fushi repos` lists it as not registered; it isn't fetched.",
-        "outcome": "cancelled"
-      }
-    },
-    {
       "op": "create",
       "chat": "dm",
       "messageId": "sent-3",
@@ -183,7 +141,7 @@
           "purpose": "repos",
           "refId": "delete:lib",
           "hash": "0f011b663c8fe1729420ac21cfaf0409566e0821ca0c92150dcaa57b5f4a6528",
-          "nonce": "<nonce 7>"
+          "nonce": "<nonce 5>"
         },
         "buttons": [],
         "resolved": "✓ Deleted.",
@@ -207,7 +165,7 @@
           "purpose": "repos",
           "refId": "delete:app",
           "hash": "9d46c2ccd2c74bd22485d713d4a682143f6b9048305ad1cae828101d91db1a1f",
-          "nonce": "<nonce 8>"
+          "nonce": "<nonce 6>"
         },
         "buttons": [
           {
@@ -239,7 +197,7 @@
           "purpose": "repos",
           "refId": "delete:web",
           "hash": "f294151470894d9baf742ba52846fc10ef2f6893b41441083c66d7b5545f7773",
-          "nonce": "<nonce 10>"
+          "nonce": "<nonce 8>"
         },
         "buttons": [
           {
@@ -330,8 +288,8 @@
       "at": "2026-12-01T09:00:00.000Z",
       "actor": "fake:owner",
       "kind": "clone.card",
-      "decision": "keep",
-      "reason": null,
+      "decision": "ignored",
+      "reason": "decided already",
       "refs": {
         "repoId": "mono"
       }
@@ -340,8 +298,8 @@
       "at": "2026-12-01T09:00:00.000Z",
       "actor": "fake:owner",
       "kind": "clone.card",
-      "decision": "keep",
-      "reason": null,
+      "decision": "ignored",
+      "reason": "unknown request",
       "refs": {
         "repoId": "nope"
       }
@@ -350,8 +308,8 @@
       "at": "2026-12-01T09:00:00.000Z",
       "actor": "fake:owner",
       "kind": "clone.card",
-      "decision": "bogus",
-      "reason": null,
+      "decision": "ignored",
+      "reason": "unknown choice",
       "refs": {
         "repoId": "lib"
       }
@@ -540,11 +498,11 @@
     {
       "nonce": "<nonce 5>",
       "purpose": "repos",
-      "ref_id": "delete:mono",
-      "hash": "a3fcca0b82d0cb2d5f50ae2c5deb94b63f4790b3805c45627bca06e35417a558",
+      "ref_id": "delete:lib",
+      "hash": "0f011b663c8fe1729420ac21cfaf0409566e0821ca0c92150dcaa57b5f4a6528",
       "choices": "[]",
       "chat_id": "fake:dm",
-      "message_id": "fake:sent-1",
+      "message_id": "fake:sent-2",
       "created_at": "2026-12-01T09:00:00.000Z",
       "expires_at": "2026-12-01T09:00:00.000Z",
       "used_at": null,
@@ -553,34 +511,6 @@
     },
     {
       "nonce": "<nonce 6>",
-      "purpose": "repos",
-      "ref_id": "delete:lib",
-      "hash": "0f011b663c8fe1729420ac21cfaf0409566e0821ca0c92150dcaa57b5f4a6528",
-      "choices": "[]",
-      "chat_id": "fake:dm",
-      "message_id": "fake:sent-2",
-      "created_at": "2026-12-01T09:00:00.000Z",
-      "expires_at": "2026-12-01T09:00:00.000Z",
-      "used_at": null,
-      "used_by": null,
-      "used_choice": null
-    },
-    {
-      "nonce": "<nonce 7>",
-      "purpose": "repos",
-      "ref_id": "delete:lib",
-      "hash": "0f011b663c8fe1729420ac21cfaf0409566e0821ca0c92150dcaa57b5f4a6528",
-      "choices": "[]",
-      "chat_id": "fake:dm",
-      "message_id": "fake:sent-2",
-      "created_at": "2026-12-01T09:00:00.000Z",
-      "expires_at": "2026-12-01T09:00:00.000Z",
-      "used_at": null,
-      "used_by": null,
-      "used_choice": null
-    },
-    {
-      "nonce": "<nonce 8>",
       "purpose": "repos",
       "ref_id": "delete:app",
       "hash": "9d46c2ccd2c74bd22485d713d4a682143f6b9048305ad1cae828101d91db1a1f",
@@ -594,7 +524,7 @@
       "used_choice": "keep"
     },
     {
-      "nonce": "<nonce 9>",
+      "nonce": "<nonce 7>",
       "purpose": "repos",
       "ref_id": "delete:app",
       "hash": "3120e3037658d9e74f542a2a89202a5eac32a924dad53dbd9bc76f37139711b7",
@@ -608,7 +538,7 @@
       "used_choice": null
     },
     {
-      "nonce": "<nonce 10>",
+      "nonce": "<nonce 8>",
       "purpose": "repos",
       "ref_id": "delete:web",
       "hash": "f294151470894d9baf742ba52846fc10ef2f6893b41441083c66d7b5545f7773",
@@ -622,7 +552,7 @@
       "used_choice": "keep"
     },
     {
-      "nonce": "<nonce 11>",
+      "nonce": "<nonce 9>",
       "purpose": "repos",
       "ref_id": "delete:web",
       "hash": "6e6e505b31330f53f0716add1717542f296f52629a9f8d543606afa7ea851a77",
@@ -636,7 +566,7 @@
       "used_choice": null
     },
     {
-      "nonce": "<nonce 12>",
+      "nonce": "<nonce 10>",
       "purpose": "repos",
       "ref_id": "delete:big",
       "hash": "3f49a86c7aa37c721658e585c8ddced104abdcfef50c9cd9956bf3cdaa275f5b",
@@ -650,7 +580,7 @@
       "used_choice": null
     },
     {
-      "nonce": "<nonce 13>",
+      "nonce": "<nonce 11>",
       "purpose": "repos",
       "ref_id": "delete:huge",
       "hash": "a15b11a4bc00f04bd57bc4ef8434001723e46f29f73214937550f84fa2a145b1",

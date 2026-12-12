@@ -126,60 +126,18 @@
     {
       "op": "edit",
       "chat": "dm",
-      "messageId": "sent-1",
+      "messageId": "sent-2",
       "message": {
         "form": "approval",
         "title": "Coding",
-        "summary": "repo mono · branch fushi/w1 · brief b-w1",
-        "action": "<dir>/trees/w1",
+        "summary": "repo mono · branch fushi/w2 · brief b-w2",
+        "action": "<dir>/trees/w2",
         "reasons": [],
         "token": {
           "purpose": "coding",
-          "refId": "idle:w1",
-          "hash": "7ce73de4d19063f843fd9172034cc509742fa27c964aa3ae502c10fc2268f571",
+          "refId": "idle:w2",
+          "hash": "8f795ba82b787753c1a184a12e38af521ba693d9178dea15807bf34e52296680",
           "nonce": "<nonce 5>"
-        },
-        "buttons": [],
-        "resolved": "Kept for 7 more days.",
-        "outcome": "cancelled"
-      }
-    },
-    {
-      "op": "edit",
-      "chat": "dm",
-      "messageId": "sent-2",
-      "message": {
-        "form": "approval",
-        "title": "Coding",
-        "summary": "repo mono · branch fushi/w2 · brief b-w2",
-        "action": "<dir>/trees/w2",
-        "reasons": [],
-        "token": {
-          "purpose": "coding",
-          "refId": "idle:w2",
-          "hash": "8f795ba82b787753c1a184a12e38af521ba693d9178dea15807bf34e52296680",
-          "nonce": "<nonce 6>"
-        },
-        "buttons": [],
-        "resolved": "Kept for 7 more days.",
-        "outcome": "cancelled"
-      }
-    },
-    {
-      "op": "edit",
-      "chat": "dm",
-      "messageId": "sent-2",
-      "message": {
-        "form": "approval",
-        "title": "Coding",
-        "summary": "repo mono · branch fushi/w2 · brief b-w2",
-        "action": "<dir>/trees/w2",
-        "reasons": [],
-        "token": {
-          "purpose": "coding",
-          "refId": "idle:w2",
-          "hash": "8f795ba82b787753c1a184a12e38af521ba693d9178dea15807bf34e52296680",
-          "nonce": "<nonce 7>"
         },
         "buttons": [],
         "resolved": "✓ Closed.",
@@ -204,7 +162,7 @@
           "purpose": "coding",
           "refId": "idle:w3",
           "hash": "b3ee8f684372aa862fd3bc1f55c9e87a993fe08f27cf0aba2750e55306262464",
-          "nonce": "<nonce 8>"
+          "nonce": "<nonce 6>"
         },
         "buttons": [
           {
@@ -237,7 +195,7 @@
           "purpose": "coding",
           "refId": "idle:w4",
           "hash": "098919fe9a0a27468ba484495af4b88709993c8d5e77c4e29c0a14c120e0f397",
-          "nonce": "<nonce 9>"
+          "nonce": "<nonce 7>"
         },
         "buttons": [
           {
@@ -309,8 +267,8 @@
       "at": "2026-12-08T09:01:00.000Z",
       "actor": "fake:owner",
       "kind": "coding.card",
-      "decision": "keep",
-      "reason": null,
+      "decision": "ignored",
+      "reason": "decided already",
       "refs": {
         "worktreeId": "w1",
         "kind": "idle"
@@ -320,8 +278,19 @@
       "at": "2026-12-08T09:01:00.000Z",
       "actor": "fake:owner",
       "kind": "coding.card",
-      "decision": "bogus",
-      "reason": null,
+      "decision": "ignored",
+      "reason": "unknown request",
+      "refs": {
+        "worktreeId": "nope",
+        "kind": "idle"
+      }
+    },
+    {
+      "at": "2026-12-08T09:01:00.000Z",
+      "actor": "fake:owner",
+      "kind": "coding.card",
+      "decision": "ignored",
+      "reason": "unknown choice",
       "refs": {
         "worktreeId": "w2",
         "kind": "idle"
@@ -463,11 +432,11 @@
     {
       "nonce": "<nonce 5>",
       "purpose": "coding",
-      "ref_id": "idle:w1",
-      "hash": "7ce73de4d19063f843fd9172034cc509742fa27c964aa3ae502c10fc2268f571",
+      "ref_id": "idle:w2",
+      "hash": "8f795ba82b787753c1a184a12e38af521ba693d9178dea15807bf34e52296680",
       "choices": "[]",
       "chat_id": "fake:dm",
-      "message_id": "fake:sent-1",
+      "message_id": "fake:sent-2",
       "created_at": "2026-12-08T09:01:00.000Z",
       "expires_at": "2026-12-08T09:01:00.000Z",
       "used_at": null,
@@ -476,34 +445,6 @@
     },
     {
       "nonce": "<nonce 6>",
-      "purpose": "coding",
-      "ref_id": "idle:w2",
-      "hash": "8f795ba82b787753c1a184a12e38af521ba693d9178dea15807bf34e52296680",
-      "choices": "[]",
-      "chat_id": "fake:dm",
-      "message_id": "fake:sent-2",
-      "created_at": "2026-12-08T09:01:00.000Z",
-      "expires_at": "2026-12-08T09:01:00.000Z",
-      "used_at": null,
-      "used_by": null,
-      "used_choice": null
-    },
-    {
-      "nonce": "<nonce 7>",
-      "purpose": "coding",
-      "ref_id": "idle:w2",
-      "hash": "8f795ba82b787753c1a184a12e38af521ba693d9178dea15807bf34e52296680",
-      "choices": "[]",
-      "chat_id": "fake:dm",
-      "message_id": "fake:sent-2",
-      "created_at": "2026-12-08T09:01:00.000Z",
-      "expires_at": "2026-12-08T09:01:00.000Z",
-      "used_at": null,
-      "used_by": null,
-      "used_choice": null
-    },
-    {
-      "nonce": "<nonce 8>",
       "purpose": "coding",
       "ref_id": "idle:w3",
       "hash": "b3ee8f684372aa862fd3bc1f55c9e87a993fe08f27cf0aba2750e55306262464",
@@ -517,7 +458,7 @@
       "used_choice": "keep"
     },
     {
-      "nonce": "<nonce 9>",
+      "nonce": "<nonce 7>",
       "purpose": "coding",
       "ref_id": "idle:w4",
       "hash": "098919fe9a0a27468ba484495af4b88709993c8d5e77c4e29c0a14c120e0f397",
@@ -531,7 +472,7 @@
       "used_choice": "keep"
     },
     {
-      "nonce": "<nonce 10>",
+      "nonce": "<nonce 8>",
       "purpose": "coding",
       "ref_id": "idle:w3",
       "hash": "b6b0ef67df85b656c90b15602e585e14155796e3f80b7116387203a0ee16df15",
@@ -545,7 +486,7 @@
       "used_choice": null
     },
     {
-      "nonce": "<nonce 11>",
+      "nonce": "<nonce 9>",
       "purpose": "coding",
       "ref_id": "idle:w4",
       "hash": "ba439780d87223a91dcab919d608705639af9112e572287553c1548e1f711d42",
@@ -559,7 +500,7 @@
       "used_choice": null
     },
     {
-      "nonce": "<nonce 12>",
+      "nonce": "<nonce 10>",
       "purpose": "coding",
       "ref_id": "idle:w5",
       "hash": "31248563fb60c9d83b899c261a252f6b6413766482c727d184b4d28eb187d179",
@@ -573,7 +514,7 @@
       "used_choice": null
     },
     {
-      "nonce": "<nonce 13>",
+      "nonce": "<nonce 11>",
       "purpose": "coding",
       "ref_id": "idle:w6",
       "hash": "40ee132832f6fa6d6cb30f47d37be330d22c1efa31861f5d080c2ad99e6bc552",
@@ -639,8 +580,8 @@
         "mr_checked_at": null,
         "created_at": "2026-12-01T09:00:00.000Z",
         "last_activity_at": "2026-12-01T09:00:00.000Z",
-        "keep_until": "2026-12-15T09:01:00.000Z",
-        "idle_card_at": null,
+        "keep_until": null,
+        "idle_card_at": "2026-12-08T09:01:00.000Z",
         "removed_at": null,
         "layout": "clone",
         "keep_ref": null,

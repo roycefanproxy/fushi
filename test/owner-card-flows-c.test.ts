@@ -302,7 +302,7 @@ describe("owner-card flows: topic cards", () => {
     await click("card1", "delete");
     await click("card_nope", "delete");
 
-    // Into the recorded DM: a choice the card doesn't offer decides it ("Not deleted.").
+    // Into the recorded DM: a choice the card doesn't offer is ignored; the card still waits.
     const t2 = create("E2", "billing cleanup");
     await line(`archive ${t2}`);
     await line(`delete ${t2}`);

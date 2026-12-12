@@ -572,6 +572,53 @@ describe("coding (e, f): closed MRs, dirty worktrees, abandon, idle, stop, kill,
     assert.match(w.owner.texts().join("\n"), /"quiet one" closed after 10 quiet days\./);
     assert.notEqual(getSession(w.db, kept.sid)?.status, "closed", "kept for 7 more days");
   });
+
+  it("a decided card ignores a second tap: after Keep, a stale Close or Remove anyway changes nothing", async () => {
+    const w = await world();
+    await approve(w, brief({ scope: "quiet one" }));
+    await approve(w, brief({ scope: "dirty one" }));
+    const quiet = await session(w, 0);
+    const dirty = await session(w, 1);
+    for (const s of [quiet, dirty]) s.q.emit(init(`sdk-${s.sid}`), success());
+    await until(() => [quiet, dirty].every((s) => getSession(w.db, s.sid)?.turn === "finished"));
+    const ignored = () =>
+      (
+        w.db
+          .prepare("SELECT reason, refs FROM audit WHERE kind = 'coding.card' AND decision = 'ignored'")
+          .all() as Array<{ reason: string; refs: string }>
+      ).map((r) => [r.reason, (JSON.parse(r.refs) as { worktreeId: string }).worktreeId]);
+    // The idle card, kept; then a stale Close on it.
+    w.clock.now += 7 * DAY + MIN;
+    await w.coding.sweep();
+    await w.coding.idle();
+    const idle = `idle:${quiet.row.worktreeId}`;
+    w.coding.click({ cardId: idle, choice: "keep", by: OWNER });
+    await w.coding.idle();
+    let edits = w.owner.edits.length;
+    w.coding.click({ cardId: idle, choice: "close", by: OWNER });
+    await w.coding.idle();
+    assert.notEqual(getSession(w.db, quiet.sid)?.status, "closed", "kept, as the owner answered");
+    assert.equal(w.owner.edits.length, edits, "the card isn't edited again");
+    assert.deepEqual(ignored(), [["decided already", quiet.row.worktreeId]]);
+    // A dirty worktree's cleanup card, kept; then a stale Remove anyway on it.
+    writeFileSync(join(dirty.row.path, "scratch.txt"), "uncommitted\n");
+    w.hub.transaction((emit) => w.mgr.kill(dirty.sid, "console", emit));
+    await w.coding.idle();
+    await until(() => worktreesIn(w.db, ["kept"]).length === 1);
+    const cleanup = `cleanup:${dirty.row.worktreeId}`;
+    w.coding.click({ cardId: cleanup, choice: "keep", by: OWNER });
+    await w.coding.idle();
+    edits = w.owner.edits.length;
+    w.coding.click({ cardId: cleanup, choice: "remove", by: OWNER });
+    await w.coding.idle();
+    assert.ok(existsSync(dirty.row.path), "kept, as the owner answered");
+    assert.equal(worktreesIn(w.db, ["kept"]).length, 1);
+    assert.equal(w.owner.edits.length, edits, "the card isn't edited again");
+    assert.deepEqual(ignored(), [
+      ["decided already", quiet.row.worktreeId],
+      ["decided already", dirty.row.worktreeId],
+    ]);
+  });
 });
 
 describe("coding (g): the disk floor and the caps", () => {

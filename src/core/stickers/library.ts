@@ -41,6 +41,7 @@ import {
   latestStickerSighting,
   recordStickerDescribeFailure,
   recordStickerDescription,
+  revokeTokensOf,
   type StickerAudience,
   type StickerCard,
   type StickerNote,
@@ -456,7 +457,8 @@ export class StickerLibrary {
 
   /**
    * The owner's card for one sticker in their DM: the sticker itself, then the card. One real-person card
-   * per sticker, ever; the owner's `/fushi sticker` opens one any time. Returns whether the card went out.
+   * per sticker, ever; the owner's `/fushi sticker` opens one any time. Returns whether the card went out;
+   * a card whose send throws didn't (it is audited like a refused one).
    */
   async openCard(ref: string, reason: StickerCard["reason"]): Promise<boolean> {
     const note = stickerNote(this.#o.db, ref);
@@ -478,6 +480,7 @@ export class StickerLibrary {
       choices: STICKER_CHOICES,
       now: () => at,
       render: (token) => card(note, reason, s, token, this.#o.ownerId(), groups),
+      catchThrows: true,
       onSent: (sent) => setStickerCardMessage(this.#o.db, cardId, sent.chatId, sent.messageId),
       audit: {
         log: this.#o.audit,
@@ -495,6 +498,9 @@ export class StickerLibrary {
         },
       },
     });
+    // A card that didn't go out (refused, or a send that threw, maybe after the card reached the chat)
+    // leaves no token that still redeems.
+    if (!r.ok) revokeTokensOf(this.#o.db, "sticker", cardId, this.#now());
     return r.ok;
   }
 

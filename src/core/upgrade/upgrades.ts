@@ -14,7 +14,7 @@ import { bindCardToken, issueCardToken } from "../adapter/cards.ts";
 import type { CardButton, CardToken, OutboundMessage } from "../adapter/contract.ts";
 import { type CardPlace, sendOwnerCard } from "../adapter/owner-card.ts";
 import type { AuditLog } from "../audit/index.ts";
-import type { Db } from "../registry/index.ts";
+import { type Db, revokeTokensOf } from "../registry/index.ts";
 import { sessionPlace } from "../sessions/manager-helpers.ts";
 import type { RunningTurn } from "../sessions/manager-types.ts";
 import { hhmm } from "../util/time.ts";
@@ -870,24 +870,40 @@ export class Upgrades {
     });
   }
 
-  /** An upgrade card to the owner's DM; `onSent` saves where it landed. A failed send leaves no trace. */
+  /**
+   * An upgrade card to the owner's DM; `onSent` saves where it landed. A card that isn't sent gets the
+   * `card_failed` row the other cards write; a send that throws still throws, after its row.
+   */
   async #ownerCard(
     refId: string,
     buttons: CardButton[],
     render: (token: CardToken) => OutboundMessage,
     onSent?: (sent: CardPlace) => void,
   ): Promise<void> {
-    await sendOwnerCard({
-      db: this.#o.db,
-      owner: this.#o.owner,
-      purpose: "upgrade",
-      refId,
-      choices: buttons.map((b) => b.choice),
-      ttlMs: CARD_EXPIRY_MS,
-      now: () => this.#now(),
-      render,
-      ...(onSent ? { onSent } : {}),
-    });
+    const refs = { id: refId.replace(/:(q|held)$/, ""), cardId: refId };
+    try {
+      await sendOwnerCard({
+        db: this.#o.db,
+        owner: this.#o.owner,
+        purpose: "upgrade",
+        refId,
+        choices: buttons.map((b) => b.choice),
+        ttlMs: CARD_EXPIRY_MS,
+        now: () => this.#now(),
+        render,
+        ...(onSent ? { onSent } : {}),
+        audit: { log: this.#o.audit, kind: "upgrade.card", failed: { refs } },
+      });
+    } catch (err) {
+      this.#o.audit.write({
+        actor: "fushid",
+        kind: "upgrade.card",
+        decision: "card_failed",
+        refs,
+        reason: (err as Error).message,
+      });
+      throw err;
+    }
   }
 
   async #sendCard(u: UpgradeRow): Promise<void> {
@@ -905,7 +921,10 @@ export class Upgrades {
     );
   }
 
-  /** The card edited: the line, and `buttons` (with a fresh token) or none. */
+  /**
+   * The card edited: the line, and `buttons` (with a fresh token) or none. With none, the held notices lose
+   * theirs too (#endHeld).
+   */
   async #editCard(
     u: UpgradeRow,
     line: string,
@@ -913,21 +932,74 @@ export class Upgrades {
     buttons: CardButton[] = [],
   ): Promise<void> {
     const chatId = this.#o.owner.chatId();
-    if (!u.cardMessageId || !chatId) return;
-    const token = this.#token(
-      u.id,
-      chatId,
-      buttons.map((b) => b.choice),
-      buttons.length > 0 ? CARD_EXPIRY_MS : 0,
-    );
-    const r = await this.#o.out.edit(
-      chatId,
-      u.cardMessageId,
-      this.#cardMessage(u, token, buttons, buttons.length > 0 ? undefined : line, outcome),
-      { dmWith: this.#o.ownerId() },
-    );
-    if (r.ok) bindCardToken(this.#o.db, token, u.cardMessageId);
-    if (buttons.length > 0) await this.#say(line);
+    if (u.cardMessageId && chatId) {
+      const token = this.#token(
+        u.id,
+        chatId,
+        buttons.map((b) => b.choice),
+        buttons.length > 0 ? CARD_EXPIRY_MS : 0,
+      );
+      const r = await this.#o.out.edit(
+        chatId,
+        u.cardMessageId,
+        this.#cardMessage(u, token, buttons, buttons.length > 0 ? undefined : line, outcome),
+        { dmWith: this.#o.ownerId() },
+      );
+      if (r.ok) bindCardToken(this.#o.db, token, u.cardMessageId);
+      if (buttons.length > 0) await this.#say(line);
+    }
+    if (buttons.length === 0) await this.#endHeld(u, line, outcome);
+  }
+
+  /**
+   * The held notices carry the card's [Upgrade now] [Cancel upgrade]: once the card has no buttons (the
+   * switch, a cancel, expiry, a failure), every notice still showing them is edited to the card's line,
+   * with no buttons and a token dead on issue, and their tokens stop redeeming, so a client showing an old
+   * copy can't cancel a later upgrade. A notice whose edit fails is logged and tried again at the next
+   * line; it never holds up the switch.
+   */
+  async #endHeld(
+    u: UpgradeRow,
+    line: string,
+    outcome: "approved" | "denied" | "cancelled" | undefined,
+  ): Promise<void> {
+    const refId = `${u.id}:held`;
+    revokeTokensOf(this.#o.db, "upgrade", refId, this.#now());
+    // Each notice's newest token bound to it: one with choices is a notice not yet ended.
+    const open = this.#o.db
+      .prepare(
+        `SELECT t.chat_id, t.message_id FROM card_tokens t
+         WHERE t.purpose = 'upgrade' AND t.ref_id = ? AND t.message_id IS NOT NULL AND t.choices != '[]'
+           AND t.rowid = (SELECT max(rowid) FROM card_tokens
+                          WHERE purpose = 'upgrade' AND ref_id = t.ref_id AND message_id = t.message_id)
+         ORDER BY t.rowid`,
+      )
+      .all(refId) as Array<{ chat_id: string; message_id: string }>;
+    for (const n of open) {
+      const token = this.#token(refId, n.chat_id, [], 0);
+      try {
+        const r = await this.#o.out.edit(
+          n.chat_id,
+          n.message_id,
+          {
+            form: "approval",
+            title: `Waiting for the upgrade to ${u.toTag}`,
+            summary: "New coding work and job runs waited for it.",
+            action: "",
+            reasons: [],
+            token,
+            buttons: [],
+            resolved: line,
+            ...(outcome ? { outcome } : {}),
+          },
+          { dmWith: this.#o.ownerId() },
+        );
+        if (r.ok) bindCardToken(this.#o.db, token, n.message_id);
+        else this.#o.log?.(`upgrade: held notice ${n.message_id} not edited: ${r.reason}`);
+      } catch (err) {
+        this.#o.log?.(`upgrade: held notice ${n.message_id} not edited: ${(err as Error).message}`);
+      }
+    }
   }
 
   async #editQuestion(u: UpgradeRow, line: string): Promise<void> {
@@ -967,6 +1039,20 @@ export class Upgrades {
     const id = i.cardId.replace(/:(q|held)$/, "");
     const u = getUpgrade(this.#o.db, id);
     if (!u) return;
+    if (i.cardId.endsWith(":held") && u.state !== "draining" && u.state !== "asking") {
+      // A held notice's tap from before its upgrade ended (#endHeld): its Cancel would hit a later upgrade.
+      this.#o.audit.write({
+        actor: i.by,
+        kind: "upgrade.card",
+        decision: "ignored",
+        refs: { id, choice: i.choice },
+        reason: "decided already",
+      });
+      await this.#say(
+        `That notice's upgrade to ${u.toTag ?? "a new version"} isn't waiting any more, so nothing changed.`,
+      );
+      return;
+    }
     this.#audit("upgrade.card", i.choice, { id }, i.by);
     if (i.choice === "cancel") {
       await this.#say(await this.#cancel(i.by));

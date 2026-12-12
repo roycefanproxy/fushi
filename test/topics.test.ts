@@ -1165,6 +1165,32 @@ describe("topics (k): archive, nudge, reopen, delete; never deleted automaticall
     assert.match(rows[0]?.refs ?? "", /"topicId":"T1"/);
   });
 
+  it("a choice the card never offered decides nothing: ignored and audited, the card still waits", async () => {
+    const h = harness();
+    await h.send(O, "[P2] alert ALR-1", { from: BOT });
+    await h.send(W, "ALR-1?", { from: BOB });
+    await h.send(DM, "archive T1");
+    await h.send(DM, "delete T1");
+    const card = h.owner.cards().find((c) => c.title.startsWith("Delete T1"));
+    assert.ok(card);
+    const edits = h.owner.edits.length;
+    h.linker.click({ cardId: card.token.refId, choice: "merge", by: OWNER });
+    await h.linker.idle();
+    assert.equal(topicStore.getCard(h.db, card.token.refId)?.status, "pending");
+    assert.equal(h.owner.edits.length, edits, "the card isn't edited");
+    const rows = h.db
+      .prepare("SELECT actor, decision, reason, refs FROM audit WHERE kind = 'topic.card' ORDER BY audit_id")
+      .all() as Array<{ actor: string; decision: string; reason: string | null; refs: string }>;
+    assert.deepEqual(
+      rows.map((r) => [r.actor, r.decision, r.reason, JSON.parse(r.refs)]),
+      [[OWNER, "ignored", "unknown choice", { cardId: card.token.refId, choice: "merge" }]],
+    );
+    // The answer it offered still counts.
+    h.linker.click({ cardId: card.token.refId, choice: "delete", by: OWNER });
+    await h.linker.idle();
+    assert.equal(topicStore.getTopic(h.db, "T1"), undefined);
+  });
+
   it("no automatic deletion, ever: sweeps over years archive and nudge but keep every topic", () => {
     fc.assert(
       fc.property(fc.array(fc.integer({ min: 1, max: 400 }), { minLength: 1, maxLength: 12 }), (steps) => {

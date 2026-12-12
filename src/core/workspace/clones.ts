@@ -30,7 +30,7 @@ import { bindCardToken, issueCardToken } from "../adapter/cards.ts";
 import type { CardButton, CardToken, OutboundMessage } from "../adapter/contract.ts";
 import type { ChatOut, SendOutcome } from "../adapter/membership.ts";
 import type { OwnerDm } from "../adapter/owner.ts";
-import { sendOwnerCard } from "../adapter/owner-card.ts";
+import { checkOwnerTap, sendOwnerCard, sentCard } from "../adapter/owner-card.ts";
 import type { AuditLog } from "../audit/index.ts";
 import type { Paths } from "../config/load.ts";
 import { isLocalRemote, type ResolvedRepo } from "../config/schema.ts";
@@ -1189,10 +1189,20 @@ export class Clones {
   click(i: { cardId: string; choice: string; by: string }): void {
     const repoId = i.cardId.startsWith("delete:") ? i.cardId.slice("delete:".length) : "";
     void this.queue(repoId || "-", async () => {
-      const row = this.#o.book.get(repoId);
+      // The card must still wait for its answer: a second tap on it, or a stale one, changes nothing.
+      const card = sentCard(this.#o.db, "repos", i.cardId);
+      const clone = this.#o.book.get(repoId);
+      const row = checkOwnerTap({
+        row: clone && card ? { clone, card } : undefined,
+        pending: (r) => r.card.waiting,
+        choice: i.choice,
+        choices: card?.choices ?? [],
+        audit: { log: this.#o.audit, kind: "clone.card", by: i.by, refs: () => ({ repoId }) },
+      })?.clone;
+      if (!row) return;
       this.#audit("clone.card", i.choice, { repoId }, undefined, i.by);
       let resolved = "Nothing changed.";
-      if (row && row.state === "orphaned") {
+      if (row.state === "orphaned") {
         if (i.choice === "delete") {
           const using = this.#trees(repoId).length;
           this.#o.book.update(repoId, { state: "removing" });

@@ -64,6 +64,21 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
     const e = w.owner.edits.at(-1) as { resolved?: string };
     return e.resolved ?? "";
   };
+  /** Taps a card that no longer waits (answered already): ignored and audited, not edited. Its reason. */
+  const tapIgnored = async (w: World, kind: string, choice: string): Promise<string> => {
+    const ignored = () =>
+      w.db
+        .prepare(
+          "SELECT reason FROM audit WHERE kind = 'coding.card' AND decision = 'ignored' ORDER BY audit_id",
+        )
+        .all() as Array<{ reason: string }>;
+    const [edits, before] = [w.owner.edits.length, ignored().length];
+    w.coding.click({ cardId: cardRef(w, kind), choice, by: OWNER });
+    await until(() => ignored().length > before);
+    await w.coding.idle();
+    assert.equal(w.owner.edits.length, edits, "the card isn't edited again");
+    return ignored().at(-1)?.reason ?? "";
+  };
   const header = (w: World) => w.owner.texts().find((t) => t.startsWith("**Coding:")) ?? "";
   const setupAudits = (w: World) =>
     (
@@ -144,8 +159,8 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
       ["install", "gen", "gen"],
     );
     assert.match(header(w), /setup: install ✓ · gen ✓/);
-    // A second tap on the spent card changes nothing and runs nothing.
-    assert.equal(await tap(w, "setup", "retry_setup"), "Nothing changed.");
+    // A second tap on the answered card is ignored: nothing changes, nothing runs.
+    assert.equal(await tapIgnored(w, "setup", "retry_setup"), "decided already");
     assert.equal(w.runner.calls.length, 3);
   });
 
@@ -362,7 +377,11 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
       "✗ The dependency files changed since this card, so setup didn't run: the session can ask again.",
     );
     assert.equal(w.runner.calls.length, calls + 2);
+    // That card is answered: a second tap on it is ignored. Asked again, Not now runs nothing.
+    assert.equal(await tapIgnored(w, "rerun", "run_setup"), "decided already");
+    await q.tool("request_setup", {});
     assert.equal(await tap(w, "rerun", "no"), "Not run.");
+    assert.equal(w.runner.calls.length, calls + 2);
   });
 
   it("no race: a close during a re-run cancels it, and nothing it reports afterwards counts", async () => {
@@ -377,9 +396,9 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
     await tap(w, "rerun", "run_setup");
     await until(() => w.runner.calls.length === 3);
     assert.equal(latest(w).setupStatus, "running");
-    // A second [Run setup] tap while it runs starts nothing.
-    await q.tool("request_setup", {}).catch(() => undefined);
-    assert.equal(await tap(w, "rerun", "run_setup"), "✗ Setup is already running.");
+    // No new card while it runs; a second [Run setup] tap on the answered one starts nothing.
+    assert.match((await q.tool("request_setup", {})).text, /^Setup is running now/);
+    assert.equal(await tapIgnored(w, "rerun", "run_setup"), "decided already");
     // The owner closes the session: the cleanup cancels the run (its step is killed).
     assert.match(await w.coding.command(["close", "1"], OWNER), /^Closed/);
     await until(() => ["removed", "kept"].includes(latest(w).state));

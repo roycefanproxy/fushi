@@ -879,6 +879,17 @@
         }
       },
       {
+        "at": "2026-12-01T09:15:00.000Z",
+        "actor": "fushid",
+        "kind": "upgrade.card",
+        "decision": "card_failed",
+        "reason": "failed: send timed out",
+        "refs": {
+          "id": "u1",
+          "cardId": "u1:q"
+        }
+      },
+      {
         "at": "2026-12-01T09:30:00.000Z",
         "actor": "fushid",
         "kind": "upgrade.asked",
@@ -887,6 +898,17 @@
         "refs": {
           "id": "u1",
           "running": 1
+        }
+      },
+      {
+        "at": "2026-12-01T09:30:00.000Z",
+        "actor": "fushid",
+        "kind": "upgrade.card",
+        "decision": "card_failed",
+        "reason": "send blew up",
+        "refs": {
+          "id": "u1",
+          "cardId": "u1:q"
         }
       },
       {

@@ -132,27 +132,6 @@
       }
     },
     {
-      "op": "edit",
-      "chat": "dm",
-      "messageId": "sent-4",
-      "message": {
-        "form": "approval",
-        "title": "Topic",
-        "summary": "Not deleted.",
-        "action": "",
-        "reasons": [],
-        "token": {
-          "purpose": "topic",
-          "refId": "card2",
-          "hash": "2cc90150d749543f1a82dd5648deb2c43c1b4c3320d3ce5b58ef7f387ba93ee8",
-          "nonce": "<nonce 5>"
-        },
-        "buttons": [],
-        "resolved": "Not deleted.",
-        "outcome": "denied"
-      }
-    },
-    {
       "op": "create",
       "chat": "dm",
       "messageId": "sent-5",
@@ -198,7 +177,7 @@
           "purpose": "topic",
           "refId": "card3",
           "hash": "14b6959c39d43a0512bfa293f7607b02e848975a60288b8aa4360e54cd1e17e7",
-          "nonce": "<nonce 6>"
+          "nonce": "<nonce 5>"
         }
       }
     },
@@ -226,7 +205,7 @@
           "purpose": "topic",
           "refId": "card3",
           "hash": "44e9a1465e0b03a83251829e96c23f2bbebd03127d257b0acec8c23b4df033c8",
-          "nonce": "<nonce 7>"
+          "nonce": "<nonce 6>"
         },
         "buttons": [],
         "resolved": "Not deleted: it isn't archived.",
@@ -279,7 +258,7 @@
           "purpose": "topic",
           "refId": "card4",
           "hash": "d43a8cbde5e519a58979be49c4704ded9386f2ab22424771f24c2a4d5667571e",
-          "nonce": "<nonce 8>"
+          "nonce": "<nonce 7>"
         }
       }
     },
@@ -297,7 +276,7 @@
           "purpose": "topic",
           "refId": "card4",
           "hash": "69b3c8faf91663743d526eb7798c5cd7b25089b11d4694ff4d70964d2e34389b",
-          "nonce": "<nonce 9>"
+          "nonce": "<nonce 8>"
         },
         "buttons": [],
         "resolved": "✗ Expired.",
@@ -350,7 +329,7 @@
           "purpose": "topic",
           "refId": "card5",
           "hash": "e1391a5a78b6bb995150122d43a606393901f91af164f7a018cfb4253d660fbc",
-          "nonce": "<nonce 10>"
+          "nonce": "<nonce 9>"
         }
       }
     }
@@ -479,13 +458,13 @@
     },
     {
       "at": "2026-12-01T09:00:00.000Z",
-      "actor": "fushid",
+      "actor": "fake:owner",
       "kind": "topic.card",
-      "decision": "bogus",
-      "reason": null,
+      "decision": "ignored",
+      "reason": "unknown choice",
       "refs": {
         "cardId": "card2",
-        "kind": "delete"
+        "choice": "bogus"
       }
     },
     {
@@ -681,20 +660,6 @@
     {
       "nonce": "<nonce 5>",
       "purpose": "topic",
-      "ref_id": "card2",
-      "hash": "2cc90150d749543f1a82dd5648deb2c43c1b4c3320d3ce5b58ef7f387ba93ee8",
-      "choices": "[]",
-      "chat_id": "fake:dm",
-      "message_id": null,
-      "created_at": "2026-12-01T09:00:00.000Z",
-      "expires_at": "2026-12-01T09:00:00.000Z",
-      "used_at": null,
-      "used_by": null,
-      "used_choice": null
-    },
-    {
-      "nonce": "<nonce 6>",
-      "purpose": "topic",
       "ref_id": "card3",
       "hash": "14b6959c39d43a0512bfa293f7607b02e848975a60288b8aa4360e54cd1e17e7",
       "choices": "[\"delete\",\"cancel\"]",
@@ -707,7 +672,7 @@
       "used_choice": "delete"
     },
     {
-      "nonce": "<nonce 7>",
+      "nonce": "<nonce 6>",
       "purpose": "topic",
       "ref_id": "card3",
       "hash": "44e9a1465e0b03a83251829e96c23f2bbebd03127d257b0acec8c23b4df033c8",
@@ -721,7 +686,7 @@
       "used_choice": null
     },
     {
-      "nonce": "<nonce 8>",
+      "nonce": "<nonce 7>",
       "purpose": "topic",
       "ref_id": "card4",
       "hash": "d43a8cbde5e519a58979be49c4704ded9386f2ab22424771f24c2a4d5667571e",
@@ -735,7 +700,7 @@
       "used_choice": null
     },
     {
-      "nonce": "<nonce 9>",
+      "nonce": "<nonce 8>",
       "purpose": "topic",
       "ref_id": "card4",
       "hash": "69b3c8faf91663743d526eb7798c5cd7b25089b11d4694ff4d70964d2e34389b",
@@ -749,7 +714,7 @@
       "used_choice": null
     },
     {
-      "nonce": "<nonce 10>",
+      "nonce": "<nonce 9>",
       "purpose": "topic",
       "ref_id": "card5",
       "hash": "e1391a5a78b6bb995150122d43a606393901f91af164f7a018cfb4253d660fbc",
@@ -763,7 +728,7 @@
       "used_choice": "cancel"
     },
     {
-      "nonce": "<nonce 11>",
+      "nonce": "<nonce 10>",
       "purpose": "topic",
       "ref_id": "card5",
       "hash": "1bb35b0b2557586d45468fcb214c4c065e7ae74b4adda1a6c0c6d530e5623a1c",
@@ -777,7 +742,7 @@
       "used_choice": null
     },
     {
-      "nonce": "<nonce 12>",
+      "nonce": "<nonce 11>",
       "purpose": "topic",
       "ref_id": "card6",
       "hash": "3a4093bce0c1754d5c078de32b604b9c23ee8cbb3d28899a556a7c9841cdddf0",
@@ -791,7 +756,7 @@
       "used_choice": null
     },
     {
-      "nonce": "<nonce 13>",
+      "nonce": "<nonce 12>",
       "purpose": "topic",
       "ref_id": "card7",
       "hash": "cb887b3be6a7a02952847eabff263868ccfdb0964623ebdc1d3cb5474675e9ef",
@@ -922,13 +887,13 @@
         "kind": "delete",
         "payload": "{\"topicId\":\"P2\"}",
         "episode_id": null,
-        "status": "decided",
-        "choice": "bogus",
+        "status": "pending",
+        "choice": null,
         "chat_id": "fake:dm",
         "message_id": "fake:sent-4",
         "created_at": "2026-12-01T09:00:00.000Z",
         "expires_at": "2026-12-01T09:10:00.000Z",
-        "decided_at": "2026-12-01T09:00:00.000Z"
+        "decided_at": null
       },
       {
         "card_id": "card3",

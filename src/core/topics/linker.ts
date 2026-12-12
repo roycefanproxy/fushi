@@ -13,7 +13,7 @@ import { randomBytes } from "node:crypto";
 import { issueCardToken } from "../adapter/cards.ts";
 import type { CardButton, OutboundMessage } from "../adapter/contract.ts";
 import type { ChatOut, SendOutcome } from "../adapter/membership.ts";
-import { sendOwnerCard } from "../adapter/owner-card.ts";
+import { sendOwnerCard, sentCard } from "../adapter/owner-card.ts";
 import type { AuditLog } from "../audit/index.ts";
 import type { Acl, PersonaConfig } from "../config/schema.ts";
 import {
@@ -1344,6 +1344,18 @@ export class TopicLinker {
     const c = getCard(db, i.cardId);
     if (c?.status !== "pending") {
       this.#audit("topic.card", "ignored", { cardId: i.cardId, choice: i.choice });
+      return;
+    }
+    // A choice its buttons don't carry (the intake refuses one from the chat) decides nothing.
+    if (!sentCard(db, "topic", c.cardId)?.choices.includes(i.choice)) {
+      this.#o.audit.write({
+        actor: i.by,
+        kind: "topic.card",
+        decision: "ignored",
+        refs: { cardId: c.cardId, choice: i.choice },
+        reason: "unknown choice",
+        at: this.#now(),
+      });
       return;
     }
     const now = this.#now();

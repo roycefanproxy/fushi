@@ -746,6 +746,29 @@ describe("repo clones (g): removing a repo", () => {
     assert.equal(getClone(e.db, "mono")?.state, "ready");
     assert.equal(e.audits("clone.started").length, 1, "no second download");
   });
+
+  it("a decided card ignores a second tap: after Keep, a stale Delete deletes nothing and is audited", async () => {
+    const e = await env();
+    await e.cloned();
+    writeFileSync(e.paths.reposFile, "repos: []\n");
+    await e.clones.tick();
+    await until(() => e.owner.cards().length === 1);
+    e.clones.click({ cardId: "delete:mono", choice: "keep", by: OWNER });
+    await e.clones.idle();
+    const edits = e.owner.edits.length;
+    e.clones.click({ cardId: "delete:mono", choice: "delete", by: OWNER });
+    await e.clones.idle();
+    assert.equal(getClone(e.db, "mono")?.state, "orphaned");
+    assert.ok(existsSync(e.clonePath), "kept, as the owner answered");
+    assert.equal(e.owner.edits.length, edits, "the card isn't edited again");
+    assert.deepEqual(
+      e.audits("clone.card").map((a) => [a.decision, a.reason]),
+      [
+        ["keep", null],
+        ["ignored", "decided already"],
+      ],
+    );
+  });
 });
 
 describe("repo clones (h): moving a repo from the owner's checkout to a clone", () => {

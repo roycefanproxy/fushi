@@ -1,13 +1,14 @@
 // The owner-card helper's own contract (src/core/adapter/owner-card.ts): the token bound is the last one
 // built, a failed card binds and saves nothing, the tap checks run in their order, and the final edit's
-// token is dead on issue. The features' flows through it are pinned in test/owner-card-flows*.test.ts.
+// token is dead on issue; a card with no pending row of its own waits until its final edit. The features'
+// flows through it are pinned in test/owner-card-flows*.test.ts.
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { OutboundMessage } from "../src/core/adapter/contract.ts";
-import { checkOwnerTap, resolveOwnerCard, sendOwnerCard } from "../src/core/adapter/owner-card.ts";
+import { checkOwnerTap, resolveOwnerCard, sendOwnerCard, sentCard } from "../src/core/adapter/owner-card.ts";
 import type { AuditEntry } from "../src/core/audit/index.ts";
 import { getCardToken } from "../src/core/registry/index.ts";
 import { migratedRegistry } from "./support/registry.ts";
@@ -140,6 +141,60 @@ describe("checkOwnerTap", () => {
     assert.deepEqual(tap({ status: "done" }, "bogus"), { got: undefined, reasons: ["decided already"] });
     assert.deepEqual(tap({ status: "pending" }, "bogus"), { got: undefined, reasons: ["unknown choice"] });
     assert.deepEqual(tap({ status: "pending" }, "yes"), { got: { status: "pending" }, reasons: [] });
+  });
+});
+
+describe("sentCard", () => {
+  it("waits from the card's token until a token dead on issue, bound or not; a new card waits again", async () => {
+    const d = db();
+    const send = (ok: boolean) =>
+      sendOwnerCard({
+        db: d,
+        owner: {
+          sendCard: async (build) => {
+            build("fake:dm");
+            return ok
+              ? { ok, sent: { chatId: "fake:dm", messageId: "fake:m1" } }
+              : { ok, reason: "timed out" };
+          },
+        },
+        purpose: "coding",
+        refId: "idle:w1",
+        choices: ["close", "keep"],
+        now: () => NOW,
+        render: card,
+      });
+    const resolve = (edited: boolean) =>
+      resolveOwnerCard({
+        db: d,
+        out: { edit: async () => (edited ? { ok: true } : { ok: false, reason: "refused" }) } as never,
+        purpose: "coding",
+        refId: "idle:w1",
+        chatId: "fake:dm",
+        messageId: "fake:m1",
+        now: NOW,
+        render: card,
+        resolved: "Kept.",
+        dmWith: "fake:owner",
+        log: () => {},
+      });
+    const now = () => sentCard(d, "coding", "idle:w1");
+    const waiting = { choices: ["close", "keep"], waiting: true };
+    const ended = { choices: ["close", "keep"], waiting: false };
+    assert.equal(now(), undefined, "no card yet");
+    // A send that failed may still have reached the chat: its card takes a tap.
+    await send(false);
+    assert.deepEqual(now(), waiting);
+    await send(true);
+    assert.deepEqual(now(), waiting);
+    // Its final edit refused: the dead token isn't bound, and the wait still ends.
+    await resolve(false);
+    assert.deepEqual(now(), ended);
+    await send(true);
+    assert.deepEqual(now(), waiting);
+    await resolve(true);
+    assert.deepEqual(now(), ended);
+    assert.equal(sentCard(d, "repos", "idle:w1"), undefined, "another purpose's reference");
   });
 });
 

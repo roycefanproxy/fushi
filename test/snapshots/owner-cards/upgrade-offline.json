@@ -550,6 +550,17 @@
     },
     {
       "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "upgrade.card",
+      "decision": "card_failed",
+      "reason": "failed: send timed out",
+      "refs": {
+        "id": "u4",
+        "cardId": "u4"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
       "actor": "fake:owner",
       "kind": "upgrade.cancelled",
       "decision": "cancelled",
@@ -578,6 +589,17 @@
       "refs": {
         "id": "u5",
         "to": "v0.3.0"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00.000Z",
+      "actor": "fushid",
+      "kind": "upgrade.card",
+      "decision": "card_failed",
+      "reason": "send blew up",
+      "refs": {
+        "id": "u5",
+        "cardId": "u5"
       }
     }
   ],

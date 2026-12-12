@@ -27,7 +27,7 @@ import { bindCardToken, issueCardToken } from "../adapter/cards.ts";
 import type { CardButton, CardToken, OutboundMessage } from "../adapter/contract.ts";
 import type { ChatOut, SendOutcome } from "../adapter/membership.ts";
 import type { OwnerDm } from "../adapter/owner.ts";
-import { sendOwnerCard } from "../adapter/owner-card.ts";
+import { checkOwnerTap, sendOwnerCard, sentCard } from "../adapter/owner-card.ts";
 import { type Brief, renderBrief } from "../approvals/brief.ts";
 import type { CodingStarter } from "../approvals/desk.ts";
 import type { AuditLog } from "../audit/index.ts";
@@ -1855,7 +1855,16 @@ export class CodingDesk implements CodingStarter {
   async #click(i: { cardId: string; choice: string; by: string }): Promise<void> {
     const [kindText = "", worktreeId = "", extra] = i.cardId.split(":");
     const kind = kindText as CardKind;
-    const row = getWorktree(this.#o.db, worktreeId);
+    // The card must still wait for its answer: a second tap on it, or a stale one, changes nothing.
+    const card = sentCard(this.#o.db, "coding", i.cardId);
+    const tree = getWorktree(this.#o.db, worktreeId);
+    const row = checkOwnerTap({
+      row: tree && card ? { tree, card } : undefined,
+      pending: (r) => r.card.waiting,
+      choice: i.choice,
+      choices: card?.choices ?? [],
+      audit: { log: this.#o.audit, kind: "coding.card", by: i.by, refs: () => ({ worktreeId, kind }) },
+    })?.tree;
     if (!row) return;
     this.#audit("coding.card", i.choice, { worktreeId: row.worktreeId, kind }, undefined, i.by);
     let resolved = "Nothing changed.";

@@ -10,7 +10,7 @@ import { releaseLines } from "../src/cli/commands.ts";
 import { redeemCardAction } from "../src/core/adapter/cards.ts";
 import type { CardActionEvent, OutboundMessage } from "../src/core/adapter/contract.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
-import { openRegistry } from "../src/core/registry/index.ts";
+import { getCardToken, openRegistry } from "../src/core/registry/index.ts";
 import type { RunningTurn } from "../src/core/sessions/manager-types.ts";
 import { linkTarget, readState, type UpgradeState, writeState } from "../src/core/upgrade/files.ts";
 import {
@@ -210,6 +210,7 @@ function world(
   return {
     calls,
     failing,
+    owner,
     prepares,
     home,
     app,
@@ -367,6 +368,81 @@ describe("upgrades: /fushi upgrade", () => {
     w.up.click({ cardId: "u7:held", choice: "now", by: "lark:owner" });
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(getUpgrade(w.db, "u7")?.state, "switching");
+  });
+
+  it("the switch ends the held notices: edited to its line with no buttons, their taps refused or answered", async () => {
+    const w = world();
+    w.running.push(w.turn("split the router"));
+    await w.ask();
+    w.up.click({ cardId: "u7", choice: "when_idle", by: "lark:owner" });
+    await new Promise((r) => setTimeout(r, 20));
+    await w.up.heldBrief("B9");
+    await w.up.held("coding split the router");
+    const notices = w.cards().filter((c) => c.token.refId === "u7:held");
+    assert.equal(notices.length, 2);
+    // Idle: the switch.
+    w.running.length = 0;
+    await w.up.tick();
+    assert.equal(getUpgrade(w.db, "u7")?.state, "switching");
+    const ended = w.edits.flatMap((m) => (m.form === "approval" && m.token.refId === "u7:held" ? [m] : []));
+    assert.deepEqual(
+      ended.map((m) => [m.buttons.length, m.resolved, m.outcome]),
+      [
+        [0, "Switching to v0.3.0 now. Back in about a minute.", "approved"],
+        [0, "Switching to v0.3.0 now. Back in about a minute.", "approved"],
+      ],
+    );
+    // A tap on a notice as it was (a client showing the old card): its token no longer redeems.
+    for (const n of notices) {
+      const r = redeemCardAction(
+        w.db,
+        {
+          type: "card_action",
+          chatId: "lark:dm",
+          messageId: getCardToken(w.db, n.token.nonce)?.messageId as string,
+          actorId: "lark:owner",
+          tenantId: "t",
+          value: { ...n.token, choice: "cancel" },
+        } as unknown as CardActionEvent,
+        new Date(w.clock.t),
+      );
+      assert.deepEqual(r, { ok: false, reason: "expired" });
+    }
+    // One that got through before the switch changes nothing, and says so.
+    w.up.click({ cardId: "u7:held", choice: "now", by: "lark:owner" });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(w.restarts.length, 1, "switched once");
+    assert.equal(
+      w.texts().at(-1),
+      "That notice's upgrade to v0.3.0 isn't waiting any more, so nothing changed.",
+    );
+  });
+
+  it("a card the platform refuses, or whose send throws, is audited card_failed like the other cards", async () => {
+    const failed = (x: ReturnType<typeof world>) =>
+      (
+        x.db
+          .prepare(
+            "SELECT actor, reason, refs FROM audit WHERE kind = 'upgrade.card' AND decision = 'card_failed'",
+          )
+          .all() as Array<{ actor: string; reason: string | null; refs: string }>
+      ).map((r) => [r.actor, r.reason, JSON.parse(r.refs)]);
+    const w = world();
+    w.failing.sends = true;
+    await w.ask();
+    w.failing.sends = false;
+    assert.deepEqual(failed(w), [["fushid", null, { id: "u7", cardId: "u7" }]]);
+    // A held notice whose send throws: audited, and the throw still reaches the caller.
+    const v = world();
+    v.running.push(v.turn("split the router"));
+    await v.ask();
+    v.up.click({ cardId: "u7", choice: "when_idle", by: "lark:owner" });
+    await new Promise((r) => setTimeout(r, 20));
+    v.owner.sendCard = async () => {
+      throw new Error("send blew up");
+    };
+    await assert.rejects(v.up.heldBrief("B9"), /send blew up/);
+    assert.deepEqual(failed(v), [["fushid", "send blew up", { id: "u7", cardId: "u7:held" }]]);
   });
 
   it("Q4: unanswered for 2 hours after the first question, it cancels itself and releases the hold", async () => {

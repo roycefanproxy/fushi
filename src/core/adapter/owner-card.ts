@@ -9,7 +9,8 @@
 //            feature's `card_sent` / `card_failed` audit rows.
 //   tap      the intake checked the owner and redeemed the token (single use, unexpired, this chat and
 //            message); checkOwnerTap then ignores, audited, a tap on an unknown card, on one no longer
-//            pending, or with a choice the feature doesn't act on. Only then does the feature run its own
+//            pending (a feature with no pending row of its own reads it from the card's tokens: sentCard),
+//            or with a choice the feature doesn't act on. Only then does the feature run its own
 //            re-checks against the state now (a mark since the card was sent, a folder that became a link),
 //            and only after those its effects.
 //   resolve  resolveOwnerCard: the card edited to its final line, with no buttons and a token dead on issue.
@@ -40,8 +41,11 @@ export interface OwnerCardSender {
 export interface OwnerCardAudit {
   log: Pick<AuditLog, "write">;
   kind: string;
-  /** The row once the card is out: decision `card_sent` unless named; its refs from where it landed. */
-  sent: { decision?: string; refs: (sent: CardPlace) => Record<string, unknown> };
+  /**
+   * The row once the card is out: decision `card_sent` unless named; its refs from where it landed. Without
+   * it, only a failed card is audited.
+   */
+  sent?: { decision?: string; refs: (sent: CardPlace) => Record<string, unknown> };
   /**
    * The row when the card didn't go out: decision `card_failed` unless named, the send's reason (none when
    * the send went out but built no card). Without it, the feature writes its own (after its own steps).
@@ -119,7 +123,7 @@ export async function sendOwnerCard(o: SendOwnerCard): Promise<OwnerCardSent> {
   }
   bindCardToken(o.db, last.token, r.sent.messageId);
   o.onSent?.(r.sent);
-  if (a)
+  if (a?.sent)
     a.log.write({
       actor: "fushid",
       kind: a.kind,
@@ -169,6 +173,30 @@ export function checkOwnerTap<R extends object>(t: OwnerCardTap<R>): R | undefin
   if (!t.pending(t.row)) return ignored("decided already", t.row);
   if (t.choices && !t.choices.includes(t.choice)) return ignored("unknown choice", t.row);
   return t.row;
+}
+
+/**
+ * The newest card for `purpose`/`refId`, read from its tokens, for the features with no pending row of
+ * their own: the choices its buttons carry, and whether it still waits for the owner's answer. It waits
+ * from its token's issue (bound to its message or not: a send that failed may still have reached the
+ * chat) until its final edit issues a token with no choices (dead on issue, bound or not, as the edit
+ * went). A new card for the same reference waits again. Undefined when no card was made for it.
+ */
+export function sentCard(
+  db: Db,
+  purpose: CardPurpose,
+  refId: string,
+): { choices: string[]; waiting: boolean } | undefined {
+  const rows = db
+    .prepare("SELECT choices FROM card_tokens WHERE purpose = ? AND ref_id = ? ORDER BY rowid DESC")
+    .all(purpose, refId) as Array<{ choices: string }>;
+  let resolved = false;
+  for (const r of rows) {
+    const choices = JSON.parse(r.choices) as string[];
+    if (choices.length > 0) return { choices, waiting: !resolved };
+    resolved = true;
+  }
+  return undefined;
 }
 
 export interface ResolveOwnerCard {
