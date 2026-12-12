@@ -242,7 +242,8 @@ const LINK_END = new RegExp(`[${END}]`, "g");
  * inside `hxxps`), and is at most 32 characters long. Its authority ends before another `scheme://`, which
  * is a link of its own (`https://https://1572395042/x`), and which starts as this one does, after anything
  * but a letter: one that would start mid-label (`evil.com.<19 letters>https://x`) is none, and the authority
- * runs on past it. The rest of the link, up to `END`, is its path.
+ * runs on past it. The rest of the link, up to `END`, is its path. A run of scheme characters longer than a
+ * scheme, or one a scheme starts inside, still has its dots defanged (`markRuns`).
  */
 const SCHEME_HEAD = String.raw`(?<![a-z])(?!hxxps?:)[a-z][a-z0-9+.-]{0,31}:\/\/(?:(?!(?<![a-z])[a-z][a-z0-9+.-]{0,31}:\/\/)[^${END}/?#])*`;
 /**
@@ -673,7 +674,8 @@ function keeps(read: ReadonlySet<string>, url: string): boolean {
  * One reading's scan (`holdBoth`), every link `finder` finds held from left to right, reading `sh` (the text
  * as written, or the finders' copy): marks that defang a held link's scheme and host, and the scan
  * goes on in its path; a kept one is passed over up to the first character in its path a renderer might end
- * it at (`PATH_BREAK`), its span noted. With `inert`, what lies inside code is left as written.
+ * it at (`PATH_BREAK`), its span noted. First, the dots of the run of scheme characters before each `://`
+ * (`markRuns`). With `inert`, what lies inside code is left as written.
  */
 function findHeld(
   shown: string,
@@ -683,7 +685,9 @@ function findHeld(
   finder: RegExp,
   found: Found,
 ): void {
-  const inCode = codeCursor(inert ? codeRanges(shown) : []);
+  const code = inert ? codeRanges(shown) : [];
+  markRuns(sh, codeCursor(code), found);
+  const inCode = codeCursor(code);
   const kept = readLinks(read);
   const t = sh.text;
   // Where the word at `from` ends (`END`): the same for every position in it, so found once a word.
@@ -750,6 +754,35 @@ function findHeld(
     // `[`, `[::1]:201.2.3.4/p` held an IPv4 address with a path. The scan reads on from them.
     const p = port || ipPort;
     if (p) re.lastIndex = headEnd - p.length + 1;
+  }
+}
+
+/** A scheme's character, as `SCHEME_HEAD` reads one (`u`: `ſ` and the Kelvin sign are letters there too). */
+const SCHEME_CHAR = /[a-z0-9+.-]/iu;
+
+/**
+ * Marks that defang, in one reading (`sh`), the run of scheme characters right before each `://` outside code
+ * (`inCode`): from the run's first letter, every dot as `[.]`, whatever the scan makes of the run. Main read
+ * such a run as one scheme of any length, and defanged it as a host when no authority followed. The scan's
+ * scheme is at most 32 characters and starts after anything but a letter, and its host must end in a label of
+ * letters, so a longer run, or one a shorter scheme starts inside, would keep a host before the `://` that an
+ * autolinker links from its `www.` (`www.201.2.3.4<35 letters>:///p`, `…<35 letters>.b:///p`). A run ends
+ * at its `://` and starts after the one before, so a text costs time in proportion to its length.
+ */
+function markRuns(sh: Shadow, inCode: ReturnType<typeof codeCursor>, found: Found): void {
+  const t = sh.text;
+  for (let q = t.indexOf("://"); q >= 0; q = t.indexOf("://", q + 3)) {
+    if (inCode(sh.at(q), sh.end(q + 3)) === "inside") continue;
+    let start = q;
+    for (let k = q - 1; k >= 0 && SCHEME_CHAR.test(t[k] as string); k--)
+      if (/[a-z]/iu.test(t[k] as string)) start = k;
+    let changed = false;
+    for (let k = start; k < q; k++)
+      if (t[k] === ".") {
+        found.marks.set(sh.at(k), "[.]");
+        changed = true;
+      }
+    if (changed) found.held.add(sh.at(start));
   }
 }
 

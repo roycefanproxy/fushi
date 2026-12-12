@@ -328,6 +328,42 @@ describe("links inside code (safeguards §2.5)", () => {
     }
   });
 
+  it("a run of scheme characters right before `://` has its dots defanged from its first letter, scheme or not", () => {
+    // The frozen-main property's counterexample (v0.3.36's release run): main read `www.201.2.3.4<35 letters>`
+    // as one scheme and, with no authority after its `://`, defanged it as a host. Here a scheme is at most 32
+    // characters and a host ends in letters, so nothing took the run, the sweep bracketed the `://` alone, and
+    // marked linked the `www.` host. A shorter scheme starting inside the run (`.b`, `+ftp`, `-https`) left
+    // the rest of it the same way, and so did a host found inside it.
+    const a = (n: number) => "a".repeat(n);
+    const cases: Array<[string, string]> = [
+      [`www.201.2.3.4${a(35)}:///p \`\``, `www[.]201[.]2[.]3[.]4${a(35)}[:]///p \`\``],
+      [`www.201.2.3.4${a(35)}.b:///p`, `www[.]201[.]2[.]3[.]4${a(35)}[.]b[:]///p`],
+      [`www.201.2.3.4${a(35)}+ftp:///p`, `www[.]201[.]2[.]3[.]4${a(35)}+ftp[:]///p`],
+      [`www.201.2.3.4${a(35)}-https:///p`, `www[.]201[.]2[.]3[.]4${a(35)}-hxxps[:]///p`],
+      [`x.201.2.3.4${a(35)}:///p`, `x[.]201[.]2[.]3[.]4${a(35)}[:]///p`],
+      [`www.a1.b2${a(35)}:///p`, `www[.]a1[.]b2${a(35)}[:]///p`],
+      [`www.1.2.3.4${a(35)}+y.com-${a(40)}://x`, `www[.]1[.]2[.]3[.]4${a(35)}+y[.]com-${a(40)}[:]//x`],
+      // A link the session read after the run stays as it is; the run before it doesn't.
+      [
+        `www.201.2.3.4${a(35)}-https://docs.example.org`,
+        `www[.]201[.]2[.]3[.]4${a(35)}-https://docs.example.org`,
+      ],
+      // With a real last label the host finder takes it (markdown-it links `www.201.2.3.4acme.example.com`).
+      ["www.201.2.3.4acme.example.com:///p", "www[.]201[.]2[.]3[.]4acme[.]example[.]com[:]///p"],
+      // From the first letter: digits and dots before it are no scheme's (an IP literal alone is left).
+      [`201.2.3.4${a(35)}:///p`, `201.2.3.4${a(35)}[:]///p`],
+    ];
+    for (const [input, want] of cases) {
+      assert.equal(held(input), want, input);
+      assert.equal(inert(input), want, input);
+      assert.equal(heldAlready(want, READ), true, want);
+    }
+    // Inside code left alone, the run is too; held with code, it isn't.
+    const span = `run \`www.201.2.3.4${a(35)}:///p\``;
+    assert.equal(inert(span), span);
+    assert.equal(held(span), `run \`www[.]201[.]2[.]3[.]4${a(35)}[:]///p\``);
+  });
+
   it("round 6, 2: a scheme inside a held link's authority is a link of its own (on main too)", () => {
     // Review: the authority ran up to the next `/`, so it took in the next `https:`, and the URL after it
     // stayed live: both renderers linked `https://1572395042/SECRET`.
