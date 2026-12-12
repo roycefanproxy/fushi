@@ -39,10 +39,17 @@
 // typed operations made on its tools.yaml (a tool by its name), policy.yaml or pack.yaml and the version
 // bumped: planned the same way on those files, it shows one card, the edit as a diff of the source's files
 // and then the install's own card. The tap checks the source, the installed folder and the result still hash
-// as the card's, backs each edited file up beside it (a dot-file every pack hash leaves out), records the
-// change with them, writes the edit, and swaps the result in as an install's tap does; a swap that fails, or
-// a trial that rolls back, undoes the edit (../config/trial.ts `undoSourceEdit`). The session never writes
-// the source: fushid does, on the tap.
+// as the card's, backs each edited file up (beside it as a dot-file every pack hash leaves out; for a source in
+// a git checkout, in FUSHI's pack backups instead), records the change with them, writes the edit, and swaps
+// the result in as an install's tap does; a swap that fails, or a trial that rolls back, undoes the edit
+// (../config/trial.ts `undoSourceEdit`). The session never writes the source: fushid does, on the tap.
+//
+// A source folder inside a git work tree (owner decision 2026-12-12, ./commit.ts): every update FUSHI applies
+// from it, a change or an install, is committed there once its trial holds: every pack file it installed that
+// differs from HEAD, and the ones it removed, built from FUSHI's own installed copy. The card says so ("FUSHI
+// will commit this in <repo>"), and names the files that already hold uncommitted changes of the owner's, which
+// the commit takes in: the tap is the owner's consent. The tap records what to commit in the change record; a
+// trial that fails commits nothing.
 //
 // A refusal tells the session only the kind of problem and the kind of file (owner decision 2026-12-04):
 // `pack_request` keeps a session clean, and a source's text (a file's name, a key in policy.yaml, a YAML
@@ -122,6 +129,14 @@ import {
   readPackOps,
   type SourceFileEdit,
 } from "./change.ts";
+import {
+  type CommitPreview,
+  commitPreview,
+  dirtyLine,
+  type PackCommitPlan,
+  type PackGit,
+  repoName,
+} from "./commit.ts";
 import type { ToolHealth } from "./health.ts";
 import {
   BUNDLED_PACKS,
@@ -398,6 +413,11 @@ export interface PackRequestsOptions {
    * Without it, `show` lists no health and `diagnose` is refused.
    */
   health?: Pick<ToolHealth, "lines" | "diagnose">;
+  /**
+   * git in a source folder's checkout (./commit.ts): the plan's read-only look at which files to commit hold
+   * uncommitted changes. Without it the card can't say; the commit itself runs after the trial (compose.ts).
+   */
+  git?: PackGit;
 }
 
 /**
@@ -455,6 +475,11 @@ interface Planned {
   prevRefused?: string;
   /** A `change`: the operations, the source's hash before them, and the files they edit. */
   change?: PlannedChange;
+  /**
+   * The git checkout a folder source is in (a `.git` at or above it), if any: the update is committed there
+   * once its trial holds (owner decision 2026-12-12).
+   */
+  repo?: string;
 }
 
 /** A `change` as planned: the edit the card shows and the tap writes into the source folder. */
@@ -464,8 +489,6 @@ interface PlannedChange {
   source: string;
   edits: SourceFileEdit[];
   version: { from: string; to: string };
-  /** The git checkout the source folder is in, if any: the edit stays uncommitted there. */
-  git?: string;
   /** Each tool a key path's operation names, as the source said it before and after the edit. */
   fieldTools: ToolEntries[];
 }
@@ -794,7 +817,11 @@ export class PackRequests {
     if (!p.ok) return this.#refuse(i.pack, p, o);
     let c: { ok: true; plan: PackPlan } | Refusal;
     try {
-      c = this.#card(p.planned);
+      // A source in a git checkout: which of the files FUSHI will commit hold uncommitted changes now.
+      const q = p.planned;
+      const preview =
+        q.repo && this.#o.git ? await commitPreview(this.#o.git, q.from, q.repo, commitPaths(q)) : undefined;
+      c = this.#card(q, preview);
     } finally {
       p.cleanup();
     }
@@ -875,7 +902,7 @@ export class PackRequests {
   /**
    * A `change` as its card pinned it (owner decision 2026-12-11): the source and the installed folder still
    * hash as they did, and the operations still give the card's files. Then the edit is written into the
-   * source folder (each file backed up beside it first) and the result installed as an install's tap does.
+   * source folder (each file backed up first) and the result installed as an install's tap does.
    */
   async #runChange(
     i: PackRequestInput,
@@ -966,10 +993,13 @@ export class PackRequests {
     const keep = join(this.#o.backupsDir, p.name);
     const had = existsSync(target);
     const backup = had ? uniqueIn(keep, fileStamp(now)) : null;
-    // A change: each source file it edits backed up beside it first, so the record can name the backups.
+    // A change: each source file it edits backed up first, so the record can name the backups: beside it, or
+    // for a source in a git checkout in FUSHI's own backups (2026-12-12: the commit is the repo's record, and
+    // no `.bak` goes into it).
+    const sourceKeep = p.change && p.repo ? uniqueIn(keep, `source-${fileStamp(now)}`) : undefined;
     let source: { edit: SourceEdit; stamps: string[] } | undefined;
     if (p.change) {
-      const b = backupSource(p.from, p.change.edits, now);
+      const b = backupSource(p.from, p.change.edits, now, sourceKeep);
       if (!b.ok) {
         rmSync(staging, { recursive: true, force: true });
         return no((await this.#refuse(p.name, sourceRefusal(b.error, p.from), o)).reason);
@@ -977,11 +1007,17 @@ export class PackRequests {
       source = b;
     }
     const dropBackups = () => {
+      if (sourceKeep) {
+        rmSync(sourceKeep, { recursive: true, force: true });
+        return;
+      }
       for (const f of source?.edit.files ?? [])
         try {
           unlinkSync(f.backup);
         } catch {}
     };
+    // What the start whose trial holds commits in the source's checkout (./commit.ts).
+    const commit = commitPlanOf(p, target);
     const record: ConfigChangeRecord = {
       id: newChangeId(now),
       target: "pack",
@@ -1000,6 +1036,7 @@ export class PackRequests {
       appliedAt: now.toISOString(),
       state: "applied",
       ...(source ? { source: source.edit } : {}),
+      ...(commit ? { commit } : {}),
     };
     const recordFile = changeRecordFile(this.#o.personaDir);
     try {
@@ -1043,22 +1080,22 @@ export class PackRequests {
       this.#o.watch?.resume();
       return no(`the new version couldn't be swapped in: ${(err as Error).message}`);
     }
-    pruneBackups(keep, backup ? [backup] : []);
+    pruneBackups(keep, [...(backup ? [backup] : []), ...(sourceKeep ? [sourceKeep] : [])]);
     this.#o.restart(record);
     const trial = `FUSHI restarts in about ${PACK_RESTART_DELAY_S} s to load it, then runs it on trial: once FUSHI is back and connected for a minute it holds; if it doesn't come back healthy within 3 minutes, the old version goes back on its own`;
+    const repoAt = p.repo ? code(repoName(p.repo)) : undefined;
     if (p.change) {
       const n = p.change.edits.length;
-      const git = p.change.git;
       return {
         ok: true,
         changed: true,
-        text: `Changed pack ${p.name} in its source folder ${code(tildeOf(p.from))} (${n} file${n === 1 ? "" : "s"}, each one's old copy kept beside it) and installed ${p.next.version}${p.prev ? ` over ${p.prev.version} (the old folder is kept with the pack's backups)` : ""}.${git ? ` The edit stays uncommitted in ${code(tildeOf(git))}, a git checkout: FUSHI doesn't commit it.` : ""} ${trial}, the edit in the source folder is undone, and the owner gets a DM.`,
+        text: `Changed pack ${p.name} in its source folder ${code(tildeOf(p.from))} (${n} file${n === 1 ? "" : "s"}, ${repoAt ? "their old copies kept in FUSHI's backups" : "each one's old copy kept beside it"}) and installed ${p.next.version}${p.prev ? ` over ${p.prev.version} (the old folder is kept with the pack's backups)` : ""}.${repoAt ? ` FUSHI commits the pack's files in ${repoAt}, a git checkout, once the trial holds.` : ""} ${trial}, the edit in the source folder is undone${repoAt ? " and nothing is committed" : ""}, and the owner gets a DM.`,
       };
     }
     return {
       ok: true,
       changed: true,
-      text: `Installed pack ${p.name} ${p.next.version}${p.prev ? ` over ${p.prev.version} (the old folder is kept with the pack's backups)` : ""}. ${trial} and the owner gets a DM.`,
+      text: `Installed pack ${p.name} ${p.next.version}${p.prev ? ` over ${p.prev.version} (the old folder is kept with the pack's backups)` : ""}.${repoAt ? ` FUSHI commits its files in ${repoAt}, a git checkout, once the trial holds.` : ""} ${trial}${repoAt ? ", nothing is committed," : ""} and the owner gets a DM.`,
     };
   }
 
@@ -1155,17 +1192,17 @@ export class PackRequests {
     if (ops) {
       const e = editPack(files, ops);
       if (!e.ok) return { ok: false, reason: e.reason, ...(e.detail ? { detail: e.detail } : {}) };
-      const git = gitCheckoutOf(from);
       change = {
         ops: [...ops],
         source: filesHash(files),
         edits: e.edits,
         version: e.version,
-        ...(git ? { git } : {}),
         fieldTools: e.fieldTools,
       };
       files = e.files;
     }
+    // A folder in a git checkout: the update is committed there once its trial holds (2026-12-12).
+    const repo = "dir" in source ? gitCheckoutOf(from) : undefined;
     // Text a card shows as it is: no file name, skill file, knowledge doc or policy.yaml holds a character
     // the owner can't see and a model reads (tag characters, bidi controls, zero-width ones, …).
     const unseen = invisibleProblem(files);
@@ -1258,6 +1295,7 @@ export class PackRequests {
           ...(prevLoad ? { prevLoad } : {}),
           ...(prevRefused ? { prevRefused } : {}),
           ...(change ? { change } : {}),
+          ...(repo ? { repo } : {}),
         },
       };
     } catch (err) {
@@ -1274,7 +1312,7 @@ export class PackRequests {
     }
   }
 
-  #card(p: Planned): { ok: true; plan: PackPlan } | Refusal {
+  #card(p: Planned, preview?: CommitPreview): { ok: true; plan: PackPlan } | Refusal {
     const c = this.#o.config();
     const taint = c.sessions.taint?.tools ?? {};
     const prevTools = new Map((p.prev?.tools ?? []).map((t) => [t.name, t]));
@@ -1414,16 +1452,29 @@ export class PackRequests {
     const changeSummary = ch
       ? `pack ${p.name}: ${packOpsPaths(ch.ops)}; version ${ch.version.from} → ${ch.version.to}`
       : undefined;
+    // A source in a git checkout (owner decision 2026-12-12): FUSHI commits the update there once it holds,
+    // and says first which of those files already hold the owner's own uncommitted changes.
+    const repoAt = p.repo ? code(repoName(p.repo)) : undefined;
+    const dirtyNote =
+      preview === undefined
+        ? undefined
+        : "unread" in preview
+          ? "⚠ FUSHI couldn't read the checkout's git status now: if a file it commits holds uncommitted changes of yours, its commit will include them."
+          : "refused" in preview
+            ? `⚠ FUSHI won't be able to commit it: ${preview.refused}. The update would stay uncommitted.`
+            : dirtyLine(preview.dirty)?.replace(/^/, "⚠ ");
+    const gitLines = dirtyNote ? wrap(dirtyNote) : [];
     const head = ch
       ? [
           ...wrap(`${changeSummary} (FUSHI bumps the version)`),
           ...wrap(
-            `**The edit to its source** (${where}${ch.git ? `; it stays uncommitted in ${code(tildeOf(ch.git))}, a git checkout: FUSHI never commits` : ""}):`,
+            `**The edit to its source** (${where}${repoAt ? `; FUSHI will commit this in ${repoAt} once the trial holds` : ""}):`,
           ),
           ...ch.edits.flatMap((e) => {
             const d = textDiff(textOf(e.before), textOf(e.after));
             return [`${code(e.path)} (+${d.plus} −${d.minus}):`, "```", ...fenced(d.lines), "```"];
           }),
+          ...gitLines,
           ...(ch.source !== p.installed
             ? wrap(
                 "⚠ The source already differed from the installed version before this edit: the install below brings those changes too.",
@@ -1502,6 +1553,14 @@ export class PackRequests {
         ...head,
         summary,
         `From ${where}.`,
+        ...(repoAt && !ch
+          ? [
+              ...wrap(
+                `FUSHI will commit this in ${repoAt} once the trial holds: the pack's files only, never pushed.`,
+              ),
+              ...gitLines,
+            ]
+          : []),
         ...(ws.length > 0 ? ["**Warnings:**", ...ws.flatMap((w) => item(`- ⚠ ${w}`))] : []),
         ...(brief ? briefTools : fullTools),
         ...(policy.lines.length > 0 ? ["**policy.yaml:**", "```", ...fenced(policy.lines), "```"] : []),
@@ -1633,13 +1692,11 @@ export class PackRequests {
             run: adding ? "Add" : "Apply",
           },
           reasons: [
-            `Each file FUSHI edits in the source folder is backed up beside it first (a dot-file ending .bak, which the pack leaves out)${p.prev ? "; the old installed folder is kept with the pack's backups" : ""}; the change is audited by its key paths only.`,
-            ...(ch.git
-              ? [
-                  `The edit stays uncommitted in ${tildeOf(ch.git)}, a git checkout: FUSHI never commits. Commit or revert it yourself.`,
-                ]
-              : []),
-            `FUSHI restarts about ${PACK_RESTART_DELAY_S} s after your tap to load it, and runs it on trial: if FUSHI isn't back and connected within 3 minutes, the old version goes back on its own, the edit in the source folder is undone, and you get a DM.`,
+            p.repo
+              ? `Each file FUSHI edits is copied to FUSHI's pack backups first, not beside it: the commit is the repo's record${p.prev ? "; the old installed folder is kept with the pack's backups" : ""}; the change is audited by its key paths only.`
+              : `Each file FUSHI edits in the source folder is backed up beside it first (a dot-file ending .bak, which the pack leaves out)${p.prev ? "; the old installed folder is kept with the pack's backups" : ""}; the change is audited by its key paths only.`,
+            ...(p.repo ? [commitReason(p.repo)] : []),
+            `FUSHI restarts about ${PACK_RESTART_DELAY_S} s after your tap to load it, and runs it on trial: if FUSHI isn't back and connected within 3 minutes, the old version goes back on its own, the edit in the source folder is undone${p.repo ? " and nothing is committed" : ""}, and you get a DM.`,
             ...notes.map((n) => visible(n.replace(/[<>]/g, "'")).slice(0, 300)),
           ],
         },
@@ -1663,7 +1720,8 @@ export class PackRequests {
           p.prev
             ? "The old folder is kept with the pack's backups (the newest few), and the change is audited by the pack's name and versions."
             : "The change is audited by the pack's name and version.",
-          `FUSHI restarts about ${PACK_RESTART_DELAY_S} s after your tap to load it, and runs it on trial: if FUSHI isn't back and connected within 3 minutes, the old version goes back on its own and you get a DM.`,
+          ...(p.repo ? [commitReason(p.repo)] : []),
+          `FUSHI restarts about ${PACK_RESTART_DELAY_S} s after your tap to load it, and runs it on trial: if FUSHI isn't back and connected within 3 minutes, the old version goes back on its own${p.repo ? ", nothing is committed," : ""} and you get a DM.`,
           ...notes.map((n) => visible(n.replace(/[<>]/g, "'")).slice(0, 300)),
         ],
       },
@@ -1672,14 +1730,16 @@ export class PackRequests {
 }
 
 /**
- * A change's source files backed up beside them (owner decision 2026-12-11): each still the bytes the plan
- * read, each backup a dot-file (`.<name>.pre-change-<time>.bak`) the pack's hash leaves out. With each file's
- * stamp, so its write refuses a file written meanwhile. On a failure, the backups made so far go.
+ * A change's source files backed up (owner decision 2026-12-11): each still the bytes the plan read, each
+ * backup a dot-file beside it (`.<name>.pre-change-<time>.bak`) the pack's hash leaves out, or, with `into`
+ * (a source in a git checkout, 2026-12-12), a copy at its own path under that folder in FUSHI's backups. With
+ * each file's stamp, so its write refuses a file written meanwhile. On a failure, the backups made so far go.
  */
 function backupSource(
   dir: string,
   edits: readonly SourceFileEdit[],
   now: Date,
+  into?: string,
 ): { ok: true; edit: SourceEdit; stamps: string[] } | { ok: false; error: string } {
   const files: SourceEdit["files"] = [];
   const stamps: string[] = [];
@@ -1691,18 +1751,77 @@ function backupSource(
       if (!st.isFile()) throw new Error(`${e.path} isn't a regular file`);
       if (!readFileSync(file).equals(e.before)) throw new Error(`${e.path} changed since it was read`);
       const mode = st.mode & 0o777;
-      const backup = writeBackupBeside(file, e.before, mode, "change", now, { hidden: true });
+      let backup: string;
+      if (into) {
+        backup = join(into, e.path);
+        mkdirSync(dirname(backup), { recursive: true, mode: 0o700 });
+        writeFileSync(backup, e.before, { flag: "wx", mode });
+      } else backup = writeBackupBeside(file, e.before, mode, "change", now, { hidden: true });
       files.push({ path: e.path, backup, base: sha256Of(e.before), after: sha256Of(e.after), mode });
       stamps.push(stampNow);
     }
   } catch (err) {
-    for (const f of files)
-      try {
-        unlinkSync(f.backup);
-      } catch {}
+    if (into) rmSync(into, { recursive: true, force: true });
+    else
+      for (const f of files)
+        try {
+          unlinkSync(f.backup);
+        } catch {}
     return { ok: false, error: errorText(err) };
   }
-  return { ok: true, edit: { dir, files }, stamps };
+  return { ok: true, edit: { dir, ...(into ? { backups: into } : {}), files }, stamps };
+}
+
+/**
+ * The commit a held trial makes (owner decision 2026-12-12, ./commit.ts), for a folder source in a git
+ * checkout; else undefined. A change's as an install's: every file the version installs (each one that differs
+ * from HEAD is committed), and the files it removed, so the repo's history matches what FUSHI runs. The bytes
+ * come from FUSHI's installed copy, `installed`. The message's versions: the source's before and after a
+ * change, the installed and new ones for an install.
+ */
+function commitPlanOf(p: Planned, installed: string): PackCommitPlan | undefined {
+  if (!p.repo || !("dir" in p.source)) return undefined;
+  const ch = p.change;
+  return {
+    dir: p.from,
+    installed,
+    repo: p.repo,
+    pack: p.name,
+    from: ch ? ch.version.from : (p.prev?.version ?? null),
+    to: ch ? ch.version.to : p.next.version,
+    what: ch ? packOpsPaths(ch.ops) : installWhat(p),
+    files: [...p.files.keys()].sort().map((path) => ({
+      path,
+      sha256: sha256Of(p.files.get(path) as Buffer),
+      mode: p.modes.get(path) ?? 0o644,
+    })),
+    removed: [...p.installedFiles.keys()].filter((k) => !p.files.has(k)).sort(),
+  };
+}
+
+/** The files a plan's commit names, for the card's look at which hold uncommitted changes of the owner's. */
+function commitPaths(p: Planned): string[] {
+  return [...new Set([...p.files.keys(), ...p.installedFiles.keys()])].sort();
+}
+
+/** An install in one line for its commit: the tools it adds, changes and removes, by name only. */
+function installWhat(p: Planned): string {
+  const before = new Map((p.prev?.tools ?? []).map((t) => [t.name, manifestHash(t)]));
+  const after = new Map(p.next.tools.map((t) => [t.name, manifestHash(t)]));
+  const added = [...after.keys()].filter((n) => !before.has(n)).sort();
+  const changed = [...after.keys()].filter((n) => before.has(n) && before.get(n) !== after.get(n)).sort();
+  const removed = [...before.keys()].filter((n) => !after.has(n)).sort();
+  const parts = [
+    added.length > 0 ? `tools added: ${added.join(", ")}` : "",
+    changed.length > 0 ? `changed: ${changed.join(", ")}` : "",
+    removed.length > 0 ? `removed: ${removed.join(", ")}` : "",
+  ].filter((x) => x !== "");
+  return parts.length > 0 ? `install; ${parts.join("; ")}` : "install (no tool changed)";
+}
+
+/** The card's reason for a source in a git checkout: what FUSHI commits there, and how. */
+function commitReason(repo: string): string {
+  return `FUSHI will commit this in ${repoName(repo)} once the trial holds: every pack file the update installs that differs from the repo's last commit (and the ones it removes), from FUSHI's own copy, under the repo's own git identity, with no hooks and no signing, and never pushed. If the commit can't be made, the update stays, uncommitted, and you're told why.`;
 }
 
 /**
@@ -2172,14 +2291,19 @@ function writeTree(
 }
 
 /**
- * Keeps the newest few old versions in a pack's backups folder, and the newest few rejected ones; never a
- * folder in `protect` (the one the change record names).
+ * Keeps the newest few old versions in a pack's backups folder, the newest few rejected ones, and the newest
+ * few copies of a change's source files from a git checkout (`source-<time>`); never a folder in `protect`
+ * (the ones the change record names).
  */
 function pruneBackups(keep: string, protect: readonly string[]): void {
   try {
     const names = readdirSync(keep);
     const kept = new Set(protect.map((x) => resolve(x)));
-    for (const re of [/^\d{8}T\d{6}Z(?:-\d+)?$/, /^rejected-\d{8}T\d{6}Z(?:-\d+)?$/]) {
+    for (const re of [
+      /^\d{8}T\d{6}Z(?:-\d+)?$/,
+      /^rejected-\d{8}T\d{6}Z(?:-\d+)?$/,
+      /^source-\d{8}T\d{6}Z(?:-\d+)?$/,
+    ]) {
       const old = names
         .filter((n) => re.test(n))
         .sort()

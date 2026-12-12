@@ -16,6 +16,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { basename, join } from "node:path";
+import type { PackCommitPlan } from "../packs/commit.ts";
 import { packDirHash } from "../packs/load.ts";
 import { AwakeClock } from "../upgrade/awake.ts";
 import { fileStamp } from "../util/time.ts";
@@ -65,16 +66,26 @@ export interface ConfigChangeRecord {
   source?: SourceEdit;
   /** What became of that edit when the change ended without holding, in the owner's words. */
   sourceUndo?: string;
+  /**
+   * A pack update from a source folder inside a git work tree (owner decision 2026-12-12): what the start whose
+   * trial holds commits there (../packs/commit.ts). None is made for a change that ends without holding.
+   */
+  commit?: PackCommitPlan;
 }
 
-/** The files a pack change wrote in its source folder: each with its backup beside it and both hashes. */
+/** The files a pack change wrote in its source folder: each with its backup and both hashes. */
 export interface SourceEdit {
   /** The source folder, by the real path fushid read and wrote. */
   dir: string;
+  /**
+   * Where the files as they were are kept when not beside them: a folder in FUSHI's pack backups (a source in a
+   * git checkout, owner decision 2026-12-12, where the commit is the record and no `.bak` goes into the repo).
+   */
+  backups?: string;
   files: Array<{
     /** Relative to `dir`. */
     path: string;
-    /** The file as it was, beside it (a dot-file the pack's hash leaves out). */
+    /** The file as it was: beside it (a dot-file the pack's hash leaves out), or under `backups`. */
     backup: string;
     /** sha256 of the file's bytes before and after the edit. */
     base: string;
@@ -197,7 +208,8 @@ export function fileState(r: ConfigChangeRecord): "after" | "base" | "other" {
 /**
  * Undoes a pack change's edit in its source folder (owner decision 2026-12-11): each file that still holds
  * exactly what fushid wrote gets its backup back (written atomically, its mode kept); one that is already as
- * it was is left; one changed again since is left as it is, and said. The backups stay beside the files.
+ * it was is left; one changed again since is left as it is, and said. The backups stay where they are (beside
+ * the files, or in FUSHI's backups for a source in a git checkout).
  * Returns the owner's words for what happened, or undefined when the change wrote no source. Never throws.
  */
 export function undoSourceEdit(r: Pick<ConfigChangeRecord, "source">): string | undefined {
@@ -222,15 +234,16 @@ export function undoSourceEdit(r: Pick<ConfigChangeRecord, "source">): string | 
     }
   }
   const where = `the pack's source folder ${e.dir}`;
+  const kept1 = typeof e.backups === "string" ? `in FUSHI's backups, ${e.backups}` : "beside it";
   const parts = [
     undone.length > 0 || (kept.length === 0 && failed.length === 0)
-      ? `The edit to ${where} was undone too (${undone.length > 0 ? undone.join(", ") : "its files were already as before"}); the edited files' backups stay beside them.`
+      ? `The edit to ${where} was undone too (${undone.length > 0 ? undone.join(", ") : "its files were already as before"}); ${typeof e.backups === "string" ? `the edited files' backups stay in FUSHI's backups, ${e.backups}, and nothing was committed in its git checkout` : "the edited files' backups stay beside them"}.`
       : "",
     kept.length > 0
-      ? `In ${where}, ${kept.join(", ")} changed again since FUSHI's edit, so FUSHI left ${kept.length === 1 ? "it" : "them"} as ${kept.length === 1 ? "it is" : "they are"} (the file before the edit is kept beside it).`
+      ? `In ${where}, ${kept.join(", ")} changed again since FUSHI's edit, so FUSHI left ${kept.length === 1 ? "it" : "them"} as ${kept.length === 1 ? "it is" : "they are"} (the file before the edit is kept ${kept1}).`
       : "",
     failed.length > 0
-      ? `In ${where}, FUSHI could NOT undo its edit to ${failed.join(", ")}: put the backup beside it back by hand.`
+      ? `In ${where}, FUSHI could NOT undo its edit to ${failed.join(", ")}: put the backup ${kept1} back by hand.`
       : "",
   ];
   return parts.filter((x) => x !== "").join(" ");

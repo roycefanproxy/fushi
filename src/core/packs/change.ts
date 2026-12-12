@@ -776,7 +776,7 @@ function pairs(a: readonly string[], b: readonly string[], side: "a" | "b"): Map
 
 /**
  * The git checkout a folder is in (the nearest folder up from it, itself included, holding `.git`), or
- * undefined: a change there stays uncommitted, for the owner.
+ * undefined: an update FUSHI applies from there is committed there once its trial holds (./commit.ts).
  */
 export function gitCheckoutOf(dir: string): string | undefined {
   for (let at = dir; ; ) {

@@ -302,25 +302,26 @@ describe("pack change: the card, the tap, the reload", () => {
     assert.equal(policy.split("\n").length, (source["policy.yaml"] as string).split("\n").length + 2);
   });
 
-  it("a source inside a git checkout: the card and the answer say the edit stays uncommitted there", async () => {
+  it("a source inside a git checkout: the card and the answer say FUSHI commits it there once the trial holds", async () => {
     const w = world({ git: true });
     const p = await w.requests.plan(change(KEYCHAIN));
     assert.ok(p.ok, !p.ok ? p.reason : "");
     assert.match(
       p.plan.shown.detail,
-      /\*\*The edit to its source\*\* \(folder `[^`]*`; it stays uncommitted in `[^`]*\/src`, a git checkout: FUSHI never commits\):/,
+      /\*\*The edit to its source\*\* \(folder `[^`]*`; FUSHI will commit this in `src` once the trial holds\):/,
     );
-    assert.match(
-      p.plan.reasons.join("\n"),
-      /The edit stays uncommitted in .*\/src, a git checkout: FUSHI never commits/,
-    );
+    assert.match(p.plan.reasons.join("\n"), /FUSHI will commit this in src once the trial holds/);
+    assert.doesNotMatch(p.plan.shown.detail, /uncommitted|never commits/);
     const ran = await w.requests.run(p.plan.input, WHO);
-    assert.match(
-      ran.text,
-      /The edit stays uncommitted in `[^`]*\/src`, a git checkout: FUSHI doesn't commit it\./,
-    );
-    // Nothing in the checkout's git folder was touched.
+    assert.match(ran.text, /FUSHI commits the pack's files in `src`, a git checkout, once the trial holds\./);
+    // The tap commits nothing: the checkout's git folder is untouched, and the record holds what to commit.
     assert.deepEqual(readdirSync(join(w.srcRoot, ".git")), []);
+    const rec = readChangeRecord(changeRecordFile(w.personaDir));
+    assert.equal(rec?.commit?.repo.endsWith("/src"), true);
+    assert.equal(rec?.commit?.what, "set tools[acme_stats].keychain");
+    // No backup beside the files in a checkout (2026-12-12): they are in FUSHI's own backups.
+    assert.deepEqual(readdirSync(join(w.sourceDir, "skills", "metrics")).sort(), ["SKILL.md", "tools.yaml"]);
+    assert.ok(existsSync(join(w.backupsDir, "acme", "source-20261211T100000Z", STATS)));
   });
 
   it("a source that already differed from the installed version: the card says the install brings that too", async () => {

@@ -20,11 +20,13 @@ import { OwnerCommandHandler } from "../src/core/commands/index.ts";
 import { commandHelp } from "../src/core/commands/parse.ts";
 import { AclSource } from "../src/core/config/load.ts";
 import { PersonaConfig } from "../src/core/config/schema.ts";
+import { changeRecordFile, readChangeRecord } from "../src/core/config/trial.ts";
 import { KillSwitch } from "../src/core/killswitch/index.ts";
 import type { Denial, DenialStream } from "../src/core/manifests/denials.ts";
 import type { RunSignals, ToolResult } from "../src/core/manifests/run.ts";
 import type { DenyTag } from "../src/core/manifests/sandbox.ts";
 import type { ToolSpec } from "../src/core/manifests/schema.ts";
+import { commitHeldPack, realPackGit } from "../src/core/packs/commit.ts";
 import { type CallContext, ToolHealth } from "../src/core/packs/health.ts";
 import { asPackRequest, PackRequests, packRecordKey } from "../src/core/packs/install.ts";
 import { loadPacks, packDirHash } from "../src/core/packs/load.ts";
@@ -41,6 +43,7 @@ import { packRefusal } from "../src/core/sessions/manager-packs.ts";
 import type { Live } from "../src/core/sessions/manager-types.ts";
 import { FUSHI_TOOLS } from "../src/core/sessions/profiles.ts";
 import { daemonStatus } from "../src/daemon/status.ts";
+import { git as tgit } from "./support/gitrepo.ts";
 import { BUNDLED, IDENTIFIERS, writePack } from "./support/packs.ts";
 import { migratedRegistry } from "./support/registry.ts";
 
@@ -411,6 +414,13 @@ const read = (dir: string, rel: string) => readFileSync(join(dir, rel), "utf8");
 describe("/fushi fix: the card and the tap", () => {
   it("a Keychain diagnosis: one card with the diff, the Keychain warning and what FUSHI saw; the tap writes, bumps, installs", async () => {
     const w = world({ git: true });
+    // The source's checkout as a real repo, committed, with its own identity (2026-12-12: FUSHI commits there).
+    const srcRoot = join(w.root, "src");
+    await tgit(["init", "--quiet", "-b", "main"], srcRoot);
+    await tgit(["config", "user.name", "Pat Owner"], srcRoot);
+    await tgit(["config", "user.email", "owner@example.com"], srcRoot);
+    await tgit(["add", "-A"], srcRoot);
+    await tgit(["commit", "--quiet", "-m", "packs"], srcRoot);
     await keychainDiagnosis(w);
     const before = read(w.sourceDir, "tools.yaml");
     const r = await w.owner("/fushi fix doc_read");
@@ -418,7 +428,7 @@ describe("/fushi fix: the card and the tap", () => {
     assert.deepEqual(r.said, [], "the card is the answer");
     assert.equal(w.cards().length, 1);
     const card = w.cards()[0]?.message as Extract<OutboundMessage, { form: "approval" }>;
-    // `change`'s own card: its title, its edit as a diff, its install's warnings, uncommitted in the checkout.
+    // `change`'s own card: its title, its edit as a diff, its install's warnings, the commit in the checkout.
     assert.equal(card.title, "Change pack acme? It widens what FUSHI can do");
     assert.deepEqual(
       card.buttons.map((b) => b.label),
@@ -427,7 +437,7 @@ describe("/fushi fix: the card and the tap", () => {
     assert.match(card.action, /`tools\.yaml` \(\+1 −0\):\n```\n@@ line \d+\n\+ {4}keychain: true\n```/);
     assert.match(card.action, /-version: 2\.3\.0\n\+version: 2\.3\.1/);
     assert.match(card.action, /⚠ Tool `doc_read` may reach the login Keychain/);
-    assert.match(card.action, /it stays uncommitted in `[^`]*\/src`, a git checkout: FUSHI never commits/);
+    assert.match(card.action, /FUSHI will commit this in `src` once the trial holds/);
     // What FUSHI saw: which run, when, what, how sure; and who asked.
     assert.match(
       card.summary,
@@ -438,7 +448,7 @@ describe("/fushi fix: the card and the tap", () => {
       /\*\*What FUSHI saw:\*\* 2026-12-11 09:42 UTC, FUSHI's run of doc_read's check \(after a failed call from an owner conversation that had read outside content\): its sandbox likely kept it from the Keychain \(likely: seen in one failing run/,
     );
     assert.match(card.reasons[0] ?? "", /^Apply it only if doc_read is meant to use the Keychain/);
-    assert.match(card.reasons.join("\n"), /backed up beside it first/);
+    assert.match(card.reasons.join("\n"), /copied to FUSHI's pack backups first, not beside it/);
     // Nothing written before the tap; the audit keeps key paths only.
     assert.equal(read(w.sourceDir, "tools.yaml"), before);
     const asked = w.rows("owner.command").at(-1);
@@ -483,6 +493,22 @@ describe("/fushi fix: the card and the tap", () => {
     // Once: the card's buttons are spent.
     await w.click(w.cards()[0] as never, "approve");
     assert.equal(w.rows("pack.fix").length, 1);
+    // Once the trial holds, the fix is committed in the source's checkout, its card named in the trailer.
+    const rec = readChangeRecord(changeRecordFile(join(w.root, "persona")));
+    assert.ok(rec);
+    mkdirSync(join(w.root, "githome"));
+    const line = await commitHeldPack(rec, {
+      git: realPackGit({
+        secrets: () => new Map(),
+        baseEnv: { ...process.env, HOME: join(w.root, "githome") },
+      }),
+      audit: { write: () => 0 },
+    });
+    assert.match(line ?? "", /^Committed in `src` as `[0-9a-f]{12}` \(2 files; not pushed\)\.$/);
+    assert.equal(
+      await tgit(["log", "-1", "--format=%B"], srcRoot),
+      `pack acme 2.3.0 → 2.3.1: set tools[doc_read].keychain\n\nCommitted-by: FUSHI on the owner's approval (card ${refs.card})`,
+    );
   });
 
   it("works with the DM's conversation marked: the command ignores the mark", async () => {

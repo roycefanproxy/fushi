@@ -77,6 +77,7 @@ import { reportLines, UsageReports } from "../core/metrics/index.ts";
 import { HostAccess } from "../core/network/access.ts";
 import { floorNote } from "../core/network/hosts.ts";
 import { HostReachability } from "../core/network/reachability.ts";
+import { commitHeldPack, type PackGit, realPackGit } from "../core/packs/commit.ts";
 import {
   AlertPersons,
   BUNDLED_PACKS,
@@ -513,6 +514,8 @@ export function compose(o: ComposeOptions): Fushid {
   // old file goes back and fushid restarts. A rolled-back change is told to the owner once the chat is up.
   const changeFile = changeRecordFile(o.paths.personaDir);
   const configFileName = (r: ConfigChangeRecord) => changeLabel(r);
+  // A pack update from a source in a git checkout is committed there once it holds (owner decision 2026-12-12).
+  const packGit = realPackGit({ secrets: () => lifecycle.secrets });
   const configTrial = new ConfigTrial({
     recordFile: changeFile,
     ...(o.now ? { now: o.now } : {}),
@@ -523,10 +526,14 @@ export function compose(o: ComposeOptions): Fushid {
         decision: "confirmed",
         refs: { id: r.id, file: r.target, approvalId: r.approvalId },
       });
-      void ownerDm.send({
-        form: "text",
-        text: `Your ${configFileName(r)} change is in effect (FUSHI came back healthy with it): ${r.summary}`,
-      });
+      void commitHeldPack(r, { git: packGit, audit, log })
+        .then((committed) =>
+          ownerDm.send({
+            form: "text",
+            text: `Your ${configFileName(r)} change is in effect (FUSHI came back healthy with it): ${r.summary}${committed ? `\n${committed}` : ""}`,
+          }),
+        )
+        .catch((err: unknown) => log(`config: telling the change took failed: ${(err as Error).message}`));
     },
     gaveUp: (r) => {
       audit.write({
@@ -1415,6 +1422,8 @@ export interface RequestsParts {
   programPath?: (program: string) => string | undefined;
   reposNotes: (raw: RepoRegistry) => string[];
   hooks: ConfigHooks;
+  /** git in a pack source's checkout: the card's look at which files hold uncommitted changes (2026-12-12). */
+  packGit?: PackGit;
   /**
    * A text to the owner's DM from fushid itself (OwnerDm's `send`): what an install refused, quoting the
    * source, which the session never gets. Without it, fushid's log only.
@@ -1489,6 +1498,7 @@ export function packAndConfigRequests(p: RequestsParts): {
     // Each loaded tool's health in `show`, and `diagnose` (2026-12-10).
     ...(p.packs.health ? { health: p.packs.health } : {}),
     ...(p.programPath ? { programPath: p.programPath } : {}),
+    ...(p.packGit ? { git: p.packGit } : {}),
     ...(p.now ? { now: p.now } : {}),
   });
   const configRequests = new ConfigRequests({
@@ -1680,6 +1690,7 @@ function sessionsAndRouting(
       return [...r.refused.map((x) => `${x.repo}: ${x.reason}.`), ...r.notes];
     },
     hooks: configHooks,
+    packGit: realPackGit({ secrets: () => lifecycle.secrets }),
     ownerNotice: (text) => ownerDm.send({ form: "text", text }),
     log,
     ...(b.now ? { now: b.now } : {}),
