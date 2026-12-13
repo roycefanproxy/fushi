@@ -2,7 +2,8 @@
 // `pack_request`. `show` lists the installed packs and where each came from, the registered sources with
 // what each holds now, and the change that registers a missing one (2026-12-04), with no card. An
 // `install` is refused before any card unless it is on the owner's own message in the DM, from a session
-// that read no outside content (`packRefusal`); one the plan won't ask for (no registered source, a bundled
+// that read no outside content or keeps its capabilities once marked (`sessions.ownerDm.whenMarked: keep`,
+// owner decision 2026-12-13) (`packRefusal`); one the plan won't ask for (no registered source, a bundled
 // pack, a source that doesn't load, the installed version already) is refused there too. Otherwise the
 // guard holds it on a card whose text fushid wrote, with the input fushid pinned (`packPinned`: the
 // source's hash and the installed folder's), stored with the approval. Only that approved input runs
@@ -45,7 +46,9 @@ export function packRefusal(
   if (r.action === "show" || r.action === "diagnose") return undefined;
   if (!ownerTurn(live, row).ownerInDm)
     return "only on the owner's own message in this turn, in the DM: ask the owner to say it themselves";
-  if (live.integrity.outside)
+  // Owner decision 2026-12-13: a marked conversation under `sessions.ownerDm.whenMarked: keep` may ask; its
+  // card says it read outside content (src/core/approvals/desk.ts).
+  if (live.integrity.outside && live.keep === undefined)
     return "this conversation read outside content (messages from others, alerts, logs or web pages): packs are installed or changed only from a clean one. Ask the owner to send `/fushi new`, then ask again";
   return undefined;
 }

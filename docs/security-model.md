@@ -25,7 +25,7 @@ No session holds all three, by construction. Each kind of session is built witho
 | Coding | private data: it reads only its tree, FUSHI's clone, toolchains, caches and its temp folder (a repo marked `readsHome` reads your home, and then every push and draft takes your tap). In every coding session your Keychains, SSH private keys and token files stay unreadable |
 | The researcher | private data: a throwaway run with only web search and fetch |
 | Your DM, clean | untrusted content: the session is clean until it reads something FUSHI can't vouch for |
-| Your DM, tainted | the channel out: posts, group-safe topic entries, group jobs and the web are refused. To send its text on, quote-reply it with `/fushi send <group>` |
+| Your DM, tainted | the channel out: posts, group-safe topic entries, group jobs and the web are refused. To send its text on, quote-reply it with `/fushi send <group>`. With `sessions.ownerDm.whenMarked: keep` you give back the web, the shell network and folder grants and accept the risk ([below](#keeping-a-marked-dms-capabilities)) |
 
 Detail, and each mechanism with its code: [safeguards §2](m0/walkthroughs/safeguards.md#2-the-rule-of-two). How to send from a tainted conversation: [runbook](runbook.md#what-fushi-sends-out-and-fushi-send).
 
@@ -57,7 +57,7 @@ Some rules hold in every session, whatever it read ([safeguards §3](m0/walkthro
 
 Each session carries a **mark**: whether it has read untrusted content. FUSHI decides from where content came from, never from what it says, and **untrusted is the default**. Trusted are, among others: your own typed DM messages, FUSHI's fixed lines (a line from one of its closed templates, with nothing filled in, recorded on its outbox row when sent; any other line of FUSHI's names a source, a path or someone's text, and marks when read back), registered repos' tracked files at a commit, pack docs, the packs' typed `code`, `docs` and `aggregate` tools, and folders you list in `sessions.trustedFolders`. Everything else marks: forwards and images you send, other people's messages, alerts, web pages, research results, `user-level` and passthrough tools, unknown tools, and most Bash commands.
 
-The mark goes up before the model reads the content, it never goes down (but by your Trust this, below), and it survives restarts. It travels with what a marked session writes: memory facts, topic entries, briefs, jobs. A tainted owner session restarts in the tainted profile: no network, no web, folder grants paused, credentials locked (its shell and file tools read no Keychain, SSH private key or token file such as `~/.aws/credentials` or `~/.config/gh/hosts.yml`), FUSHI's basic environment only. Clean sessions keep those files, so `gh` and other CLIs that keep a login there still work in them.
+The mark goes up before the model reads the content, it never goes down (but by your Trust this, below), and it survives restarts. It travels with what a marked session writes: memory facts, topic entries, briefs, jobs. A tainted owner session restarts in the tainted profile (unless you [keep a marked DM's capabilities](#keeping-a-marked-dms-capabilities)): no network, no web, folder grants paused, credentials locked (its shell and file tools read no Keychain, SSH private key or token file such as `~/.aws/credentials` or `~/.config/gh/hosts.yml`), FUSHI's basic environment only. Clean sessions keep those files, so `gh` and other CLIs that keep a login there still work in them.
 
 At the mark FUSHI tells you once what still works (your pack tools for metrics, alerts, company tools, code and docs), what changed, and how to get a clean chat: **`/fushi new`** (and `/fushi fix <tool>` for a tool FUSHI diagnosed). It is a hard boundary (owner decision 2026-12-11): it closes the conversations that read outside content, and nothing from before it is read back into a conversation in that chat. Chat history stops there, a quote-reply to an earlier message starts the new conversation without it (FUSHI says so in one line), and a closed conversation isn't taken up again by an ID or thread it held. Memory facts and topic entries keep their own marks: recalling one a marked session wrote still marks. Detail: [safeguards §4](m0/walkthroughs/safeguards.md#4-taint).
 
@@ -74,6 +74,30 @@ At the mark FUSHI tells you once what still works (your pack tools for metrics, 
 
 FUSHI's own tools, the web, messages, alerts, what you forward and Bash can't be overridden. `fushi doctor` shows each override and whether it is in force. Detail: [safeguards §4](m0/walkthroughs/safeguards.md#4-taint); how to set them: [runbook](runbook.md#what-fushi-sends-out-and-fushi-send).
 
+### Keeping a marked DM's capabilities
+
+Owner decision 2026-12-13, `sessions.ownerDm.whenMarked: keep` in `config.yaml`, off by default (`restrict`, everything above). Almost every conversation in your DM gets marked (reading logs, docs and other people's messages is most of the work), so the restricted profile was in practice your real one. With `keep`, a conversation in your DM that reads outside content isn't restarted restricted:
+- it keeps the web tools, the shell network (the same allowlist, and the same host cards, which then open with "This chat read outside content") and your folder grants;
+- it may still ask for config, pack and skill changes: each card opens with "This chat read outside content: check this change carefully.", and every check on the change is the same;
+- at the mark FUSHI says once, in a fixed line, what it keeps and what still needs you. There is no restart message.
+
+Only your own edit sets it: `config_request` can't change it, from any chat.
+
+**The risk you accept.** Text the conversation read can steer it to use the web, the shell network and writes in your granted folders without a tap, as in a Claude Code session with permission checks off. A steered session can put what it read or holds, your files included, into a URL it fetches, a search, or a request to a host your sandbox reaches, and can write files in a granted folder that run later.
+
+**What still holds.**
+- The mark: recorded, kept in the session's row, and carried into what it writes (memory facts, topic entries, briefs, jobs), so groups, jobs and later readers treat those as outside content.
+- Posts to groups, group-safe topic entries and jobs for a group stay refused. To send its text on, quote-reply it with `/fushi send <group>`.
+- Research questions it writes, memory writes, pushes, risky pack tools and every other card still ask you, each card noting that the session read outside content. A `WebFetch` outside your internal hosts, public doc hosts and the URLs you typed still asks you, as in a clean conversation.
+- The link rules on its replies ([safeguards §2.5](m0/walkthroughs/safeguards.md#25-the-owners-dm-tainted-no-channel-out)), the network floor, and FUSHI's own files.
+- **Your credentials, unless you open them** (`sessions.ownerDm.credentialsWhenMarked`, default `locked`), within what `locked` can do:
+  - **what it blocks:** its shell and file tools can't read your keychain files (the login and System keychains, where `security`, most CLIs and FUSHI's own Claude login keep their items), SSH private keys, Kerberos caches or token files, and its environment drops the variables `sessions.env.pass` lets through. A keychain file's items are read inside the program that asks, so the read deny of those files holds for `security` and for the Keychain API alike (a `[mac]` test shows both). A command whose inline code names the Keychain API (`python3 -c`, `osascript -e`, `swift -e`) asks you on a card first, a speed bump;
+  - **what it doesn't block:** the data protection keychain (the local items keychain). Claude Code's sandbox always lets a command reach the Keychain service, and this version has no setting to take that away; FUSHI can't add its own sandbox around the shell's either (macOS refuses a sandbox inside Claude Code's). So a program that uses the Keychain API can read the items there it may access, at least those a command-line program like it stored, and in keep mode what it reads can leave through the web or the network.
+
+  FUSHI restarts the conversation's process once at the mark to apply this, with no message to you. Your pack tools reach their logins through their own declarations, so this costs little. With `open` the process runs on as it was.
+
+Groups, coding sessions, job runs and the researcher are never affected. Trust this, `/fushi new` and `/fushi fix` work as before. Detail: [safeguards §4](m0/walkthroughs/safeguards.md#what-taint-changes).
+
 ## The quarantined researcher
 
 Web research for groups and your DM goes through `research`, which starts a separate, throwaway run with only `WebSearch` and `WebFetch`: no files, shell, tools, memory or chat history. In a group its input is only words a person wrote in the chat, so a steered session can't choose what goes to the web. In your DM a session may also write its own questions: a clean one's run at once (unless it read internal docs through a pack's `docs` tool), and the rest go on one research card in your DM and run only on your tap. The researcher never fetches this machine, your organisation's domains (`company.domains`) or your internal hosts. FUSHI checks the summary before the caller reads it, and the caller is marked. It is off until you set `research.enabled` and list your domains (or say there is no internal network). Detail: [safeguards §5](m0/walkthroughs/safeguards.md#5-the-quarantined-researcher); setup: [runbook](runbook.md#web-research-research-fushi-research).
@@ -88,6 +112,8 @@ What the design knowingly doesn't stop. Among them:
 - what you send on or approve can hide data in visible text (word choice, look-alike letters, a link's path);
 - text you paste counts as your own;
 - an image or file you trust (Trust this) can carry hidden instructions, and the conversation then runs clean with it;
+- with `sessions.ownerDm.whenMarked: keep` (off by default, owner decision 2026-12-13), a DM conversation that read outside content uses the web, the shell network and your granted folders without a tap: steered, it can send out what it read or holds in a URL, a search or a request to a reachable host, or plant a file in a granted folder. Posts and the other outflows stay refused, and the cards stay;
+- with `keep` and credentials `locked`, the data protection keychain stays reachable: a program using the Keychain API can read the items there it may access, and the web or the network can carry them out. Your keychain files' items, FUSHI's Claude login among them, stay unreadable;
 - trusted sources stay trusted: text planted in a registered repo, or a label an outsider controls in an `aggregate` tool's output, can steer a clean DM session, which can post to an allowlisted group with no card (the DM line reports it);
 - code in granted folders and pushed branches runs later; review covers branches;
 - the researcher's list of your domains is the boundary, so it must be complete;

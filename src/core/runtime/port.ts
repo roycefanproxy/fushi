@@ -11,6 +11,7 @@ import type { Paths } from "../config/load.ts";
 import type { StreamingChild } from "../process/spawn.ts";
 import type { SessionProfile } from "../registry/index.ts";
 import type { Secrets } from "../secrets/file.ts";
+import type { KeepSpec } from "../sessions/profile-registry.ts";
 import type { CodingPlace } from "../sessions/profiles.ts";
 import type { systemPrompt, turnContent } from "../sessions/prompt.ts";
 
@@ -183,6 +184,12 @@ export interface RuntimeSessionSpec {
    * variant (the tainted owner), whose built-ins, sandbox network, grants and environment are narrower.
    */
   outside: boolean;
+  /**
+   * The owner's `sessions.ownerDm.whenMarked: keep` for this session (owner decision 2026-12-13): a marked
+   * process opens in the kept owner (its built-ins, network, grants and environment kept, credentials as it
+   * says), not the tainted one. Absent: the tainted owner.
+   */
+  keep?: KeepSpec;
   paths: Paths;
   home: string;
   /** The session's scratch folder, `sessions/<id>/tmp`. */

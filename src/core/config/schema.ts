@@ -495,6 +495,29 @@ export const PersonaConfig = z
           .strict()
           .optional()
           .describe("Your taint overrides per pack tool. Absent by default; read at start."),
+        // Safeguards §4, owner decision 2026-12-13 (src/core/sessions/profile-registry.ts `keepWhenMarked`).
+        // The safety core: no `config_request` changes it (not on src/core/config/requests.ts's allowlist).
+        // An older release refuses the key.
+        ownerDm: z
+          .object({
+            whenMarked: z
+              .enum(["restrict", "keep"])
+              .default("restrict")
+              .describe(
+                "What happens to a conversation in your DM once it reads outside content (messages from others, alerts, logs, web pages). `restrict` (the default): it restarts restricted, with no web, no shell network, folder grants paused, credentials locked, and no config, pack or skill changes. `keep`: it keeps the web, the shell network (the same allowlist and host cards, which then say the chat read outside content) and its folder grants, and may ask for config, pack and skill changes (each card then says the chat read outside content). You accept that text it read can steer it to use those without a tap, as in a Claude Code session with permission checks off. Your credentials stay locked as `credentialsWhenMarked` says, with its limits. Still on in both: the mark and what it carries into memory, topics, briefs and jobs; posts to groups, group-safe topic entries and jobs for a group refused (send with `/fushi send`); your tap on research questions it writes, memory writes, risky pack tools and every other card; and the link rules on its replies. Never for groups, coding sessions, job runs or the researcher.",
+              ),
+            credentialsWhenMarked: z
+              .enum(["locked", "open"])
+              .default("locked")
+              .describe(
+                "With `whenMarked: keep`, your credentials in a conversation that read outside content. `locked` (the default): its shell and file tools can't read your keychain files (the login and System keychains, where `security`, most CLIs and FUSHI's own Claude login keep their items), SSH private keys, Kerberos caches or token files (such as `~/.aws/credentials` or `~/.config/gh/hosts.yml`), and its environment drops the variables `sessions.env.pass` lets through; FUSHI restarts it once at the mark to apply this, with no message to you. It doesn't lock the data protection keychain: Claude Code's sandbox always lets a command reach the Keychain service, so a program using the Keychain API can read the items there it may access, and the web or the network can carry them out. Your pack tools still reach their logins through their own declarations. `open`: it keeps them as a clean conversation does.",
+              ),
+          })
+          .strict()
+          .prefault({})
+          .describe(
+            "Your DM's conversations once they read outside content. Only your own edit changes this: FUSHI can't, from any chat. Read at start.",
+          ),
         // Safeguards §3, owner decision 2026-11-20; the name rule is src/core/process/envshape.ts.
         env: z
           .object({
@@ -509,7 +532,7 @@ export const PersonaConfig = z
           .strict()
           .prefault({})
           .describe(
-            "What a session's environment takes from yours. Variables whose name looks like a credential (a token, secret, password, API or private key, cookie, `AUTH` as a word, a trailing `_KEY`, …) are stripped from owner and coding sessions. A session that read outside content gets FUSHI's basics only.",
+            "What a session's environment takes from yours. Variables whose name looks like a credential (a token, secret, password, API or private key, cookie, `AUTH` as a word, a trailing `_KEY`, …) are stripped from owner and coding sessions. A session that read outside content gets FUSHI's basics only, but for your DM's under `sessions.ownerDm.whenMarked: keep`, which keeps yours (less `pass` while its credentials are locked).",
           ),
         // T12 Q1.
         maxRunningTurns: z.int().min(1).max(32).default(6).describe("Turns running at once, all sessions."),

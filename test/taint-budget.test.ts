@@ -76,7 +76,13 @@ import { Scheduler } from "../src/core/scheduler/scheduler.ts";
 import type { SessionManagerOptions } from "../src/core/sessions/manager-types.ts";
 import { mcpName } from "../src/core/sessions/profiles.ts";
 import { type ComposedTurn, type QuoteEntry, TOOL_STATUS_RULE } from "../src/core/sessions/prompt.ts";
-import { markLine, outflowLine, restartRefusal, trustedInput } from "../src/core/sessions/ruleoftwo.ts";
+import {
+  keptMarkLine,
+  markLine,
+  outflowLine,
+  restartRefusal,
+  trustedInput,
+} from "../src/core/sessions/ruleoftwo.ts";
 import { TrustCards } from "../src/core/sessions/trust-this.ts";
 import { daemonStatus } from "../src/daemon/status.ts";
 import { settle } from "./support/clock.ts";
@@ -201,6 +207,8 @@ function world(
     home?: string;
     groups?: Array<{ chatId: string; kind?: string }>;
     extra?: Partial<SessionManagerOptions>;
+    /** The owner's `sessions.ownerDm` (owner decision 2026-12-13). */
+    ownerDm?: Record<string, unknown>;
   } = {},
 ): Harness {
   const ref: { sched?: Scheduler } = {};
@@ -212,7 +220,11 @@ function world(
     ...(o.groups ? { groups: o.groups } : {}),
     persona: {
       ...PERSONA,
-      sessions: { ...PERSONA.sessions, ...(o.taint ? { taint: { tools: o.taint } } : {}) },
+      sessions: {
+        ...PERSONA.sessions,
+        ...(o.taint ? { taint: { tools: o.taint } } : {}),
+        ...(o.ownerDm ? { ownerDm: o.ownerDm } : {}),
+      },
     },
     userLevel: () => true,
     extra: {
@@ -513,7 +525,9 @@ type ApprovalCard = Extract<OutboundMessage, { form: "approval" }>;
  * behind the tap, a granted folder (`~/notes`) so the clean profile's grants show, and `view_image` and
  * `chat_history` reading the owner's own messages of the DM (`ownImages`, `history`).
  */
-function trustWorld(o: { groups?: Array<{ chatId: string; kind?: string }> } = {}) {
+function trustWorld(
+  o: { groups?: Array<{ chatId: string; kind?: string }>; ownerDm?: Record<string, unknown> } = {},
+) {
   const home = join(realpathSync(mkdtempSync(join(tmpdir(), "fushi-budget-trust-"))), "home");
   const db = migratedRegistry(join(home, "fushi", "registry", "fushi.sqlite"));
   recordOwnerDmChat(db, { chatId: DM, messageId: "lark:om_hello", at: new Date(AT) });
@@ -565,6 +579,7 @@ function trustWorld(o: { groups?: Array<{ chatId: string; kind?: string }> } = {
     db,
     home,
     ...(o.groups ? { groups: o.groups } : {}),
+    ...(o.ownerDm ? { ownerDm: o.ownerDm } : {}),
     extra: {
       trust: cards,
       writeGrants: {
@@ -834,6 +849,34 @@ describe("taint budget 5: Trust this, the owner vouches for an image or file the
     await w.settled();
     assert.equal(getSession(w.h.db, sid)?.outsideContent, false);
     assert.equal(w.sent.length, 1, "no new card");
+  });
+
+  it("whenMarked: keep (owner decision 2026-12-13): the kept notice still offers Trust this; a tap unlocks the credentials", async () => {
+    const w = trustWorld({ ownerDm: { whenMarked: "keep" } });
+    const m = dm("what's wrong in this graph?", image("om_img_keep"));
+    const { q, sid } = await started(w.h, "e1", m);
+    // Marked by the owner's upload, it runs in the kept owner: the web and the grants, credentials locked.
+    assert.ok((q.options.tools as string[]).includes("WebFetch"));
+    assert.ok(allowWrite(q).includes(w.notes), "grants kept while marked");
+    const locked = `${w.h.home}/.ssh/id_ed25519`;
+    const denied = (x: FakeQuery) =>
+      (x.options.sandbox as { filesystem: { denyRead: string[] } }).filesystem.denyRead.includes(locked);
+    assert.ok(denied(q), "credentials locked while marked");
+    await finish(w.h, q, sid);
+    await w.settled();
+    const texts = w.h.chat.texts();
+    assert.ok(texts.includes(keptMarkLine().text), "the kept notice");
+    assert.ok(!texts.includes(markLine().text));
+    assert.equal(w.sent.length, 1, "Trust this still offered");
+    assert.equal(await tap(w), "accepted");
+    await until(() => q.closed);
+    assert.equal(getSession(w.h.db, sid)?.outsideContent, false);
+    const next = await nextTurn(w.h, "e1", dm("now post it"));
+    assert.equal(next.options.resume, "sdk-e1");
+    assert.ok(!denied(next), "credentials back");
+    assert.match(promptText(next), /posting works, and nothing is held back for outside content/);
+    await finish(w.h, next, sid);
+    await w.settled();
   });
 
   it("a tap while a turn runs restarts it clean mid-turn: resumed, told why, the web back", async () => {

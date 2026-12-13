@@ -3,7 +3,8 @@
 // end to end from the session manager with the fake Agent SDK, over a fixed matrix: each profile bare and
 // with the network floor (`internalHosts`, `docHosts` and every `hostKinds` kind) and a pack manifest tool;
 // an owner session clean and tainted (after the owner allowed it a host on a card: its process now the
-// tainted owner, safeguards §4 step 4), with folder grants;
+// tainted owner, safeguards §4 step 4), with folder grants; the same marked session under the owner's
+// `sessions.ownerDm.whenMarked: keep` (owner decision 2026-12-13: the kept owner, credentials locked or open);
 // coding sessions restricted (with repo hosts, `writable` and `readable`), `readsHome`, with a short shell
 // `$TMPDIR` as a live install has, and in the owner's checkout (the checkout layout, from before the move).
 // Pinned: the sandbox, permissions, tools, agents, settings, the hooks by event, name and order, the
@@ -18,6 +19,7 @@ import { HostAccess } from "../src/core/network/access.ts";
 import { RUN_VAR } from "../src/core/process/tree.ts";
 import { decideHostRequest, getSession, insertHostRequest } from "../src/core/registry/index.ts";
 import type { SessionManagerOptions } from "../src/core/sessions/manager.ts";
+import { keepWhenMarked } from "../src/core/sessions/profile-registry.ts";
 import { researchHooks, researchOptions } from "../src/runtimes/claude/research-model.ts";
 import type { Options } from "../src/runtimes/claude/sdk.ts";
 import { approve, checkoutSession, session, world } from "./support/coding-world.ts";
@@ -179,8 +181,11 @@ function optionsGolden(q: FakeQuery, n: Normaliser): string {
 
 const tempRoot = (prefix: string) => realpathSync(mkdtempSync(join(tmpdir(), prefix)));
 
+/** The owner's `sessions.ownerDm` (owner decision 2026-12-13). */
+type OwnerDm = { whenMarked: "keep"; credentialsWhenMarked?: "locked" | "open" };
+
 /** An owner or group world: the sessions harness, the floor as fushid wires it (HostAccess). */
-function sessionsWorld(o: { full: boolean; grants?: boolean }) {
+function sessionsWorld(o: { full: boolean; grants?: boolean; ownerDm?: OwnerDm }) {
   const root = tempRoot("fushi-golden-sess-");
   const home = join(root, "home");
   const grant = join(home, "notes");
@@ -222,7 +227,12 @@ function sessionsWorld(o: { full: boolean; grants?: boolean }) {
   };
   const h = harness({
     home,
-    ...(o.full ? { persona: { sessions: SESSIONS }, manifest: MANIFEST } : {}),
+    ...(o.full
+      ? {
+          persona: { sessions: { ...SESSIONS, ...(o.ownerDm ? { ownerDm: o.ownerDm } : {}) } },
+          manifest: MANIFEST,
+        }
+      : {}),
     extra,
   });
   ref.access = new HostAccess({
@@ -237,6 +247,20 @@ function sessionsWorld(o: { full: boolean; grants?: boolean }) {
     sessions: { addNote: () => {}, widened: () => {} },
     // As fushid wires it: the registry's mark; a session it doesn't know counts as marked.
     outside: (sid) => getSession(h.db, sid)?.outsideContent ?? true,
+    // And the owner's `sessions.ownerDm.whenMarked: keep` (owner decision 2026-12-13).
+    keeps: (sid) => {
+      const row = getSession(h.db, sid);
+      return (
+        row !== undefined &&
+        keepWhenMarked(
+          row.profile,
+          row.jobId !== undefined,
+          o.ownerDm
+            ? { whenMarked: "keep", credentialsWhenMarked: o.ownerDm.credentialsWhenMarked ?? "locked" }
+            : undefined,
+        ) !== undefined
+      );
+    },
   });
   const n = (sid: string) =>
     new Normaliser().segment(sid, "<session>").path(home, "<home>").path(root, "<root>");
@@ -247,8 +271,12 @@ function sessionsWorld(o: { full: boolean; grants?: boolean }) {
  * An owner session after the owner allowed it `CARD_HOST` on a blocked-host card: the card's tap closes its
  * process (`widenNetwork`), and the next message starts a new one (a resume) with the session's hosts now.
  */
-async function ownerAfterCard(o: { tainted: boolean; grants?: boolean }): Promise<string> {
-  const w = sessionsWorld({ full: true, ...(o.grants ? { grants: true } : {}) });
+async function ownerAfterCard(o: { tainted: boolean; grants?: boolean; ownerDm?: OwnerDm }): Promise<string> {
+  const w = sessionsWorld({
+    full: true,
+    ...(o.grants ? { grants: true } : {}),
+    ...(o.ownerDm ? { ownerDm: o.ownerDm } : {}),
+  });
   const { q, sid } = await started(w.h, "e1", dm("check the deploy"));
   await finish(w.h, q, sid);
   // Tainted: the owner's next message quotes someone else's (outside content marks the session); clean:
@@ -310,6 +338,31 @@ describe("goldens: owner session options", () => {
 
   it("clean, with a folder grant (its .git folders denied)", async () => {
     assertGolden("session-options/owner-grants.json", await ownerAfterCard({ tainted: false, grants: true }));
+  });
+
+  it("kept (whenMarked: keep): the marked session keeps the web, the floor, the card's host and its grant; credentials locked", async () => {
+    assertGolden(
+      "session-options/owner-kept.json",
+      await ownerAfterCard({ tainted: true, grants: true, ownerDm: { whenMarked: "keep" } }),
+    );
+  });
+
+  it("kept with credentials open: the clean owner's options (owner-grants.json), though marked", async () => {
+    const kept = await ownerAfterCard({
+      tainted: true,
+      grants: true,
+      ownerDm: { whenMarked: "keep", credentialsWhenMarked: "open" },
+    });
+    assertGolden("session-options/owner-kept-open.json", kept);
+    // Nothing to restart into at the mark: the same options as the clean session's, but for the owner rules'
+    // line on what a mark changes for a session under `keep` (the system prompt's shape).
+    const withoutPrompt = (g: string) => {
+      const { systemPrompt: _p, ...rest } = JSON.parse(g) as Record<string, unknown>;
+      return rest;
+    };
+    const clean = await ownerAfterCard({ tainted: false, grants: true });
+    assert.deepEqual(withoutPrompt(kept), withoutPrompt(clean));
+    assert.notDeepEqual(JSON.parse(kept).systemPrompt, JSON.parse(clean).systemPrompt);
   });
 });
 

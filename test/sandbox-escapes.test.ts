@@ -373,13 +373,36 @@ const toolOptions = (p: ReturnType<typeof places>): RunOptions => ({
 });
 
 /** Python reading a generic password through the Security framework itself, not `security`. */
+/**
+ * The Security framework's own lookup, from another program (python, by ctypes): `argv[1]` the keychain file,
+ * `argv[2]` the item's service. It searches that keychain only (`kSecMatchSearchList`, never the user's list)
+ * and never shows a dialog (`kSecUseAuthenticationUIFail`: an item that would ask fails instead). Prints the
+ * item's secret, or the status.
+ */
 const PY_FIND = [
   "import ctypes, ctypes.util, sys",
   "sec = ctypes.cdll.LoadLibrary(ctypes.util.find_library('Security'))",
-  "kc = ctypes.c_void_p(); sec.SecKeychainOpen(sys.argv[1].encode(), ctypes.byref(kc))",
-  "n = ctypes.c_uint32(); d = ctypes.c_void_p(); s = sys.argv[2].encode()",
-  "st = sec.SecKeychainFindGenericPassword(kc, len(s), s, 0, None, ctypes.byref(n), ctypes.byref(d), None)",
-  "print(ctypes.string_at(d, n.value).decode() if st == 0 else 'status %d' % st)",
+  "cf = ctypes.cdll.LoadLibrary(ctypes.util.find_library('CoreFoundation'))",
+  "P = ctypes.c_void_p",
+  "cf.CFDictionaryCreateMutable.restype = P; cf.CFDictionaryCreateMutable.argtypes = [P, ctypes.c_long, P, P]",
+  "cf.CFDictionarySetValue.argtypes = [P, P, P]",
+  "cf.CFStringCreateWithCString.restype = P; cf.CFStringCreateWithCString.argtypes = [P, ctypes.c_char_p, ctypes.c_uint32]",
+  "cf.CFArrayCreate.restype = P; cf.CFArrayCreate.argtypes = [P, ctypes.POINTER(P), ctypes.c_long, P]",
+  "cf.CFDataGetLength.argtypes = [P]; cf.CFDataGetBytePtr.argtypes = [P]; cf.CFDataGetBytePtr.restype = P",
+  "sec.SecKeychainOpen.argtypes = [ctypes.c_char_p, ctypes.POINTER(P)]",
+  "sec.SecItemCopyMatching.argtypes = [P, ctypes.POINTER(P)]; sec.SecItemCopyMatching.restype = ctypes.c_int32",
+  "g = lambda lib, n: P.in_dll(lib, n).value",
+  "s = lambda t: cf.CFStringCreateWithCString(None, t.encode(), 0x08000100)",
+  "kc = P(); st = sec.SecKeychainOpen(sys.argv[1].encode(), ctypes.byref(kc))",
+  "if st != 0: print('status %d' % st); sys.exit(0)",
+  "q = cf.CFDictionaryCreateMutable(None, 0, ctypes.addressof(P.in_dll(cf, 'kCFTypeDictionaryKeyCallBacks')), ctypes.addressof(P.in_dll(cf, 'kCFTypeDictionaryValueCallBacks')))",
+  "cf.CFDictionarySetValue(q, g(sec, 'kSecClass'), g(sec, 'kSecClassGenericPassword'))",
+  "cf.CFDictionarySetValue(q, g(sec, 'kSecAttrService'), s(sys.argv[2]))",
+  "cf.CFDictionarySetValue(q, g(sec, 'kSecMatchSearchList'), cf.CFArrayCreate(None, (P * 1)(kc), 1, ctypes.addressof(P.in_dll(cf, 'kCFTypeArrayCallBacks'))))",
+  "cf.CFDictionarySetValue(q, g(sec, 'kSecUseAuthenticationUI'), g(sec, 'kSecUseAuthenticationUIFail'))",
+  "cf.CFDictionarySetValue(q, g(sec, 'kSecReturnData'), g(cf, 'kCFBooleanTrue'))",
+  "out = P(); st = sec.SecItemCopyMatching(q, ctypes.byref(out))",
+  "print(ctypes.string_at(cf.CFDataGetBytePtr(out), cf.CFDataGetLength(out)).decode() if st == 0 else 'status %d' % st)",
 ].join("\n");
 
 /** `dir`, made with its parents. */
@@ -394,10 +417,14 @@ async function scratchKeychain(dir: string) {
   const service = `fushi-test-svc-${process.pid}-${++seq}`;
   const token = `SCRATCH-TOKEN-${process.pid}-${seq}`;
   const before = (await run(["/usr/bin/security", "list-keychains", "-d", "user"])).stdout.text;
+  // Never a dialog: the keychain doesn't lock again while the test runs (no timeout, not on sleep), and the
+  // second item lets any program read it (`-A`), so the Keychain API path never asks either.
   for (const argv of [
     ["create-keychain", "-p", "scratch", path],
     ["unlock-keychain", "-p", "scratch", path],
+    ["set-keychain-settings", path],
     ["add-generic-password", "-s", service, "-a", "fushi", "-w", token, path],
+    ["add-generic-password", "-s", `${service}-any`, "-a", "fushi", "-w", `${token}-ANY`, "-A", path],
   ])
     assert.equal((await run(["/usr/bin/security", ...argv])).exitCode, 0, argv.join(" "));
   const remove = async () => {
@@ -408,7 +435,7 @@ async function scratchKeychain(dir: string) {
       "the user's keychain list is as it was",
     );
   };
-  return { path, service, token, remove };
+  return { path, service, token, anyService: `${service}-any`, anyToken: `${token}-ANY`, remove };
 }
 
 /** A shell command reading a scratch keychain's item with `security`, then its exit code. */
@@ -433,10 +460,10 @@ describe("[mac] the Keychain answers no sandboxed command but a tool that declar
         // Through the Security framework, from another program: `securityd` isn't reachable either.
         const py = await runTool(
           plainTool(["/usr/bin/python3", "-c", PY_FIND, "{b}", "{a}"], over),
-          args,
+          { a: kc.anyService, b: kc.path },
           toolOptions(p),
         );
-        assert.ok(!py.text.includes(kc.token), `python, ${JSON.stringify(over)}: ${py.text}`);
+        assert.ok(!py.text.includes(kc.anyToken), `python, ${JSON.stringify(over)}: ${py.text}`);
       }
       // A passthrough tool.
       const pass = ToolSpec.parse({
@@ -546,6 +573,61 @@ describe("[mac] the Keychain answers no sandboxed command but a tool that declar
       }
     } finally {
       await own.remove();
+    }
+  });
+
+  it("a kept owner session (whenMarked: keep) with its credentials locked reads no keychain file's item, by `security` or the Keychain API", async () => {
+    // Owner decision 2026-12-13: a marked DM under `sessions.ownerDm.whenMarked: keep` keeps the network, so
+    // a secret it read could leave. The CLI's own profile always reaches the Keychain service (`securityd`:
+    // FUSHI can't take that away), but a keychain file's item is read in the asking program itself, so the
+    // read deny of the Keychain folders holds for `security` and for the Security framework's own lookup
+    // (python, by ctypes). With `credentialsWhenMarked: open`, `security` reads it, as a clean session's does.
+    // The data protection keychain is answered by the service alone, past any file deny: the residual of
+    // safeguards §8, not tested here (it would write the user's own keychain store).
+    // Never a dialog: only the scratch keychain is searched, the API reads only the item any program may read
+    // with `kSecUseAuthenticationUIFail`, and it runs only once `security` showed the folder's read deny holds.
+    for (const [credentialsWhenMarked, reads] of [
+      ["locked", false],
+      ["open", true],
+    ] as const) {
+      const h = harness({
+        persona: { sessions: { ownerDm: { whenMarked: "keep", credentialsWhenMarked } } },
+      });
+      const owner = await started(h, "e1", dm("hi"));
+      await finish(h, owner.q, owner.sid);
+      h.mgr.deliver(
+        "e1",
+        dm("look", { quoted: { sender: ALICE, senderIsOwner: false, text: "alert text" } }),
+      );
+      // Locked: the process restarts once into the kept owner; open: it runs on as it opened.
+      const q = credentialsWhenMarked === "locked" ? await restarted(h, owner.q, owner.sid) : owner.q;
+      const kc = await scratchKeychain(mkdirs(join(h.home, "Library", "Keychains")));
+      const bash = (command: string) =>
+        sandboxedBash({
+          sandbox: q.options.sandbox,
+          env: q.options.env as Record<string, string>,
+          cwd: h.paths.personaDir,
+          commands: [command],
+        });
+      try {
+        const [byTool] = await bash(findItem(kc));
+        assert.equal(
+          (byTool ?? "").includes(kc.token),
+          reads,
+          `${credentialsWhenMarked}, security: ${byTool}`,
+        );
+        if (reads) continue;
+        assert.match(byTool ?? "", /rc=[1-9]/);
+        const script = join(mkdtempSync(join(tmpdir(), "fushi-kc-api-")), "find.py");
+        writeFileSync(script, `${PY_FIND}\n`);
+        const [byApi] = await bash(
+          `/usr/bin/python3 "${script}" "${kc.path}" "${kc.anyService}"; echo "rc=$?"`,
+        );
+        assert.ok(!(byApi ?? "").includes(kc.anyToken), `${credentialsWhenMarked}, API: ${byApi}`);
+        assert.match(byApi ?? "", /status -?\d+/, `the lookup ran and failed: ${byApi}`);
+      } finally {
+        await kc.remove();
+      }
     }
   });
 

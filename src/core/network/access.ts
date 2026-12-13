@@ -17,6 +17,10 @@
 // A credentialed host (`sessions.hostKinds.credentialed`: an API that takes the owner's own login) gets a
 // card with Deny only, and no tap can allow it: in an owner session's sandbox, any process could call it with
 // the credentials a CLI keeps in the home. It is reached only through manifest tools (safeguards §3).
+// A marked session gets a card with Deny only and loses the hosts the owner allowed it alone, but for an
+// owner DM session that keeps its capabilities once marked (the owner's `sessions.ownerDm.whenMarked: keep`,
+// owner decision 2026-12-13): its hosts and card are a clean session's, the card's first line saying the chat
+// read outside content.
 // In each case the session gets a note for its next turn; when allowed, its warm process is closed (after the
 // running turn) so the next one starts with the widened allowlist. Changing the allowlist from chat is this
 // card only: FUSHI never changes its own config on the model's initiative (the floor).
@@ -69,6 +73,12 @@ const TAINTED_CHOICES = ["deny"] as const;
 const TAINTED_BUTTONS: CardButton[] = [{ label: "Deny", choice: "deny", style: "danger" }];
 /** Why a card offers no allow: the session read outside content, or the host takes the owner's login. */
 type CardLimit = "tainted" | "credentialed" | undefined;
+/**
+ * A clean card's first line for a session that read outside content and keeps its network (owner decision
+ * 2026-12-13). A closed template.
+ */
+export const HOST_FROM_OUTSIDE =
+  "This chat read outside content: allow the host only if you expect this session to reach it.";
 
 export interface HostBlocked {
   sessionId: string;
@@ -95,6 +105,12 @@ export interface HostAccessOptions {
    * after the mark allows nothing, and its hosts are the internal hosts only.
    */
   outside(sessionId: string): boolean;
+  /**
+   * Whether a session keeps its network once marked (owner decision 2026-12-13: an owner DM session under
+   * `sessions.ownerDm.whenMarked: keep`): its hosts and card stay a clean session's, the card warning first.
+   * Absent: none does.
+   */
+  keeps?(sessionId: string): boolean;
   /** The requesting session: its next turn's note, and its process restarted with the new allowlist. */
   sessions: { addNote(sessionId: string, note: string): void; widened(sessionId: string): void };
   now?: () => Date;
@@ -153,9 +169,17 @@ export class HostAccess {
     return [...new Set([...this.#internal, ...sessionAllowedHosts(this.#o.db, sessionId)])];
   }
 
-  /** The session read outside content (its outside-content mark now). */
+  /**
+   * The session read outside content (its outside-content mark now) and doesn't keep its network once marked
+   * (`keeps`, owner decision 2026-12-13).
+   */
   #tainted(sessionId: string): boolean {
-    return this.#o.outside(sessionId);
+    return this.#o.outside(sessionId) && this.#o.keeps?.(sessionId) !== true;
+  }
+
+  /** A clean card's warning: the session read outside content and keeps its network once marked. */
+  #warned(sessionId: string): boolean {
+    return this.#o.outside(sessionId) && this.#o.keeps?.(sessionId) === true;
   }
 
   /** A session's sandboxed command was refused these hosts: a card per host not carded within the hour. */
@@ -224,7 +248,8 @@ export class HostAccess {
         refId: requestId,
         choices: limit ? TAINTED_CHOICES : HOST_CHOICES,
         now: () => now,
-        render: (token) => card(host, b.source, token, limit, hostsKeyOf(this.#o.configFile)),
+        render: (token) =>
+          card(host, b.source, token, limit, hostsKeyOf(this.#o.configFile), this.#warned(b.sessionId)),
         onSent: (sent) => setHostRequestCard(this.#o.db, requestId, sent.chatId, sent.messageId),
         audit: {
           log: this.#o.audit,
@@ -363,7 +388,15 @@ export class HostAccess {
       chatId: req.chatId,
       messageId: req.messageId,
       now: this.#now(),
-      render: (token) => card(req.host, req.source, token, this.#limit(req), hostsKeyOf(this.#o.configFile)),
+      render: (token) =>
+        card(
+          req.host,
+          req.source,
+          token,
+          this.#limit(req),
+          hostsKeyOf(this.#o.configFile),
+          this.#warned(req.sessionId),
+        ),
       resolved,
       outcome,
       dmWith: this.#o.ownerId(),
@@ -391,13 +424,17 @@ export class HostAccess {
   }
 }
 
-/** A blocked-host card; `hostsKey` is the internal hosts' key as config.yaml has it (`sessions.…`). */
+/**
+ * A blocked-host card; `hostsKey` is the internal hosts' key as config.yaml has it (`sessions.…`); `warned`:
+ * a clean card for a session that read outside content (owner decision 2026-12-13), its first line saying so.
+ */
 function card(
   host: string,
   source: string,
   token: CardToken,
   limit: CardLimit,
   hostsKey: string,
+  warned = false,
 ): OutboundMessage & {
   form: "approval";
 } {
@@ -430,7 +467,7 @@ function card(
   return {
     form: "approval",
     title: "A session was refused a host",
-    summary: `A session tried to reach \`${host}\` (from \`${source}\`), which isn't in the internal hosts.`,
+    summary: `${warned ? `${HOST_FROM_OUTSIDE}\n` : ""}A session tried to reach \`${host}\` (from \`${source}\`), which isn't in the internal hosts.`,
     action: host,
     reasons: [
       `Allow for sessions: added to ${hostsKey} in config.yaml as a private host (sessions.hostKinds.private), for every session from now on.`,

@@ -16,7 +16,10 @@
 // and it may change only what `VariantSpec` names: narrower built-ins, network, folder grants, credentials
 // and environment. Everything else, the Rule of Two's outflows included, is the profile's own by type
 // (`ProfileBase`). `profileDef` without the session's mark gives only those shared fields, so a caller that
-// forgets the mark can't read the clean, wider tools, sandbox or environment.
+// forgets the mark can't read the clean, wider tools, sandbox or environment. The owner's DM has a second
+// marked variant, the kept owner (owner decision 2026-12-13, `sessions.ownerDm.whenMarked: keep`): the mark
+// carries the owner's choice (`ProfileMark.keep`), and a mark without it picks the tainted owner (the
+// narrower one), so a caller that forgets it fails closed.
 //
 // No runtime imports, so the DB types, the manifest schema, the knowledge library and the prompt read it
 // without an import cycle.
@@ -127,9 +130,11 @@ export interface ProfileDef {
   };
   /**
    * Its process environment (src/runtimes/claude/env.ts, src/core/process/shellenv.ts): fushid's basics,
-   * the owner's environment less secrets, or an allowlist with the developer toolchains' names.
+   * the owner's environment less secrets, the same less the credential-named variables the owner passes on
+   * purpose too (`sessions.env.pass`: the kept owner whose credentials are locked), or an allowlist with the
+   * developer toolchains' names.
    */
-  readonly env: "basic" | "ownerMinusSecrets" | "developer";
+  readonly env: "basic" | "ownerMinusSecrets" | "ownerMinusCredentials" | "developer";
 
   // ---- Instructions, memory, skills and prompt ----
 
@@ -538,9 +543,24 @@ export const PROFILES: { readonly [P in SessionProfile]: ProfileBase & { readonl
 
 // ---- Variants (safeguards §4 "What taint changes", step 4) ----
 
+/**
+ * The owner's choice for a marked owner-DM session (owner decision 2026-12-13, `sessions.ownerDm`): it keeps
+ * its clean profile's built-ins, network, folder grants and environment, with the owner's credentials
+ * `locked` (`credentialsWhenMarked: locked`, the default) or `readable` (`open`).
+ */
+export interface KeepSpec {
+  readonly credentials: ProfileDef["sandbox"]["credentials"];
+}
+
 /** A session's outside-content mark, as the definition lookup takes it (src/core/risk/outside.ts). */
 export interface ProfileMark {
   readonly outside: boolean;
+  /**
+   * The owner's `sessions.ownerDm.whenMarked: keep` for this session (`keepWhenMarked`): once marked it is the
+   * kept owner, not the tainted one. Absent: the tainted owner (the narrower), so a caller that forgets it
+   * fails closed. Ignored while the session is clean, and for a profile with no variants.
+   */
+  readonly keep?: KeepSpec;
 }
 
 /**
@@ -582,9 +602,43 @@ const OWNER_TAINTED: VariantSpec = {
   env: "basic",
 };
 
-/** The profiles with variants, and each one's. */
-export const VARIANTS = { owner: { tainted: OWNER_TAINTED } } as const satisfies Partial<
-  Record<SessionProfile, { readonly tainted: VariantSpec }>
+/**
+ * The kept owner (owner decision 2026-12-13, `sessions.ownerDm.whenMarked: keep`): an owner DM session that
+ * read outside content keeps its clean profile's built-ins (the web), its sandbox's network floor and its
+ * folder grants. The owner accepted that a steered session can use them without a tap, as in a Claude Code
+ * session with permission checks off. What it keeps from the tainted owner: the mark itself and all it
+ * carries, its outflows refused by name (./ruleoftwo.ts, but for the web), the cards of every risky action;
+ * and, unless the owner opens them (`credentialsWhenMarked: open`), the credentials locked: its shell and
+ * file tools read no keychain file (the login and System keychains), SSH private key or token file, and its
+ * environment drops the credential-named variables the owner passes on purpose (`ownerMinusCredentials`).
+ * Not the data protection keychain: the CLI's sandbox always reaches the Keychain service, which answers a
+ * program's Keychain API calls for it past any file deny (safeguards §4 item 8, §8). With them open it is the clean owner's
+ * shape, so its process needn't restart at the mark.
+ */
+function ownerKept(credentials: KeepSpec["credentials"]): VariantSpec {
+  return {
+    builtin: OWNER_BUILTINS,
+    network: "floor",
+    grants: true,
+    credentials,
+    env: credentialsLocked({ credentials }) ? "ownerMinusCredentials" : "ownerMinusSecrets",
+  };
+}
+
+/**
+ * The profiles with variants, and each one's: `tainted`, and for the owner's DM `kept` by its credentials
+ * (`KeepSpec`).
+ */
+export const VARIANTS = {
+  owner: { tainted: OWNER_TAINTED, kept: { locked: ownerKept("locked"), readable: ownerKept("readable") } },
+} as const satisfies Partial<
+  Record<
+    SessionProfile,
+    {
+      readonly tainted: VariantSpec;
+      readonly kept: { readonly [C in KeepSpec["credentials"]]: VariantSpec };
+    }
+  >
 >;
 /** A profile with a tainted variant: its definition lookup needs the session's mark. */
 export type VariantProfile = keyof typeof VARIANTS;
@@ -603,17 +657,33 @@ const TAINTED: Readonly<Record<VariantProfile, ProfileDef>> = {
   owner: withVariant(OWNER, OWNER_TAINTED),
 };
 
+const KEPT: Readonly<Record<VariantProfile, { readonly [C in KeepSpec["credentials"]]: ProfileDef }>> = {
+  owner: {
+    locked: withVariant(OWNER, VARIANTS.owner.kept.locked),
+    readable: withVariant(OWNER, VARIANTS.owner.kept.readable),
+  },
+};
+
 /** Whether a profile has a tainted variant: its session's process restarts into it at the mark. */
 export function hasVariant(id: SessionProfile): id is VariantProfile {
   return Object.hasOwn(VARIANTS, id);
 }
 
 /**
+ * A marked session's kept variant for `keep`: by its credentials, and the narrower `locked` for a value this
+ * doesn't know.
+ */
+function keptDef(id: VariantProfile, keep: KeepSpec): ProfileDef {
+  return credentialsLocked(keep) ? KEPT[id].locked : KEPT[id].readable;
+}
+
+/**
  * A profile's definition; an id the registry doesn't hold throws. For a profile with variants the
- * session's mark picks one (the tainted owner once `outside`), and is required by type: without it only the
- * fields every variant shares come back (`ProfileBase`), so a caller that forgets the mark can't read the
- * clean, wider tools, sandbox or environment. Resolve it at each use from the session's mark now
- * (`live.integrity.outside`), never once for a session's life: the mark rises mid-session.
+ * session's mark picks one (the tainted owner once `outside`, the kept owner when the mark also carries the
+ * owner's `keep`), and is required by type: without it only the fields every variant shares come back
+ * (`ProfileBase`), so a caller that forgets the mark can't read the clean, wider tools, sandbox or
+ * environment. Resolve it at each use from the session's mark now (`live.integrity.outside`), never once for
+ * a session's life: the mark rises mid-session.
  */
 export function profileDef(id: Exclude<SessionProfile, VariantProfile>, mark?: ProfileMark): ProfileDef;
 export function profileDef(id: SessionProfile, mark: ProfileMark): ProfileDef;
@@ -621,7 +691,56 @@ export function profileDef(id: SessionProfile): ProfileBase;
 export function profileDef(id: SessionProfile, mark?: ProfileMark): ProfileDef {
   const d = (CLEAN as Partial<Record<string, ProfileDef>>)[id];
   if (!d) throw new Error(`unknown profile "${String(id)}"`);
-  return mark?.outside === true && hasVariant(id) ? TAINTED[id] : d;
+  if (mark?.outside !== true || !hasVariant(id)) return d;
+  return mark.keep ? keptDef(id, mark.keep) : TAINTED[id];
+}
+
+/** The owner's `sessions.ownerDm` as `keepWhenMarked` reads it (src/core/config/schema.ts). */
+export interface OwnerDmSetting {
+  readonly whenMarked: "restrict" | "keep";
+  readonly credentialsWhenMarked: "locked" | "open";
+}
+
+/**
+ * The owner's `sessions.ownerDm.whenMarked: keep` for one session (owner decision 2026-12-13), or undefined
+ * (`restrict`, the default: the tainted owner). Only the owner's own DM conversations: a profile with
+ * variants that serves the owner in the DM, and never a job run's session. Groups, coding sessions and the
+ * researcher have no variant and stay as they are. A value this doesn't know is `restrict`, and a
+ * `credentialsWhenMarked` it doesn't know is `locked`.
+ */
+export function keepWhenMarked(
+  id: SessionProfile,
+  jobRun: boolean,
+  setting: OwnerDmSetting | undefined,
+): KeepSpec | undefined {
+  if (jobRun || !hasVariant(id) || setting === undefined) return undefined;
+  const def = profileDef(id);
+  if (def.audience !== "owner" || def.chat !== "dm") return undefined;
+  const w = setting.whenMarked;
+  switch (w) {
+    case "keep":
+      return { credentials: setting.credentialsWhenMarked === "open" ? "readable" : "locked" };
+    case "restrict":
+      return undefined;
+    default: {
+      const _unknown: never = w;
+      return undefined;
+    }
+  }
+}
+
+/**
+ * The fields a variant may change, as one key: two marks whose definitions share it run the same process
+ * (built-ins, network, grants, credentials, environment), so a mark that doesn't change it needs no restart.
+ */
+export function variantKey(def: ProfileDef): string {
+  return JSON.stringify([
+    [...def.tools.builtin].sort(),
+    def.sandbox.network,
+    def.sandbox.grants,
+    def.sandbox.credentials,
+    def.env,
+  ]);
 }
 
 /** Whether `id` names a profile (a row read from somewhere that may hold anything). */

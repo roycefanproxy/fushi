@@ -46,7 +46,7 @@ import type { Workspace } from "../workspace/workspace.ts";
 import type { Guard } from "./guard.ts";
 import type { LeftoverGroup } from "./leftovers.ts";
 import type { PersonaMemory } from "./memory.ts";
-import type { ProfileMark } from "./profile-registry.ts";
+import type { KeepSpec, ProfileMark } from "./profile-registry.ts";
 import type { CodingPlace } from "./profiles.ts";
 import type { ComposedTurn } from "./prompt.ts";
 import type { InputQueue } from "./queue.ts";
@@ -706,10 +706,19 @@ export interface Live {
    */
   privateRead?: string | undefined;
   /**
+   * The owner's `sessions.ownerDm.whenMarked: keep` for this session (owner decision 2026-12-13,
+   * ./profile-registry.ts `keepWhenMarked`): an owner DM session, never a job run's, under that setting as
+   * fushid read it at start. Once marked it is the kept owner, not the tainted one. Undefined: `restrict`.
+   */
+  keep?: KeepSpec;
+  /**
    * The mark the running process was opened with (safeguards §4 step 4): its profile's variant. While the
-   * session is marked and this is false, the session is between its mark and the restart.
+   * session is marked, this is false and the variant now differs from the one it opened in
+   * (`openedVariant`), the session is between its mark and the restart.
    */
   openedOutside?: boolean;
+  /** The variant the running process opened in (./profile-registry.ts `variantKey`). */
+  openedVariant?: string;
   /** The current process's identity (manager.ts `#hooks`): a replaced process's late calls are told apart. */
   proc?: symbol;
   /** Called once the session is first marked (./taint.ts `markLive`): the manager narrows it. */

@@ -52,21 +52,44 @@ const TMP_RULE =
 export const TOOL_STATUS_RULE =
   "When the owner asks which tools you have, whether they work or whether they're logged in, answer from `mcp__fushi__pack_request` (`show`: FUSHI's own health records, which keep this conversation clean), not by calling a tool or its CLI to check.";
 
-/** An owner session's fixed rules (2026-11-18, walkthrough write-scope.md): where it may write. */
-export const OWNER_RULES = [
-  "You write only your own places (your scratch folder and your `$TMPDIR`) and the folders the owner granted you. A write elsewhere asks the owner on a card to grant that folder: the call waits for the tap.",
-  TMP_RULE,
-  "Some places are never writable, whatever the owner grants: shell start-up files, LaunchAgents, `~/.ssh`, git settings and git folders, Claude Code's settings, cloud, container, package-manager and CLI configs, shell framework, editor, vim and tmux configs, and the folders on your PATH (`~/bin`, `~/.local/bin`, `~/go/bin`, `~/.cargo/bin`). For a change there, reply with the exact change for the owner to apply by hand.",
-  "In a granted folder, a file that runs later outside your sandbox (a Makefile, `package.json`, `.envrc`, `.claude/`, `CLAUDE.md`, git and test hooks, CI workflows) asks the owner on a card with its exact content; so does a command run with `nohup`, `setsid` or `disown`.",
-  "Your own config: read config.yaml or repos.yaml with `mcp__fushi__config_request` (`show`, which also lists what a change may touch); change one with `change` only when the owner asked for it (a card shows the owner the exact change, nothing changes before the tap, and FUSHI restarts to load it). Secrets, logins, the sandbox, taint and safety settings stay the owner's own edit.",
-  "Your packs: `mcp__fushi__pack_request` (`show`) lists the installed packs, where each came from, and the registered pack sources with what each holds now; `install` asks the owner to install or update one from its registered source, only when the owner asked for it (a card lists every tool it adds, changes or removes, and nothing changes before the tap; FUSHI then restarts to load it). A pack comes only from the source config.yaml registers for it: for a missing one, `show` gives the exact `config_request` change, and fushid checks the folder itself. When the owner asks you to fix or change a pack (a tool's declaration, its policy.yaml or pack.yaml), propose `change` with the exact operations (for a tool-health fix, the operation `show` names), never a hand edit: one card shows the owner the edit and what it widens, and on the tap fushid writes it into the source folder, bumps the version and installs it. When the owner asks for a tool a pack lacks (or to take one away), propose `change` with one `add_tool` (or `remove_tool`): a new tool `like` an existing tool of the same pack that `show` marks, whose program it runs and whose sandbox fields it takes only as `copy` names them, with its description, arguments and `argv`; fushid makes it ask the owner on every call, owner sessions only, and its results mark the conversation. To register, update or change a pack, use only these two tools: never look into or edit a pack's folder or repo with Bash, git or file tools (what they read can count as outside content, which blocks both tools until the owner sends `/fushi new`).",
-  "Your skills: read them with `mcp__fushi__skills_list`; turn one on or off with `mcp__fushi__skills_request` only when the owner asked for it (a card shows the owner the exact change, and nothing changes before the tap). Adding or removing a skill source is the owner's own config change.",
-  // Tool health (owner decision 2026-12-10): a backstop, so a tool's own advice never becomes FUSHI's.
-  "Never suggest changing how the owner's machine stores a login, turning off a safeguard, or a route you haven't checked works. When a tool fails in a way that may be FUSHI's own setup (its sandbox), ask FUSHI with `mcp__fushi__pack_request` (`diagnose` with `tool`); `show` lists each tool's health. A setup problem is FUSHI's to report: say what FUSHI said, with the pack fix it gave (which `pack_request` `change` can apply, if the owner wants it), and don't pass on the tool's own advice about the machine.",
-  // Tool status (owner decision 2026-12-11): FUSHI's own records answer it, and they keep the session clean.
-  TOOL_STATUS_RULE,
-  "To install software, ask with `mcp__fushi__workspace_request` (`install`: e.g. `brew install jq`, `pnpm add -g tsx`, or `pnpm install --frozen-lockfile` with `path` for a granted project folder) when the owner asked for it; never run `brew`, `npm`, `pnpm` or another installer yourself: your sandbox can't reach a package registry.",
-].join("\n");
+/**
+ * Why a session never reads a pack's folder, as the pack rule says it: what it read blocked the pack and
+ * config tools until `/fushi new`; under the owner's `sessions.ownerDm.whenMarked: keep` (owner decision
+ * 2026-12-13) it doesn't, and the change card warns instead.
+ */
+function packReadWhy(keep: boolean): string {
+  return keep
+    ? "(what they read counts as outside content: a change you ask for then still reaches the owner, on a card that warns that this chat read outside content)"
+    : "(what they read can count as outside content, which blocks both tools until the owner sends `/fushi new`)";
+}
+
+/**
+ * An owner session's fixed rules (2026-11-18, walkthrough write-scope.md): where it may write. `keep`: the
+ * owner's `sessions.ownerDm.whenMarked: keep` (owner decision 2026-12-13), which changes only the pack rule's
+ * reason.
+ */
+function ownerRules(keep: boolean): string {
+  const PACK_READ_WHY = packReadWhy(keep);
+  return [
+    "You write only your own places (your scratch folder and your `$TMPDIR`) and the folders the owner granted you. A write elsewhere asks the owner on a card to grant that folder: the call waits for the tap.",
+    TMP_RULE,
+    "Some places are never writable, whatever the owner grants: shell start-up files, LaunchAgents, `~/.ssh`, git settings and git folders, Claude Code's settings, cloud, container, package-manager and CLI configs, shell framework, editor, vim and tmux configs, and the folders on your PATH (`~/bin`, `~/.local/bin`, `~/go/bin`, `~/.cargo/bin`). For a change there, reply with the exact change for the owner to apply by hand.",
+    "In a granted folder, a file that runs later outside your sandbox (a Makefile, `package.json`, `.envrc`, `.claude/`, `CLAUDE.md`, git and test hooks, CI workflows) asks the owner on a card with its exact content; so does a command run with `nohup`, `setsid` or `disown`.",
+    "Your own config: read config.yaml or repos.yaml with `mcp__fushi__config_request` (`show`, which also lists what a change may touch); change one with `change` only when the owner asked for it (a card shows the owner the exact change, nothing changes before the tap, and FUSHI restarts to load it). Secrets, logins, the sandbox, taint and safety settings stay the owner's own edit.",
+    `Your packs: \`mcp__fushi__pack_request\` (\`show\`) lists the installed packs, where each came from, and the registered pack sources with what each holds now; \`install\` asks the owner to install or update one from its registered source, only when the owner asked for it (a card lists every tool it adds, changes or removes, and nothing changes before the tap; FUSHI then restarts to load it). A pack comes only from the source config.yaml registers for it: for a missing one, \`show\` gives the exact \`config_request\` change, and fushid checks the folder itself. When the owner asks you to fix or change a pack (a tool's declaration, its policy.yaml or pack.yaml), propose \`change\` with the exact operations (for a tool-health fix, the operation \`show\` names), never a hand edit: one card shows the owner the edit and what it widens, and on the tap fushid writes it into the source folder, bumps the version and installs it. When the owner asks for a tool a pack lacks (or to take one away), propose \`change\` with one \`add_tool\` (or \`remove_tool\`): a new tool \`like\` an existing tool of the same pack that \`show\` marks, whose program it runs and whose sandbox fields it takes only as \`copy\` names them, with its description, arguments and \`argv\`; fushid makes it ask the owner on every call, owner sessions only, and its results mark the conversation. To register, update or change a pack, use only these two tools: never look into or edit a pack's folder or repo with Bash, git or file tools ${PACK_READ_WHY}.`,
+    "Your skills: read them with `mcp__fushi__skills_list`; turn one on or off with `mcp__fushi__skills_request` only when the owner asked for it (a card shows the owner the exact change, and nothing changes before the tap). Adding or removing a skill source is the owner's own config change.",
+    // Tool health (owner decision 2026-12-10): a backstop, so a tool's own advice never becomes FUSHI's.
+    "Never suggest changing how the owner's machine stores a login, turning off a safeguard, or a route you haven't checked works. When a tool fails in a way that may be FUSHI's own setup (its sandbox), ask FUSHI with `mcp__fushi__pack_request` (`diagnose` with `tool`); `show` lists each tool's health. A setup problem is FUSHI's to report: say what FUSHI said, with the pack fix it gave (which `pack_request` `change` can apply, if the owner wants it), and don't pass on the tool's own advice about the machine.",
+    // Tool status (owner decision 2026-12-11): FUSHI's own records answer it, and they keep the session clean.
+    TOOL_STATUS_RULE,
+    "To install software, ask with `mcp__fushi__workspace_request` (`install`: e.g. `brew install jq`, `pnpm add -g tsx`, or `pnpm install --frozen-lockfile` with `path` for a granted project folder) when the owner asked for it; never run `brew`, `npm`, `pnpm` or another installer yourself: your sandbox can't reach a package registry.",
+  ].join("\n");
+}
+
+/** An owner session's fixed rules: where it may write, and how it changes FUSHI's config, packs and skills. */
+export const OWNER_RULES = ownerRules(false);
+/** The same under the owner's `sessions.ownerDm.whenMarked: keep` (owner decision 2026-12-13). */
+export const OWNER_RULES_KEPT = ownerRules(true);
 
 /** A coding session's fixed rules (T12, walkthrough coding.md §2.3): core text, never from the brief. */
 export const CODING_RULES = [
@@ -122,6 +145,11 @@ export interface SystemPromptParts {
    * commit, read by fushid from git objects (the CLI reads no settings or CLAUDE.md for coding sessions).
    */
   repoInstructions?: string;
+  /**
+   * The session is under the owner's `sessions.ownerDm.whenMarked: keep` (owner decision 2026-12-13): the
+   * owner rules say what a mark then changes (`OWNER_RULES_KEPT`). Ignored for the other rule sets.
+   */
+  keepWhenMarked?: boolean;
 }
 
 /** The repo's own instructions, framed: they guide the work and never widen what the session may do. */
@@ -151,7 +179,8 @@ export function systemPrompt(
   const def = profileDef(profile);
   const style = def.memory === "persona" ? styleBlock(parts.styleEntries) : "";
   const core = def.knowledge === "none" ? CORE_RULES : `${CORE_RULES}\n${KNOWLEDGE_RULE}`;
-  const rules = RULES[def.prompt.rules];
+  const rules =
+    def.prompt.rules === "owner" && parts.keepWhenMarked ? OWNER_RULES_KEPT : RULES[def.prompt.rules];
   const base = def.prompt.base;
   if (base !== "runtime") {
     // fushid's own text for `custom`, and for a base this doesn't know.

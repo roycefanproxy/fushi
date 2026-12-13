@@ -25,7 +25,7 @@ import {
 import { RUN_VAR } from "../../core/process/tree.ts";
 import type { SessionProfile } from "../../core/registry/index.ts";
 import type { Secrets } from "../../core/secrets/file.ts";
-import { type ProfileMark, profileDef } from "../../core/sessions/profile-registry.ts";
+import { type KeepSpec, type ProfileMark, profileDef } from "../../core/sessions/profile-registry.ts";
 
 /** Never passed to a session: a resume would redo the turn a stop interrupted. */
 export const STRIPPED_SESSION_ENV: readonly string[] = ["CLAUDE_CODE_RESUME_INTERRUPTED_TURN"];
@@ -75,6 +75,10 @@ export function sessionEnvPolicy(
     case "ownerMinusSecrets":
       // Safeguards §3 (owner decision 2026-11-20): credential-shaped names stripped, but those passed.
       return { kind: "ownerMinusSecrets", pass, include, never };
+    case "ownerMinusCredentials":
+      // The kept owner with its credentials locked (owner decision 2026-12-13): the owner's environment,
+      // every credential-shaped name stripped, those the owner passes on purpose too.
+      return { kind: "ownerMinusSecrets", pass: [], include, never };
     case "developer":
       return {
         kind: "allowlist",
@@ -95,6 +99,8 @@ export interface SessionEnvOptions {
   profile: SessionProfile;
   /** The session's outside-content mark as its process starts: it picks the profile's variant. */
   outside: boolean;
+  /** The owner's `keep` for this session (owner decision 2026-12-13): the kept owner once marked. */
+  keep?: KeepSpec;
   secrets: Secrets;
   claudeConfigDir: string;
   baseEnv?: NodeJS.ProcessEnv;
@@ -161,7 +167,14 @@ function ownVariables(o: SessionEnvOptions): Record<string, string> {
  */
 export function sessionEnv(o: SessionEnvOptions): Record<string, string> {
   const env = streamingEnv({
-    env: sessionEnvPolicy(o.profile, { outside: o.outside }, o.never, o.extra, o.pass, o.include),
+    env: sessionEnvPolicy(
+      o.profile,
+      { outside: o.outside, ...(o.keep ? { keep: o.keep } : {}) },
+      o.never,
+      o.extra,
+      o.pass,
+      o.include,
+    ),
     secrets: o.secrets,
     ...(o.baseEnv ? { baseEnv: o.baseEnv } : {}),
     set: ownVariables(o),
@@ -188,7 +201,14 @@ export function claudeCodeSpawner(o: SpawnerOptions): (options: SpawnOptions) =>
       set[k] = v;
     }
     const child = spawnStreaming([sdk.command, ...sdk.args], {
-      env: sessionEnvPolicy(o.profile, { outside: o.outside }, o.never, o.extra, o.pass, o.include),
+      env: sessionEnvPolicy(
+        o.profile,
+        { outside: o.outside, ...(o.keep ? { keep: o.keep } : {}) },
+        o.never,
+        o.extra,
+        o.pass,
+        o.include,
+      ),
       secrets: o.secrets,
       ...(o.baseEnv ? { baseEnv: o.baseEnv } : {}),
       set,

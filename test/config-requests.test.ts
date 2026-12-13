@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { z } from "zod";
 import type { OutboundMessage } from "../src/core/adapter/contract.ts";
-import { ApprovalDesk } from "../src/core/approvals/desk.ts";
+import { ApprovalDesk, CHANGE_FROM_OUTSIDE } from "../src/core/approvals/desk.ts";
 import {
   asConfigRequest,
   CONFIG_CHANGEABLE,
@@ -234,6 +234,10 @@ describe("config requests: the plan, before any card", () => {
       ["schemaVersion"],
       ["adapter"],
       ["sessions", "taint", "tools"],
+      // Owner decision 2026-12-13: what a marked DM keeps is the owner's own edit.
+      ["sessions", "ownerDm"],
+      ["sessions", "ownerDm", "whenMarked"],
+      ["sessions", "ownerDm", "credentialsWhenMarked"],
       ["sessions", "trustedFolders"],
       ["sessions", "env", "pass"],
       ["sessions", "companyHosts"],
@@ -998,11 +1002,25 @@ describe("config requests: the trial", () => {
   });
 });
 
+/** A user-level pack tool whose result marks an owner session (its logs). */
+const LOG_LINES = `tools:
+  - name: log_lines
+    description: Recent log lines for a service.
+    args:
+      service: { type: string, maxLen: 100 }
+    command: [echo, "{service}"]
+    timeoutMs: 1000
+    cap: { bytes: 1000, lines: 10 }
+    dataClass: user-level
+    profiles: [owner]
+`;
+
 /** An owner DM session world with config requests wired, and the approval desk making the cards. */
-function sessionWorld(o: { manifest?: string } = {}) {
+function sessionWorld(o: { manifest?: string; persona?: Record<string, unknown> } = {}) {
   const w = world();
   const h: Harness = harness({
     ...(o.manifest ? { manifest: o.manifest } : {}),
+    ...(o.persona ? { persona: o.persona } : {}),
     extra: { configRequests: w.requests },
   });
   const cards: OutboundMessage[] = [];
@@ -1196,5 +1214,50 @@ describe("config_request in an owner DM session: the guard, the card, the tap", 
     assert.equal(pending().length, 0);
     const show = await next.pre(TOOL, { action: "show", file: "repos" }, "s1");
     assert.equal(show.permissionDecision, "allow");
+  });
+
+  it("whenMarked: keep: a marked session's change goes on the card, its first line warning; the setting itself is refused", async () => {
+    const { h, cards, pending } = sessionWorld({
+      manifest: LOG_LINES,
+      persona: { sessions: { ownerDm: { whenMarked: "keep" } } },
+    });
+    const { q, sid } = await started(h, "e1", dm("check the logs, then turn the voice off"));
+    await q.hook("PostToolUse", {
+      tool_name: "mcp__fushi__log_lines",
+      tool_input: { service: "checkout" },
+      tool_use_id: "l1",
+      tool_response: "",
+    });
+    assert.equal(getSession(h.db, sid)?.outsideContent, true);
+    await q.pre("Read", { file_path: "/etc/hosts" }, "r0");
+    const next = await restarted(h, q, sid);
+    // The owner's own setting is out of reach, from this or any conversation.
+    const own = await next.pre(
+      TOOL,
+      {
+        action: "change",
+        file: "config",
+        ops: [{ op: "set", path: ["sessions", "ownerDm", "whenMarked"], value: "restrict" }],
+      },
+      "t0",
+    );
+    assert.equal(own.permissionDecision, "deny");
+    assert.match(String(own.permissionDecisionReason), /not something FUSHI changes/);
+    assert.equal(pending().length, 0);
+    const input = {
+      action: "change",
+      file: "config",
+      ops: [{ op: "set", path: ["voice", "on"], value: false }],
+    };
+    const d = next.pre(TOOL, input, "t1");
+    await until(() => pending().length === 1 && cards.length === 1);
+    const card = cards[0] as Extract<OutboundMessage, { form: "approval" }>;
+    assert.equal(card.summary.split("\n")[0], CHANGE_FROM_OUTSIDE);
+    assert.equal(card.title, "Change config.yaml?", "the change itself is shown as for a clean session");
+    assert.ok(!card.reasons?.some((r) => /had read outside content/.test(r)), "said once, first");
+    const [a] = pending();
+    assert.equal(a?.outsideContent, true);
+    h.approvals.decide(a?.approvalId as string, a?.actionHash as string, "deny", "chat", OWNER);
+    assert.equal((await d).permissionDecision, "deny");
   });
 });

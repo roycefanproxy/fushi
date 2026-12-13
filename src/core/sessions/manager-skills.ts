@@ -1,6 +1,7 @@
 // Skills, through FUSHI (owner decision 2026-12-02; src/core/packs/requests.ts): an owner DM session's
 // `skills_list` and `skills_request`. The guard refuses a `skills_request` that isn't on the owner's own
-// message in the DM (as `workspace_request`), one from a session that read outside content, an unknown
+// message in the DM (as `workspace_request`), one from a session that read outside content (unless it keeps
+// its capabilities once marked, `sessions.ownerDm.whenMarked: keep`, owner decision 2026-12-13), an unknown
 // action, and a second `check` in one turn, before any card (`skillsRefusal`), so injected content can't
 // spam the owner. A change the plan won't ask for (an unknown kind or skill, a skill twice, two of one name,
 // nothing to change) is refused there too; otherwise the guard holds it on a card whose text fushid wrote,
@@ -55,7 +56,9 @@ export async function skillsRefusal(
   if (live.job) return "job runs don't change skills";
   if (!ownerTurn(live, row).ownerInDm)
     return "only on the owner's own message in this turn, in the DM: ask the owner to say it themselves";
-  if (live.integrity.outside)
+  // Owner decision 2026-12-13: a marked conversation under `sessions.ownerDm.whenMarked: keep` may ask; its
+  // card says it read outside content (src/core/approvals/desk.ts).
+  if (live.integrity.outside && live.keep === undefined)
     return "this conversation read outside content (messages from others, alerts, logs or web pages): skills change only from a clean one. Ask the owner to send `/fushi new`, then ask again";
   if (!o.skillRequests) return "skills can't be changed here";
   const r = asSkillRequest(input);

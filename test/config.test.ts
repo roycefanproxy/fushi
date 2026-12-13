@@ -75,6 +75,8 @@ describe("loadConfig", () => {
         docHosts: [],
         hostKinds: { private: [], multiTenant: [], credentialed: [] },
         env: { pass: [] },
+        // Owner decision 2026-12-13: a marked DM restarts restricted unless the owner chose `keep`.
+        ownerDm: { whenMarked: "restrict", credentialsWhenMarked: "locked" },
         maxRunningTurns: 6,
         maxCodingTurns: 4,
         maxCodingSessions: 6,

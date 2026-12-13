@@ -36,6 +36,7 @@ import { CONFIG_REQUEST, configKey, configPinned, configRefusal, configRequest }
 import {
   bashLimit,
   fsInput,
+  markNow,
   sessionDirs,
   sessionHosts,
   trustedFolders,
@@ -83,6 +84,8 @@ import {
 import {
   cleanFetchesTyped,
   hasChat,
+  type KeepSpec,
+  keepWhenMarked,
   offers,
   othersAsk,
   outflowsMayClose,
@@ -90,6 +93,7 @@ import {
   type ProfileDef,
   type ProfileMark,
   profileDef,
+  variantKey,
   writtenQuestions,
 } from "./profile-registry.ts";
 import { bashTmpdir, type CodingPlace, mcpName, profileAgents, sandboxFilesystem } from "./profiles.ts";
@@ -106,8 +110,8 @@ import { grantsPaused, outflowRefusal, restartRefusal, taintedRefusal, typedUrls
 import { markCarried, markRead, ownTranscriptDir, toolMark } from "./taint.ts";
 import type { FushiServer, FushiToolsOptions } from "./tools.ts";
 
-/** The session's mark now, as the definition lookup takes it. */
-const markOf = (live: Live): ProfileMark => ({ outside: live.integrity.outside });
+/** The session's mark now, as the definition lookup takes it (with the owner's `keep`, `markNow`). */
+const markOf = (live: Live): ProfileMark => markNow(live);
 
 /**
  * A project install's checks for this session: the folders the owner granted it (read at each call) and the
@@ -636,13 +640,14 @@ export function guardFor(
   const defNow = () => profileDef(profile, markOf(live()));
   const has = (tool: string) => offers(profile, tool);
   // The tools a call may use, for the session's mark now: one set per variant.
-  const allowedSets = new Map<boolean, ReadonlySet<string>>();
+  const allowedSets = new Map<string, ReadonlySet<string>>();
   const allowed = (): ReadonlySet<string> => {
-    const outside = live().integrity.outside;
-    let set = allowedSets.get(outside);
+    const mark = markOf(live());
+    const key = variantKey(profileDef(profile, mark));
+    let set = allowedSets.get(key);
     if (!set) {
-      set = new Set([...builtinsFor(o, profile, { outside }), ...server.names]);
-      allowedSets.set(outside, set);
+      set = new Set([...builtinsFor(o, profile, mark), ...server.names]);
+      allowedSets.set(key, set);
     }
     return set;
   };
@@ -657,7 +662,7 @@ export function guardFor(
     // Claude config folder (safeguards §4); found once the runtime names the session.
     const own = ownTranscriptDir(o.paths.claudeConfigDir, getSession(o.db, row.sessionId)?.sdkSessionId);
     const key = JSON.stringify([
-      mark.outside,
+      variantKey(profileDef(profile, mark)),
       writeGrantsOf(o, profile, mark, row.sessionId).grants ?? [],
       own,
     ]);
@@ -702,8 +707,11 @@ export function guardFor(
         branchPrefix: `${o.paths.persona}/`,
         internalHosts: sessionHosts(o, build.home, build.lives, row.sessionId),
         publicDocHosts: o.persona.sessions.publicDocHosts,
-        // Safeguards §2.4: a clean owner session fetches a URL the owner typed with no card.
-        ...(cleanFetchesTyped(def) && !live().integrity.outside && live().ownerUrls
+        // Safeguards §2.4: a clean owner session fetches a URL the owner typed with no card; so does a marked
+        // one that keeps its web (the owner's `sessions.ownerDm.whenMarked: keep`, owner decision 2026-12-13).
+        ...(cleanFetchesTyped(def) &&
+        (!live().integrity.outside || live().keep !== undefined) &&
+        live().ownerUrls
           ? { typedUrls: live().ownerUrls as ReadonlySet<string> }
           : {}),
         riskyTools: server.riskyTools,
@@ -753,8 +761,10 @@ export function guardFor(
             const source = l.integrity.sources[0];
             // Safeguards §5: a tainted session's own research questions are `card`, not refused: the call
             // goes on, and the tool puts them on the owner's card.
+            // The owner's `keep` (owner decision 2026-12-13): the web is no longer refused; every other
+            // outflow is, as for the tainted owner.
             const c = outflowsRefused(def, l.integrity.outside)
-              ? taintedRefusal(tool, input, source, profile)
+              ? taintedRefusal(tool, input, source, profile, l.keep !== undefined)
               : undefined;
             // Only `research` may be carded; any other decision but a refusal is refused (fail closed).
             const t =
@@ -775,7 +785,9 @@ export function guardFor(
                 l.pendingQuestion = key;
             }
             if (t) return { reason: t.reason, restarting: false };
-            return window ? { reason: restartRefusal(source), restarting: true } : undefined;
+            return window
+              ? { reason: restartRefusal(source, l.keep !== undefined), restarting: true }
+              : undefined;
           },
         }
       : {}),
@@ -929,7 +941,7 @@ export function guardFor(
 
 /** A session's fresh live state, with the notes its first turn starts from. */
 export function newLive(
-  o: Pick<SessionManagerOptions, "db" | "startNote">,
+  o: Pick<SessionManagerOptions, "db" | "startNote" | "persona">,
   row: SessionRow,
   server: FushiServer,
   guard: Guard,
@@ -949,6 +961,15 @@ export function newLive(
       ...(row.outsideKinds ? { kinds: row.outsideKinds } : {}),
     },
     ...(row.privateRead !== undefined ? { privateRead: row.privateRead } : {}),
+    // Owner decision 2026-12-13: the owner's `sessions.ownerDm.whenMarked`, as read at start.
+    ...((): { keep?: KeepSpec } => {
+      const keep = keepWhenMarked(
+        profile,
+        job !== undefined || row.jobId !== undefined,
+        o.persona.sessions.ownerDm,
+      );
+      return keep ? { keep } : {};
+    })(),
     notes: [],
     boundaries: 0,
     restored: 0,

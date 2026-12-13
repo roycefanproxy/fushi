@@ -279,9 +279,9 @@ export class ShellEnv {
     this.#stopTimer = undefined;
   }
 
-  #filtered(): { passed: Record<string, string>; dropped: Dropped[] } | undefined {
+  #filtered(pass?: readonly string[]): { passed: Record<string, string>; dropped: Dropped[] } | undefined {
     if (!this.#raw) return undefined;
-    const rules = { ...this.#o.config().env, pass: this.#o.pass?.() ?? [] };
+    const rules = { ...this.#o.config().env, pass: pass ?? this.#o.pass?.() ?? [] };
     return filterEnv({ raw: this.#raw, secrets: this.#o.secrets(), rules, never: this.#o.neverPassed });
   }
 
@@ -307,16 +307,17 @@ export class ShellEnv {
   ): { env: Record<string, string>; names?: string[] } | undefined {
     const kind = profileDef(profile, mark).env;
     // fushid's basics for `basic`, and for a kind this doesn't know (the narrowest).
-    if (kind !== "ownerMinusSecrets" && kind !== "developer") {
+    if (kind !== "ownerMinusSecrets" && kind !== "ownerMinusCredentials" && kind !== "developer") {
       const path = this.#path(undefined);
       return path ? { env: { ...defined(this.#base), PATH: path } } : undefined;
     }
-    const f = this.#filtered();
+    // The kept owner with its credentials locked (owner decision 2026-12-13): nothing passed on purpose.
+    const f = this.#filtered(kind === "ownerMinusCredentials" ? [] : undefined);
     const env: Record<string, string> = f ? { ...f.passed } : { ...defined(this.#base) };
     const path = this.#path(f?.passed.PATH ?? this.#base.PATH);
     if (path) env.PATH = path;
     if (!f && !this.#o.config().path?.length) return undefined;
-    if (kind === "ownerMinusSecrets") return { env };
+    if (kind === "ownerMinusSecrets" || kind === "ownerMinusCredentials") return { env };
     // `developer`: the allowlist with the toolchains' names.
     const allow = [...CODING_ALLOW, ...this.#o.config().env.include];
     const picked: Record<string, string> = {};

@@ -452,6 +452,14 @@ const READ_ONLY = new Set([
 /** Programs that use credentials normally: their key and ticket arguments are not exports. */
 const CREDENTIAL_USERS = new Set(["ssh", "ssh-add", "ssh-agent", "kinit", "kswitch", "kdestroy", "git"]);
 const INTERPRETERS = new Set(["python", "python3", "node", "ruby", "perl", "deno", "bun", "php"]);
+/** The flags whose next argument is inline code, for an interpreter, `osascript` or `swift`. */
+const INLINE_CODE_FLAGS: ReadonlySet<string> = new Set(["-c", "-e", "--eval", "-E"]);
+/**
+ * The Keychain API in inline code: the Security framework's item calls and constants, `security`'s reads, and
+ * Python's `keyring` reads.
+ */
+const KEYCHAIN_CODE =
+  /\b(SecItemCopyMatching|SecKeychain[A-Za-z]*|kSecClass[A-Za-z]*|kSecUseDataProtectionKeychain|find-(generic|internet)-password|dump-keychain)\b|\bkeyring\.get_(password|credential)\b/;
 const NETCAT = new Set(["nc", "ncat", "netcat", "telnet"]);
 
 const DESTRUCTIVE_EXEC = new Set([...DELETERS, "mv", "truncate"]);
@@ -722,6 +730,14 @@ class BashClassifier {
           this.#sends(`inline ${name} code`, hostOf(u));
         }
       }
+    }
+    // Secrets: inline code that names the Keychain API (owner decision 2026-12-13). The Keychain service
+    // answers a sandboxed program for the data protection keychain whatever its file reads (the CLI's sandbox
+    // always reaches it), so this cards the plain cases. A speed bump: code that hides the names isn't seen.
+    if (INTERPRETERS.has(name) || name === "osascript" || name === "swift") {
+      const code = args.filter((_, k) => INLINE_CODE_FLAGS.has(args[k - 1]?.text ?? "")).map((a) => a.text);
+      if (code.some((c) => KEYCHAIN_CODE.test(c)))
+        v.risky(`secrets: inline ${name} code uses the Keychain API`);
     }
     // Package and artefact publishing, to any registry.
     this.#publish(name, args, ops);

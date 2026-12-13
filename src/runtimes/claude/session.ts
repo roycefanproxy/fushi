@@ -90,6 +90,7 @@ export function claudeRuntime(o: { sdk?: ClaudeSdk } = {}): ClaudeRuntime {
       const env = {
         profile: spec.profile,
         outside: spec.outside,
+        ...(spec.keep ? { keep: spec.keep } : {}),
         secrets: spec.env.secrets,
         claudeConfigDir: spec.paths.claudeConfigDir,
         ...(spec.env.bashTimeoutMs !== undefined ? { bashTimeoutMs: spec.env.bashTimeoutMs } : {}),
@@ -113,6 +114,7 @@ export function claudeRuntime(o: { sdk?: ClaudeSdk } = {}): ClaudeRuntime {
       const base: ClaudeProfileInput = {
         profile: spec.profile,
         outside: spec.outside,
+        ...(spec.keep ? { keep: spec.keep } : {}),
         paths: spec.paths,
         scratch: spec.scratch,
         emptyCwd: spec.emptyCwd,
@@ -146,10 +148,12 @@ export function claudeRuntime(o: { sdk?: ClaudeSdk } = {}): ClaudeRuntime {
       // test/write-grants.test.ts), so a granted folder is writable by the held call itself and a revoked one
       // is closed again. Only `sandbox` is sent: the file tools are held to the same lists by the guard.
       const scope = (grants: readonly string[]) => sessionOptions(input(grants), spec.home).sandbox;
-      // Safeguards §4 step 4, narrowing live: at the mark, the tainted variant's sandbox (no network, no
-      // granted folders, credentials locked) for the commands the running process starts until it is
-      // replaced.
-      const tainted = () => sessionOptions({ ...base, outside: true }, spec.home).sandbox;
+      // Safeguards §4 step 4, narrowing live: at the mark, the marked variant's sandbox (the tainted owner's:
+      // no network, no granted folders, credentials locked; the kept owner's: credentials locked) for the
+      // commands the running process starts until it is replaced.
+      // The kept owner keeps the folders its process was granted (owner decision 2026-12-13).
+      const tainted = () =>
+        sessionOptions({ ...input(spec.keep ? spec.grants : undefined), outside: true }, spec.home).sandbox;
       return new ClaudeSession(sdk.query({ prompt: sdkInput(spec.input), options }), scope, tainted);
     },
   };

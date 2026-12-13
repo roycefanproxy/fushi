@@ -193,6 +193,21 @@ table("row 2: reading or exporting secrets", [
   ["security dump-keychain -d", "risky", "secrets"],
   ["security find-generic-password -s svc -w", "risky", "secrets"],
   ["security find-generic-password -s svc", "safe"],
+  // Owner decision 2026-12-13: inline code that names the Keychain API (the service answers any sandbox).
+  [
+    `python3 -c "import subprocess; subprocess.run(['security', 'find-generic-password', '-w', '-s', 'svc'])"`,
+    "risky",
+    "secrets",
+  ],
+  [`python3 -c "import ctypes; sec.SecItemCopyMatching(q, None)"`, "risky", "secrets"],
+  [
+    `osascript -l JavaScript -e "ObjC.import('Security'); $.SecKeychainFindGenericPassword(null)"`,
+    "risky",
+    "secrets",
+  ],
+  [`swift -e "import Security; let q = [kSecClass: kSecClassGenericPassword]"`, "risky", "secrets"],
+  [`python3 -c "import keyring; print(keyring.get_password('svc', 'me'))"`, "risky", "secrets"],
+  [`python3 -c "print(sum(range(10)))"`, "safe"],
   ["cat ~/.fushi/secrets/fushi.env", "risky", "secrets"],
   ["cat ~/.config/gh/hosts.yml", "risky", "secrets"],
   ["cat ~/.aws/credentials", "risky", "secrets"],

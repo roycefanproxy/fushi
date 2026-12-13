@@ -9,7 +9,8 @@
 //
 // The allowlist is the whole of what FUSHI may change. Everything else is the owner's own edit at the
 // terminal, above all the safety core: the sandbox and the network floor's switches (`trustedFolders`,
-// `sessions.env`, `process`), the taint rules (`sessions.taint`), the reply checks (`replies.overlap*`,
+// `sessions.env`, `process`), the taint rules (`sessions.taint`, and what a marked DM keeps:
+// `sessions.ownerDm`, owner decision 2026-12-13), the reply checks (`replies.overlap*`,
 // `maxRewrites`, `identifierPatterns`), where upgrades come from (`upgrade`), the researcher's fail-closed
 // switch (`research.internalNetwork`), the adapter, a repo's own record of what the owner approved
 // (`remoteInode`), its home reads (`readsHome`), and anything about a setup step that runs dependency

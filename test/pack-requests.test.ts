@@ -33,7 +33,7 @@ import { ChatLog } from "../src/core/adapter/chatlog.ts";
 import type { OutboundMessage } from "../src/core/adapter/contract.ts";
 import { OwnerDm } from "../src/core/adapter/owner.ts";
 import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
-import { ApprovalDesk } from "../src/core/approvals/desk.ts";
+import { ApprovalDesk, CHANGE_FROM_OUTSIDE } from "../src/core/approvals/desk.ts";
 import { canonicalJson } from "../src/core/canonical.ts";
 import { resolvePaths } from "../src/core/config/load.ts";
 import { ConfigRequests } from "../src/core/config/requests.ts";
@@ -2147,10 +2147,24 @@ describe("compose's wiring: config_request checks a pack source as an install ca
 });
 
 /** An owner DM session world with pack requests wired, and the approval desk making the cards. */
-function sessionWorld(o: { manifest?: string } = {}) {
+/** A user-level pack tool whose result marks an owner session (its logs). */
+const LOG_LINES = `tools:
+  - name: log_lines
+    description: Recent log lines for a service.
+    args:
+      service: { type: string, maxLen: 100 }
+    command: [echo, "{service}"]
+    timeoutMs: 1000
+    cap: { bytes: 1000, lines: 10 }
+    dataClass: user-level
+    profiles: [owner]
+`;
+
+function sessionWorld(o: { manifest?: string; persona?: Record<string, unknown> } = {}) {
   const w = world();
   const h: Harness = harness({
     ...(o.manifest ? { manifest: o.manifest } : {}),
+    ...(o.persona ? { persona: o.persona } : {}),
     extra: { packRequests: w.requests },
   });
   const cards: OutboundMessage[] = [];
@@ -2291,6 +2305,33 @@ describe("pack_request in an owner DM session: the guard, the card, the tap", ()
       "job runs don't install or change packs",
     );
   });
+
+  it("whenMarked: keep: a marked session's install goes on the card, its first line warning", async () => {
+    const { h, cards, pending } = sessionWorld({
+      manifest: LOG_LINES,
+      persona: { sessions: { ownerDm: { whenMarked: "keep" } } },
+    });
+    const { q, sid } = await started(h, "e1", dm("check the logs, then update acme"));
+    await q.hook("PostToolUse", {
+      tool_name: "mcp__fushi__log_lines",
+      tool_input: { service: "checkout" },
+      tool_use_id: "l1",
+      tool_response: "",
+    });
+    assert.equal(getSession(h.db, sid)?.outsideContent, true);
+    await q.pre("Read", { file_path: "/etc/hosts" }, "r0");
+    const next = await restarted(h, q, sid);
+    const d = next.pre(TOOL, install, "t1");
+    await until(() => pending().length === 1 && cards.length === 1);
+    const card = cards[0] as Extract<OutboundMessage, { form: "approval" }>;
+    assert.equal(card.summary.split("\n")[0], CHANGE_FROM_OUTSIDE);
+    assert.equal(card.title, "Update pack acme? It widens what FUSHI can do");
+    const [a] = pending();
+    assert.equal(a?.outsideContent, true);
+    h.approvals.decide(a?.approvalId as string, a?.actionHash as string, "deny", "chat", OWNER);
+    assert.equal((await d).permissionDecision, "deny");
+  });
+
   it("the tap: a source file removed after the read looked at it: no file name reaches the session", async () => {
     const { w, h, cards, pending } = sessionWorld();
     mkdirSync(join(w.sourceDir, "notes"));

@@ -68,6 +68,11 @@ const jobButtons = (posts: JobAction["posts"]): CardButton[] => [
 export const MAX_PENDING_ASKS = 3;
 /** Resolved approvals whose card edit is retried after a reconnect: decided within this long. */
 const EDIT_RETRY_WINDOW_MS = 48 * 60 * 60 * 1000;
+/**
+ * The first line of a config, pack or skills change's card asked from a conversation that read outside
+ * content (owner decision 2026-12-13: one that keeps its capabilities once marked). A closed template.
+ */
+export const CHANGE_FROM_OUTSIDE = "This chat read outside content: check this change carefully.";
 
 const TITLES: Record<Approval["kind"], string> = {
   risky_action: "Approve this action?",
@@ -649,15 +654,20 @@ export class ApprovalDesk {
     const where =
       this.#o.chatLabel?.(a.chatId) ?? (a.chatId === this.#o.owner.chatId() ? "the owner's DM" : a.chatId);
     const label = this.#sessionLabel(a.sessionId);
+    const request = p.kind === "skills_request" || p.kind === "config_request" || p.kind === "pack_request";
+    // Owner decision 2026-12-13: a config, pack or skills change from a conversation that read outside
+    // content (one that keeps its capabilities once marked) leads with the warning; nothing else changes.
+    const warn = request && a.outsideContent;
     const reasons = [...a.riskReasons];
-    if (a.outsideContent)
+    if (a.outsideContent && !warn)
       reasons.push("The session had read outside content (messages from others, alerts, logs or web pages).");
     const redact = this.#o.redact ?? ((t: string) => t);
     return {
       form: "approval",
       title: redact(p.title),
       summary: [
-        `**Asked by** session ${a.sessionId}${label ? ` (${label})` : ""} in ${where}${a.requestedBy ? `, for ${a.requestedBy}` : ""}${p.kind === "skills_request" || p.kind === "config_request" || p.kind === "pack_request" ? ", on your own message" : ""}`,
+        ...(warn ? [CHANGE_FROM_OUTSIDE] : []),
+        `**Asked by** session ${a.sessionId}${label ? ` (${label})` : ""} in ${where}${a.requestedBy ? `, for ${a.requestedBy}` : ""}${request ? ", on your own message" : ""}`,
         `**Expires** ${shortTime(a.expiresAt)} (then it's denied) · ${a.approvalId}`,
       ].join("\n"),
       action: a.action.detail,

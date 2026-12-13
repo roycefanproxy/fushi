@@ -135,6 +135,14 @@ export function bashLimit(o: EnvOptions, profile: SessionProfile): { bashTimeout
   return key === undefined ? {} : { bashTimeoutMs: o.persona.sessions.bashTimeoutSeconds[key] * 1000 };
 }
 
+/**
+ * The session's mark now, as the definition lookup takes it (safeguards §4): its outside-content mark, with
+ * the owner's `sessions.ownerDm.whenMarked: keep` where it applies (`Live.keep`, owner decision 2026-12-13).
+ */
+export function markNow(live: Pick<Live, "integrity" | "keep">): ProfileMark {
+  return { outside: live.integrity.outside, ...(live.keep ? { keep: live.keep } : {}) };
+}
+
 /** What the sandbox's filesystem lists of a session are built from (the guard's file scope uses the same). */
 export function fsInput(
   o: EnvOptions,
@@ -147,6 +155,7 @@ export function fsInput(
   return {
     profile,
     outside: mark.outside,
+    ...(mark.keep ? { keep: mark.keep } : {}),
     paths: o.paths,
     scratch: sessionDirs(o, sessionId).scratch,
     ...(coding ? { coding } : {}),

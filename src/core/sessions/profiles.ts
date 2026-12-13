@@ -12,10 +12,12 @@ import { SSH_PUBLIC, TOKEN_FILES } from "../risk/classify.ts";
 import { expandPaths, fsRealPath, type RealPath, realPathOf, type SandboxFilesystem } from "./fspaths.ts";
 import {
   credentialsLocked,
+  type KeepSpec,
   type ModelTier,
   PROFILE_IDS,
   PROFILES,
   type ProfileDef,
+  type ProfileMark,
   profileDef,
   type SessionProfile,
 } from "./profile-registry.ts";
@@ -216,6 +218,12 @@ export interface ProfileInput {
    * no network, no grants), so the lists are always built for the session's mark now.
    */
   outside: boolean;
+  /**
+   * The owner's `sessions.ownerDm.whenMarked: keep` for this session (owner decision 2026-12-13): once
+   * marked, the kept owner's lists (its grants and network kept, credentials as it says), not the tainted
+   * owner's. Absent: the tainted owner's.
+   */
+  keep?: KeepSpec;
   paths: Paths;
   /** The session's scratch folder, `sessions/<id>/tmp`. */
   scratch: string;
@@ -240,6 +248,11 @@ export interface ProfileInput {
   gitDirs?: (folder: string) => string[];
   /** The owner's trusted folders (safeguards §4, `sessions.trustedFolders`, expanded): never written. */
   trusted?: readonly string[];
+}
+
+/** The mark a profile input carries, as the definition lookup takes it: `outside`, and the owner's `keep`. */
+export function markOfInput(i: Pick<ProfileInput, "outside" | "keep">): ProfileMark {
+  return { outside: i.outside, ...(i.keep ? { keep: i.keep } : {}) };
 }
 
 /** The working folder a profile's session runs in; a resume must use the same one. */
@@ -366,6 +379,7 @@ export type FilesystemInput = Pick<
   ProfileInput,
   | "profile"
   | "outside"
+  | "keep"
   | "paths"
   | "scratch"
   | "coding"
@@ -383,7 +397,7 @@ export type FilesystemInput = Pick<
  * exactly where a Bash command can.
  */
 export function sandboxFilesystem(i: FilesystemInput, home: string): SandboxFilesystem {
-  const d = profileDef(i.profile, { outside: i.outside }).sandbox;
+  const d = profileDef(i.profile, markOfInput(i)).sandbox;
   const reads = restrictedReads(d.reads, i, home);
   const allow = writable(i, home);
   const own = allow;
@@ -400,8 +414,9 @@ export function sandboxFilesystem(i: FilesystemInput, home: string): SandboxFile
       : [];
   // The secrets row, enforced: a profile that locks the credentials denies reading them. Every coding session
   // (owner decisions 2026-11-17 and 2026-12-09: a clone-layout tree gets no path-based risk checks,
-  // src/core/risk/classify.ts `sandboxFiles`, and a checkout-layout tree reads the owner's home), and the
-  // tainted owner (owner decision 2026-12-05).
+  // src/core/risk/classify.ts `sandboxFiles`, and a checkout-layout tree reads the owner's home), the
+  // tainted owner (owner decision 2026-12-05), and the kept owner unless the owner opened them
+  // (`sessions.ownerDm.credentialsWhenMarked: open`, owner decision 2026-12-13).
   const secrets = credentialsLocked(d) ? secretReadDenies(home) : [];
   return {
     allowWrite: expandPaths(allow, i.realpath),
@@ -614,7 +629,7 @@ export function bashTmpdir(paths: Pick<Paths, "shellTmpDir">, scratch: string): 
  * its own, which its commands get as `$TMPDIR`. Coding: its own places. Group: nothing.
  */
 function writable(i: FilesystemInput, _home: string): string[] {
-  const d = profileDef(i.profile, { outside: i.outside }).sandbox;
+  const d = profileDef(i.profile, markOfInput(i)).sandbox;
   const w = d.writes;
   switch (w) {
     case "none":

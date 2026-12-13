@@ -1,7 +1,8 @@
 // FUSHI's own config, through FUSHI (owner decision 2026-12-03; src/core/config/requests.ts): an owner DM
 // session's `config_request`. `show` reads config.yaml or repos.yaml and the places a change may touch, with
 // no card. A `change` is refused before any card unless it is on the owner's own message in the DM, from a
-// session that read no outside content (`configRefusal`), so injected content can't spam the owner; a
+// session that read no outside content or keeps its capabilities once marked (`sessions.ownerDm.whenMarked:
+// keep`, owner decision 2026-12-13; its card then says so first) (`configRefusal`), so injected content can't spam the owner; a
 // change the plan won't ask for (a protected place, a file that wouldn't load, nothing to change) is refused
 // there too. Otherwise the guard holds it on a card whose text fushid wrote, with the input fushid pinned
 // (`configPinned`: the operations and the file's hashes before and after), stored with the approval as a
@@ -37,7 +38,9 @@ export function configRefusal(
   if (r.action === "show") return undefined;
   if (!ownerTurn(live, row).ownerInDm)
     return "only on the owner's own message in this turn, in the DM: ask the owner to say it themselves";
-  if (live.integrity.outside)
+  // Owner decision 2026-12-13: a marked conversation under `sessions.ownerDm.whenMarked: keep` may ask; its
+  // card says it read outside content (src/core/approvals/desk.ts).
+  if (live.integrity.outside && live.keep === undefined)
     return "this conversation read outside content (messages from others, alerts, logs or web pages): config changes only from a clean one. Ask the owner to send `/fushi new`, then ask again";
   return undefined;
 }

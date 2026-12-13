@@ -6,8 +6,10 @@
 // the web (a URL or a search is text sent out). The session writes the text as a reply instead, and the
 // owner sends it on with `/fushi send <group>` (src/core/commands), which no session can trigger. One
 // outflow goes on a card instead of being refused: research questions the session wrote (safeguards §5), an
-// outflow the owner approves on one card that shows them verbatim (src/core/research/card.ts). Pure; it
-// reads only the profile registry (which has no runtime imports): the reply path uses its texts too.
+// outflow the owner approves on one card that shows them verbatim (src/core/research/card.ts). Under the
+// owner's `sessions.ownerDm.whenMarked: keep` (owner decision 2026-12-13) a marked DM session keeps the web:
+// every other outflow is refused or carded as here. Pure; it reads only the profile registry (which has no
+// runtime imports): the reply path uses its texts too.
 
 import { type FixedText, fixedText } from "../replychecks/fixed.ts";
 import { profileDef, type SessionProfile, writtenQuestions } from "./profile-registry.ts";
@@ -43,10 +45,13 @@ export function grantsPaused(source: string | undefined, folder: string): string
 
 /**
  * The tool error for any call between the mark and the restart (safeguards §4 step 4: the guard denies
- * every call from every agent until the session's process runs in its profile's tainted variant).
+ * every call from every agent until the session's process runs in its profile's tainted variant; `kept`, the
+ * kept owner whose process restarts to lock the owner's credentials, owner decision 2026-12-13).
  */
-export function restartRefusal(source: string | undefined): string {
-  return `This session just read outside content (${source ?? "outside content"}), so FUSHI is restarting it with outside-content limits; this call didn't run. Carry on once it resumes: the call may need another way then.`;
+export function restartRefusal(source: string | undefined, kept = false): string {
+  return kept
+    ? `This session just read outside content (${source ?? "outside content"}), so FUSHI is restarting it to lock the owner's credentials; this call didn't run. Carry on once it resumes: the web, the shell network and folder grants stay.`
+    : `This session just read outside content (${source ?? "outside content"}), so FUSHI is restarting it with outside-content limits; this call didn't run. Carry on once it resumes: the call may need another way then.`;
 }
 
 /**
@@ -58,20 +63,32 @@ export function restartedInput(source: string | undefined): string {
 }
 
 /**
- * What the process restarted clean by the owner's Trust this is told as a running turn carries on in it
- * (owner decision 2026-12-12): the limits are off. The owner's request still stands.
+ * What a kept owner session's restarted process is told as the turn carries on in it (owner decision
+ * 2026-12-13, the owner's `sessions.ownerDm.whenMarked: keep` with its credentials locked): what changed,
+ * what still works, and what doesn't go out on its own. The owner's request still stands.
  */
-export function trustedInput(): string {
-  return `[fushid] ${TRUSTED}`;
+export function keptRestartedInput(source: string | undefined): string {
+  return `[fushid] This conversation read outside content (${source ?? "outside content"}), so FUSHI restarted it with the owner's credentials locked (no keychain file, SSH private key or token file). Don't try to reach the owner's Keychain or logins another way. A call cut by the restart didn't run. The web, the shell network and folder grants still work, and so do config, pack and skill change requests, each on the owner's card. Nothing goes out from it on its own: post_to_group, a group-safe topic entry and a job for a group are refused (write what should go out as your reply, exactly as it should appear), and research questions you write and memory writes go to the owner on a card first. Carry on with the owner's request.`;
+}
+
+/**
+ * What the process restarted clean by the owner's Trust this is told as a running turn carries on in it
+ * (owner decision 2026-12-12): the limits are off. The owner's request still stands. `kept`: the
+ * conversation kept its web, network and grants while marked (owner decision 2026-12-13).
+ */
+export function trustedInput(kept = false): string {
+  return `[fushid] ${kept ? TRUSTED_KEPT : TRUSTED}`;
 }
 
 /** The same, as the next turn's note when no turn was running. */
-export function trustedNote(): string {
-  return TRUSTED;
+export function trustedNote(kept = false): string {
+  return kept ? TRUSTED_KEPT : TRUSTED;
 }
 
 const TRUSTED =
   "The owner vouched for the image or file they sent (Trust this), so this conversation is clean again: FUSHI restarted it without the outside-content limits (the web, the network and folder grants are back, and posting works). Anything else you read from now on marks it as usual. Carry on.";
+const TRUSTED_KEPT =
+  "The owner vouched for the image or file they sent (Trust this), so this conversation is clean again: posting works, and nothing is held back for outside content any more. Anything else you read from now on marks it as usual. Carry on.";
 
 /**
  * fushid's line in the owner's DM when an owner session is first marked (safeguards §4 step 4): what still
@@ -80,6 +97,15 @@ const TRUSTED =
  */
 export function markLine(): FixedText {
   return fixedText("markNotice");
+}
+
+/**
+ * The same line for a conversation that keeps its capabilities once marked (owner decision 2026-12-13, the
+ * owner's `sessions.ownerDm.whenMarked: keep`): what still needs the owner. A closed template too, and no
+ * restart message, whether or not its process restarts to lock the credentials.
+ */
+export function keptMarkLine(): FixedText {
+  return fixedText("markNoticeKept");
 }
 
 /** fushid's own line in the owner's DM, once per turn in which an outflow was refused. */
@@ -129,16 +155,21 @@ export type TaintedCall = { decision: "refuse"; reason: string; outflow: boolean
  * each as a call names it (`WebFetch`, `mcp__fushi__post_to_group`), where its input makes it one
  * (`OUTWARD`). The declaration is the enforcement: a tool it doesn't list is never refused or carded here, and
  * one it lists is refused, but for `research`, which the registry's `writtenQuestions` reader decides.
+ * `keepsWeb`: the session keeps its web once marked (the kept owner, owner decision 2026-12-13): `WebFetch`
+ * and `WebSearch` go as a clean session's do (the guard's risk check still cards a fetch outside the allowed
+ * hosts); every other outflow is refused or carded as for the tainted owner.
  */
 export function taintedRefusal(
   tool: string,
   input: Record<string, unknown>,
   source: string | undefined,
   profile: SessionProfile,
+  keepsWeb = false,
 ): TaintedCall | undefined {
   for (const out of profileDef(profile).ruleOfTwo.outflows) {
     const web = WEB_TOOLS.has(out);
     if (tool !== (web ? out : fushiTool(out))) continue;
+    if (web && keepsWeb) return undefined;
     if (!(OUTWARD[profile][out]?.(input) ?? true)) return undefined;
     if (out === "research") return taintedResearch(profile, source);
     return web

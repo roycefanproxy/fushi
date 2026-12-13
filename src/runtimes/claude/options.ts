@@ -24,6 +24,7 @@ import {
   type CodingPlace,
   checkoutEditDenies,
   MCP_SERVER,
+  markOfInput,
   ownAgents,
   type ProfileInput,
   profileCwd,
@@ -94,8 +95,9 @@ const networkDomains = sandboxDomains;
  */
 export function sessionOptions(i: ClaudeProfileInput, home: string): Options {
   // The session's definition for its mark as the process opens: the tainted owner's once it read outside
-  // content (safeguards §4), whose built-ins, network, grants and environment are narrower.
-  const d = profileDef(i.profile, { outside: i.outside });
+  // content (safeguards §4), whose built-ins, network, grants and environment are narrower, or the kept
+  // owner's under the owner's `sessions.ownerDm.whenMarked: keep` (credentials locked unless opened).
+  const d = profileDef(i.profile, markOfInput(i));
   const m = profileModel(i.profile);
   const cwd = profileCwd(i);
   // The session's repo tree (a coding session), when the profile works in one.

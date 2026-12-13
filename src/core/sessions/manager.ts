@@ -108,6 +108,7 @@ import { see, unseen } from "./manager-chat.ts";
 import {
   bashLimit,
   codingPlace,
+  markNow,
   processEnv,
   sandboxHosts,
   sessionDirs,
@@ -155,7 +156,7 @@ import {
   UNSENT_NUDGE,
 } from "./manager-types.ts";
 import { type PersonaMemory, snapshotDir } from "./memory.ts";
-import { hasVariant, inGroup, offers, othersAsk, profileDef } from "./profile-registry.ts";
+import { hasVariant, inGroup, offers, othersAsk, profileDef, variantKey } from "./profile-registry.ts";
 import {
   bashTmpdir,
   type CodingPlace,
@@ -175,7 +176,15 @@ import {
   turnContent,
 } from "./prompt.ts";
 import { InputQueue } from "./queue.ts";
-import { markLine, restartedInput, restartRefusal, trustedInput, trustedNote } from "./ruleoftwo.ts";
+import {
+  keptMarkLine,
+  keptRestartedInput,
+  markLine,
+  restartedInput,
+  restartRefusal,
+  trustedInput,
+  trustedNote,
+} from "./ruleoftwo.ts";
 import { activityLine, inputSummary, progressStep, resultText } from "./stream.ts";
 import { markCarried } from "./taint.ts";
 import { buildFushiServer } from "./tools.ts";
@@ -891,7 +900,7 @@ export class SessionManager implements SessionsForRouter {
     for (const live of this.#live.values()) {
       // A session whose mark pauses its grants (the tainted owner) takes no change: its sandbox has none.
       if (
-        !profileDef(live.profile, { outside: live.integrity.outside }).sandbox.grants ||
+        !profileDef(live.profile, markNow(live)).sandbox.grants ||
         (sessionId !== undefined && live.sessionId !== sessionId)
       )
         continue;
@@ -903,8 +912,7 @@ export class SessionManager implements SessionsForRouter {
     const agent = live.agent;
     if (!agent) return true;
     // None while the session's mark pauses them (safeguards §4: the grant apply is one of the four places).
-    const folders =
-      writeGrantsOf(this.#o, live.profile, { outside: live.integrity.outside }, live.sessionId).grants ?? [];
+    const folders = writeGrantsOf(this.#o, live.profile, markNow(live), live.sessionId).grants ?? [];
     if (agent.setWriteGrants) {
       try {
         await agent.setWriteGrants(folders);
@@ -1091,14 +1099,17 @@ export class SessionManager implements SessionsForRouter {
 
   /**
    * Whether the session is between its mark and its process's restart: marked, its process opened clean,
-   * and its profile has a tainted variant (the owner). The guard denies every call then, from every agent.
+   * its profile has a tainted variant (the owner), and the variant its mark picks now isn't the one its
+   * process opened in (a kept owner with its credentials open runs as it opened: owner decision 2026-12-13).
+   * The guard denies every call then, from every agent.
    */
   #inWindow(live: Live): boolean {
     return (
       hasVariant(live.profile) &&
       live.integrity.outside &&
       live.agent !== undefined &&
-      live.openedOutside === false
+      live.openedOutside === false &&
+      live.openedVariant !== variantKey(profileDef(live.profile, markNow(live)))
     );
   }
 
@@ -1119,12 +1130,12 @@ export class SessionManager implements SessionsForRouter {
     if (!hasVariant(live.profile)) return;
     const t = live.turn;
     if (t) live.markLineDue = true;
-    else this.#o.ownerLine?.(markLine());
+    else this.#o.ownerLine?.(this.#markLine(live));
     this.#o.audit.write({
       actor: live.sessionId,
       kind: "session.tainted",
-      decision: this.#inWindow(live) ? "restart" : "next_process",
-      refs: { sessionId: live.sessionId },
+      decision: this.#inWindow(live) ? "restart" : this.#keptAsIs(live) ? "kept" : "next_process",
+      refs: { sessionId: live.sessionId, ...(live.keep ? { whenMarked: "keep" } : {}) },
       ...(live.integrity.sources[0] ? { reason: live.integrity.sources[0].slice(0, 200) } : {}),
     });
     if (!this.#inWindow(live)) return;
@@ -1140,6 +1151,26 @@ export class SessionManager implements SessionsForRouter {
     live.closeAfterTurn = true;
     // A call still waiting on a card (not an approved one, which may be what marked it) can't run here.
     if (this.#cardsWaiting(live)) this.#restartDue(live);
+  }
+
+  /**
+   * fushid's line at the session's mark: the restricted one, or the kept one under the owner's
+   * `sessions.ownerDm.whenMarked: keep` (owner decision 2026-12-13). Both closed templates.
+   */
+  #markLine(live: Live): ReturnType<typeof markLine> {
+    return live.keep ? keptMarkLine() : markLine();
+  }
+
+  /**
+   * A kept owner session whose process already runs in the variant its mark picks (credentials open, owner
+   * decision 2026-12-13): the mark needs no restart.
+   */
+  #keptAsIs(live: Live): boolean {
+    return (
+      live.keep !== undefined &&
+      live.openedVariant !== undefined &&
+      live.openedVariant === variantKey(profileDef(live.profile, markNow(live)))
+    );
   }
 
   /**
@@ -1255,7 +1286,7 @@ export class SessionManager implements SessionsForRouter {
       return;
     }
     this.#open(live, row, row.sdkSessionId);
-    live.input?.push({ content: restartedInput(source) });
+    live.input?.push({ content: live.keep ? keptRestartedInput(source) : restartedInput(source) });
     audit("resumed");
     this.#o.hub.transaction((emit) => {
       const now = getSession(this.#o.db, live.sessionId);
@@ -1378,8 +1409,14 @@ export class SessionManager implements SessionsForRouter {
         refs: { sessionId: live.sessionId },
       });
     if (live.integrity.outside) return;
-    if (!live.agent || live.openedOutside !== true) {
-      if (!live.turn) live.notes.push(trustedNote());
+    const kept = live.keep !== undefined;
+    // A kept owner's process that opened with its credentials open already has the clean shape.
+    if (
+      !live.agent ||
+      live.openedOutside !== true ||
+      live.openedVariant === variantKey(profileDef(live.profile, markNow(live)))
+    ) {
+      if (!live.turn) live.notes.push(trustedNote(kept));
       audit(live.agent ? "already_clean" : "next_turn");
       return;
     }
@@ -1390,7 +1427,7 @@ export class SessionManager implements SessionsForRouter {
     const t = live.turn;
     live.subagents = 0;
     if (!t || t.interrupted || row.status === "stopped" || row.status === "closed") {
-      if (!t && !live.integrity.outside) live.notes.push(trustedNote());
+      if (!t && !live.integrity.outside) live.notes.push(trustedNote(kept));
       audit("closed");
       return;
     }
@@ -1408,7 +1445,11 @@ export class SessionManager implements SessionsForRouter {
     // while it was killed puts it back in the tainted variant, and the turn hears that instead.
     this.#open(live, row, row.sdkSessionId);
     live.input?.push({
-      content: live.integrity.outside ? restartedInput(live.integrity.sources[0]) : trustedInput(),
+      content: !live.integrity.outside
+        ? trustedInput(kept)
+        : kept
+          ? keptRestartedInput(live.integrity.sources[0])
+          : restartedInput(live.integrity.sources[0]),
     });
     audit(live.integrity.outside ? "resumed_marked" : "resumed");
     this.#o.hub.transaction((emit) => {
@@ -1450,8 +1491,9 @@ export class SessionManager implements SessionsForRouter {
 
   #open(live: Live, row: SessionRow, resume: string | undefined): void {
     // The session's definition for its mark now (safeguards §4 step 4): a marked owner session's process
-    // opens in the tainted variant. The mark only rises, so a later process never widens again.
-    const mark = { outside: live.integrity.outside };
+    // opens in the tainted variant, or the kept one under the owner's `sessions.ownerDm.whenMarked: keep`.
+    // The mark only rises, so a later process never widens again.
+    const mark = markNow(live);
     const def = profileDef(row.profile, mark);
     const base = processEnv(this.#o, row.profile, mark);
     // Skills and packs: the explicit skills from the lock (never "all"); the input waits until the started
@@ -1479,6 +1521,7 @@ export class SessionManager implements SessionsForRouter {
     const net = sandboxHosts(this.#o, this.#home, this.#live, row.sessionId);
     live.openedHosts = openedKey(net);
     live.openedOutside = mark.outside;
+    live.openedVariant = variantKey(def);
     delete live.narrowDue;
     // Safeguards §4 step 4: this process's run (../process/tree.ts): its tag in the environment everything
     // it starts inherits, the process groups its commands make (each recorded at its gate, before the
@@ -1495,6 +1538,7 @@ export class SessionManager implements SessionsForRouter {
       sessionId: row.sessionId,
       profile: row.profile,
       outside: mark.outside,
+      ...(mark.keep ? { keep: mark.keep } : {}),
       paths: this.#o.paths,
       home: this.#home,
       scratch: dirs.scratch,
@@ -1509,6 +1553,9 @@ export class SessionManager implements SessionsForRouter {
         voiceSeed: def.instructions === "voiceSeed" ? readVoiceSeed(this.#o.paths.claudeMd) : "",
         styleEntries: def.memory === "persona" ? this.#o.memory.styleEntries() : [],
         ...(skillSet?.instructions ? { repoInstructions: skillSet.instructions } : {}),
+        // Owner decision 2026-12-13: a session under `sessions.ownerDm.whenMarked: keep` is told what a mark
+        // changes for it.
+        ...(live.keep ? { keepWhenMarked: true } : {}),
       }),
       ...(skillSet ? { skillSet } : {}),
       env: {
@@ -1612,6 +1659,7 @@ export class SessionManager implements SessionsForRouter {
     // the call and restarts it (`#inWindow`); once it was replaced or closed, a late call of its (a soft
     // close's grace) is refused here.
     const opened = live.integrity.outside;
+    const openedVariant = variantKey(profileDef(live.profile, markNow(live)));
     const proc = Symbol("process");
     live.proc = proc;
     return {
@@ -1619,8 +1667,14 @@ export class SessionManager implements SessionsForRouter {
       // then, and hands them to the model with that call's result (probe 2). A held approval releases them
       // when it is answered, before the hook answers.
       beforeTool: async (call) => {
-        if (hasVariant(live.profile) && live.integrity.outside && !opened && live.proc !== proc) {
-          const reason = restartRefusal(live.integrity.sources[0]);
+        if (
+          hasVariant(live.profile) &&
+          live.integrity.outside &&
+          !opened &&
+          live.proc !== proc &&
+          variantKey(profileDef(live.profile, markNow(live))) !== openedVariant
+        ) {
+          const reason = restartRefusal(live.integrity.sources[0], live.keep !== undefined);
           this.#o.audit.write({
             actor: live.sessionId,
             kind: "session.restarting",
@@ -3038,7 +3092,7 @@ export class SessionManager implements SessionsForRouter {
         return Promise.resolve();
       }
       delete live.markLineDue;
-      const line = markLine();
+      const line = this.#markLine(live);
       if (!live.job) return t.out.line(line).then(() => this.#offerTrust(live));
       this.#o.ownerLine?.(line);
       return Promise.resolve();

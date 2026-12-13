@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { OutboundMessage } from "../src/core/adapter/contract.ts";
-import { ApprovalDesk } from "../src/core/approvals/desk.ts";
+import { ApprovalDesk, CHANGE_FROM_OUTSIDE } from "../src/core/approvals/desk.ts";
 import type { AuditLog } from "../src/core/audit/index.ts";
 import { GitError, realSourceGit } from "../src/core/packs/git.ts";
 import { LockSource } from "../src/core/packs/lock.ts";
@@ -358,11 +358,25 @@ describe("skills requests: the plan, before any card", () => {
 });
 
 /** An owner DM session world with the skills requests wired, and the approval desk making the cards. */
-async function sessionWorld(o: { manifest?: string } = {}) {
+/** A user-level pack tool whose result marks an owner session (its logs). */
+const LOG_LINES = `tools:
+  - name: log_lines
+    description: Recent log lines for a service.
+    args:
+      service: { type: string, maxLen: 100 }
+    command: [echo, "{service}"]
+    timeoutMs: 1000
+    cap: { bytes: 1000, lines: 10 }
+    dataClass: user-level
+    profiles: [owner]
+`;
+
+async function sessionWorld(o: { manifest?: string; persona?: Record<string, unknown> } = {}) {
   const w = await source();
   let requests: SkillRequests | undefined;
   const h: Harness = harness({
     ...(o.manifest ? { manifest: o.manifest } : {}),
+    ...(o.persona ? { persona: o.persona } : {}),
     extra: {
       skillRequests: {
         list: (i) => (requests as SkillRequests).list(i),
@@ -594,6 +608,32 @@ describe("skills_request in an owner DM session: the guard, the card, the tap", 
       { action: "check" },
     );
     assert.equal(job, "job runs don't change skills");
+  });
+
+  it("whenMarked: keep: a marked session's change goes on the card, its first line warning", async () => {
+    const { h, cards, pending } = await sessionWorld({
+      manifest: LOG_LINES,
+      persona: { sessions: { ownerDm: { whenMarked: "keep" } } },
+    });
+    const { q, sid } = await started(h, "e1", dm("check the logs, then turn on beta"));
+    await q.hook("PostToolUse", {
+      tool_name: "mcp__fushi__log_lines",
+      tool_input: { service: "checkout" },
+      tool_use_id: "l1",
+      tool_response: "",
+    });
+    assert.equal(getSession(h.db, sid)?.outsideContent, true);
+    await q.pre("Read", { file_path: "/etc/hosts" }, "r0");
+    const next = await restarted(h, q, sid);
+    const d = next.pre(TOOL, { action: "enable", kind: "owner", skills: ["beta"] }, "t1");
+    await until(() => pending().length === 1 && cards.length === 1);
+    const card = cards[0] as Extract<OutboundMessage, { form: "approval" }>;
+    assert.equal(card.summary.split("\n")[0], CHANGE_FROM_OUTSIDE);
+    assert.equal(card.title, "Enable a skill for owner sessions?");
+    const [a] = pending();
+    assert.equal(a?.outsideContent, true);
+    h.approvals.decide(a?.approvalId as string, a?.actionHash as string, "deny", "chat", OWNER);
+    assert.equal((await d).permissionDecision, "deny");
   });
 });
 

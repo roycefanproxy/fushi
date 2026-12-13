@@ -337,20 +337,40 @@ describe("the tainted owner: a variant of owner, picked by the session's mark (s
     assert.equal(d.env, "basic");
   });
 
-  it("is never wider than its profile", () => {
+  it("is never wider than its profile, the kept owner included", () => {
     // From the narrowest: each env value and network value only lets in more than the one before.
-    const envOrder: ProfileDef["env"][] = ["basic", "developer", "ownerMinusSecrets"];
+    const envOrder: ProfileDef["env"][] = [
+      "basic",
+      "developer",
+      "ownerMinusCredentials",
+      "ownerMinusSecrets",
+    ];
     const netOrder: ProfileDef["sandbox"]["network"][] = ["none", "floor"];
     const credOrder: ProfileDef["sandbox"]["credentials"][] = ["locked", "readable"];
-    for (const id of PROFILE_IDS) {
-      const base = clean(id);
-      const v = profileDef(id, { outside: true });
-      for (const t of v.tools.builtin) assert.ok(base.tools.builtin.includes(t), `${id}: ${t}`);
-      assert.ok(netOrder.indexOf(v.sandbox.network) <= netOrder.indexOf(base.sandbox.network), id);
-      assert.ok(!v.sandbox.grants || base.sandbox.grants, id);
-      assert.ok(credOrder.indexOf(v.sandbox.credentials) <= credOrder.indexOf(base.sandbox.credentials), id);
-      assert.ok(envOrder.indexOf(v.env) <= envOrder.indexOf(base.env), id);
-    }
+    // The tainted owner, and the kept owner (owner decision 2026-12-13) with its credentials locked or open.
+    const marks = [
+      { outside: true },
+      { outside: true, keep: { credentials: "locked" as const } },
+      { outside: true, keep: { credentials: "readable" as const } },
+    ];
+    for (const id of PROFILE_IDS)
+      for (const mark of marks) {
+        const base = clean(id);
+        const v = profileDef(id, mark);
+        const at = `${id} ${JSON.stringify(mark)}`;
+        assert.ok(envOrder.includes(v.env), at);
+        for (const t of v.tools.builtin) assert.ok(base.tools.builtin.includes(t), `${at}: ${t}`);
+        assert.ok(netOrder.indexOf(v.sandbox.network) <= netOrder.indexOf(base.sandbox.network), at);
+        assert.ok(!v.sandbox.grants || base.sandbox.grants, at);
+        assert.ok(
+          credOrder.indexOf(v.sandbox.credentials) <= credOrder.indexOf(base.sandbox.credentials),
+          at,
+        );
+        assert.ok(envOrder.indexOf(v.env) <= envOrder.indexOf(base.env), at);
+        // Every other field, the outflows included, is the profile's own.
+        assert.deepEqual(v.ruleOfTwo, base.ruleOfTwo, at);
+        assert.equal(v.tools.fushi, base.tools.fushi, at);
+      }
   });
 
   it("shares every other field with its profile, its outflows included, so it can't fail open", () => {

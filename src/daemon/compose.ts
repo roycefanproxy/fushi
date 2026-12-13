@@ -163,7 +163,7 @@ import {
 } from "../core/sessions/index.ts";
 import { LeftoverCards } from "../core/sessions/leftovers.ts";
 import { trustedFolders } from "../core/sessions/manager-env.ts";
-import { offers } from "../core/sessions/profile-registry.ts";
+import { keepWhenMarked, offers } from "../core/sessions/profile-registry.ts";
 import { FUSHI_TOOLS } from "../core/sessions/profiles.ts";
 import { TrustCards } from "../core/sessions/trust-this.ts";
 import { FRAMES_TIMEOUT_MS, findFfmpeg, StickerFrames } from "../core/stickers/frames.ts";
@@ -1896,6 +1896,15 @@ function sessionsAndRouting(
     // Safeguards §3: the session's mark as the registry holds it (set before the tool that read the outside
     // content returns); a session the registry doesn't know counts as marked.
     outside: (sessionId) => getSession(db, sessionId)?.outsideContent ?? true,
+    // Owner decision 2026-12-13: an owner DM session under `sessions.ownerDm.whenMarked: keep` keeps its
+    // hosts and a clean card once marked; a session the registry doesn't know doesn't.
+    keeps: (sessionId) => {
+      const row = getSession(db, sessionId);
+      return (
+        row !== undefined &&
+        keepWhenMarked(row.profile, row.jobId !== undefined, config.persona.sessions.ownerDm) !== undefined
+      );
+    },
     log,
   });
   // An old config.yaml key name is read as its new one: one line at start (and `fushi doctor` says it).
