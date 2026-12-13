@@ -504,7 +504,7 @@ export const PersonaConfig = z
               .enum(["restrict", "keep"])
               .default("restrict")
               .describe(
-                "What happens to a conversation in your DM once it reads outside content (messages from others, alerts, logs, web pages). `restrict` (the default): it restarts restricted, with no web, no shell network, folder grants paused, credentials locked, and no config, pack or skill changes. `keep`: it keeps the web, the shell network (the same allowlist and host cards, which then say the chat read outside content) and its folder grants, and may ask for config, pack and skill changes (each card then says the chat read outside content). You accept that text it read can steer it to use those without a tap, as in a Claude Code session with permission checks off. `/fushi new` still closes such a conversation, but no longer cuts off the chat from before it: a new conversation can read that history, and a reply to an earlier message keeps its quote and may go back to its conversation (what it reads is marked as usual). Your credentials stay locked as `credentialsWhenMarked` says, with its limits. Still on in both: the mark and what it carries into memory, topics, briefs and jobs; posts to groups, group-safe topic entries and jobs for a group refused (send with `/fushi send`); your tap on research questions it writes, memory writes, risky pack tools and every other card; and the link rules on its replies. Never for groups, coding sessions, job runs or the researcher.",
+                "What happens to a conversation in your DM once it reads outside content (messages from others, alerts, logs, web pages). `restrict` (the default): it restarts restricted, with no web, no shell network, folder grants paused, credentials locked, and no config, pack or skill changes. `keep`: it keeps the web, the shell network (the same allowlist and host cards, which then say the chat read outside content) and its folder grants, and may ask for config, pack and skill changes (each card then says the chat read outside content). You accept that text it read can steer it to use those without a tap, as in a Claude Code session with permission checks off. `/fushi new` still ends the conversation, but no longer cuts off the chat from before it: a new conversation can read that history, and a reply to an earlier message keeps its quote (what it reads is marked as usual). Your credentials stay locked as `credentialsWhenMarked` says, with its limits. Still on in both: the mark and what it carries into memory, topics, briefs and jobs; posts to groups, group-safe topic entries and jobs for a group refused (send with `/fushi send`); your tap on research questions it writes, memory writes, risky pack tools and every other card; and the link rules on its replies. Never for groups, coding sessions, job runs or the researcher.",
               ),
             credentialsWhenMarked: z
               .enum(["locked", "open"])
@@ -668,7 +668,7 @@ export const PersonaConfig = z
           .max(90)
           .default(7)
           .describe(
-            "An episode with no activity for this many days closes; a reply to it or its exact ID reopens it.",
+            "An episode with no activity for this many days closes; in a group a reply to it or its exact ID reopens it. Your DM's conversation and its threads never close this way.",
           ),
         // Q3.
         activeWindowMinutes: z
@@ -677,7 +677,7 @@ export const PersonaConfig = z
           .max(24 * 60)
           .default(15)
           .describe(
-            "A person's episode with their activity this recent is their active one: in a group, certain when it is the only one; in your DM, only the first candidate.",
+            "In a group, a person's episode with their activity this recent is their active one, and certain when it is the only one. Your DM doesn't route: it is one conversation.",
           ),
         askWindowDmMinutes: z
           .number()
@@ -685,7 +685,7 @@ export const PersonaConfig = z
           .max(60)
           .default(2)
           .describe(
-            'How long a "which one do you mean?" question waits for your answer in your DM; then the message goes to a new episode and is answered there.',
+            'How long a "which one do you mean?" question from before your DM was one conversation waits for your answer there; then the message goes to the conversation and is answered there. Your DM asks no more.',
           ),
         askWindowGroupMinutes: z.number().positive().max(60).default(5).describe("The same wait in groups."),
         askWindowMinutes: z
@@ -700,7 +700,7 @@ export const PersonaConfig = z
           .max(24 * 60)
           .default(30)
           .describe(
-            "A plain conversation (an unlabelled chat episode) closes after this many idle minutes. Someone coming back to it after this long, while other work is open in the chat, makes it a labelled episode.",
+            "In a group, a plain conversation (an unlabelled chat episode) closes after this many idle minutes. Someone coming back to it after this long, while other work is open in the chat, makes it a labelled episode. Your DM's conversation never closes when idle: only `/fushi new` ends it.",
           ),
         modelTimeoutMs: z
           .int()
@@ -720,7 +720,7 @@ export const PersonaConfig = z
       .strict()
       .prefault({})
       .describe(
-        "Routing a message inside a chat to an episode (a thread of work): what the small routing model may pick from, and how long things stay open.",
+        "Routing a message inside a group to an episode (a thread of work): what the small routing model may pick from, and how long things stay open. Your DM doesn't route: it is one conversation, and each thread posted there is a conversation of its own.",
       ),
     // T11, walkthrough docs/m0/walkthroughs/topics.md.
     topics: z

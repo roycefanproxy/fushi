@@ -21,6 +21,7 @@ import {
   type SessionSummary,
   type TranscriptEntry,
 } from "../../../protocol/v1.ts";
+import { clearMarkNotice, MARK_NOTICE_KIND, markNoticeTold } from "../audit/once.ts";
 import { compareLoaded, type SkillSet } from "../packs/skillsets.ts";
 import { killProcessGroup } from "../process/spawn.ts";
 import {
@@ -53,6 +54,7 @@ import {
   episodeInherited,
   episodePrivateRead,
   finishTaken,
+  getEpisode,
   getSession,
   holdTakenAtShutdown,
   insertEpisode,
@@ -60,6 +62,7 @@ import {
   isStopped,
   listSessions,
   liveSessionRows,
+  mainConversation,
   nextTranscriptSeq,
   nextTurnId,
   openEpisodes,
@@ -117,7 +120,7 @@ import {
   trustedOf,
   writeGrantsOf,
 } from "./manager-env.ts";
-import { denyHeld, endFollowups, followUp, seenFollowup } from "./manager-followups.ts";
+import { endFollowups, followUp, seenFollowup } from "./manager-followups.ts";
 import {
   arrivedAt,
   backgroundCount,
@@ -357,7 +360,9 @@ export class SessionManager implements SessionsForRouter {
     if (live?.turn) {
       // Kept as a busy row first (Q2); the Gate may let it join the running turn at its next tool call.
       const queueId = enqueueInbound(db, queuedRow(this.#o, turn, "busy", episodeId, row.sessionId));
-      return followUp(this.#o, live, row, live.turn, turn, queueId) ? "followup" : "queued";
+      const joined = followUp(this.#o, live, row, live.turn, turn, queueId);
+      this.#heldForCard(live.turn, row.profile, turn);
+      return joined ? "followup" : "queued";
     }
     // A scheduled follow-up resumes its session: the upgrade's start hold never holds it (§2.6).
     const firedFollowUp = turn.scheduled?.kind === "followup";
@@ -382,6 +387,18 @@ export class SessionManager implements SessionsForRouter {
     const warm = live?.agent !== undefined;
     this.#beginTurn(row, [turn]);
     return warm ? "pushed" : row.sdkSessionId ? "resumed" : "started";
+  }
+
+  /**
+   * The owner's message waits behind a card (owner decision 2026-12-13): fushid says so once per held burst,
+   * so it doesn't sit silently until the tap (up to the card's expiry). Never in a group, never for a
+   * scheduled turn.
+   */
+  #heldForCard(t: Turn, profile: SessionProfile, m: ComposedTurn): void {
+    if (t.approvals.size === 0 || t.heldTold || inGroup(profileDef(profile))) return;
+    if (!m.senderIsOwner || m.alert === true || m.scheduled !== undefined) return;
+    t.heldTold = true;
+    void t.out.line(fixedText("heldForCard"));
   }
 
   start(spec: StartSpec): string {
@@ -441,6 +458,9 @@ export class SessionManager implements SessionsForRouter {
           : {}),
         ...(spec.job ? { jobId: spec.job.jobId } : {}),
       });
+      // Owner decision 2026-12-13: a conversation of the owner's DM whose session ended while it went on
+      // resumes its runtime conversation in this one (the card and the marks follow as for any resume).
+      if (spec.resume) updateSession(db, sessionId, { sdkSessionId: spec.resume });
       // Safeguards §4: a session starts with the marks of what it starts from.
       const inherited = this.#startMarks(sessionId, spec, coding);
       // Safeguards §5: and the private read of an earlier session of its episode.
@@ -453,7 +473,7 @@ export class SessionManager implements SessionsForRouter {
                 : {}),
               ...(priv !== undefined ? { privateRead: priv } : {}),
             })
-          : r;
+          : (getSession(db, sessionId) ?? r);
       emit("session.updated", { session: summaryOf(marked) });
       return marked;
     });
@@ -463,7 +483,8 @@ export class SessionManager implements SessionsForRouter {
     // Safeguards §4 step 4: a session started marked (what it starts from was) runs in the tainted variant
     // from its first process; its first turn says so.
     if (row.outsideContent && hasVariant(row.profile)) live.markLineDue = true;
-    if (spec.seed?.summary)
+    // A resumed conversation has what it knew; its summary stays on the row for a resume that fails.
+    if (spec.seed?.summary && !spec.resume)
       live.notes.push(`what an earlier thread knew: ${spec.seed.summary.slice(0, 2000)}`);
     if (spec.seed?.topic) live.notes.push(`this starts from the topic "${spec.seed.topic}"`);
     // Other threads open in the same group chat lately, by label only (eval, 2026-11-16: a drill notice in
@@ -540,8 +561,29 @@ export class SessionManager implements SessionsForRouter {
    * turn, resumed, or queued behind a running one). `gone`: the session was stopped or closed meanwhile.
    */
   resumeFor(sessionId: string, turn: ComposedTurn): DeliverResult | "gone" {
-    const row = getSession(this.#o.db, sessionId);
+    const db = this.#o.db;
+    const row = getSession(db, sessionId);
     if (!row || row.status === "closed" || row.status === "stopped") return "gone";
+    // A follow-up a conversation of the owner's DM set before it was one conversation (owner decision
+    // 2026-12-13): its answer would land among the main timeline's messages, where the owner's reply goes to
+    // the main conversation, so it fires there, saying where it was set. (Before the owner's first message
+    // since the upgrade there is no main conversation yet: it fires in its own session, as before.)
+    const ep = getEpisode(db, row.episodeId);
+    const main =
+      turn.scheduled?.kind === "followup" &&
+      row.profile === "owner" &&
+      row.jobId === undefined &&
+      ep?.origin === "message" &&
+      ep.conversation === undefined &&
+      ep.threadId === undefined
+        ? mainConversation(db, row.chatId)
+        : undefined;
+    if (main && main.episodeId !== row.episodeId) {
+      return this.deliver(main.episodeId, {
+        ...turn,
+        text: `${turn.text}\n\n(This follow-up was set in an earlier conversation of this chat, before it was one conversation.)`,
+      });
+    }
     return this.deliver(row.episodeId, turn);
   }
 
@@ -1130,7 +1172,7 @@ export class SessionManager implements SessionsForRouter {
     if (!hasVariant(live.profile)) return;
     const t = live.turn;
     if (t) live.markLineDue = true;
-    else this.#o.ownerLine?.(this.#markLine(live));
+    else if (this.#claimMarkNotice(live)) this.#o.ownerLine?.(this.#markLine(live));
     this.#o.audit.write({
       actor: live.sessionId,
       kind: "session.tainted",
@@ -1159,6 +1201,23 @@ export class SessionManager implements SessionsForRouter {
    */
   #markLine(live: Live): ReturnType<typeof markLine> {
     return live.keep ? keptMarkLine() : markLine();
+  }
+
+  /**
+   * Whether the mark line may go out now: once per conversation (owner decision 2026-12-13), however many
+   * of its sessions or processes are marked; the audit row it writes is the record, across restarts.
+   */
+  #claimMarkNotice(live: Live): boolean {
+    const row = getSession(this.#o.db, live.sessionId);
+    if (!row) return true;
+    if (markNoticeTold(this.#o.db, row.episodeId)) return false;
+    this.#o.audit.write({
+      actor: live.sessionId,
+      kind: MARK_NOTICE_KIND,
+      decision: "told",
+      refs: { sessionId: live.sessionId, episodeId: row.episodeId },
+    });
+    return true;
   }
 
   /**
@@ -1373,6 +1432,9 @@ export class SessionManager implements SessionsForRouter {
       refs: { sessionId: t.sessionId, cardId: t.cardId, messageIds: t.uploads.map((u) => u.messageId) },
     });
     if (live && !clean) live.integrity = { ...integrity, kinds };
+    // Clean again: a later mark restricts it again, so the owner hears the notice again (owner decision
+    // 2026-12-13: once per conversation means once per time it is marked from clean).
+    if (clean) clearMarkNotice(this.#o.audit, row.episodeId, t.sessionId);
     if (live && clean) {
       live.integrity = CLEAN;
       delete live.markLineDue;
@@ -1692,15 +1754,19 @@ export class SessionManager implements SessionsForRouter {
         }
         const t = live.turn;
         t?.approvals.add(d.approvalId);
+        // The owner's message may have come just before the call started waiting (G16): it waits too.
+        const held = t?.followups.find((f) => f.state === "waiting");
+        if (t && held) this.#heldForCard(t, live.profile, held.message);
         const wrapped = {
           ...d,
           outcome: d.outcome.then(async (r) => {
             t?.approvals.delete(d.approvalId);
+            // The card was decided: a message held behind the next card is said again.
+            if (t && t.approvals.size === 0) delete t.heldTold;
             await this.#hookPause(live);
             return r;
           }),
         };
-        if (t) denyHeld(this.#o, live, live.profile, t);
         return wrapped;
       },
       afterTool: async (ran) => {
@@ -1897,6 +1963,10 @@ export class SessionManager implements SessionsForRouter {
       });
       if (note) live.notes.push(note);
     }
+    // The owner's DM's main conversation (owner decision 2026-12-13): the coding sessions open here, each in
+    // its own thread, by label only, told again when the set changes. A message here isn't forwarded to one.
+    const coding = this.#codingThreadsNote(live, row);
+    if (coding) live.notes.push(coding);
     const topicNote = this.#o.topics?.turnNote(row.sessionId, row.episodeId, row.profile);
     if (topicNote) {
       live.notes.push(topicNote);
@@ -1919,9 +1989,48 @@ export class SessionManager implements SessionsForRouter {
     return { notes, card };
   }
 
+  /**
+   * The note naming the coding sessions open in the owner's DM, for its main conversation's turn: when the
+   * set changed since the session was last told (labels only, as a group's other threads are named).
+   */
+  #codingThreadsNote(live: Live, row: SessionRow): string | undefined {
+    if (row.profile !== "owner" || row.jobId !== undefined) return undefined;
+    if (getEpisode(this.#o.db, row.episodeId)?.conversation !== "main") return undefined;
+    const open = this.#o.db
+      .prepare(
+        "SELECT episode_id, label FROM episodes WHERE chat_id = ? AND origin = 'coding' AND status = 'open' ORDER BY created_at",
+      )
+      .all(row.chatId) as Array<{ episode_id: string; label: string }>;
+    const key = open.map((e) => e.episode_id).join(",");
+    if (key === (live.codingThreads ?? "")) return undefined;
+    live.codingThreads = key;
+    if (open.length === 0) return undefined;
+    const labels = open.map((e) => `"${e.label.slice(0, 80)}"`).join("; ");
+    return `coding sessions open in this chat, each in its own thread (labels only): ${labels}. The owner talks to one in its thread; nothing said here is forwarded to it. If a message here is meant for one (an answer to its question, an instruction for it), say in one line that it belongs in that session's thread, and don't act on it for them.`;
+  }
+
   /** The turn's reply path (T9): its target and asker, and whether its last message is the owner's own. */
   #turnOut(row: SessionRow, messages: readonly ComposedTurn[]): TurnOut {
     const last = messages.at(-1);
+    // Threads of the owner's DM (owner decision 2026-12-13): a thread conversation's sends go in its thread,
+    // to the turn's message, or (a follow-up firing, which has none) to the thread's first message; a coding
+    // session's or a job run's go in its own thread, to its root (its first message).
+    const ep = getEpisode(this.#o.db, row.episodeId);
+    const dm = !inGroup(profileDef(row.profile));
+    const conversationThread = dm && ep?.conversation === "thread";
+    const sideThread =
+      dm &&
+      (row.profile === "coding" ||
+        row.jobId !== undefined ||
+        ep?.origin === "coding" ||
+        ep?.origin === "job");
+    const rootOf = () => getEpisode(this.#o.db, row.episodeId)?.rootMessageId;
+    const threadless = () => getEpisode(this.#o.db, row.episodeId)?.threadlessAt !== undefined;
+    const thread =
+      conversationThread || sideThread
+        ? { root: rootOf, threadless, ...(conversationThread ? { toLatest: true } : {}) }
+        : undefined;
+    const replyTo = last?.messageId ?? (conversationThread ? ep?.rootMessageId : undefined);
     return this.#replies.turn({
       sessionId: row.sessionId,
       episodeId: row.episodeId,
@@ -1929,7 +2038,8 @@ export class SessionManager implements SessionsForRouter {
       profile: row.profile,
       dial: row.dial ?? "relaxed",
       voiceOff: this.#o.voiceOff?.() === true,
-      ...(last?.messageId ? { replyTo: last.messageId } : {}),
+      ...(replyTo ? { replyTo } : {}),
+      ...(thread ? { thread } : {}),
       // The asker: the sender, where anyone in the chat may ask (in the owner's sessions it is the owner).
       ...(othersAsk(profileDef(row.profile)) && last && !last.alert && last.sender !== "fushid"
         ? { asker: last.sender }
@@ -2091,6 +2201,9 @@ export class SessionManager implements SessionsForRouter {
     const t = live.turn;
     const input = live.input;
     if (!t || t.interrupted || !input || input.closed) return;
+    // A call waiting on the owner's card (owner decision 2026-12-13): the card stays until the owner taps it
+    // or it expires, and a message for the turn waits until then; the hook that answers the call releases it.
+    if (t.approvals.size > 0) return;
     const ready = t.followups.filter((f) => f.state === "waiting" && f.content !== undefined);
     if (ready.length === 0) return;
     const row = getSession(this.#o.db, live.sessionId);
@@ -2215,6 +2328,13 @@ export class SessionManager implements SessionsForRouter {
       this.#clearTimer(turn.timer);
       void turn.progress?.close("stopped");
       delete live.turn;
+      this.#o.log?.(
+        `session ${live.sessionId}: its conversation ${live.usedResume} couldn't be resumed${failure ? ` (${failure.slice(0, 200)})` : ""}: started fresh, the turn's messages given again`,
+      );
+      // The model is told, so it doesn't act as if it remembered (nothing is lost silently).
+      live.notes.push(
+        "this conversation's earlier context couldn't be restored (its runtime transcript is gone), so this is a fresh start: say so if the owner refers to something you can't see, and ask",
+      );
       if (row.rollingSummary)
         live.notes.push(`what this thread knew before (summary): ${row.rollingSummary.slice(0, 2000)}`);
       live.boundaries = live.restored + 1; // the card goes into the first turn as well
@@ -3092,6 +3212,11 @@ export class SessionManager implements SessionsForRouter {
         return Promise.resolve();
       }
       delete live.markLineDue;
+      // Once per conversation: a conversation that heard it doesn't again.
+      if (!this.#claimMarkNotice(live)) {
+        this.#offerTrust(live);
+        return Promise.resolve();
+      }
       const line = this.#markLine(live);
       if (!live.job) return t.out.line(line).then(() => this.#offerTrust(live));
       this.#o.ownerLine?.(line);

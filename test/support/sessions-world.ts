@@ -76,6 +76,8 @@ export class FakeChat implements ChatPort {
     summary?: ProgressSummary;
     /** An `open`'s Stop button token. */
     stop?: CardToken;
+    /** An `open` in a thread: the message it replies to (owner decision 2026-12-13). */
+    replyTo?: string;
   }> = [];
   /** The card's collapse fails (the platform refuses the card update). */
   failCollapse = false;
@@ -89,7 +91,13 @@ export class FakeChat implements ChatPort {
     this.progress = withProgress
       ? {
           open: async (chatId: string, view: ProgressView, options?: ProgressOptions) => {
-            this.cards.push({ op: "open", chatId, view, ...(options?.stop ? { stop: options.stop } : {}) });
+            this.cards.push({
+              op: "open",
+              chatId,
+              view,
+              ...(options?.stop ? { stop: options.stop } : {}),
+              ...(options?.replyTo && options.inThread ? { replyTo: options.replyTo } : {}),
+            });
             this.log.push("open");
             return { chatId, messageId: `lark:om_card${++n}`, ref: `card_${n}` };
           },

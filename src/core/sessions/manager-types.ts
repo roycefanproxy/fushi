@@ -547,8 +547,13 @@ export interface Turn {
   /** Under FOLLOWUP_TIME_LEFT_MS of its limit left: no more follow-ups. */
   late?: boolean;
   lateTimer?: unknown;
-  /** Main-thread calls waiting on an approval (Q4: the owner's own message denies them). */
+  /**
+   * Main-thread calls waiting on an approval: a message for the turn waits until they are decided (owner
+   * decision 2026-12-13).
+   */
   approvals: Set<string>;
+  /** The owner heard that their message waits behind the card (`heldForCard`), for this wait. */
+  heldTold?: true;
 
   /** The interrupt's receipt (`null`: the runtime gave none), and what kind of interrupt it was. */
   receipt?: string[] | null;
@@ -729,6 +734,11 @@ export interface Live {
    * whether that turn ends, fails or is redone; a job run's goes to the owner's DM.
    */
   markLineDue?: true;
+  /**
+   * The owner's DM's main conversation (owner decision 2026-12-13): the open coding sessions it was last told
+   * of (their episode IDs), so it is told again only when the set changes.
+   */
+  codingThreads?: string;
   /** A restart into the tainted variant is due (a call was denied between the mark and the restart). */
   restartDue?: true;
   /** The running process's sandbox narrows live after the call that marked the session is done. */
@@ -850,6 +860,12 @@ export interface StartSpec {
    */
   seed?: { summary?: string; topic?: string; topicId?: string };
   coding?: { briefId: string; repoId: string; worktree: string; branch: string };
+  /**
+   * The runtime conversation to resume (its SDK session ID): a conversation of the owner's DM whose session
+   * ended while the conversation went on (owner decision 2026-12-13). Its first turn resumes it; a resume
+   * that fails starts fresh from `seed.summary`, kept on the row.
+   */
+  resume?: string;
   label?: string;
   /** A job run (T13): the session is linked to its job, runs with the run's tools and budget. */
   job?: JobRunSpec;

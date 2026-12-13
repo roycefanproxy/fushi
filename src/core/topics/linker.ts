@@ -469,13 +469,27 @@ export class TopicLinker {
     if (!ep) return;
     const current = ep.topicId ? finalTopic(db, ep.topicId) : undefined;
     let tid = isLive(current) ? current.topicId : undefined;
-    if (!tid) {
+    // A conversation of the owner's DM (owner decision 2026-12-13) takes every message of its timeline: a key
+    // appearing in one says nothing about what the conversation is about, so it joins no topic by a key (the
+    // owner's "track this as a topic" still names it). Its session is told which topic the key belongs to.
+    const conversation = ep.conversation !== undefined;
+    if (!tid && conversation) {
+      const s = prep.topicId ? openSessionOfEpisode(db, episodeId) : undefined;
+      if (s && prep.topicId)
+        this.#o.sessions?.addNote(
+          s.sessionId,
+          `this message names a key of topic ${prep.topicId}; this conversation isn't linked to it: read it with topic_read if it bears on this`,
+        );
+    } else if (!tid) {
       const want = prep.topicId ?? roomTopic(db, m.chatId)?.topicId;
       if (want) {
         this.#setEpisode(episodeId, want);
         tid = want;
       }
-    } else if (prep.topicId && prep.topicId !== tid) this.#sameIncident(tid, prep.topicId, prep.keys, m);
+    } else if (prep.topicId && prep.topicId !== tid && !conversation)
+      // A conversation of the owner's DM (owner decision 2026-12-13) takes every message of its timeline, so
+      // a key of another topic in it says nothing about the two being one incident: no merge, no card.
+      this.#sameIncident(tid, prep.topicId, prep.keys, m);
     if (prep.dmNote) {
       const s = openSessionOfEpisode(db, episodeId);
       if (s) this.#o.sessions?.addNote(s.sessionId, prep.dmNote);

@@ -30,6 +30,7 @@ import {
   type CardToken,
   type ReactionHandle,
   SendRefused,
+  ThreadRefused,
 } from "../src/core/adapter/contract.ts";
 import { ControlsCard } from "../src/core/adapter/controls.ts";
 import { FORWARD_CAPS, FORWARD_UNREADABLE } from "../src/core/adapter/forward.ts";
@@ -879,6 +880,71 @@ describe("Lark sending", () => {
         uuid: "k1",
       },
     });
+  });
+
+  it("a thread in the owner's DM: its message carries the thread, and the reply goes in it (owner decision 2026-12-13)", async () => {
+    const { platform, adapter, events } = await started();
+    await platform.message({
+      id: "om_t2",
+      chat: "oc_dm",
+      chatType: "p2p",
+      sender: { union: "on_owner" },
+      content: { text: "an aside" },
+      parent: "om_t1",
+      root: "om_t1",
+      thread: "omt_dm",
+    });
+    const e = msg(events);
+    assert.deepEqual(
+      [e.chatKind, e.threadId, e.parentId, e.rootId],
+      ["dm", "lark:omt_dm", "lark:om_t1", "lark:om_t1"],
+    );
+    await adapter.send(
+      { kind: "chat", chatId: "lark:oc_dm", replyTo: "lark:om_t2", inThread: true },
+      { form: "text", text: "on the aside" },
+      { idempotencyKey: "k-dm" },
+    );
+    const call = platform.calls.find((c) => c.api === "message.reply");
+    assert.deepEqual(call?.payload, {
+      path: { message_id: "om_t2" },
+      data: { msg_type: "post", content: postContent("on the aside"), reply_in_thread: true, uuid: "k-dm" },
+    });
+  });
+
+  it("a reply in a thread the platform refuses is a ThreadRefused; the same refusal of a plain reply isn't (owner decision 2026-12-13)", async () => {
+    const { platform, adapter } = await started();
+    await platform.message({
+      id: "om_x",
+      chat: "oc_dm",
+      chatType: "p2p",
+      sender: { union: "on_owner" },
+      content: { text: "q" },
+    });
+    platform.failNext.set("message.reply", [{ code: 230071, msg: "chat does not support reply in thread" }]);
+    await assert.rejects(
+      adapter.send(
+        { kind: "chat", chatId: "lark:oc_dm", replyTo: "lark:om_x", inThread: true },
+        { form: "text", text: "in the thread" },
+      ),
+      (err: Error) => err instanceof ThreadRefused && /230071/.test(err.message),
+    );
+    // Without `inThread` the same code is no thread refusal: the core has nothing to fall back on (the
+    // adapter's own plain-text retry fails the same way).
+    const refused = { code: 230071, msg: "chat does not support reply in thread" };
+    platform.failNext.set("message.reply", [refused, refused]);
+    await assert.rejects(
+      adapter.send(
+        { kind: "chat", chatId: "lark:oc_dm", replyTo: "lark:om_x" },
+        { form: "text", text: "quote" },
+      ),
+      (err: Error) => !(err instanceof ThreadRefused),
+    );
+    // A progress card in the thread, refused the same way.
+    platform.failNext.set("message.reply", [{ code: 230072, msg: "cannot reply in thread" }]);
+    await assert.rejects(
+      adapter.openProgress("lark:oc_dm", { activity: "Read file" }, { replyTo: "lark:om_x", inThread: true }),
+      (err: Error) => err instanceof ThreadRefused,
+    );
   });
 
   it("refuses to quote a message from another chat", async () => {
@@ -1902,6 +1968,33 @@ describe("Lark progress card (CardKit, plain updates, mocked SDK)", () => {
       }>;
     };
   };
+
+  it("a progress card in a thread of the DM goes in as a reply in that thread (owner decision 2026-12-13)", async () => {
+    const { platform, adapter } = await started();
+    await platform.message({
+      id: "om_root",
+      chat: "oc_dm",
+      chatType: "p2p",
+      sender: { union: "on_owner" },
+      content: { text: "the aside" },
+      thread: "omt_dm",
+    });
+    const h = await adapter.openProgress(
+      "lark:oc_dm",
+      { activity: "Read file · 31 s" },
+      { replyTo: "lark:om_root", inThread: true },
+    );
+    assert.equal(h.chatId, "lark:oc_dm");
+    assert.equal(platform.calls.filter((c) => c.api === "message.create").length, 0, "not into the chat");
+    const reply = platform.calls.find((c) => c.api === "message.reply")?.payload as {
+      path: { message_id: string };
+      data: { msg_type: string; reply_in_thread: boolean };
+    };
+    assert.deepEqual(
+      [reply.path.message_id, reply.data.msg_type, reply.data.reply_in_thread],
+      ["om_root", "interactive", true],
+    );
+  });
 
   it("creates a card entity with the Stop button, replaces it in sequence, then collapses it without the button", async () => {
     const { platform, adapter } = await started();

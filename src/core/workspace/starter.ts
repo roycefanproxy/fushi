@@ -46,6 +46,7 @@ import {
   isStopped,
   OPEN,
   recordChatMessage,
+  sessionThread,
   setCloseReason,
   updateWorktree,
   type WorktreeRow,
@@ -53,6 +54,7 @@ import {
   worktreesIn,
   worktreeTaken,
 } from "../registry/index.ts";
+import { cardInThreadLine } from "../replychecks/fixed.ts";
 import type { ComposedTurn } from "../sessions/prompt.ts";
 import { appendEntry, finalTopic } from "../topics/store.ts";
 import { Serial } from "../util/serial.ts";
@@ -100,7 +102,7 @@ export interface CodingDeskOptions {
   host: CodeHost;
   disk: DiskGuard;
   sessions: CodingSessions;
-  owner: Pick<OwnerDm, "sendCard" | "chatId">;
+  owner: Pick<OwnerDm, "sendCard" | "chatId"> & Partial<Pick<OwnerDm, "send">>;
   /**
    * The upgrade's start hold (upgrade walkthrough §2.6): while it returns a reason ("after the upgrade to
    * v0.3.0"), an approved brief is queued and starts after; nothing running is touched.
@@ -449,7 +451,7 @@ export class CodingDesk implements CodingStarter {
       `**Coding: ${label}** (brief ${row.briefId}, ${row.approvalId})`,
       `repo ${row.repoId} · base ${(row.baseCommit ?? "").slice(0, 7)}${from} · branch \`${row.branch}\`${topic ? ` · topic ${topic.topicId}` : ""}`,
       ...(setupLine ? [setupLine] : []),
-      "Reply to this message to talk to it.",
+      "Reply in this message's thread to talk to it.",
     ].join("\n");
     const sent = await this.#o.dmLine(header);
     if (!sent.ok) return this.#failed(row, `the owner's DM isn't reachable (${sent.reason})`);
@@ -1813,6 +1815,7 @@ export class CodingDesk implements CodingStarter {
   ): Promise<void> {
     const cardId = `${kind}:${row.worktreeId}${extra ? `:${extra}` : ""}`;
     const buttons = CARD_BUTTONS[kind];
+    const thread = row.sessionId ? sessionThread(this.#o.db, row.sessionId) : undefined;
     const r = await sendOwnerCard({
       db: this.#o.db,
       owner: this.#o.owner,
@@ -1823,8 +1826,17 @@ export class CodingDesk implements CodingStarter {
       now: () => this.#now(),
       render: (token) => this.#cardMessage(title, row, reasons, token, buttons),
       catchThrows: true,
+      // In the coding session's thread (owner decision 2026-12-13), once it has one the platform takes.
+      ...(thread && !thread.threadless ? { replyTo: thread.root, inThread: true } : {}),
     });
-    if (!r.ok) this.#log(`coding: ${kind} card not sent: ${r.reason ?? "no token"}`);
+    if (!r.ok) {
+      this.#log(`coding: ${kind} card not sent: ${r.reason ?? "no token"}`);
+      return;
+    }
+    // In its thread: one fixed line in the chat itself, so a card waiting for a tap isn't missed.
+    const now = row.sessionId ? sessionThread(this.#o.db, row.sessionId) : undefined;
+    if (thread && !thread.threadless && now && !now.threadless)
+      await this.#o.owner.send?.(cardInThreadLine(now.kind)).catch(() => undefined);
   }
 
   #cardMessage(
@@ -1936,7 +1948,10 @@ export class CodingDesk implements CodingStarter {
 
   // ---- Helpers ----
 
-  /** The coding episode's header: fushid's lines in it quote-reply it, so replies route to the session. */
+  /**
+   * The coding episode's header, the root of its thread (owner decision 2026-12-13): fushid's lines and cards
+   * go in that thread, so replies there route to the session.
+   */
   #root(sessionId: string): string | undefined {
     const s = getSession(this.#o.db, sessionId);
     return s ? getEpisode(this.#o.db, s.episodeId)?.rootMessageId : undefined;

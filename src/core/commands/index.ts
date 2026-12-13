@@ -253,10 +253,17 @@ export interface OwnerCommandsOptions {
    */
   fix?: FixOptions;
   /**
-   * `/fushi new` (safeguards §4 step 4): closes the chat's open conversations that read outside content, so
-   * the owner's next message starts a clean one; how many it closed.
+   * `/fushi new` (safeguards §4 step 4, owner decision 2026-12-13): ends the DM's main conversation, and
+   * closes the chat's earlier conversations that read outside content, so the owner's next message starts
+   * a clean one.
    */
   conversations?: {
+    /**
+     * Ends the DM's main conversation, marked or not (threads, coding sessions and job runs stay): whether
+     * one was open.
+     */
+    endConversation?(chatId: string, by: string): boolean;
+    /** Closes the chat's other conversations that read outside content (never a thread's): how many. */
     closeMarked(chatId: string, by: string): number;
     /** Skills management: closes those whose running process has other skills than the lock gives now. */
     closeStale?(chatId: string, by: string): number;
@@ -673,19 +680,22 @@ export class OwnerCommandHandler implements OwnerCommands {
   }
 
   /**
-   * `/fushi new`: our DM's conversations that read outside content are closed, so the next message starts a
-   * clean one (with the owner's own environment, the web and its grants: safeguards §4 step 4). It is a hard
-   * boundary (owner decision 2026-12-11): the chat's floor moves to now, so nothing from before it is read
-   * back into a conversation here (`chat_history`, a quote, a closed conversation's route), whatever it
+   * `/fushi new` (owner decision 2026-12-13): the DM's main conversation ends, marked or not, so the next
+   * message starts a new, clean one (with the owner's own environment, the web and its grants: safeguards §4
+   * step 4); a turn still running in it is stopped. Threads stay as they are, and so do coding sessions and
+   * job runs. Earlier conversations that read outside content close too (the DM's from before it was one
+   * conversation). It is a hard boundary (owner decision 2026-12-11): the chat's floor moves to now, so
+   * nothing from before it is read back into a conversation here (`chat_history`, a quote), whatever it
    * closed. Memory facts and topic entries keep their own marks. Under the owner's `whenMarked: keep` (owner
-   * decision 2026-12-13) the floor is still recorded, for a return to `restrict`, but limits nothing, and
-   * the answer says earlier messages stay readable.
+   * decision 2026-12-13) the floor is still recorded, for a return to `restrict`, but limits nothing, and the
+   * answer says earlier messages stay readable.
    */
   async #newConversation(c: Ctx): Promise<Done> {
     if (!this.#o.conversations) {
       await this.#say("Starting a new conversation isn't available.");
       return { outcome: "refused", refs: { reason: "no-conversations" } };
     }
+    const ended = this.#o.conversations.endConversation?.(c.event.chatId, c.event.senderId) === true;
     const n = this.#o.conversations.closeMarked(c.event.chatId, c.event.senderId);
     // Skills management: a conversation running with the skills it started with, before a change.
     const m = this.#o.conversations.closeStale?.(c.event.chatId, c.event.senderId) ?? 0;
@@ -699,23 +709,34 @@ export class OwnerCommandHandler implements OwnerCommands {
       by: c.event.senderId,
     });
     const them = (k: number) => (k === 1 ? "the conversation" : `${k} conversations`);
+    const stopped = "A turn still running there was stopped, and its scratch files are gone.";
+    const main = ended
+      ? `Ended the conversation here: your next message starts a new, clean one. ${stopped}`
+      : "";
     const marked =
       n > 0
-        ? `Closed ${them(n)} here that read outside content: your next message starts a clean one. A turn still running there was stopped, and its scratch files are gone.`
+        ? ended
+          ? `Also closed ${n === 1 ? "an earlier conversation" : `${n} earlier conversations`} here that read outside content.`
+          : `Closed ${them(n)} here that read outside content: your next message starts a clean one. ${stopped}`
         : "";
     const skills =
       m > 0
-        ? n > 0
+        ? ended || n > 0
           ? `Also closed ${them(m)} here that ran with the skills ${m === 1 ? "it" : "they"} started with before your skills change.`
           : `Closed ${them(m)} here that ran with the skills ${m === 1 ? "it" : "they"} started with before your skills change: your next message starts one with the skills the lock gives now.`
         : "";
-    const head =
-      n + m > 0
-        ? [marked, skills].filter((x) => x !== "").join(" ")
-        : "Nothing here read outside content, so no conversation was closed.";
+    const any = ended || n + m > 0;
+    const head = any
+      ? [main, marked, skills].filter((x) => x !== "").join(" ")
+      : "There was no conversation here to end: your next message starts a new one.";
     const floor = this.#o.conversations.historyKept?.() === true ? HISTORY_KEPT_LINE : FLOOR_LINE;
-    await this.#say(`${head} ${floor}${n + m > 0 ? " Coding sessions and job runs stay as they are." : ""}`);
-    return { outcome: "done", refs: { closed: n, ...(m > 0 ? { stale: m } : {}) } };
+    await this.#say(
+      `${head} ${floor}${any ? " Threads, coding sessions and job runs stay as they are." : ""}`,
+    );
+    return {
+      outcome: "done",
+      refs: { ...(ended ? { ended: true } : {}), closed: n, ...(m > 0 ? { stale: m } : {}) },
+    };
   }
 
   /**

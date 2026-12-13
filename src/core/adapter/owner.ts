@@ -49,7 +49,12 @@ export class OwnerDm {
    * Sends to the owner by ID (or into the known DM without `dmByPersonId`); records the DM if unknown.
    * `replyTo`: quote-reply one of the DM's messages, once the DM is known (by ID it goes as a plain send).
    */
-  async send(message: OutboundMessage, options?: SendOptions, replyTo?: string): Promise<SendOutcome> {
+  async send(
+    message: OutboundMessage,
+    options?: SendOptions,
+    replyTo?: string,
+    inThread?: boolean,
+  ): Promise<SendOutcome> {
     const known = this.chatId();
     const adapter = this.#o.adapter();
     let target: SendTarget = { kind: "dm", personId: this.#o.acl().owner.id };
@@ -57,7 +62,8 @@ export class OwnerDm {
       if (known === undefined) return { ok: false, reason: "owner-dm-unknown" };
       target = { kind: "chat", chatId: known };
     }
-    if (replyTo !== undefined && known !== undefined) target = { kind: "chat", chatId: known, replyTo };
+    if (replyTo !== undefined && known !== undefined)
+      target = { kind: "chat", chatId: known, replyTo, ...(inThread === true ? { inThread: true } : {}) };
     const r = await this.#o.out.send(target, message, options);
     if (r.ok && known === undefined) {
       const at = (this.#o.now ?? (() => new Date()))();
@@ -84,9 +90,10 @@ export class OwnerDm {
     build: (chatId: string) => OutboundMessage,
     options?: SendOptions,
     replyTo?: string,
+    inThread?: boolean,
   ): Promise<SendOutcome> {
     const known = this.chatId();
-    if (known !== undefined) return this.send(build(known), options, replyTo);
+    if (known !== undefined) return this.send(build(known), options, replyTo, inThread);
     const r = await this.send(build(CHAT_PENDING), options);
     if (!r.ok) return r;
     const e = await this.#o.out.edit(r.sent.chatId, r.sent.messageId, build(r.sent.chatId), {

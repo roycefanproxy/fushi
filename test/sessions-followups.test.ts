@@ -1232,9 +1232,9 @@ describe("sessions: follow-ups (docs/m0/walkthroughs/followups.md)", () => {
     void q;
   });
 
-  it("g: the owner's message while a call waits for the tap denies that call; the session reads both, nothing runs", async () => {
+  it("g: the owner's message while a call waits for the tap denies nothing: the card stays, the message waits, then goes in (owner decision 2026-12-13)", async () => {
     const h = harness();
-    const { q, sid } = await started(h, "e1", dm("clean up ~/old-build"));
+    const { q } = await started(h, "e1", dm("clean up ~/old-build"));
     q.emit(
       assistant([{ type: "tool_use", id: "t1", name: "Bash", input: { command: "rm -rf ~/old-build" } }]),
     );
@@ -1243,19 +1243,42 @@ describe("sessions: follow-ups (docs/m0/walkthroughs/followups.md)", () => {
     const a = h.approvals.list({ status: "pending" }, undefined, 10)[0]?.item;
     const keep = dm("keep the logs folder in it");
     assert.equal(h.mgr.deliver("e1", keep), "followup");
+    assert.equal(h.mgr.deliver("e1", dm("and the tmp folder")), "followup");
+    await settle(5);
+    const waiting = "Waiting on the card above. I'll get to this after you tap it.";
+    assert.equal(h.chat.texts().filter((t) => t === waiting).length, 1, "said once for the held burst");
+    assert.equal(h.approvals.get(a?.approvalId as string)?.status, "pending", "the card stays");
+    assert.equal(q.prompts.length, 1, "the message waits for the card");
+    // A tool hook meanwhile (another main-thread call) doesn't release it either.
+    await q.hook("PostToolUse", {
+      tool_name: "Read",
+      tool_input: { file_path: "/x/README.md" },
+      tool_use_id: "r1",
+      tool_response: "ok",
+    });
+    assert.equal(q.prompts.length, 1);
+    h.approvals.decide(a?.approvalId as string, a?.actionHash as string, "deny", "chat", "lark:owner");
     const d = await held;
     assert.equal(d.permissionDecision, "deny");
-    assert.equal(
-      d.permissionDecisionReason,
-      "The owner sent a new message instead of tapping: read it before trying again.",
-    );
-    assert.equal(q.prompts.length, 2, "released with the denial, before the hook answered");
+    assert.equal(q.prompts.length, 3, "released once the card was decided, before the hook answered");
     assert.match(promptText(q, 1), /keep the logs folder in it/);
-    const after = h.approvals.get(a?.approvalId as string);
-    assert.deepEqual([after?.status, after?.resolvedReason], ["denied", "owner_message"]);
-    const { outcomeLine } = await import("../src/core/approvals/desk.ts");
-    assert.equal(outcomeLine(after as NonNullable<typeof after>), "✗ Not run: you sent a new message");
-    void sid;
+    // The next card's held burst hears it again.
+    const again = q.pre("Bash", { command: "rm -rf ~/old-tmp" }, "t2");
+    await until(() => h.approvals.list({ status: "pending" }, undefined, 10).length === 1);
+    assert.equal(h.mgr.deliver("e1", dm("wait, not that one")), "followup");
+    await settle(5);
+    assert.equal(h.chat.texts().filter((t) => t === waiting).length, 2);
+    const b = h.approvals.list({ status: "pending" }, undefined, 10)[0]?.item;
+    h.approvals.decide(b?.approvalId as string, b?.actionHash as string, "deny", "chat", "lark:owner");
+    await again;
+    assert.deepEqual(
+      [
+        h.approvals.get(a?.approvalId as string)?.status,
+        h.approvals.get(a?.approvalId as string)?.resolvedReason,
+      ],
+      ["denied", undefined],
+      "the owner's tap decided it, not the message",
+    );
   });
 
   it("g.2′: a teammate's message to a group session whose call waits never denies it; it goes in once the tap answers", async () => {

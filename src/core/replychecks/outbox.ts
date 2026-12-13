@@ -7,26 +7,31 @@
 // fallback and the membership check before every send and edit. The `ack` reaction ("seen, working on it")
 // comes off again when its turn ends (`clearAcks`): best effort, a failed removal is logged and audited once
 // and never retried; an ack still on its way when its turn ended comes off as soon as it is sent.
-import type { OutboundMessage, SendTarget, Sent } from "../adapter/contract.ts";
+import { type OutboundMessage, type SendTarget, type Sent, THREAD_REFUSED } from "../adapter/contract.ts";
 import type { ChatOut } from "../adapter/membership.ts";
 import type { AuditLog } from "../audit/index.ts";
 import {
   type AckScope,
   acksInScope,
   acksWanted,
+  chatMessage,
   claimOutbox,
   countOutboxEdit,
   type Db,
   dropWaitingOutbox,
+  getEpisode,
   getSession,
   insertOutbox,
   isStopped,
+  laneLabel,
   markOutboxSent,
+  markThreadless,
   type OutboxOrigin,
   type OutboxRow,
   outboxRow,
   outboxSentMessage,
   pruneOutbox,
+  retargetOutbox,
   setOutboxStatus,
   setUnreact,
   waitingOutbox,
@@ -140,6 +145,11 @@ export class Outbox {
       });
       return { ok: false, reason: image };
     }
+    // A lane whose thread the platform refused (owner decision 2026-12-13): into the chat itself, labelled,
+    // with no new try at the thread.
+    const lane = this.#threadLane(target, o.episodeId);
+    if (lane?.ep.threadlessAt !== undefined)
+      ({ target, message } = this.#unthreaded(target, message, lane.ep.episodeId));
     // Safeguards §4: a closed template is recorded on its row from the template itself (`fixedLineOf`),
     // never from the text later, and the message is stored and sent without the mark.
     const fixedLine = fixedLineOf(message);
@@ -313,6 +323,53 @@ export class Outbox {
     return { resent, stale, stopped };
   }
 
+  /**
+   * The platform refused a thread for something that isn't a row (a progress card): its lane is marked
+   * threadless and audited, as a refused send's is.
+   */
+  threadRefused(chatId: string, replyTo: string, reason: string): void {
+    const lane = this.#threadLane({ kind: "chat", chatId, replyTo, inThread: true }, undefined);
+    if (!lane || !markThreadless(this.#o.db, lane.ep.episodeId, this.#now())) return;
+    this.#o.audit?.write({
+      actor: "fushid",
+      kind: "outbox.thread_refused",
+      decision: "unthreaded",
+      refs: { chatId, episodeId: lane.ep.episodeId, form: "progress" },
+      reason: reason.slice(0, 300),
+    });
+  }
+
+  /**
+   * The lane a send in a thread belongs to: the episode it was sent for, else the one of the message it
+   * replies to (a coding session's header, a thread's message).
+   */
+  #threadLane(
+    target: SendTarget,
+    episodeId: string | undefined,
+  ): { ep: NonNullable<ReturnType<typeof getEpisode>> } | undefined {
+    if (target.kind !== "chat" || !target.inThread || target.replyTo === undefined) return undefined;
+    const db = this.#o.db;
+    const id = episodeId ?? chatMessage(db, target.chatId, target.replyTo)?.episodeId;
+    const ep = id ? getEpisode(db, id) : undefined;
+    return ep ? { ep } : undefined;
+  }
+
+  /**
+   * A send meant for a thread, into the chat itself: no reply, no thread; a text that isn't one of fushid's
+   * closed templates opens with its lane's label (`[coding B12]`), FUSHI's own words, never a session's.
+   */
+  #unthreaded(
+    target: SendTarget,
+    message: OutboundMessage,
+    episodeId: string | undefined,
+  ): { target: SendTarget; message: OutboundMessage } {
+    const plain: SendTarget = target.kind === "chat" ? { kind: "chat", chatId: target.chatId } : target;
+    const label = episodeId ? laneLabel(this.#o.db, episodeId) : undefined;
+    if (!label || message.form !== "text" || fixedLineOf(message) !== undefined)
+      return { target: plain, message };
+    return { target: plain, message: { ...message, text: `[${label}] ${message.text}` } };
+  }
+
   /** Clean shutdown: deliveries from now on leave their rows `pending` for the next start. */
   close(): void {
     this.#closed = true;
@@ -340,6 +397,29 @@ export class Outbox {
       if (row.kind === "ack") void this.#unreact(row.outboxId, "turn ended before the ack was sent");
       return { ok: true, sent: r.sent, outboxId: row.outboxId };
     }
+    // The platform refused the thread (owner decision 2026-12-13): the lane is marked threadless, and the
+    // message goes into the chat itself, labelled with its lane, once.
+    const target = row.target as SendTarget;
+    if (r.reason.startsWith(THREAD_REFUSED) && target.kind === "chat" && target.inThread) {
+      const lane = this.#threadLane(target, row.episodeId);
+      const episodeId = lane?.ep.episodeId;
+      if (episodeId !== undefined && markThreadless(db, episodeId, at)) {
+        this.#o.audit?.write({
+          actor: row.sessionId ?? "fushid",
+          kind: "outbox.thread_refused",
+          decision: "unthreaded",
+          refs: { chatId: target.chatId, episodeId, outboxId: row.outboxId },
+          reason: r.reason.slice(0, 300),
+        });
+        this.#o.log?.(
+          `outbox: the platform refused the thread of ${episodeId} (${r.reason.slice(0, 200)}): its messages go into the chat itself from now on`,
+        );
+      }
+      const un = this.#unthreaded(target, row.payload as OutboundMessage, episodeId);
+      retargetOutbox(db, row.outboxId, un.target, withoutFixed(un.message), at);
+      const again = outboxRow(db, row.outboxId);
+      if (again) return this.#deliver(again, ["pending"]);
+    }
     if (r.reason === "adapter-not-running" && holds) {
       setOutboxStatus(db, row.outboxId, "pending", undefined, at);
     } else {
@@ -366,7 +446,14 @@ export function outboxChatPort(
           progress: {
             open: async (chatId, view, options) => {
               const r = await progress.openProgress(chatId, view, options);
-              return r.ok ? r.handle : undefined;
+              if (r.ok) return r.handle;
+              // The platform refused the thread (owner decision 2026-12-13): the lane is marked threadless
+              // and the card opens in the chat itself.
+              if (!r.reason.startsWith(THREAD_REFUSED) || !options?.replyTo) return undefined;
+              outbox.threadRefused(chatId, options.replyTo, r.reason);
+              const { replyTo: _, inThread: __, ...plain } = options;
+              const again = await progress.openProgress(chatId, view, plain);
+              return again.ok ? again.handle : undefined;
             },
             update: async (handle, view) => (await progress.updateProgress(handle, view)).ok,
             close: (handle, summary) => progress.closeProgress(handle, summary),
@@ -375,7 +462,11 @@ export function outboxChatPort(
       : {}),
     send: async (chatId, message, o) => {
       const r = await outbox.send(
-        { kind: "chat", chatId, ...(o.replyTo ? { replyTo: o.replyTo } : {}) },
+        {
+          kind: "chat",
+          chatId,
+          ...(o.replyTo ? { replyTo: o.replyTo, ...(o.inThread ? { inThread: true } : {}) } : {}),
+        },
         message,
         {
           origin: o.origin ?? "session",

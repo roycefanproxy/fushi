@@ -66,6 +66,7 @@ import {
   SendRefused,
   type SendTarget,
   type Sent,
+  ThreadRefused,
 } from "../../core/adapter/contract.ts";
 import {
   FORWARD_CAPS,
@@ -912,16 +913,18 @@ export class LarkAdapter implements ChatAdapter {
     if (target.replyTo !== undefined) {
       await this.#ensureInChat(target.replyTo, target.chatId);
       const replyTo = target.replyTo;
-      const res = await this.#call("reply", () =>
-        this.#o.sdk.client.im.v1.message.reply({
-          path: { message_id: toPlatform(replyTo) },
-          data: {
-            msg_type: rendered.msgType,
-            content: rendered.content,
-            reply_in_thread: target.inThread === true,
-            ...uuid,
-          },
-        }),
+      const res = await this.#threaded(target.inThread === true, () =>
+        this.#call("reply", () =>
+          this.#o.sdk.client.im.v1.message.reply({
+            path: { message_id: toPlatform(replyTo) },
+            data: {
+              msg_type: rendered.msgType,
+              content: rendered.content,
+              reply_in_thread: target.inThread === true,
+              ...uuid,
+            },
+          }),
+        ),
       );
       return res.data;
     }
@@ -1016,15 +1019,22 @@ export class LarkAdapter implements ChatAdapter {
     );
     const cardId = created.data?.card_id;
     if (!cardId) throw new AdapterError("create progress card: Lark returned no card ID");
-    const res = await this.#call("send progress card", () =>
-      this.#o.sdk.client.im.v1.message.create({
-        params: { receive_id_type: "chat_id" },
-        data: {
-          receive_id: chat,
-          msg_type: "interactive",
-          content: JSON.stringify({ type: "card", data: { card_id: cardId } }),
-        },
-      }),
+    const content = JSON.stringify({ type: "card", data: { card_id: cardId } });
+    // In a thread (the owner's DM's thread conversations and coding sessions): a reply in that thread.
+    const replyTo = options.replyTo;
+    if (replyTo !== undefined) await this.#ensureInChat(replyTo, chatId);
+    const res = await this.#threaded(replyTo !== undefined && options.inThread === true, () =>
+      this.#call("send progress card", () =>
+        replyTo !== undefined
+          ? this.#o.sdk.client.im.v1.message.reply({
+              path: { message_id: toPlatform(replyTo) },
+              data: { msg_type: "interactive", content, reply_in_thread: options.inThread === true },
+            })
+          : this.#o.sdk.client.im.v1.message.create({
+              params: { receive_id_type: "chat_id" },
+              data: { receive_id: chat, msg_type: "interactive", content },
+            }),
+      ),
     );
     const messageId = res.data?.message_id;
     if (!messageId) throw new AdapterError("send progress card: Lark returned no message ID");
@@ -2029,6 +2039,20 @@ export class LarkAdapter implements ChatAdapter {
    * When Lark refuses the access token (expired or revoked, as after hours offline), the cached token is
    * dropped and the same call made once more: the token, not the request, was what Lark refused.
    */
+  /**
+   * A post in a thread: Lark's refusal of the thread itself (the chat or the message takes no thread reply)
+   * is a ThreadRefused, so the core posts in the chat instead (owner decision 2026-12-13).
+   */
+  async #threaded<T>(inThread: boolean, fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } catch (err) {
+      if (inThread && err instanceof PermanentError && isThreadRefusal(err))
+        throw new ThreadRefused(err.message);
+      throw err;
+    }
+  }
+
   async #call<T extends { code?: number | undefined; msg?: string | undefined }>(
     what: string,
     fn: () => Promise<T>,
@@ -2069,6 +2093,16 @@ export class LarkAdapter implements ChatAdapter {
 }
 
 /** HTTP 4xx (but 408 and 429) won't get better by retrying; network errors and 5xx might. */
+/**
+ * Lark's codes for a reply that can't go in a thread: 230071 (the chat doesn't support replying in a thread)
+ * and 230072 (an aggregated message can't be replied to in a thread); and any refusal whose words name the
+ * thread, should the platform answer a one-to-one chat with another code.
+ */
+const THREAD_CODES: ReadonlySet<number> = new Set([230071, 230072]);
+function isThreadRefusal(err: PermanentError): boolean {
+  return (err.code !== undefined && THREAD_CODES.has(err.code)) || /thread|话题/i.test(err.message);
+}
+
 function describeFailure(what: string, err: unknown): AdapterError {
   const e = err as {
     response?: { status?: number; data?: { code?: number; msg?: string } };

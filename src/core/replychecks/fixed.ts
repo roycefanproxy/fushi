@@ -31,6 +31,18 @@ export const FIXED_LINES = {
   /** A quote-reply to a message from before the last `/fushi new`: routed without it (the router). */
   quoteBeforeNew:
     "You replied to a message from before /fushi new; I started fresh without it. Say what you need from it.",
+  /**
+   * A card needing the owner's tap that went into a side lane's thread (owner decision 2026-12-13): one line
+   * in the chat itself, so it isn't missed. One per kind of lane: nothing is filled in.
+   */
+  cardInThreadCoding: "A coding session needs your approval: see its thread.",
+  cardInThreadJob: "A job run needs your approval: see its thread.",
+  cardInThread: "A conversation in a thread needs your approval: see its thread.",
+  /**
+   * The owner wrote while a call waits on their card (owner decision 2026-12-13): the message waits for the
+   * tap; said once per held burst.
+   */
+  heldForCard: "Waiting on the card above. I'll get to this after you tap it.",
   /** A turn stopped at its time limit. */
   timeLimit: "Stopped: time limit.",
   /** What the asker reads once when background work outlives `sessions.backgroundLimitMinutes`. */
@@ -168,6 +180,13 @@ function fixedCardOf(m: Extract<OutboundMessage, { form: "approval" }>): FixedCa
 
 /** A closed template as a text message: the outbox records its ID on the row it sends it from. */
 export type FixedText = { form: "text"; text: string; fixed: FixedLineId };
+
+/** The "see its thread" line for a card in a lane's thread, by its kind. */
+export function cardInThreadLine(kind: "coding" | "job" | "thread"): FixedText {
+  return fixedText(
+    kind === "coding" ? "cardInThreadCoding" : kind === "job" ? "cardInThreadJob" : "cardInThread",
+  );
+}
 
 export function fixedText(id: FixedLineId): FixedText {
   return { form: "text", text: FIXED_LINES[id], fixed: id };

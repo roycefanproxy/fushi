@@ -93,6 +93,7 @@ import { migratedRegistry } from "./support/registry.ts";
 import {
   ALICE,
   AT,
+  current,
   DM,
   dm,
   finish,
@@ -851,6 +852,29 @@ describe("taint budget 5: Trust this, the owner vouches for an image or file the
     assert.equal(w.sent.length, 1, "no new card");
   });
 
+  it("marked again after Trust this, the conversation hears the notice again: it lost its capabilities again", async () => {
+    const w = trustWorld();
+    const { q, sid } = await started(w.h, "e1", dm("what's wrong in this graph?", image("om_img7")));
+    await finish(w.h, q, sid);
+    await w.settled();
+    const notices = () => w.h.chat.texts().filter((t) => t === markLine().text).length;
+    assert.equal(notices(), 1);
+    assert.equal(await tap(w), "accepted");
+    await until(() => q.closed);
+    // Clean again; then the conversation reads a page, which marks it, and it is restricted once more.
+    const next = await nextTurn(w.h, "e1", dm("now read this page"));
+    await next.hook("PostToolUse", {
+      tool_name: "WebFetch",
+      tool_input: { url: "https://blog.example.org/post" },
+      tool_use_id: "w9",
+      tool_response: "a page",
+    });
+    await finish(w.h, current(w.h, next, sid), sid);
+    await w.settled();
+    assert.equal(getSession(w.h.db, sid)?.outsideContent, true);
+    assert.equal(notices(), 2, "told again: once per time it is marked from clean");
+  });
+
   it("whenMarked: keep (owner decision 2026-12-13): the kept notice still offers Trust this; a tap unlocks the credentials", async () => {
     const w = trustWorld({ ownerDm: { whenMarked: "keep" } });
     const m = dm("what's wrong in this graph?", image("om_img_keep"));
@@ -1575,7 +1599,7 @@ describe("taint budget (owner decision 2026-12-11): a clean start after /fushi n
     await stillClean(w, C.q, C.sid);
   });
 
-  it("10, twin: a quote-reply to a message from after /fushi new goes back to its conversation, with the quote", async () => {
+  it("10, twin: a quote-reply to a message from after /fushi new keeps its quote, in the conversation", async () => {
     const w = dmWorld();
     w.fushiNew();
     const a = await w.owner("read https://blog.example.org/post for me");
@@ -1583,8 +1607,9 @@ describe("taint budget (owner decision 2026-12-11): a clean start after /fushi n
     await w.markedTurn(A.q, A.sid, "the page says hi");
     const quoted = w.idOf("the page says hi");
     const c = await w.owner("what did you mean by that?", { parent: quoted });
+    // The owner's DM is one conversation (owner decision 2026-12-13): the quote is context there.
     assert.ok(
-      c.r.kind === "continue" && c.r.method === "reply" && c.r.episodeId === A.ep,
+      c.r.kind === "continue" && c.r.method === "main" && c.r.episodeId === A.ep,
       JSON.stringify(c.r),
     );
     assert.ok(!w.fushiTexts().includes(FIXED_LINES.quoteBeforeNew));
@@ -1885,7 +1910,7 @@ describe("taint budget (owner decision 2026-12-13): under whenMarked: keep, /fus
     assert.ok(!w.fushiTexts().includes(markLine().text), "never the restricted notice");
   });
 
-  it("10, keep: a quote-reply to a message from before /fushi new keeps its quote and goes back to its conversation, with no fixed line", async () => {
+  it("10, keep: a quote-reply to a message from before /fushi new keeps its quote, as context in the new conversation, with no fixed line", async () => {
     const w = dmWorld({ ownerDm: KEEP });
     const a = await w.owner("read https://blog.example.org/post for me");
     const A = await w.session(a.r, a.before);
@@ -1893,10 +1918,8 @@ describe("taint budget (owner decision 2026-12-13): under whenMarked: keep, /fus
     w.fushiNew();
     const quoted = w.idOf("the page says hi");
     const c = await w.owner("what did you mean by that?", { parent: quoted });
-    assert.ok(
-      c.r.kind === "continue" && c.r.method === "reply" && c.r.episodeId === A.ep,
-      JSON.stringify(c.r),
-    );
+    // Context, never navigation (owner decision 2026-12-13): the conversation /fushi new closed stays closed.
+    assert.ok(c.r.kind === "new" && c.r.method === "main" && c.r.episodeId !== A.ep, JSON.stringify(c.r));
     const C = await w.session(c.r, c.before);
     const prompt = promptText(C.q);
     assert.match(prompt, /what did you mean by that\?/);

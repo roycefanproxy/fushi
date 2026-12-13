@@ -441,7 +441,13 @@ describe("topics (b): the same ID in two groups links them (T11 acceptance)", ()
       true,
     );
     const dm = episode(await h.send(DM, "what do we know so far on ALR-88123?"));
-    assert.equal(getEpisode(h.db, dm)?.topicId, "T1", "the DM joins an existing topic");
+    // The DM's conversation joins no topic by a key (owner decision 2026-12-13); the owner links it.
+    assert.equal(getEpisode(h.db, dm)?.topicId, undefined, "a key alone joins no topic");
+    const link = "this is the same issue as T1";
+    assert.ok(
+      h.linker.link(h.ctx(dm, { profile: "owner", ownerInDm: true, text: link }), { target: "T1" }).ok,
+    );
+    assert.equal(getEpisode(h.db, dm)?.topicId, "T1", "linked on the owner's word");
     assert.equal(
       h.linker.add(h.ctx(dm, { profile: "owner" }), {
         kind: "fact",
@@ -934,6 +940,10 @@ describe("topics (h): writing and reading the log", () => {
     ).message_id;
     assert.equal(h.linker.add(g, { kind: "decision", text: "x", by: alert }).ok, false, "never an alert's");
     const dm = episode(await h.send(DM, "anything new on ALR-1?"));
+    const link = "this is the same issue as T1";
+    assert.ok(
+      h.linker.link(h.ctx(dm, { profile: "owner", ownerInDm: true, text: link }), { target: "T1" }).ok,
+    );
     const owner = h.ctx(dm, { profile: "owner" });
     h.linker.add(owner, { kind: "fact", text: "owner-only finding" });
     assert.equal(h.linker.add(owner, { kind: "fact", text: "share this", class: "group_safe" }).ok, false);
@@ -1420,6 +1430,33 @@ describe("topics: what a session sees", () => {
     );
   });
 
+  it("a key pasted in the owner's DM joins its conversation to no topic; the session is told which topic it names", async () => {
+    const h = harness();
+    await h.send(O, "[P2] checkout 5xx ALR-77", { from: BOT });
+    await h.send(W, "ALR-77?", { from: BOB });
+    const main = episode(await h.send(DM, "can you look at ALR-77?"));
+    assert.equal(getEpisode(h.db, main)?.conversation, "main");
+    assert.equal(getEpisode(h.db, main)?.topicId, undefined, "no topic by a key appearing");
+    const sid = h.sessions.sessionOf(main)?.sessionId as string;
+    assert.ok(
+      h.sessions.notes.some(
+        (n) =>
+          n.sessionId === sid && /names a key of topic T1; this conversation isn't linked to it/.test(n.note),
+      ),
+      JSON.stringify(h.sessions.notes),
+    );
+    // A thread too.
+    const thread = episode(
+      await h.send(DM, "ALR-77 again", {
+        threadId: "lark:omt_k",
+        parentId: "lark:om_3",
+        rootId: "lark:om_3",
+      }),
+    );
+    assert.equal(getEpisode(h.db, thread)?.conversation, "thread");
+    assert.equal(getEpisode(h.db, thread)?.topicId, undefined);
+  });
+
   it("a resolved topic hints at its open related topics in the DM; nothing cascades", async () => {
     const h = harness();
     await h.send(O, "[P2] alert ALR-1", { from: BOT });
@@ -1427,9 +1464,26 @@ describe("topics: what a session sees", () => {
     const dm = episode(await h.send(DM, "plan the follow-up work"));
     await h.send(DM, "track this as a project: follow-up");
     await h.send(DM, "P1 is a follow-up of T1");
-    const ok = await h.send(DM, "anything new on ALR-1?");
+    // In the conversation that is P1's, a key of T1 links nothing: the DM is one conversation (owner
+    // decision 2026-12-13), so it says nothing about the two being one incident.
+    const same = episode(await h.send(DM, "how does ALR-1 bear on it?"));
+    assert.equal(same, dm);
+    assert.equal(getEpisode(h.db, dm)?.topicId, "P1");
+    assert.equal(topicStore.getTopic(h.db, "P1")?.mergedInto, undefined);
+    assert.equal(topicStore.getTopic(h.db, "T1")?.mergedInto, undefined);
+    // A thread about the alert, which the owner links to T1 (a key alone links nothing).
+    const ok = await h.send(DM, "anything new on ALR-1?", {
+      threadId: "lark:omt_alr",
+      parentId: "lark:om_3",
+      rootId: "lark:om_3",
+    });
     const dm2 = episode(ok);
-    void dm;
+    assert.equal(getEpisode(h.db, dm2)?.topicId, undefined);
+    const link = "this is the same issue as T1";
+    assert.ok(
+      h.linker.link(h.ctx(dm2, { profile: "owner", ownerInDm: true, text: link }), { target: "T1" }).ok,
+    );
+    assert.equal(getEpisode(h.db, dm2)?.topicId, "T1");
     const r = h.linker.add(h.ctx(dm2, { profile: "owner" }), {
       kind: "status",
       status: "resolved",

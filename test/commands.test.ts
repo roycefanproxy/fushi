@@ -234,6 +234,9 @@ function setup(o: { logins?: LoginConfig[]; controls?: boolean; historyKept?: bo
   const stickerAsks: Array<{ chatId: string; parentId?: string }> = [];
   let aclChanges = 0;
   const closedMarked: Array<[string, string]> = [];
+  // Owner decision 2026-12-13: whether each `/fushi new` finds the DM's main conversation open, and the calls.
+  const mainOpen: boolean[] = [];
+  const ended: Array<[string, string]> = [];
   // Skills management: how many conversations each `/fushi new` finds running with old skills.
   const staleSkills: number[] = [];
   // Skills management: what `/fushi skills …` reached, and a long answer in two messages.
@@ -311,8 +314,13 @@ function setup(o: { logins?: LoginConfig[]; controls?: boolean; historyKept?: bo
       dropped: [{ name: "GITHUB_TOKEN", reason: "secret-like name" }],
     }),
     aclChanged: () => aclChanges++,
-    // Safeguards §4 step 4: `/fushi new` closes the DM's conversations that read outside content.
+    // Owner decision 2026-12-13: `/fushi new` ends the DM's main conversation; safeguards §4 step 4: and
+    // closes the DM's other conversations that read outside content.
     conversations: {
+      endConversation: (chatId, by) => {
+        ended.push([chatId, by]);
+        return mainOpen.shift() ?? false;
+      },
       closeMarked: (chatId, by) => {
         closedMarked.push([chatId, by]);
         return closedMarked.length === 1 ? 2 : 0;
@@ -508,6 +516,8 @@ function setup(o: { logins?: LoginConfig[]; controls?: boolean; historyKept?: bo
     voice: () => voice,
     aclChanges: () => aclChanges,
     closedMarked,
+    mainOpen,
+    ended,
     staleSkills,
     skillsCalls,
     setNow: (d: Date) => {
@@ -2177,17 +2187,20 @@ describe("owner commands: g. memory, jobs, saved, voice, stickers", () => {
     assert.equal((await s.owner("/fushi env extra")).said.length, 1);
   });
 
-  it("/fushi new closes our conversations that read outside content, so the next message starts clean", async () => {
+  it("/fushi new ends the conversation, marked or not, and closes earlier ones that read outside content", async () => {
     const s = setup();
-    const first = (await s.owner("/fushi new")).said.join("\n");
-    assert.match(
-      first,
-      /^Closed 2 conversations here that read outside content: your next message starts a clean one/,
-    );
+    s.mainOpen.push(true);
+    assert.deepEqual((await s.owner("/fushi new")).said, [
+      `Ended the conversation here: your next message starts a new, clean one. A turn still running there was stopped, and its scratch files are gone. Also closed 2 earlier conversations here that read outside content. ${FLOOR_LINE} Threads, coding sessions and job runs stay as they are.`,
+    ]);
     assert.equal(
       (await s.owner("/fushi new")).said[0],
-      `Nothing here read outside content, so no conversation was closed. ${FLOOR_LINE}`,
+      `There was no conversation here to end: your next message starts a new one. ${FLOOR_LINE}`,
     );
+    assert.deepEqual(s.ended, [
+      [DM, OWNER],
+      [DM, OWNER],
+    ]);
     assert.deepEqual(s.closedMarked, [
       [DM, OWNER],
       [DM, OWNER],
@@ -2201,7 +2214,13 @@ describe("owner commands: g. memory, jobs, saved, voice, stickers", () => {
     s.staleSkills.push(0);
     assert.equal(
       (await s.owner("/fushi new")).said[0],
-      `Nothing here read outside content, so no conversation was closed. ${FLOOR_LINE}`,
+      `There was no conversation here to end: your next message starts a new one. ${FLOOR_LINE}`,
+    );
+    // Only the conversation, clean: it ends all the same.
+    s.mainOpen.push(true);
+    assert.equal(
+      (await s.owner("/fushi new")).said[0],
+      `Ended the conversation here: your next message starts a new, clean one. A turn still running there was stopped, and its scratch files are gone. ${FLOOR_LINE} Threads, coding sessions and job runs stay as they are.`,
     );
     assert.match((await s.owner("/fushi help new")).said.join("\n"), /\/fushi new/);
   });
@@ -2245,9 +2264,10 @@ describe("owner commands: g. memory, jobs, saved, voice, stickers", () => {
     const s = setup({ historyKept: true });
     await s.msg({ id: "early", chat: "dm", sender: "owner", text: "a question from before" });
     s.setNow(new Date(NOW.getTime() + MIN));
+    s.mainOpen.push(true);
     const said = (await s.owner("/fushi new")).said;
     assert.deepEqual(said, [
-      `Closed 2 conversations here that read outside content: your next message starts a clean one. A turn still running there was stopped, and its scratch files are gone. ${HISTORY_KEPT_LINE} Coding sessions and job runs stay as they are.`,
+      `Ended the conversation here: your next message starts a new, clean one. A turn still running there was stopped, and its scratch files are gone. Also closed 2 earlier conversations here that read outside content. ${HISTORY_KEPT_LINE} Threads, coding sessions and job runs stay as they are.`,
     ]);
     assert.ok(!said.join("\n").includes(FLOOR_LINE));
     assert.deepEqual(s.closedMarked, [[DM, OWNER]]);
@@ -2279,7 +2299,7 @@ describe("owner commands: g. memory, jobs, saved, voice, stickers", () => {
     assert.deepEqual(floored.ok ? floored.entries.map((e) => e.text) : floored, ["a question from after"]);
     assert.equal(
       (await s.owner("/fushi new")).said[0],
-      `Nothing here read outside content, so no conversation was closed. ${HISTORY_KEPT_LINE}`,
+      `There was no conversation here to end: your next message starts a new one. ${HISTORY_KEPT_LINE}`,
     );
   });
 

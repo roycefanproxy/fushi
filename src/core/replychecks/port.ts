@@ -10,8 +10,10 @@ import type {
 } from "../adapter/contract.ts";
 
 export interface ChatSendOptions {
-  /** Quote-reply this message (groups). */
+  /** Quote-reply this message (groups; a thread of the owner's DM, with `inThread`). */
   replyTo?: string;
+  /** Post the reply in `replyTo`'s thread (a thread conversation of the owner's DM, owner decision 2026-12-13). */
+  inThread?: boolean;
   sessionId: string;
   episodeId?: string;
   /** `session` for the session's own messages, `fushid` for fushid's lines in the session's chat. */

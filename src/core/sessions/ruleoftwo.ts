@@ -59,16 +59,18 @@ export function restartRefusal(source: string | undefined, kept = false): string
  * why. The owner's request still stands.
  */
 export function restartedInput(source: string | undefined): string {
-  return `[fushid] This conversation read outside content (${source ?? "outside content"}), so FUSHI restarted it with outside-content limits: no network, no web tools (WebFetch, WebSearch: for web research, call \`research\` with the owner's own messages), folder grants paused (write only in your own scratch folder), and nothing goes out from it on its own (post_to_group, a group-safe topic entry, a job for a group; research questions you write go to the owner on one card first). A call cut by the restart didn't run. Carry on with the owner's request within these limits; what should go out, write as your reply, exactly as it should appear.`;
+  return `[fushid] Only your process was restarted, not this conversation: its history carries on as it was. This conversation read outside content (${source ?? "outside content"}), so the new process has outside-content limits: no network, no web tools (WebFetch, WebSearch: for web research, call \`research\` with the owner's own messages), folder grants paused (write only in your own scratch folder), and nothing goes out from it on its own (post_to_group, a group-safe topic entry, a job for a group; research questions you write go to the owner on one card first). A call cut by the restart didn't run. The owner gets FUSHI's own notice about the limits: don't mention the restart or explain it. Carry on with the owner's request within these limits; what should go out, write as your reply, exactly as it should appear.`;
 }
 
 /**
  * What a kept owner session's restarted process is told as the turn carries on in it (owner decision
- * 2026-12-13, the owner's `sessions.ownerDm.whenMarked: keep` with its credentials locked): what changed,
- * what still works, and what doesn't go out on its own. The owner's request still stands.
+ * 2026-12-13, the owner's \`sessions.ownerDm.whenMarked: keep\` with its credentials locked): what changed,
+ * what still works, and what doesn't go out on its own. The owner's request still stands. Its first line says
+ * only the process restarted, and not to mention it: the owner is told nothing about it (a session once
+ * blamed "FUSHI restarted this chat" for a gap it then invented).
  */
 export function keptRestartedInput(source: string | undefined): string {
-  return `[fushid] This conversation read outside content (${source ?? "outside content"}), so FUSHI restarted it with the owner's credentials locked (no keychain file, SSH private key or token file). Don't try to reach the owner's Keychain or logins another way. A call cut by the restart didn't run. The web, the shell network and folder grants still work, and so do config, pack and skill change requests, each on the owner's card. Nothing goes out from it on its own: post_to_group, a group-safe topic entry and a job for a group are refused (write what should go out as your reply, exactly as it should appear), and research questions you write and memory writes go to the owner on a card first. Carry on with the owner's request.`;
+  return `[fushid] Only your process was restarted, not this conversation: its history carries on as it was. This conversation read outside content (${source ?? "outside content"}), so the new process has the owner's credentials locked (no keychain file, SSH private key or token file). Don't try to reach the owner's Keychain or logins another way. A call cut by the restart didn't run. The web, the shell network and folder grants still work, and so do config, pack and skill change requests, each on the owner's card. Nothing goes out from it on its own: post_to_group, a group-safe topic entry and a job for a group are refused (write what should go out as your reply, exactly as it should appear), and research questions you write and memory writes go to the owner on a card first. The owner isn't told about the restart: don't mention it or explain it. Carry on with the owner's request.`;
 }
 
 /**

@@ -35,6 +35,7 @@ export interface OwnerCardSender {
     build: (chatId: string) => OutboundMessage,
     options?: undefined,
     replyTo?: string,
+    inThread?: boolean,
   ): Promise<{ ok: boolean; sent?: CardPlace; reason?: string }>;
 }
 
@@ -72,6 +73,11 @@ export interface SendOwnerCard {
   catchThrows?: boolean;
   /** The DM message the card quote-replies (what it is about), once the owner's DM is known. */
   replyTo?: string;
+  /**
+   * Post it in `replyTo`'s thread (a coding session's or a thread conversation's card, owner decision
+   * 2026-12-13).
+   */
+  inThread?: boolean;
   /** Where the card landed, once its token is bound to it: saved on the feature's row. */
   onSent?: (sent: CardPlace) => void;
   audit?: OwnerCardAudit;
@@ -99,7 +105,11 @@ export async function sendOwnerCard(o: SendOwnerCard): Promise<OwnerCardSent> {
     return o.render(last.token);
   };
   const send = () =>
-    o.replyTo === undefined ? o.owner.sendCard(build) : o.owner.sendCard(build, undefined, o.replyTo);
+    o.replyTo === undefined
+      ? o.owner.sendCard(build)
+      : o.inThread === true
+        ? o.owner.sendCard(build, undefined, o.replyTo, true)
+        : o.owner.sendCard(build, undefined, o.replyTo);
   let r: Awaited<ReturnType<OwnerCardSender["sendCard"]>>;
   if (o.catchThrows)
     try {

@@ -1,9 +1,9 @@
 // The session manager's follow-ups (manager.ts, docs/m0/walkthroughs/followups.md): the Gate deciding
-// whether a message joins the running turn, its input, the owner's message denying a held call (Q4), the
-// session reading one, and each one's outcome at the turn's end (§2.8). The release into the input (§2.2)
+// whether a message joins the running turn (one for a turn waiting on the owner's card waits until it is
+// decided: owner decision 2026-12-13, reversing Q4), its input, the session reading one, and each one's outcome at the turn's end (§2.8). The release into the input (§2.2)
 // stays in manager.ts. Each takes the manager's options as the narrow slice below, and its clock where it
 // reads the time.
-import type { InboundReason, SessionProfile, SessionRow } from "../registry/index.ts";
+import type { InboundReason, SessionRow } from "../registry/index.ts";
 import { markFollowupSeen, untakeInbound } from "../registry/index.ts";
 import { auditFollowup } from "./manager-audit.ts";
 import { unseen } from "./manager-chat.ts";
@@ -68,29 +68,14 @@ export function followUp(
   };
   t.followups.push(f);
   compose(o, live, row, f);
-  t.progress?.followUp(`↳ your ${when} message: read at the next step`);
-  denyHeld(o, live, row.profile, t);
-  return true;
-}
-
-/**
- * Q4: the owner's own message while a main-thread call waits for their tap denies that call; words never
- * approve. The follow-up goes in with the denial, before the hook answers. Never in a group. Called when
- * a follow-up arrives and when a call starts waiting (the message may have come first).
- */
-export function denyHeld(o: FollowupOptions, live: Live, profile: SessionProfile, t: Turn): void {
-  if (t.approvals.size === 0 || inGroup(profileDef(profile)) || live.turn !== t) return;
-  const owner = t.followups.find(
-    (f) =>
-      f.state === "waiting" &&
-      f.message.senderIsOwner &&
-      f.message.alert !== true &&
-      f.message.chatKind === "dm",
+  // Owner decision 2026-12-13 (reversing Q4): a message never denies a call waiting on the owner's card; it
+  // waits until the card is decided (or expires), and goes in at the hook that answers the call.
+  t.progress?.followUp(
+    t.approvals.size > 0
+      ? `↳ your ${when} message: read once the card is decided`
+      : `↳ your ${when} message: read at the next step`,
   );
-  if (!owner) return;
-  for (const id of [...t.approvals])
-    if (!o.approvals.supersede(id, "owner_message", owner.message.sender))
-      o.writeGrants?.supersede(id, "owner_message", owner.message.sender);
+  return true;
 }
 
 /**

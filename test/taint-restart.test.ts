@@ -373,7 +373,7 @@ describe("what taint changes: the restart at the mark (safeguards §4 step 4)", 
 });
 
 describe("what taint changes: the owner hears it exactly once", () => {
-  it("a session started marked says so at its first turn's end, once", async () => {
+  it("a session started marked says so at its first turn's end, once per conversation (owner decision 2026-12-13)", async () => {
     const h = harness();
     // The episode's earlier session read outside content: a new one of the episode starts marked.
     const { q, sid } = await started(
@@ -391,10 +391,21 @@ describe("what taint changes: the owner hears it exactly once", () => {
     q2.emit(success());
     await until(() => getSession(h.db, sid2)?.turn === "finished");
     await settle();
-    assert.equal(
-      h.chat.texts().filter((t) => t.startsWith("This conversation read outside content")).length,
-      2,
-    );
+    const told = () =>
+      h.chat.texts().filter((t) => t.startsWith("This conversation read outside content")).length;
+    assert.equal(told(), 1, "the conversation heard it with its first session");
+    // Another conversation hears it too.
+    const sid3 = h.mgr.start({
+      episodeId: "e2",
+      chatId: DM,
+      profile: "owner",
+      first: [dm("look at this", { quoted: { sender: ALICE, senderIsOwner: false, text: "y" } })],
+    });
+    await until(() => h.sdk.queries.length >= 3 && (h.sdk.last.prompts.length ?? 0) > 0);
+    h.sdk.last.emit(init("sdk-e2"), success());
+    await until(() => getSession(h.db, sid3)?.turn === "finished");
+    await settle();
+    assert.equal(told(), 2);
   });
 
   it("a turn that starts over at the restart (its process never named its conversation) still says it", async () => {

@@ -118,7 +118,6 @@ import { resolvedProgram } from "../core/process/programs.ts";
 import { ShellEnv } from "../core/process/shellenv.ts";
 import { EventHub } from "../core/protocol/hub.ts";
 import {
-  chatMessage,
   type Db,
   fingerprint,
   fingerprintKey,
@@ -131,7 +130,6 @@ import {
   type OpenEvent,
   queuedForSession,
   recordAdapter,
-  recordChatMessage,
   schemaFloor,
   setUnreact,
   stickerKnown,
@@ -193,6 +191,7 @@ import {
 } from "../core/workspace/index.ts";
 import { Workspace } from "../core/workspace/workspace.ts";
 import { adapterNames, type Modules, neverPassedOf, pickAdapter } from "./adapters.ts";
+import { codingDmLine } from "./coding-lines.ts";
 import { type Console, chatDirectory, reportControls, wireConsole } from "./console.ts";
 import { evalRuns } from "./evals.ts";
 import { checkLaunchAgent } from "./launchagent.ts";
@@ -997,9 +996,11 @@ export function compose(o: ComposeOptions): Fushid {
     },
     // T19: `/fushi stats [last]`.
     stats: { command: (a) => s.usageReports.command(a) },
-    // Safeguards §4 step 4: `/fushi new` closes our DM's conversations that read outside content; skills
-    // management: also those still running with the skills they started with before a change.
+    // Owner decision 2026-12-13: `/fushi new` ends our DM's main conversation; safeguards §4 step 4: and closes
+    // the other conversations that read outside content; skills management: also those still running with the
+    // skills they started with before a change. Threads stay.
     conversations: {
+      endConversation: (chatId, by) => s.router.endConversation(chatId, by),
       closeMarked: (chatId, by) => s.router.closeMarked(chatId, by),
       closeStale: (chatId, by) => s.router.closeStaleSkills(chatId, by, (id) => s.sessions.skillsChanged(id)),
       // Owner decision 2026-12-13: under `sessions.ownerDm.whenMarked: keep` the floor limits no read.
@@ -2452,33 +2453,8 @@ function sessionsAndRouting(
     log,
   });
   notices.on("approval.outcome", ({ sessionId, note }) => sessions.addNote(sessionId, note));
-  // T12: the coding desk. Its lines in the owner's DM quote-reply the coding episode's header where given,
-  // and are recorded with that episode, so a reply to one reaches the coding session.
-  const dmLine = async (text: string, replyTo?: string) => {
-    const chatId = ownerDm.chatId();
-    const r =
-      chatId === undefined
-        ? await ownerDm.send({ form: "text", text })
-        : await outbox.send(
-            { kind: "chat", chatId, ...(replyTo ? { replyTo } : {}) },
-            { form: "text", text },
-            { origin: "fushid" },
-          );
-    if (r.ok && replyTo) {
-      const episodeId = chatMessage(db, r.sent.chatId, replyTo)?.episodeId;
-      if (episodeId)
-        recordChatMessage(db, {
-          chatId: r.sent.chatId,
-          messageId: r.sent.messageId,
-          episodeId,
-          sender: "fushi",
-          fromFushi: true,
-          sentAt: new Date(),
-          text,
-        });
-    }
-    return r.ok ? { ok: true as const, sent: r.sent } : { ok: false as const, reason: r.reason };
-  };
+  // T12: the coding desk's lines in the owner's DM, in the coding session's thread where given (./coding-lines.ts).
+  const dmLine = codingDmLine({ db, ownerDm, outbox });
   const coding = new CodingDesk({
     db,
     hub,

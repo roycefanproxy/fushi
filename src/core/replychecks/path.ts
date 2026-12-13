@@ -106,6 +106,13 @@ export interface TurnInfo {
   voiceOff: boolean;
   /** The turn's last message: quote-replied in groups, the default target of a reaction. */
   replyTo?: string;
+  /**
+   * The turn's sends go in a thread of the owner's DM (owner decision 2026-12-13): a thread conversation's
+   * (to the turn's latest message, `toLatest`), or a coding session's or a job run's own thread (to its root,
+   * its first message). `root` is read at each send: a job run's first message becomes its root, and goes
+   * into the chat itself while there is none.
+   */
+  thread?: { root: () => string | undefined; toLatest?: boolean; threadless?: () => boolean };
   /** Mentioned in a group reply (never an alert source). */
   asker?: string;
   /**
@@ -562,6 +569,7 @@ export class TurnOut {
               episodeId: this.info.episodeId,
               origin: "session",
               gapMs: this.#o.config().minGapMs,
+              ...this.#target(false),
               ...this.#origin(),
             },
           ),
@@ -609,6 +617,7 @@ export class TurnOut {
       sessionId: this.info.sessionId,
       episodeId: this.info.episodeId,
       origin: "fushid",
+      ...this.#target(false),
     });
     if (!r.ok) this.#o.log?.(`session ${this.info.sessionId}: the posted card's copy not sent: ${r.reason}`);
     else this.#shown();
@@ -661,7 +670,8 @@ export class TurnOut {
         sessionId: this.info.sessionId,
         episodeId: this.info.episodeId,
         origin: "fushid",
-        ...(o.replyTo ? { replyTo: o.replyTo } : {}),
+        // In a thread of the owner's DM, its lines go in the thread too.
+        ...(this.info.thread ? this.#target(false) : o.replyTo ? { replyTo: o.replyTo } : {}),
         ...this.#origin(),
       },
     );
@@ -716,6 +726,7 @@ export class TurnOut {
           episodeId: this.info.episodeId,
           origin: "session",
           gapMs: this.#o.config().minGapMs,
+          ...this.#target(false),
         },
       );
       if (!r.ok) this.#o.log?.(`session ${this.info.sessionId}: sticker not sent: ${r.reason}`);
@@ -762,7 +773,7 @@ export class TurnOut {
       episodeId: this.info.episodeId,
       origin: "session",
       gapMs: this.#o.config().minGapMs,
-      ...(group && this.info.replyTo ? { replyTo: this.info.replyTo } : {}),
+      ...this.#target(group),
       ...this.#origin(),
     });
     if (!r.ok) {
@@ -801,6 +812,29 @@ export class TurnOut {
    * owner's own (`ownerInstruction`, set by the session manager from the ACL decision, never an alert). The
    * only sends a `post_only` group takes (the owner's `post_to_group`, replies to the owner's @mention there).
    */
+  /**
+   * Where a send in the turn's chat goes: a quote-reply of the turn's last message in a group, a reply in
+   * the thread of a thread conversation of the owner's DM, else just into the chat.
+   */
+  #target(group: boolean): { replyTo?: string; inThread?: true } {
+    const th = this.info.thread;
+    if (th) {
+      const to = (th.toLatest ? this.info.replyTo : undefined) ?? th.root();
+      if (to) return { replyTo: to, inThread: true };
+      return {};
+    }
+    const to = this.info.replyTo;
+    return group && to ? { replyTo: to } : {};
+  }
+
+  /**
+   * Where the turn's progress card goes: its thread, if the turn's sends go in one the platform hasn't
+   * refused, else the chat itself (sends are sent for the thread anyway: the outbox labels them in the chat).
+   */
+  threadTarget(): { replyTo?: string; inThread?: true } {
+    return this.info.thread && this.info.thread.threadless?.() !== true ? this.#target(false) : {};
+  }
+
   #origin(): { ownerInstructed?: boolean } {
     if (this.info.ownerInstruction === true) return { ownerInstructed: this.info.ownerInstruction };
     // T13: a job or follow-up the owner set up counts as the owner's instruction for its own chat.
@@ -824,6 +858,7 @@ export class TurnOut {
       episodeId: this.info.episodeId,
       origin: "session",
       gapMs: this.#o.config().minGapMs,
+      ...this.#target(false),
       ...this.#origin(),
     });
     if (r.ok && m.form === "text") this.lastText = m.text;
@@ -971,7 +1006,7 @@ export class TurnOut {
         episodeId: this.info.episodeId,
         origin: "session",
         gapMs: this.#o.config().minGapMs,
-        ...(group && this.info.replyTo ? { replyTo: this.info.replyTo } : {}),
+        ...this.#target(group),
         ...this.#origin(),
       }),
     );

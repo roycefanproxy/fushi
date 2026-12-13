@@ -147,6 +147,11 @@ describe("coding (b): an approved brief becomes a coding session and a draft MR;
     assert.equal(await git(["-C", row.path, "rev-parse", "--abbrev-ref", "HEAD"]), row.branch);
     // The header in the owner's DM, the episode rooted at it and linked to the topic.
     const header = w.owner.sent[0];
+    assert.match(
+      header?.message.form === "text" ? header.message.text : "",
+      /Reply in this message's thread to talk to it\./,
+      "its header roots its thread (owner decision 2026-12-13)",
+    );
     assert.ok(header?.message.form === "text");
     assert.match(header.message.text, /\*\*Coding: checkout retry timeout/);
     assert.match(header.message.text, new RegExp(`brief ${briefId}, a-${briefId}`));

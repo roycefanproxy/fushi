@@ -90,3 +90,31 @@ class SlotNotices implements OnceNotices {
     } catch {}
   }
 }
+
+/**
+ * The outside-content notice once per conversation (owner decision 2026-12-13): an episode's latest
+ * `session.mark_notice` row says whether its notice went out (`told`), whichever of its sessions, processes or
+ * restarts sent it, or the conversation was made clean again since (`cleared`, the owner's Trust this). A new
+ * conversation (after `/fushi new`) is another episode, so it hears it again.
+ */
+export const MARK_NOTICE_KIND = "session.mark_notice";
+
+/** Whether the episode's outside-content notice went out since it was last clean (its latest row says `told`). */
+export function markNoticeTold(db: Db, episodeId: string): boolean {
+  const r = db
+    .prepare(
+      `SELECT decision FROM audit WHERE kind = ? AND json_extract(refs, '$.episodeId') = ? ORDER BY audit_id DESC LIMIT 1`,
+    )
+    .get(MARK_NOTICE_KIND, episodeId) as { decision: string } | undefined;
+  return r?.decision === "told";
+}
+
+/** The conversation is clean again (the owner's Trust this): its next mark is told again. */
+export function clearMarkNotice(audit: Pick<AuditLog, "write">, episodeId: string, sessionId: string): void {
+  audit.write({
+    actor: sessionId,
+    kind: MARK_NOTICE_KIND,
+    decision: "cleared",
+    refs: { sessionId, episodeId },
+  });
+}

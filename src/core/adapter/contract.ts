@@ -713,6 +713,10 @@ export interface ProgressSummary {
 export interface ProgressOptions {
   /** The Stop button's token (purpose `stop`, the session's ID): only the owner's click counts. */
   stop?: CardToken;
+  /** Reply to this message of the chat with the card (capability `threads` for `inThread`). */
+  replyTo?: string;
+  /** Post the card in `replyTo`'s thread. */
+  inThread?: boolean;
 }
 
 /** One open progress card, as `openProgress` returned it; `ref` is the adapter's own (opaque to the core). */
@@ -1063,6 +1067,18 @@ export interface AdapterInit {
 export class SendRefused extends Error {
   override name = "SendRefused";
 }
+
+/**
+ * The platform refused to post in a thread (`SendTarget.inThread`, `ProgressOptions.inThread`): the chat or
+ * the message doesn't take thread replies. The core then posts in the chat itself (owner decision
+ * 2026-12-13: a side lane that can't have its thread).
+ */
+export class ThreadRefused extends SendRefused {
+  override name = "ThreadRefused";
+}
+
+/** A send's outcome reason for a thread refusal (ChatOut's): what the outbox falls back on. */
+export const THREAD_REFUSED = "thread-refused";
 
 /** The platform failed or refused; the message never holds a secret value. */
 export class AdapterError extends Error {

@@ -31,7 +31,8 @@ import type { ResolvedRepo } from "../config/schema.ts";
 import type { ToolResult } from "../manifests/run.ts";
 import type { ToolSpec } from "../manifests/schema.ts";
 import { HandlerError } from "../protocol/server.ts";
-import type { Db } from "../registry/index.ts";
+import { type Db, sessionThread } from "../registry/index.ts";
+import { cardInThreadLine } from "../replychecks/fixed.ts";
 import { parseInstall } from "../sessions/install.ts";
 import { Serial } from "../util/serial.ts";
 import { type Brief, type BriefAction, CHANGE_HELP, changeBrief, parseBrief } from "./brief.ts";
@@ -445,6 +446,7 @@ export class ApprovalDesk {
     if (current?.status !== "pending") return;
     if (current.kind === "job" && (await this.#sendJobToGroup(current))) return;
     const ttlMs = Math.max(0, Date.parse(current.expiresAt) - this.#now().getTime());
+    const thread = current.sessionId ? sessionThread(this.#o.db, current.sessionId) : undefined;
     const r = await sendOwnerCard({
       db: this.#o.db,
       owner: this.#o.owner,
@@ -456,13 +458,22 @@ export class ApprovalDesk {
       now: () => this.#now(),
       render: (token) => this.#cardMessage(current, token),
       catchThrows: true,
+      // A coding session's (or a thread conversation's) card goes in its thread (owner decision 2026-12-13).
+      ...(thread && !thread.threadless ? { replyTo: thread.root, inThread: true } : {}),
       audit: {
         log: this.#o.audit,
         kind: "approval.card",
         sent: { decision: "sent", refs: (sent) => ({ approvalId: a.approvalId, messageId: sent.messageId }) },
       },
     });
-    if (!r.ok) this.#owed(current, r.reason ?? "no token");
+    if (!r.ok) {
+      this.#owed(current, r.reason ?? "no token");
+      return;
+    }
+    // In its thread (the platform took the thread): one fixed line in the chat itself, so it isn't missed.
+    const now = current.sessionId ? sessionThread(this.#o.db, current.sessionId) : undefined;
+    if (thread && !thread.threadless && now && !now.threadless)
+      await this.#o.owner.send(cardInThreadLine(now.kind)).catch(() => undefined);
   }
 
   /**

@@ -101,7 +101,8 @@ export function progressFor(
           choices: ["stop"],
           now: clock.now(),
         });
-        const handle = await port.open(chatId, view, { stop });
+        // In a thread of the owner's DM (a thread conversation, a coding session), the card goes in it.
+        const handle = await port.open(chatId, view, { stop, ...out.threadTarget() });
         if (handle) bindCardToken(o.db, stop, handle.messageId);
         return handle;
       },

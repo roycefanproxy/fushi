@@ -183,6 +183,16 @@ export function claimOutbox(
   return { ok: true, row: { ...row, status: "sending", attempts: row.attempts + 1 } };
 }
 
+/**
+ * A row's target and payload replaced before it is sent again (a thread the platform refused: the message
+ * goes into the chat itself, labelled), its status back to `pending`.
+ */
+export function retargetOutbox(db: Db, outboxId: number, target: unknown, payload: unknown, at: Date): void {
+  db.prepare(
+    "UPDATE outbox SET target = ?, payload = ?, status = 'pending', reason = NULL, updated_at = ? WHERE outbox_id = ?",
+  ).run(JSON.stringify(target), JSON.stringify(payload), at.toISOString(), outboxId);
+}
+
 export function setOutboxStatus(
   db: Db,
   outboxId: number,

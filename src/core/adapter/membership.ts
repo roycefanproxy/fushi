@@ -19,6 +19,8 @@ import {
   SendRefused,
   type SendTarget,
   type Sent,
+  THREAD_REFUSED,
+  ThreadRefused,
 } from "./contract.ts";
 import { planForm } from "./forms.ts";
 
@@ -130,7 +132,8 @@ export class ChatOut {
     try {
       return { ok: true, sent: await adapter.send(target, planned, options) };
     } catch (err) {
-      const why = err instanceof SendRefused ? "refused" : "failed";
+      const why =
+        err instanceof ThreadRefused ? THREAD_REFUSED : err instanceof SendRefused ? "refused" : "failed";
       return this.#refuse(target, message, `${why}: ${(err as Error).message}`);
     }
   }
@@ -200,7 +203,8 @@ export class ChatOut {
     try {
       return { ok: true, handle: await adapter.openProgress(chatId, view, options) };
     } catch (err) {
-      const why = err instanceof SendRefused ? "refused" : "failed";
+      const why =
+        err instanceof ThreadRefused ? THREAD_REFUSED : err instanceof SendRefused ? "refused" : "failed";
       const reason = `${why}: ${(err as Error).message}`;
       if (why === "failed") {
         this.#cardFailed(chatId, "open", reason);

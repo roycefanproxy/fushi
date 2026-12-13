@@ -42,6 +42,8 @@ interface Harness {
   /** Someone from `tenant` joins (the platform tells the adapter). */
   join(chat: string, person: string, tenant: string): Promise<void>;
   failLookups(chat: string): void;
+  /** The platform refuses the next reply in a thread (owner decision 2026-12-13: the core falls back). */
+  refuseThreads(): void;
   message(m: {
     id: string;
     chat: string;
@@ -131,6 +133,9 @@ async function fakeHarness(capabilities?: Capabilities): Promise<Harness> {
       });
     },
     failLookups: (chat) => adapter.failLookups.add(chat),
+    refuseThreads: () => {
+      adapter.refuseThreads = true;
+    },
     message: async (m) => {
       if (m.dm && !adapter.chats.has(m.chat)) adapter.addDm(m.chat, m.sender, m.tenant ?? HOME);
       adapter.deliverMessage({
@@ -203,6 +208,8 @@ async function larkHarness(): Promise<Harness> {
       });
     },
     failLookups: () => void platform.failing.add("members.isInChat"),
+    refuseThreads: () =>
+      void platform.failNext.set("message.reply", [{ code: 230071, msg: "no reply in thread" }]),
     message: async (m) =>
       platform.message({
         id: m.id,
@@ -310,6 +317,20 @@ for (const [name, make] of [
       assert.ok(right.ok);
       assert.equal(right.sent.chatId, id("oc_team"));
       assert.equal(h.posts(), 1);
+    });
+
+    it("a thread the platform refuses comes back as `thread-refused`, for the core to fall back on", async () => {
+      const h = await make();
+      const { out, id } = wire(h);
+      h.addGroup("oc_team", { on_bob: HOME });
+      await h.message({ id: "om_q", chat: "oc_team", sender: "on_bob", text: "q" });
+      h.refuseThreads();
+      const r = await out.send(
+        { kind: "chat", chatId: id("oc_team"), replyTo: id("om_q"), inThread: true },
+        { form: "text", text: "a" },
+      );
+      assert.equal(r.ok, false);
+      assert.match(r.ok ? "" : r.reason, /^thread-refused: /);
     });
 
     it("checks membership before every send and doesn't send when it fails or errors", async () => {

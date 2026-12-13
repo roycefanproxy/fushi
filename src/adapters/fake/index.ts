@@ -42,6 +42,7 @@ import {
   SendRefused,
   type SendTarget,
   type Sent,
+  ThreadRefused,
   type UploadImageType,
   withoutStandIns,
 } from "../../core/adapter/contract.ts";
@@ -169,6 +170,9 @@ export interface FakeProgressOp {
   stop?: CardToken;
   /** What a `close` collapsed the card to (absent where the platform can't replace a card). */
   summary?: ProgressSummary;
+  /** An `open` in a thread: the message it replies to, and that it went in the thread. */
+  replyTo?: string;
+  inThread?: true;
 }
 
 export interface FakeAdapterOptions {
@@ -295,6 +299,8 @@ export class FakeAdapter implements ChatAdapter {
   readonly failEdits = new Set<string>();
   /** Forms whose sends fail (the platform times out): a send of one of them throws. */
   readonly failSends = new Set<OutboundMessage["form"]>();
+  /** The platform takes no thread replies here (a reply or card with `inThread` is a ThreadRefused). */
+  refuseThreads = false;
   /** The top notice by platform chat ID (capability `topNotice`). */
   readonly topNotices = new Map<string, string>();
   /** Chats that refuse a top notice. */
@@ -552,6 +558,8 @@ export class FakeAdapter implements ChatAdapter {
 
   async #send(target: SendTarget, message: OutboundMessage): Promise<Sent> {
     if (this.failSends.has(message.form)) throw new AdapterError("send timed out");
+    if (this.refuseThreads && target.kind === "chat" && target.inThread)
+      throw new ThreadRefused("this chat takes no thread replies");
     if (message.form === "ack" || message.form === "react") {
       if (target.kind !== "chat") throw new SendRefused("a reaction needs the chat of the message it is on");
       this.#ensureInChat(message.on, target.chatId);
@@ -901,6 +909,7 @@ export class FakeAdapter implements ChatAdapter {
     options: ProgressOptions = {},
   ): Promise<ProgressHandle> {
     if (!this.capabilities.progressCards) throw new SendRefused("progress cards not supported");
+    if (this.refuseThreads && options.inThread) throw new ThreadRefused("this chat takes no thread replies");
     const chat = this.toPlatform(chatId);
     const c = this.chats.get(chat);
     if (!c) throw new AdapterError("no such chat");
@@ -914,6 +923,8 @@ export class FakeAdapter implements ChatAdapter {
       messageId: id,
       view,
       ...(options.stop ? { stop: options.stop } : {}),
+      ...(options.replyTo ? { replyTo: options.replyTo } : {}),
+      ...(options.inThread ? { inThread: true } : {}),
     });
     return { chatId, messageId: this.toInternal(id), ref: `card-${id}` };
   }

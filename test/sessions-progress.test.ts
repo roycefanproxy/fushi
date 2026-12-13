@@ -193,6 +193,32 @@ describe("sessions: the progress card is split at each reply", () => {
     assert.equal(h.chat.sent.length, 1);
   });
 
+  it("a coding session's card and replies go in its own thread in the DM, under its header (owner decision 2026-12-13)", async () => {
+    const { h, q, sid } = await codingStarted();
+    h.db.prepare("UPDATE episodes SET root_message_id = 'lark:om_hdr' WHERE episode_id = 'c1'").run();
+    q.emit(readCall("t1"));
+    await h.clock.advance(AFTER);
+    await until(() => h.chat.log.includes("open"));
+    assert.equal(h.chat.cards.find((c) => c.op === "open")?.replyTo, "lark:om_hdr", "the card in its thread");
+    assert.equal((await q.tool("reply", { text: "Which branch?" })).isError, false);
+    assert.equal(h.chat.sent.at(-1)?.replyTo, "lark:om_hdr", "the reply in its thread");
+    await finish(h, q, sid);
+  });
+
+  it("a coding session whose thread the platform refused opens its card in the chat itself", async () => {
+    const { h, q, sid } = await codingStarted();
+    h.db
+      .prepare(
+        "UPDATE episodes SET root_message_id = 'lark:om_hdr', threadless_at = '2026-12-13T10:00:00Z' WHERE episode_id = 'c1'",
+      )
+      .run();
+    q.emit(readCall("t1"));
+    await h.clock.advance(AFTER);
+    await until(() => h.chat.log.includes("open"));
+    assert.equal(h.chat.cards.find((c) => c.op === "open")?.replyTo, undefined);
+    await finish(h, q, sid);
+  });
+
   it("work after a reply past the threshold gets its own card below the reply, collapsed before the next", async () => {
     const h = harness();
     const { q, sid } = await started(h, "e1", dm("dig in"));

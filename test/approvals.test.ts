@@ -104,6 +104,8 @@ const OWNER_TOOLS = parseToolsYaml(`tools:
 interface Card {
   message: Extract<OutboundMessage, { form: "approval" }>;
   messageId: string;
+  /** Where it went in a thread (owner decision 2026-12-13): the message it replies to. */
+  thread?: string;
 }
 
 function setup(o: { runTool?: (signal: AbortSignal) => Promise<ToolResult> } = {}) {
@@ -161,11 +163,11 @@ function setup(o: { runTool?: (signal: AbortSignal) => Promise<ToolResult> } = {
     audit,
     owner: {
       chatId: () => DM,
-      sendCard: async (build) => {
+      sendCard: async (build, _options, replyTo, inThread) => {
         if (!link.up) return { ok: false, reason: "adapter-not-running" };
         const message = build(DM) as Card["message"];
         const messageId = f(`card${++mid}`);
-        cards.push({ message, messageId });
+        cards.push({ message, messageId, ...(replyTo && inThread ? { thread: replyTo } : {}) });
         return { ok: true, sent: { chatId: DM, messageId } };
       },
       send: async (m) => {
@@ -463,6 +465,38 @@ describe("approvals (a): a risky action in the owner's DM", () => {
     assert.equal(s.edits[0]?.message.resolved, "✓ Approved");
     assert.deepEqual(s.edits[0]?.message.buttons, []);
     assert.equal(s.edits[0]?.messageId, card.messageId);
+  });
+
+  it("a card for a session in a thread of the DM goes in that thread (owner decision 2026-12-13)", async () => {
+    const s = setup();
+    s.db
+      .prepare(
+        "UPDATE episodes SET conversation = 'thread', root_message_id = 'lark:om_root' WHERE episode_id = 'e-s1'",
+      )
+      .run();
+    const g = guardFor(s);
+    void g.pre("Bash", { command: "rm -rf ~/old-build" }, "tu1");
+    await s.flush();
+    assert.equal(s.cards[0]?.thread, "lark:om_root");
+    // One fixed line in the chat itself, so it isn't missed there (a closed template, nothing filled in).
+    assert.deepEqual(s.texts, ["A conversation in a thread needs your approval: see its thread."]);
+    // A lane whose thread the platform refused: the card goes into the chat itself, with no such line.
+    const t = setup();
+    t.db
+      .prepare(
+        "UPDATE episodes SET conversation = 'thread', root_message_id = 'lark:om_root', threadless_at = '2026-12-13T10:00:00Z' WHERE episode_id = 'e-s1'",
+      )
+      .run();
+    void guardFor(t).pre("Bash", { command: "rm -rf ~/old-build" }, "tu1");
+    await t.flush();
+    assert.equal(t.cards[0]?.thread, undefined);
+    assert.deepEqual(t.texts, []);
+    // The main conversation's card goes into the chat itself.
+    const m = setup();
+    void guardFor(m).pre("Bash", { command: "rm -rf ~/old-build" }, "tu1");
+    await m.flush();
+    assert.equal(m.cards[0]?.thread, undefined);
+    assert.deepEqual(m.texts, []);
   });
 
   it("Deny blocks the call and the card says so", async () => {

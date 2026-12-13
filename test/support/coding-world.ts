@@ -150,8 +150,14 @@ class FakeOwner {
   async send(message: OutboundMessage) {
     return this.line(message, undefined);
   }
-  async sendCard(build: (chatId: string) => OutboundMessage) {
-    return this.send(build(DM));
+  /** A card goes where the desk asks: into its coding thread (owner decision 2026-12-13), or the chat. */
+  async sendCard(
+    build: (chatId: string) => OutboundMessage,
+    _options?: undefined,
+    replyTo?: string,
+    inThread?: boolean,
+  ) {
+    return this.line(build(DM), inThread ? replyTo : undefined);
   }
   async line(message: OutboundMessage | string, replyTo: string | undefined) {
     const m: OutboundMessage = typeof message === "string" ? { form: "text", text: message } : message;

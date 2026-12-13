@@ -29,7 +29,7 @@ import { PersonaConfig } from "../src/core/config/schema.ts";
 import { parseToolsYaml } from "../src/core/manifests/schema.ts";
 import { developerToolDirs } from "../src/core/process/devtools.ts";
 import { spawnProcess } from "../src/core/process/spawn.ts";
-import { closeReasonOf, getSession, worktreesIn } from "../src/core/registry/index.ts";
+import { closeReasonOf, getEpisode, getSession, worktreesIn } from "../src/core/registry/index.ts";
 import { classify, type RiskContext } from "../src/core/risk/classify.ts";
 import { readDenied } from "../src/core/sessions/fspaths.ts";
 import { checkoutEditDenies } from "../src/core/sessions/profiles.ts";
@@ -562,6 +562,23 @@ describe("coding (e, f): closed MRs, dirty worktrees, abandon, idle, stop, kill,
     await until(() => worktreesIn(w.db, ["removed"]).some((r) => r.reason === "missing"));
     const cards = w.owner.cards().filter((c) => /has been quiet for 7 days/.test(c.title));
     assert.equal(cards.length, 2);
+    // Each in its coding session's thread, under its header (owner decision 2026-12-13).
+    for (const s of [quiet, kept]) {
+      const root = getEpisode(w.db, getSession(w.db, s.sid)?.episodeId as string)?.rootMessageId;
+      const card = w.owner.sent.find(
+        (x) =>
+          x.message.form === "approval" &&
+          /has been quiet for 7 days/.test(x.message.title) &&
+          x.replyTo !== undefined &&
+          x.replyTo === root,
+      );
+      assert.ok(root && card, "the idle card in its thread");
+    }
+    // And one fixed line in the chat itself for each, so a card waiting for a tap isn't missed.
+    assert.equal(
+      w.owner.texts().filter((t) => t === "A coding session needs your approval: see its thread.").length,
+      2,
+    );
     w.coding.click({ cardId: `idle:${kept.row.worktreeId}`, choice: "keep", by: OWNER });
     await w.coding.idle();
     w.clock.now += 3 * DAY + MIN;

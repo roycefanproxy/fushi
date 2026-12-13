@@ -20,8 +20,10 @@ import { aclSchema, PersonaConfig } from "../src/core/config/schema.ts";
 import { Policy, PolicyFile, packTopicPolicy } from "../src/core/packs/index.ts";
 import { EventHub } from "../src/core/protocol/hub.ts";
 import {
+  addAnchors,
   appendTranscript,
   chatMessage,
+  createAsk,
   createEpisode,
   createTopic,
   type Db,
@@ -36,6 +38,7 @@ import {
   queuedForSession,
   recordChatMessage,
   recordCommandMessage,
+  setAskMessage,
   setChatFloor,
   setStopped,
   updateSession,
@@ -365,6 +368,9 @@ const episodeOf = (r: RouteResult): string => {
   return r.episodeId;
 };
 
+/** The owner writing in a group (the routing model's tests run in groups: the owner's DM routes no more). */
+const OWNED = { senderId: OWNER };
+
 /** E-aliases and T-aliases in a prompt, in order. */
 const aliases = (prompt: string): string[] =>
   [...prompt.matchAll(/^([ET]\d+) · /gm)].map((m) => m[1] as string);
@@ -372,9 +378,9 @@ const aliases = (prompt: string): string[] =>
 // ---- Tests ----
 
 describe("router: certain signals (no model call)", () => {
-  it("starts a chat episode in an empty chat without the model (chat by default), and acks at once", async () => {
+  it("starts a chat episode in an empty group without the model (chat by default), and acks at once", async () => {
     const h = harness();
-    const r = await h.send(DM, "why are checkout errors up in region A?");
+    const r = await h.send(TEAM, "why are checkout errors up in region A?");
     assert.equal(r.kind, "new");
     assert.equal(r.kind === "new" && r.method, "new_empty");
     assert.equal(h.model.prompts.length, 0);
@@ -382,7 +388,8 @@ describe("router: certain signals (no model call)", () => {
     const ep = getEpisode(h.db, episodeOf(r));
     assert.equal(ep?.kind, "chat");
     assert.equal(ep?.label, "");
-    assert.equal(h.sessions.started[0]?.profile, "owner");
+    assert.equal(ep?.conversation, undefined);
+    assert.equal(h.sessions.started[0]?.profile, "group");
   });
 
   it("a turn carries when the message was sent and when fushid received it (the progress card's clock)", async () => {
@@ -512,27 +519,291 @@ describe("router: certain signals (no model call)", () => {
     assert.equal(getEpisode(h.db, episodeOf(r))?.kind, "chat");
     assert.equal(getEpisode(h.db, episodeOf(r))?.label, "");
   });
+});
 
-  it("the owner's DM asks the model even within the window (Q3), with the active episode first", async () => {
-    const h = harness();
-    const older = episodeOf(await h.work(DM, "MR 77 review please"));
-    h.clock.advance(30);
-    const e1 = episodeOf(await h.fresh(DM, "checkout errors in region A?"));
-    // Someone else's activity makes the older episode the most recently active: E1 must still lead.
+describe("router: the owner's DM is one conversation, threads their own (owner decision 2026-12-13)", () => {
+  /** What the DM held before it was one conversation: two labelled conversations, one closed, and a topic. */
+  function before(h: H): { open: string; closed: string } {
+    const open = legacyEpisode(h, "Eopen", "checkout errors in region A?");
+    h.router.recordOwn(
+      DM,
+      "lark:om_open",
+      h.sessions.sessionOf(open)?.sessionId,
+      "On the checkout errors: …",
+    );
+    addAnchors(h.db, open, DM, extractAnchors(MR, []), h.clock.now);
+    const closed = legacyEpisode(h, "Eclosed", "MR 77 review");
+    h.router.recordOwn(DM, "lark:om_closed", h.sessions.sessionOf(closed)?.sessionId, "MR 77 looks fine.");
+    h.sessions.closeEpisode(closed);
     h.db
-      .prepare("UPDATE episodes SET last_activity_at = ? WHERE episode_id = ?")
-      .run(new Date(h.clock.now.getTime() + 1000).toISOString(), older);
-    h.clock.advance(2);
-    h.model.answer({ decision: "continue", id: "E1", label: "checkout errors in region A", confidence: 0.9 });
-    const calls = h.model.prompts.length;
-    const r = await h.send(DM, "and region B?");
-    assert.equal(h.model.prompts.length, calls + 1, "the model decides even within the window");
-    assert.equal(r.kind === "continue" && r.method, "model_continue");
-    assert.equal(episodeOf(r), e1);
-    assert.deepEqual(aliases(h.model.prompts.at(-1) as string), ["E1", "E2"]);
-    assert.match(h.model.prompts.at(-1) as string, /^E1 · open episode · "checkout errors in region A\?"/m);
-    // The session is told to open by naming the topic.
-    assert.equal(h.sessions.turnOf("and region B?")?.topic, "checkout errors in region A?");
+      .prepare("UPDATE episodes SET status = 'closed', closed_at = ? WHERE episode_id = ?")
+      .run(h.clock.now.toISOString(), closed);
+    createTopic(h.db, { topicId: "tp", title: "the payments migration", longRunning: true, at: T0 });
+    linkTopicToChat(h.db, "tp", DM, T0);
+    h.clock.advance(5);
+    return { open, closed };
+  }
+
+  it("every message of the main timeline goes to the one conversation: no model, no question, nothing else", async () => {
+    const h = harness();
+    const { open, closed } = before(h);
+    const first = await h.send(DM, "why are checkout errors up in region A?");
+    assert.ok(first.kind === "new" && first.method === "main", JSON.stringify(first));
+    const main = episodeOf(first);
+    const ep = getEpisode(h.db, main);
+    assert.deepEqual([ep?.kind, ep?.label, ep?.conversation, ep?.threadId], ["chat", "", "main", undefined]);
+    assert.equal(h.sessions.started.at(-1)?.profile, "owner");
+    for (const text of [
+      "is it still failing?",
+      "how do u handle random chats",
+      "hi",
+      "ok",
+      `any news on ${MR}?`,
+      "what about the migration?",
+      "keep track of this",
+      "done with the checkout one",
+      "no, I meant the MR review",
+      "yes",
+      "?",
+    ]) {
+      h.clock.advance(1);
+      const r = await h.send(DM, text);
+      assert.ok(
+        r.kind === "continue" && r.method === "main" && r.episodeId === main,
+        `${text}: ${JSON.stringify(r)}`,
+      );
+    }
+    assert.equal(h.model.prompts.length, 0, "the routing model is never asked");
+    assert.deepEqual(h.chat.texts(), [], "no question, no 'Closed: …'");
+    assert.equal(getEpisode(h.db, open)?.status, "open");
+    assert.equal(getEpisode(h.db, closed)?.status, "closed");
+    assert.deepEqual(h.sessions.closed, [closed], "nothing closed in text");
+    const ep2 = getEpisode(h.db, main);
+    assert.deepEqual([ep2?.kind, ep2?.label], ["chat", ""], "never promoted: nothing to tell it apart from");
+    assert.equal(h.sessions.turnOf("is it still failing?")?.topic, undefined);
+  });
+
+  it("a quote-reply of any earlier message, open or closed conversation, is context and never navigation", async () => {
+    const h = harness();
+    const { open, closed } = before(h);
+    const main = episodeOf(await h.send(DM, "hello"));
+    for (const [id, text] of [
+      ["lark:om_open", "On the checkout errors: …"],
+      ["lark:om_closed", "MR 77 looks fine."],
+    ] as const) {
+      h.clock.advance(1);
+      const r = await h.send(DM, `about this: ${id}`, { parentId: id });
+      assert.ok(r.kind === "continue" && r.method === "main" && r.episodeId === main, JSON.stringify(r));
+      const turn = h.sessions.turnOf(`about this: ${id}`);
+      assert.deepEqual(
+        turn?.quoteChain?.map((q) => q.text),
+        [text],
+      );
+    }
+    assert.equal(getEpisode(h.db, closed)?.status, "closed", "not reopened");
+    assert.ok(!h.sessions.delivered.some((d) => d.episodeId === open || d.episodeId === closed));
+    assert.equal(h.model.prompts.length, 0);
+  });
+
+  it("a reply to a coding session's or a job run's message goes to that lane, as before", async () => {
+    const h = harness();
+    await h.send(DM, "hello");
+    jobRun(h);
+    h.router.recordOwn(DM, "lark:om_job", "sjob", "Daily summary: 3 alerts.");
+    h.clock.advance(1);
+    const r = await h.send(DM, "which ones?", { parentId: "lark:om_job" });
+    assert.ok(r.kind === "continue" && r.method === "reply" && r.episodeId === "Ejob", JSON.stringify(r));
+  });
+
+  it("a thread is a conversation of its own: started on its first message, continued, and the main one apart", async () => {
+    const h = harness();
+    const { main, thread } = await mainAndThread(h);
+    assert.notEqual(thread, main);
+    const ep = getEpisode(h.db, thread);
+    assert.deepEqual(
+      [ep?.kind, ep?.conversation, ep?.threadId, ep?.rootMessageId],
+      ["chat", "thread", "lark:omt_x", `lark:om_${n}`],
+    );
+    // Its first message quotes where it started.
+    assert.deepEqual(
+      h.sessions.turnOf("an aside")?.quoteChain?.map((q) => q.text),
+      ["On the main topic: done."],
+    );
+    h.clock.advance(60);
+    const more = await h.send(DM, "more on the aside", IN_THREAD);
+    assert.ok(more.kind === "continue" && more.method === "thread" && more.episodeId === thread);
+    const back = await h.send(DM, "back to the main topic");
+    assert.ok(back.kind === "continue" && back.method === "main" && back.episodeId === main);
+    assert.equal(h.model.prompts.length, 0);
+  });
+
+  it("FUSHI's routing question from before: a reply answers it; any other message lets it go to the conversation", async () => {
+    const h = harness();
+    const { e2, askMsg, askId } = legacyAsk(h);
+    const a = await h.send(DM, "the review", { parentId: askMsg });
+    assert.ok(a.kind === "continue" && a.method === "answer" && a.episodeId === e2, JSON.stringify(a));
+    assert.equal(getAsk(h.db, askId)?.status, "answered");
+    const g = harness();
+    const { askId: other } = legacyAsk(g);
+    const r = await g.send(DM, "separately: when does the freeze start?");
+    assert.equal(getAsk(g.db, other)?.status, "expired");
+    const main = episodeOf(r);
+    assert.equal(getEpisode(g.db, main)?.conversation, "main");
+    assert.equal(g.sessions.episodeOf("is it still failing?"), main, "the held message went to it first");
+    assert.ok(r.kind === "continue" && r.method === "main");
+  });
+
+  it("neither closes when idle nor is promoted: after 31 minutes or 8 days, the same conversations", async () => {
+    const h = harness();
+    before(h);
+    const { main, thread } = await mainAndThread(h);
+    h.clock.advance(31);
+    await h.router.sweep();
+    h.clock.advance(8 * 24 * 60);
+    await h.router.sweep();
+    assert.equal(getEpisode(h.db, main)?.status, "open");
+    assert.equal(getEpisode(h.db, thread)?.status, "open");
+    assert.ok(!h.sessions.closed.includes(main) && !h.sessions.closed.includes(thread));
+    const r = await h.send(DM, "back again");
+    assert.ok(r.kind === "continue" && r.episodeId === main);
+    assert.equal(getEpisode(h.db, main)?.kind, "chat", "coming back after the window labels nothing");
+    assert.equal(
+      (h.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'episode.promoted'").get() as { n: number })
+        .n,
+      0,
+    );
+  });
+
+  it("the first message after the upgrade carries on the chat episode the owner was in, if opened after /fushi new", async () => {
+    const h = harness();
+    createEpisode(h.db, {
+      episodeId: "Echat",
+      chatId: DM,
+      label: "",
+      origin: "message",
+      kind: "chat",
+      at: h.clock.now,
+    });
+    h.sessions.start({ episodeId: "Echat", chatId: DM, profile: "owner", first: [] });
+    h.clock.advance(5);
+    const r = await h.send(DM, "and now?");
+    assert.ok(r.kind === "continue" && r.method === "main" && r.episodeId === "Echat", JSON.stringify(r));
+    assert.equal(getEpisode(h.db, "Echat")?.conversation, "main");
+    // One opened before the chat's last /fushi new is no conversation to carry on.
+    const g = harness();
+    createEpisode(g.db, {
+      episodeId: "Eolder",
+      chatId: DM,
+      label: "",
+      origin: "message",
+      kind: "chat",
+      at: g.clock.now,
+    });
+    g.clock.advance(1);
+    setChatFloor(g.db, { chatId: DM, at: g.clock.now, by: OWNER });
+    g.clock.advance(1);
+    const s = await g.send(DM, "hello");
+    assert.ok(s.kind === "new" && s.method === "main");
+    assert.equal(getEpisode(g.db, "Eolder")?.conversation, undefined);
+  });
+
+  it("a conversation whose session the skills check ended resumes it; one the owner killed starts fresh", async () => {
+    const ended = (h: H, ep: string, sdk: string, by: string) => {
+      const sid = h.sessions.sessionOf(ep)?.sessionId as string;
+      updateSession(h.db, sid, { sdkSessionId: sdk, status: "closed", closedAt: h.clock.now.toISOString() });
+      new AuditLog(h.db).write({
+        actor: by,
+        kind: "session.kill",
+        decision: "closed",
+        refs: { sessionId: sid },
+      });
+      h.sessions.sessions.delete(ep);
+      h.clock.advance(1);
+    };
+    const h = harness();
+    const main = episodeOf(await h.send(DM, "hello"));
+    ended(h, main, "sdk-main", "skills-check");
+    const r = await h.send(DM, "still there?");
+    assert.ok(r.kind === "continue" && r.episodeId === main);
+    assert.equal(h.sessions.started.at(-1)?.resume, "sdk-main", "fushid's own housekeeping: resumed");
+    // A kill drops what steered it (owner decision 2026-12-13): fresh, in the same conversation.
+    ended(h, main, "sdk-main-2", "console");
+    const k = await h.send(DM, "and now?");
+    assert.ok(k.kind === "continue" && k.episodeId === main);
+    assert.equal(h.sessions.started.at(-1)?.resume, undefined, "a kill: fresh");
+    // A group's episode starts fresh, as before.
+    const g = harness();
+    const ep = episodeOf(await g.send(TEAM, "hello"));
+    ended(g, ep, "sdk-group", "skills-check");
+    await g.send(TEAM, "still there?");
+    assert.equal(g.sessions.started.at(-1)?.resume, undefined);
+  });
+
+  it("the side lanes come before the thread rule: a thread on a coding session's or a job run's message is theirs", async () => {
+    const h = harness();
+    await h.send(DM, "hello");
+    h.db.exec("PRAGMA foreign_keys = OFF");
+    createEpisode(h.db, {
+      episodeId: "Ecode",
+      chatId: DM,
+      label: "Coding: retry",
+      origin: "coding",
+      rootMessageId: "lark:om_hdr",
+      at: T0,
+    });
+    h.db.exec("PRAGMA foreign_keys = ON");
+    recordChatMessage(h.db, {
+      chatId: DM,
+      messageId: "lark:om_hdr",
+      episodeId: "Ecode",
+      sender: "fushi",
+      fromFushi: true,
+      sentAt: h.clock.now,
+      text: "Coding: retry. Reply in this message's thread to talk to it.",
+    });
+    jobRun(h);
+    h.router.recordOwn(DM, "lark:om_job", "sjob", "Daily summary: 3 alerts.");
+    assert.equal(
+      getEpisode(h.db, "Ejob")?.rootMessageId,
+      "lark:om_job",
+      "a job run's first message is its root",
+    );
+    h.router.recordOwn(DM, "lark:om_job2", "sjob", "and one more");
+    assert.equal(getEpisode(h.db, "Ejob")?.rootMessageId, "lark:om_job", "only the first");
+    h.clock.advance(1);
+    const inCoding = { threadId: "lark:omt_c", parentId: "lark:om_hdr", rootId: "lark:om_hdr" };
+    const a = await h.send(DM, "use the main branch", inCoding);
+    assert.ok(a.kind === "continue" && a.episodeId === "Ecode" && a.method === "thread", JSON.stringify(a));
+    assert.equal(getEpisode(h.db, "Ecode")?.threadId, "lark:omt_c", "its thread is bound to it");
+    // Later messages there find it by the thread alone (its root may be long pruned).
+    const b = await h.send(DM, "and add a test", { threadId: "lark:omt_c" });
+    assert.ok(b.kind === "continue" && b.episodeId === "Ecode", JSON.stringify(b));
+    const j = await h.send(DM, "which ones?", {
+      threadId: "lark:omt_j",
+      parentId: "lark:om_job",
+      rootId: "lark:om_job",
+    });
+    assert.ok(j.kind === "continue" && j.episodeId === "Ejob", JSON.stringify(j));
+    assert.ok(
+      !h.sessions.started.some((x) => getEpisode(h.db, x.episodeId)?.conversation === "thread"),
+      "no thread conversation",
+    );
+  });
+
+  it("the session's misrouted tool moves nothing in the owner's DM", async () => {
+    const h = harness();
+    const main = episodeOf(await h.send(DM, "hello"));
+    const said = h.router.misrouted(
+      h.sessions.sessionOf(main)?.sessionId as string,
+      "it is about something else",
+    );
+    assert.match(said, /^Nothing to move: in the owner's DM every message is part of this conversation/);
+    assert.match(
+      said,
+      /meant for a coding session, tell the owner in one line to send it in that session's thread; nothing is forwarded/,
+    );
+    assert.equal(h.sessions.delivered.length, 0);
+    assert.equal(h.model.prompts.length, 0);
   });
 });
 
@@ -707,7 +978,7 @@ describe("router: candidates and the model's output", () => {
     assert.deepEqual(h.chat.texts(), []);
   });
 
-  it("one candidate against 'new' never asks (the owner's DM case): continue when sure, else new", async () => {
+  it("one candidate against 'new' never asks: continue when sure, else new", async () => {
     for (const [output, expect] of [
       [{ decision: "ask", ids: ["E1"], label: "?", confidence: 0.5 }, "new"],
       [{ decision: "continue", id: "E1", label: "M0 task status", confidence: 0.55 }, "new"],
@@ -715,10 +986,10 @@ describe("router: candidates and the model's output", () => {
       [{ decision: "continue", id: "E1", label: "M0 task status", confidence: 0.7 }, "continue"],
     ] as const) {
       const h = harness();
-      const e1 = episodeOf(await h.work(DM, "fushi M0 task status"));
+      const e1 = episodeOf(await h.work(TEAM, "fushi M0 task status"));
       h.clock.advance(60 * 20);
       h.model.answer(output);
-      const r = await h.send(DM, "what is left on it?");
+      const r = await h.send(TEAM, "what is left on it?");
       assert.equal(r.kind, expect, JSON.stringify(output));
       if (expect === "new") {
         assert.notEqual(episodeOf(r), e1);
@@ -727,7 +998,7 @@ describe("router: candidates and the model's output", () => {
         assert.equal(getEpisode(h.db, episodeOf(r))?.label, "");
       } else assert.equal(episodeOf(r), e1);
       assert.deepEqual(h.chat.texts(), [], "no question is sent");
-      assert.equal(decisionsOf(h.db, DM).filter((d) => d.method === "ask").length, 0);
+      assert.equal(decisionsOf(h.db, TEAM).filter((d) => d.method === "ask").length, 0);
     }
   });
 
@@ -756,36 +1027,34 @@ describe("router: candidates and the model's output", () => {
   });
 });
 
-describe("router: asking in text", () => {
+describe("router: asking in text (groups; the owner's DM never asks)", () => {
+  /** The DM's old two-minute window, so the times below read as before. */
+  const GROUP_ASKS = { persona: { routing: { askWindowGroupMinutes: 2 } } };
   async function asked(h: H): Promise<{ e1: string; e2: string; askId: string }> {
-    const e1 = episodeOf(await h.fresh(DM, "checkout errors in region A?"));
+    const e1 = episodeOf(await h.fresh(TEAM, "checkout errors in region A?"));
     h.clock.advance(3);
-    const e2 = episodeOf(await h.work(DM, `also review ${MR}`, {}, "MR 1234 review"));
+    const e2 = episodeOf(await h.work(TEAM, `also review ${MR}`, {}, "MR 1234 review"));
     h.clock.advance(3);
     h.model.answer({ decision: "ask", ids: ["E2", "E1"], label: "?", confidence: 0.5 });
-    const r = await h.send(DM, "is it still failing?");
+    const r = await h.send(TEAM, "is it still failing?");
     assert.equal(r.kind, "ask");
     return { e1, e2, askId: r.kind === "ask" ? r.askId : "" };
   }
 
   it("asks in plain text as a quote-reply and holds the message; the answer by name resolves it", async () => {
-    const h = harness();
+    const h = harness(GROUP_ASKS);
     const { e1, askId } = await asked(h);
     const ask = h.chat.sent.at(-1);
     assert.deepEqual(ask?.message, {
       form: "text",
-      text: [
-        'Where does "is it still failing?" belong?',
-        "1. checkout errors in region A (6 min ago)",
-        "2. MR 1234 review (3 min ago)",
-        "Reply with 1 or 2 — or I'll take it as something new in 2 minutes.",
-      ].join("\n"),
+      text: 'Where does "is it still failing?" belong? 1. checkout errors in region A (6 min ago) · 2. MR 1234 review (3 min ago). Reply with 1 or 2 — or I\'ll take it as something new in 2 minutes.',
+      mention: [ALICE],
     });
     assert.ok(ask?.replyTo);
     assert.equal(getAsk(h.db, askId)?.status, "open");
     assert.equal(h.sessions.episodeOf("is it still failing?"), undefined);
     const calls = h.model.prompts.length;
-    const r = await h.send(DM, "checkout");
+    const r = await h.send(TEAM, "checkout");
     assert.equal(r.kind === "continue" && r.method, "answer");
     assert.equal(episodeOf(r), e1);
     assert.equal(h.model.prompts.length, calls);
@@ -793,7 +1062,7 @@ describe("router: asking in text", () => {
     assert.match(turn.text, /the answer: checkout\)$/);
     assert.equal(getAsk(h.db, askId)?.status, "answered");
     // Both messages now belong to E1.
-    assert.equal(chatMessage(h.db, DM, turn.messageId as string)?.episodeId, e1);
+    assert.equal(chatMessage(h.db, TEAM, turn.messageId as string)?.episodeId, e1);
   });
 
   it("an ordinal, 'neither', and a reply to the question resolve it too", async () => {
@@ -802,30 +1071,30 @@ describe("router: asking in text", () => {
       ["the first one", "e1"],
       ["neither", "new"],
     ] as const) {
-      const h = harness();
+      const h = harness(GROUP_ASKS);
       const { e1, e2 } = await asked(h);
-      const r = await h.send(DM, answer);
+      const r = await h.send(TEAM, answer);
       const ep = episodeOf(r);
       assert.equal(ep, expect === "e1" ? e1 : expect === "e2" ? e2 : ep);
       if (expect === "new") assert.ok(ep !== e1 && ep !== e2);
     }
-    const h = harness();
+    const h = harness(GROUP_ASKS);
     const { e2 } = await asked(h);
     const question = h.chat.sent.at(-1);
     const askMsg = `lark:om_fushi${h.chat.sent.length}`;
     assert.equal(question?.message.form, "text");
-    const r = await h.send(DM, "the review", { parentId: askMsg });
+    const r = await h.send(TEAM, "the review", { parentId: askMsg });
     assert.equal(episodeOf(r), e2);
   });
 
   it("a natural answer no word settles goes to the model with only the asked candidates", async () => {
-    const h = harness();
-    await h.fresh(DM, "an older unrelated thread");
+    const h = harness(GROUP_ASKS);
+    await h.fresh(TEAM, "an older unrelated thread");
     h.clock.advance(20);
     const { e2 } = await asked(h);
     h.model.answer({ decision: "continue", id: "E2", label: "MR", confidence: 0.9 });
     const calls = h.model.prompts.length;
-    const r = await h.send(DM, "the one about merging");
+    const r = await h.send(TEAM, "the one about merging");
     assert.equal(h.model.prompts.length, calls + 1);
     const prompt = h.model.prompts.at(-1) as string;
     assert.match(
@@ -839,9 +1108,9 @@ describe("router: asking in text", () => {
   });
 
   it("certain signals still win over the answer matching", async () => {
-    const h = harness();
+    const h = harness(GROUP_ASKS);
     const { e2 } = await asked(h);
-    const r = await h.send(DM, `I mean ${MR}`);
+    const r = await h.send(TEAM, `I mean ${MR}`);
     assert.equal(episodeOf(r), e2);
     assert.equal(h.sessions.episodeOf("is it still failing?"), e2);
   });
@@ -853,8 +1122,8 @@ describe("router: asking in text", () => {
       }>
     ).map((r) => JSON.parse(r.refs) as Record<string, unknown>);
 
-  it("an unanswered ask goes to the stated default after 2 min in the DM: a chat episode that answers it", async () => {
-    const h = harness();
+  it("an unanswered ask goes to the stated default when its window ends: a chat episode that answers it", async () => {
+    const h = harness(GROUP_ASKS);
     const { e1, e2, askId } = await asked(h);
     h.clock.advance(1.5);
     await h.router.sweep();
@@ -871,7 +1140,7 @@ describe("router: asking in text", () => {
       start?.first[0]?.text ?? "",
       /^is it still failing\?\n\n\(FUSHI asked which thread .* got no answer/,
     );
-    assert.equal(decisionsOf(h.db, DM).at(-1)?.method, "ask_defaulted");
+    assert.equal(decisionsOf(h.db, TEAM).at(-1)?.method, "ask_defaulted");
     assert.deepEqual(
       auditOf(h, "ask_defaulted").map((r) => [r.askId, r.why, r.episodeId]),
       [[askId, "expired", ep]],
@@ -879,18 +1148,18 @@ describe("router: asking in text", () => {
   });
 
   it("an expired ask is defaulted before the chat's next message is routed", async () => {
-    const h = harness();
+    const h = harness(GROUP_ASKS);
     const { askId } = await asked(h);
     h.clock.advance(3);
     h.model.answer({ decision: "new", label: "lunch", confidence: 0.9 });
-    await h.send(DM, "lunch plans?");
+    await h.send(TEAM, "lunch plans?");
     assert.equal(getAsk(h.db, askId)?.status, "expired");
-    const methods = decisionsOf(h.db, DM).map((d) => d.method);
+    const methods = decisionsOf(h.db, TEAM).map((d) => d.method);
     assert.deepEqual(methods.slice(-2), ["ask_defaulted", "model_new"]);
   });
 
   it("a non-answer from the asker within the window defaults the ask first, then routes as usual", async () => {
-    const h = harness();
+    const h = harness(GROUP_ASKS);
     const { e1, e2, askId } = await asked(h);
     h.clock.advance(0.5);
     // The model's one try over the asked set finds no answer; then the message routes over all candidates.
@@ -902,7 +1171,7 @@ describe("router: asking in text", () => {
       ms: 300,
       via: "spare",
     });
-    const r = await h.send(DM, "separately: when does the deploy freeze start?");
+    const r = await h.send(TEAM, "separately: when does the deploy freeze start?");
     assert.equal(getAsk(h.db, askId)?.status, "expired");
     const held = h.sessions.episodeOf("is it still failing?") as string;
     assert.ok(held && held !== e1 && held !== e2);
@@ -912,7 +1181,7 @@ describe("router: asking in text", () => {
     assert.equal(episodeOf(r), held);
     assert.equal(getEpisode(h.db, held)?.kind, "chat");
     assert.deepEqual(
-      decisionsOf(h.db, DM)
+      decisionsOf(h.db, TEAM)
         .map((d) => d.method)
         .slice(-2),
       ["ask_defaulted", "model_new"],
@@ -921,13 +1190,13 @@ describe("router: asking in text", () => {
       auditOf(h, "ask_defaulted").map((r) => r.why),
       ["not_answered"],
     );
-    assert.equal(decisionsOf(h.db, DM).filter((d) => d.method === "answer").length, 0);
+    assert.equal(decisionsOf(h.db, TEAM).filter((d) => d.method === "answer").length, 0);
   });
 
   it("a correction while an ask is pending defaults it, then moves the held message where it belongs", async () => {
-    const h = harness();
+    const h = harness(GROUP_ASKS);
     const { e2, askId } = await asked(h);
-    const r = await h.send(DM, "no, I meant the MR review");
+    const r = await h.send(TEAM, "no, I meant the MR review");
     assert.equal(getAsk(h.db, askId)?.status, "expired");
     assert.equal(r.kind === "continue" && r.method, "correction");
     assert.equal(episodeOf(r), e2);
@@ -935,11 +1204,11 @@ describe("router: asking in text", () => {
   });
 
   it("a message in another episode's thread is no answer: the ask defaults, the thread keeps its message", async () => {
-    const h = harness();
-    const other = episodeOf(await h.send(DM, "start a thread", { threadId: "lark:omt_x" }));
+    const h = harness(GROUP_ASKS);
+    const other = episodeOf(await h.send(TEAM, "start a thread", { threadId: "lark:omt_x" }));
     h.clock.advance(20);
     const { askId } = await asked(h);
-    const r = await h.send(DM, "and in this thread?", { threadId: "lark:omt_x" });
+    const r = await h.send(TEAM, "and in this thread?", { threadId: "lark:omt_x" });
     assert.equal(r.kind === "continue" && r.method, "thread");
     assert.equal(episodeOf(r), other);
     assert.equal(getAsk(h.db, askId)?.status, "expired");
@@ -969,32 +1238,66 @@ describe("router: asking in text", () => {
   });
 });
 
+/**
+ * A conversation of the owner's DM from before it was one conversation (the old router's labelled episode),
+ * still open, with its session.
+ */
+function legacyEpisode(h: H, episodeId: string, label: string): string {
+  createEpisode(h.db, { episodeId, chatId: DM, label, origin: "message", at: h.clock.now });
+  h.sessions.start({ episodeId, chatId: DM, profile: "owner", first: [], label });
+  return episodeId;
+}
+
+/** A job run's episode and session in the DM (`sjob`), as the scheduler makes them. */
+function jobRun(h: H): void {
+  h.db.exec("PRAGMA foreign_keys = OFF");
+  createEpisode(h.db, { episodeId: "Ejob", chatId: DM, label: "Daily summary", origin: "job", at: T0 });
+  insertSession(h.db, {
+    sessionId: "sjob",
+    chatId: DM,
+    episodeId: "Ejob",
+    profile: "owner",
+    model: "x",
+    cwd: "/",
+    dial: "light",
+    at: T0,
+    jobId: "j1",
+  });
+  h.db.exec("PRAGMA foreign_keys = ON");
+}
+
+/** The main conversation, and a thread started on FUSHI's reply in it (`lark:om_root`, thread `lark:omt_x`). */
+async function mainAndThread(h: H): Promise<{ main: string; thread: string }> {
+  const main = episodeOf(await h.send(DM, "the main topic"));
+  h.router.recordOwn(DM, "lark:om_root", h.sessions.sessionOf(main)?.sessionId, "On the main topic: done.");
+  h.clock.advance(1);
+  const thread = episodeOf(await h.send(DM, "an aside", IN_THREAD));
+  return { main, thread };
+}
+const IN_THREAD = { threadId: "lark:omt_x", parentId: "lark:om_root", rootId: "lark:om_root" };
+
+const markSession = (h: H, episodeId: string) =>
+  updateSession(h.db, h.sessions.sessionOf(episodeId)?.sessionId as string, {
+    outsideContent: true,
+    outsideSources: ["web page (WebFetch)"],
+  });
+
 describe("router: `/fushi new` after a skills change closes the conversations running with old skills", () => {
-  it("closes only those the predicate names; never a coding session's or a job run's", async () => {
+  it("closes only those the predicate names; never a thread's, a coding session's or a job run's", async () => {
     const h = harness();
-    const old = episodeOf(await h.work(DM, "checkout errors in region A?"));
-    h.clock.advance(1);
-    const fresh = episodeOf(await h.send(DM, "hello there"));
-    const stale = new Set([h.sessions.sessionOf(old)?.sessionId as string, "sjob"]);
-    h.db.exec("PRAGMA foreign_keys = OFF");
-    createEpisode(h.db, { episodeId: "Ejob", chatId: DM, label: "Daily summary", origin: "job", at: T0 });
-    insertSession(h.db, {
-      sessionId: "sjob",
-      chatId: DM,
-      episodeId: "Ejob",
-      profile: "owner",
-      model: "x",
-      cwd: "/",
-      dial: "light",
-      at: T0,
-      jobId: "j1",
-    });
+    const { main, thread } = await mainAndThread(h);
+    const old = legacyEpisode(h, "Eold", "MR 1234 review");
+    jobRun(h);
+    const stale = new Set(
+      [main, thread, old].map((e) => h.sessions.sessionOf(e)?.sessionId as string).concat("sjob"),
+    );
     assert.equal(
       h.router.closeStaleSkills(DM, OWNER, (id) => stale.has(id)),
-      1,
+      2,
     );
-    assert.deepEqual([...h.sessions.closed], [old]);
-    assert.ok(h.sessions.sessionOf(fresh), "one with the lock's skills stays open");
+    assert.deepEqual([...h.sessions.closed].sort(), [main, old].sort());
+    assert.ok(h.sessions.sessionOf(thread), "a thread stays as it is (owner decision 2026-12-13)");
+    assert.equal(getEpisode(h.db, "Ejob")?.status, "open");
     assert.equal(
       h.router.closeStaleSkills(DM, OWNER, () => false),
       0,
@@ -1002,81 +1305,114 @@ describe("router: `/fushi new` after a skills change closes the conversations ru
   });
 });
 
-describe("router: `/fushi new` closes the conversations that read outside content (safeguards §4 step 4)", () => {
-  it("closes the chat's marked conversations, chat and labelled; a clean one stays; the next message starts clean", async () => {
+describe("router: `/fushi new` ends the DM's conversation and closes the marked ones (owner decision 2026-12-13; safeguards §4 step 4)", () => {
+  it("ends the main conversation, marked or not; a thread stays; the next message starts a new one", async () => {
     const h = harness();
-    const work = episodeOf(await h.work(DM, "checkout errors in region A?"));
-    h.clock.advance(1);
-    const clean = episodeOf(await h.work(DM, `please review ${MR}`, {}, "MR 1234 review"));
-    h.clock.advance(1);
-    const chat = episodeOf(await h.send(DM, "hello there"));
-    for (const ep of [work, chat])
-      updateSession(h.db, h.sessions.sessionOf(ep)?.sessionId as string, {
-        outsideContent: true,
-        outsideSources: ["web page (WebFetch)"],
-      });
-    assert.equal(h.router.closeMarked(DM, OWNER), 2);
-    assert.deepEqual([...h.sessions.closed].sort(), [chat, work].sort());
-    assert.ok(h.sessions.sessionOf(clean), "a clean conversation stays open");
-    // Nothing more to close; the next message starts a new conversation, with a new session.
-    assert.equal(h.router.closeMarked(DM, OWNER), 0);
-    // A marked coding session in the DM (a brief from a tainted DM) and a marked DM job run stay open: the
-    // coding desk closes the one, the scheduler the other.
-    // (The coding session's brief and tree rows don't matter here.)
-    h.db.exec("PRAGMA foreign_keys = OFF");
-    createEpisode(h.db, { episodeId: "Ecode", chatId: DM, label: "Coding: retry", origin: "coding", at: T0 });
-    createEpisode(h.db, { episodeId: "Ejob", chatId: DM, label: "Daily summary", origin: "job", at: T0 });
-    for (const [sessionId, episodeId, profile, extra] of [
-      [
-        "scode",
-        "Ecode",
-        "coding",
-        { briefId: "b1", repoId: "shop", worktreePath: "/t", branch: "fushi/retry" },
-      ],
-      ["sjob", "Ejob", "owner", { jobId: "j1" }],
-    ] as const) {
-      insertSession(h.db, {
-        sessionId,
-        chatId: DM,
-        episodeId,
-        profile,
-        model: "x",
-        cwd: "/",
-        dial: "light",
-        at: T0,
-        ...extra,
-      });
-      updateSession(h.db, sessionId, { outsideContent: true, outsideSources: ["web page (WebFetch)"] });
-    }
-    h.db.exec("PRAGMA foreign_keys = ON");
-    assert.equal(h.router.closeMarked(DM, OWNER), 0);
-    assert.equal(getEpisode(h.db, "Ecode")?.status, "open");
-    assert.equal(getEpisode(h.db, "Ejob")?.status, "open");
+    const { main, thread } = await mainAndThread(h);
+    assert.equal(h.router.endConversation(DM, OWNER), true);
+    assert.deepEqual(h.sessions.closed, [main]);
+    assert.equal(getEpisode(h.db, main)?.status, "closed");
+    assert.equal(getEpisode(h.db, thread)?.status, "open");
+    assert.equal(h.router.endConversation(DM, OWNER), false, "nothing more to end");
     h.clock.advance(1);
     const next = await h.send(DM, "what's new?");
-    assert.equal(next.kind, "new");
-    assert.notEqual(episodeOf(next), chat);
+    assert.ok(next.kind === "new" && next.method === "main", JSON.stringify(next));
+    assert.notEqual(episodeOf(next), main);
+    assert.equal(getEpisode(h.db, episodeOf(next))?.conversation, "main");
+    const back = await h.send(DM, "and in the aside?", IN_THREAD);
+    assert.ok(back.kind === "continue" && back.episodeId === thread, JSON.stringify(back));
+  });
+
+  it("closes the marked ones: the main one and earlier ones; a clean one stays; never a thread's, a coding session's or a job run's", async () => {
+    const h = harness();
+    const { main, thread } = await mainAndThread(h);
+    const marked = legacyEpisode(h, "Emarked", "checkout errors in region A?");
+    const clean = legacyEpisode(h, "Eclean", "MR 1234 review");
+    for (const ep of [main, thread, marked]) markSession(h, ep);
+    // A marked coding session in the DM (a brief from a tainted DM) and a marked DM job run stay open: the
+    // coding desk closes the one, the scheduler the other. (The coding session's brief and tree rows don't
+    // matter here.)
+    h.db.exec("PRAGMA foreign_keys = OFF");
+    createEpisode(h.db, { episodeId: "Ecode", chatId: DM, label: "Coding: retry", origin: "coding", at: T0 });
+    insertSession(h.db, {
+      sessionId: "scode",
+      chatId: DM,
+      episodeId: "Ecode",
+      profile: "coding",
+      model: "x",
+      cwd: "/",
+      dial: "light",
+      at: T0,
+      briefId: "b1",
+      repoId: "shop",
+      worktreePath: "/t",
+      branch: "fushi/retry",
+    });
+    h.db.exec("PRAGMA foreign_keys = ON");
+    updateSession(h.db, "scode", { outsideContent: true, outsideSources: ["web page (WebFetch)"] });
+    jobRun(h);
+    updateSession(h.db, "sjob", { outsideContent: true, outsideSources: ["web page (WebFetch)"] });
+    assert.equal(h.router.closeMarked(DM, OWNER), 2);
+    assert.deepEqual([...h.sessions.closed].sort(), [main, marked].sort());
+    assert.ok(h.sessions.sessionOf(clean), "a clean one stays open");
+    assert.ok(h.sessions.sessionOf(thread), "a thread stays as it is, marked");
+    assert.equal(getEpisode(h.db, "Ecode")?.status, "open");
+    assert.equal(getEpisode(h.db, "Ejob")?.status, "open");
+    assert.equal(h.router.closeMarked(DM, OWNER), 0);
+    h.clock.advance(1);
+    const next = await h.send(DM, "what's new?");
+    assert.ok(next.kind === "new" && next.method === "main");
+    assert.notEqual(episodeOf(next), main);
   });
 });
 
-/** FUSHI asks between two open conversations in the DM (as the asks' own tests set it up). */
-async function askedIn(h: H): Promise<{ e1: string; e2: string }> {
-  const e1 = episodeOf(await h.fresh(DM, "checkout errors in region A?"));
-  h.clock.advance(3);
-  const e2 = episodeOf(await h.work(DM, `also review ${MR}`, {}, "MR 1234 review"));
-  h.clock.advance(3);
-  h.model.answer({ decision: "ask", ids: ["E2", "E1"], label: "?", confidence: 0.5 });
-  assert.equal((await h.send(DM, "is it still failing?")).kind, "ask");
-  return { e1, e2 };
+/**
+ * FUSHI's routing question in the DM from before the DM was one conversation (`lark:om_ask`), between two
+ * conversations of then, holding the owner's "is it still failing?".
+ */
+function legacyAsk(h: H): { e1: string; e2: string; askMsg: string; askId: string } {
+  const e1 = legacyEpisode(h, "Echeckout", "checkout errors in region A?");
+  const e2 = legacyEpisode(h, "Emr", "MR 1234 review");
+  const question =
+    'Where does "is it still failing?" belong? 1. checkout errors in region A? · 2. MR 1234 review. Reply with 1 or 2.';
+  const turn: ComposedTurn = {
+    dedupId: "lark:msg:held",
+    chatId: DM,
+    chatKind: "dm",
+    messageId: "lark:om_held",
+    sender: OWNER,
+    senderIsOwner: true,
+    text: "is it still failing?",
+    receivedAt: h.clock.now.toISOString(),
+  };
+  createAsk(h.db, {
+    askId: "Qold",
+    chatId: DM,
+    asker: OWNER,
+    held: [{ turn, anchors: [], alsoMessages: [] }],
+    candidates: [
+      { kind: "episode", id: e1, label: "checkout errors in region A?" },
+      { kind: "episode", id: e2, label: "MR 1234 review" },
+    ],
+    question,
+    at: h.clock.now,
+    expiresAt: new Date(h.clock.now.getTime() + 2 * 60_000),
+  });
+  setAskMessage(h.db, "Qold", "lark:om_ask");
+  recordChatMessage(h.db, {
+    chatId: DM,
+    messageId: "lark:om_ask",
+    sender: "fushi",
+    fromFushi: true,
+    sentAt: h.clock.now,
+    text: question,
+  });
+  return { e1, e2, askMsg: "lark:om_ask", askId: "Qold" };
 }
 
 /** A marked conversation in the DM, closed by `/fushi new`, then the floor; FUSHI's line in it is `om_h`. */
-const closedByNew = async (h: H, o: { text?: string; threadId?: string; label?: string } = {}) => {
-  const ep = episodeOf(
-    o.label
-      ? await h.work(DM, o.text ?? "whats ur harness?", {}, o.label)
-      : await h.send(DM, o.text ?? "whats ur harness?", o.threadId ? { threadId: o.threadId } : {}),
-  );
+const closedByNew = async (h: H, o: { text?: string } = {}) => {
+  const ep = episodeOf(await h.send(DM, o.text ?? "whats ur harness?"));
   const sid = h.sessions.sessionOf(ep)?.sessionId as string;
   h.router.recordOwn(DM, "lark:om_h", sid, "Claude Code on the Agent SDK");
   updateSession(h.db, sid, { outsideContent: true, outsideSources: ["web page (WebFetch)"] });
@@ -1105,12 +1441,12 @@ describe("router: `/fushi new` is a hard boundary (owner decision 2026-12-11)", 
       (h.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'routing.floor'").get() as { n: number }).n,
       1,
     );
-    // A quote-reply to a message from after it routes as before: back to its conversation, with the quote.
+    // A quote-reply to a message from after it keeps its quote, in the conversation (owner decision 2026-12-13).
     const now = episodeOf(r);
     h.router.recordOwn(DM, "lark:om_after", h.sessions.sessionOf(now)?.sessionId, "yes, it runs tools");
     h.clock.advance(1);
     const back = await h.send(DM, "which ones?", { parentId: "lark:om_after" });
-    assert.ok(back.kind === "continue" && back.method === "reply" && back.episodeId === now);
+    assert.ok(back.kind === "continue" && back.method === "main" && back.episodeId === now);
     assert.deepEqual(
       h.sessions.delivered.at(-1)?.turn.quoteChain?.map((q) => q.text),
       ["yes, it runs tools"],
@@ -1144,30 +1480,36 @@ describe("router: `/fushi new` is a hard boundary (owner decision 2026-12-11)", 
     assert.ok(!h.chat.texts().includes(FIXED_LINES.quoteBeforeNew), "its quote is from after it");
   });
 
-  it("an ID or a thread a conversation closed by then holds starts a new conversation", async () => {
+  it("an ID a conversation closed by then holds goes to the new conversation; a thread carries on as it was", async () => {
     const h = harness();
-    const work = await closedByNew(h, { text: `please review ${MR}`, label: "MR 1234 review" });
+    const old = await closedByNew(h, { text: `please review ${MR}` });
     const r = await h.send(DM, `any news on ${MR}?`);
-    assert.equal(r.kind, "new");
-    assert.notEqual(episodeOf(r), work);
-    assert.equal(getEpisode(h.db, work)?.status, "closed");
+    assert.ok(r.kind === "new" && r.method === "main", JSON.stringify(r));
+    assert.notEqual(episodeOf(r), old);
+    assert.equal(getEpisode(h.db, old)?.status, "closed");
+    // A thread is a conversation `/fushi new` leaves as it is (owner decision 2026-12-13): marked, it stays
+    // marked, and its first message, from before the floor, is no quote to drop.
     const t = harness();
-    const thread = await closedByNew(t, { threadId: "lark:omt_x" });
-    const again = await t.send(DM, "and in this thread?", { threadId: "lark:omt_x" });
-    assert.notEqual(episodeOf(again), thread);
-    assert.equal(getEpisode(t.db, thread)?.status, "closed");
-    // One closed after it still comes back by its ID, as before.
+    const { thread } = await mainAndThread(t);
+    markSession(t, thread);
     t.clock.advance(1);
-    const later = episodeOf(await t.work(DM, `please review ${MR2}`, {}, "MR 77 review"));
+    assert.equal(t.router.endConversation(DM, OWNER), true);
+    assert.equal(t.router.closeMarked(DM, OWNER), 0);
+    setChatFloor(t.db, { chatId: DM, at: t.clock.now, by: OWNER });
     t.clock.advance(1);
-    updateSession(t.db, t.sessions.sessionOf(later)?.sessionId as string, {
-      outsideContent: true,
-      outsideSources: ["web page (WebFetch)"],
-    });
-    assert.equal(t.router.closeMarked(DM, OWNER), 1);
-    t.clock.advance(1);
-    const back = await t.send(DM, `any news on ${MR2}?`);
-    assert.ok(back.kind === "continue" && back.episodeId === later, JSON.stringify(back));
+    const again = await t.send(DM, "and in this thread?", IN_THREAD);
+    assert.ok(
+      again.kind === "continue" && again.method === "thread" && again.episodeId === thread,
+      JSON.stringify(again),
+    );
+    assert.ok(!t.chat.texts().includes(FIXED_LINES.quoteBeforeNew));
+    // A new thread on a message from before it is a new conversation, without the quote (restrict).
+    const fresh = await t.send(DM, "a new aside", { ...IN_THREAD, threadId: "lark:omt_y" });
+    assert.ok(fresh.kind === "new" && fresh.method === "thread", JSON.stringify(fresh));
+    assert.equal(getEpisode(t.db, episodeOf(fresh))?.threadId, "lark:omt_y");
+    assert.equal(getEpisode(t.db, episodeOf(fresh))?.conversation, "thread");
+    assert.equal(t.sessions.started.at(-1)?.first[0]?.quoteChain, undefined);
+    assert.ok(t.chat.texts().includes(FIXED_LINES.quoteBeforeNew));
   });
 
   it("/fushi new closes a marked conversation whose session already ended, so nothing takes it up again", async () => {
@@ -1224,16 +1566,7 @@ describe("router: `/fushi new` is a hard boundary (owner decision 2026-12-11)", 
     assert.ok(!h.chat.texts().includes(FIXED_LINES.quoteBeforeNew));
     // FUSHI's routing question from before it: still answered by a reply, quote and all.
     const q = harness();
-    const { e2 } = await askedIn(q);
-    const askMsg = `lark:om_fushi${q.chat.sent.length}`;
-    recordChatMessage(q.db, {
-      chatId: DM,
-      messageId: askMsg,
-      sender: "fushi",
-      fromFushi: true,
-      sentAt: q.clock.now,
-      text: q.chat.texts().at(-1) ?? "",
-    });
+    const { e2, askMsg } = legacyAsk(q);
     q.clock.advance(1);
     setChatFloor(q.db, { chatId: DM, at: q.clock.now, by: OWNER });
     const a = await q.send(DM, "the review", { parentId: askMsg });
@@ -1261,20 +1594,21 @@ describe("router: `/fushi new` is a hard boundary (owner decision 2026-12-11)", 
   });
 });
 
-describe("router: under the owner's whenMarked: keep, the DM routes past /fushi new (owner decision 2026-12-13)", () => {
+describe("router: under the owner's whenMarked: keep, the DM reads past /fushi new (owner decision 2026-12-13)", () => {
   const KEEP = () => ({ whenMarked: "keep", credentialsWhenMarked: "locked" }) as const;
   const RESTRICT = () => ({ whenMarked: "restrict", credentialsWhenMarked: "locked" }) as const;
   const floorRows = (h: H) =>
     (h.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'routing.floor'").get() as { n: number }).n;
 
-  it("a quote-reply to a message from before it goes back to its conversation, quote and all, with no fixed line", async () => {
+  it("a quote-reply to a message from before it keeps its quote, as context in the conversation, with no fixed line", async () => {
     const h = harness({ ownerDm: KEEP });
     const old = await closedByNew(h);
     assert.equal(getEpisode(h.db, old)?.status, "closed");
     const r = await h.send(DM, "and does it run tools?", { parentId: "lark:om_h" });
-    assert.ok(r.kind === "continue" && r.method === "reply" && r.episodeId === old, JSON.stringify(r));
-    assert.equal(getEpisode(h.db, old)?.status, "open", "taken up again, as before the floor");
-    // Its session closed with it, so the conversation starts a new one, seeded, with the quote.
+    // Context, never navigation (owner decision 2026-12-13): the new conversation takes it.
+    assert.ok(r.kind === "new" && r.method === "main", JSON.stringify(r));
+    assert.notEqual(episodeOf(r), old);
+    assert.equal(getEpisode(h.db, old)?.status, "closed", "not taken up again");
     const first = h.sessions.started.at(-1)?.first[0];
     assert.equal(first?.text, "and does it run tools?");
     assert.deepEqual(
@@ -1286,14 +1620,19 @@ describe("router: under the owner's whenMarked: keep, the DM routes past /fushi 
     assert.equal(floorRows(h), 0, "no quote dropped");
   });
 
-  it("an ID or a thread a conversation closed by then holds takes it up again, as before the floor", async () => {
+  it("an ID a conversation closed by then holds goes to the conversation, never back; a thread carries on", async () => {
     const h = harness({ ownerDm: KEEP });
-    const work = await closedByNew(h, { text: `please review ${MR}`, label: "MR 1234 review" });
+    const work = await closedByNew(h, { text: `please review ${MR}` });
     const r = await h.send(DM, `any news on ${MR}?`);
-    assert.ok(r.kind === "continue" && r.method === "anchor" && r.episodeId === work, JSON.stringify(r));
+    assert.ok(r.kind === "new" && r.method === "main", JSON.stringify(r));
+    assert.equal(getEpisode(h.db, work)?.status, "closed");
     const t = harness({ ownerDm: KEEP });
-    const thread = await closedByNew(t, { threadId: "lark:omt_x" });
-    const again = await t.send(DM, "and in this thread?", { threadId: "lark:omt_x" });
+    const { thread } = await mainAndThread(t);
+    markSession(t, thread);
+    assert.equal(t.router.endConversation(DM, OWNER), true);
+    setChatFloor(t.db, { chatId: DM, at: t.clock.now, by: OWNER });
+    t.clock.advance(1);
+    const again = await t.send(DM, "and in this thread?", IN_THREAD);
     assert.ok(
       again.kind === "continue" && again.method === "thread" && again.episodeId === thread,
       JSON.stringify(again),
@@ -1347,18 +1686,18 @@ describe("router: under the owner's whenMarked: keep, the DM routes past /fushi 
 describe("router: fixing a wrong guess and closing in text", () => {
   it("'no, I meant the MR review' moves the message and FUSHI's reply to the right episode", async () => {
     const h = harness();
-    const e1 = episodeOf(await h.work(DM, "checkout errors in region A?"));
+    const e1 = episodeOf(await h.work(TEAM, "checkout errors in region A?", OWNED));
     h.clock.advance(1);
-    const e2 = episodeOf(await h.work(DM, `please review ${MR}`, {}, "MR 1234 review"));
+    const e2 = episodeOf(await h.work(TEAM, `please review ${MR}`, OWNED, "MR 1234 review"));
     h.clock.advance(5);
     h.model.answer({ decision: "continue", id: "E2", label: "checkout", confidence: 0.9 });
     // The model wrongly picks the checkout thread (E2 is checkout: E1 is the most recent, the MR one).
-    const wrong = await h.send(DM, "is it still failing?");
+    const wrong = await h.send(TEAM, "is it still failing?", OWNED);
     assert.equal(episodeOf(wrong), e1);
     const s1 = h.sessions.sessionOf(e1)?.sessionId as string;
-    h.router.recordOwn(DM, "lark:om_wrongreply", s1, "On the checkout errors: still failing");
+    h.router.recordOwn(TEAM, "lark:om_wrongreply", s1, "On the checkout errors: still failing");
     const calls = h.model.prompts.length;
-    const fix = await h.send(DM, "no, I meant the MR review");
+    const fix = await h.send(TEAM, "no, I meant the MR review", OWNED);
     assert.equal(fix.kind === "continue" && fix.method, "correction");
     assert.equal(episodeOf(fix), e2);
     assert.equal(h.model.prompts.length, calls, "the label settled it");
@@ -1366,10 +1705,10 @@ describe("router: fixing a wrong guess and closing in text", () => {
     assert.equal(moved?.episodeId, e2);
     assert.match(moved?.turn.text ?? "", /^is it still failing\?/);
     assert.match(moved?.turn.text ?? "", /no, I meant the MR review\)$/);
-    assert.equal(chatMessage(h.db, DM, moved?.turn.messageId as string)?.episodeId, e2);
-    assert.equal(chatMessage(h.db, DM, "lark:om_wrongreply")?.episodeId, e2);
+    assert.equal(chatMessage(h.db, TEAM, moved?.turn.messageId as string)?.episodeId, e2);
+    assert.equal(chatMessage(h.db, TEAM, "lark:om_wrongreply")?.episodeId, e2);
     assert.match(h.sessions.notes[0]?.note ?? "", /moved there: don't answer it here/);
-    assert.equal(decisionsOf(h.db, DM).at(-1)?.correctedFrom, e1);
+    assert.equal(decisionsOf(h.db, TEAM).at(-1)?.correctedFrom, e1);
   });
 
   it("the session's `misrouted` tool re-routes its last message with its own episode left out", async () => {
@@ -1398,11 +1737,11 @@ describe("router: fixing a wrong guess and closing in text", () => {
 
   it("the owner closes an episode in text; the same words from someone else are ordinary", async () => {
     const h = harness();
-    const e1 = episodeOf(await h.work(DM, "checkout timeout in region A"));
+    const e1 = episodeOf(await h.work(TEAM, "checkout timeout in region A", OWNED));
     h.clock.advance(20);
-    await h.work(DM, `review ${MR}`, {}, "MR 1234 review");
+    await h.work(TEAM, `review ${MR}`, OWNED, "MR 1234 review");
     assert.deepEqual(h.chat.unacked, [], "a routed message keeps its ack until its turn ends");
-    const r = await h.send(DM, "done with the checkout one");
+    const r = await h.send(TEAM, "done with the checkout one", OWNED);
     assert.deepEqual(r, { kind: "closed", episodeId: e1 });
     // No turn handles a closing message: its ack comes off at once.
     assert.equal(h.chat.unacked.length, 1);
@@ -2066,34 +2405,35 @@ describe("router: casual chat", () => {
 
   it("a greeting, thanks or emoji goes to one chat episode: no label, no model, no topic", async () => {
     const h = harness();
-    const r = await h.send(DM, "hi");
+    const r = await h.send(TEAM, "hi", OWNED);
     assert.equal(r.kind === "new" && r.method, "chat");
     const ep = getEpisode(h.db, episodeOf(r));
     assert.equal(ep?.kind, "chat");
     assert.equal(ep?.label, "");
     assert.equal(h.sessions.started[0]?.label, undefined, "the session gets no label either");
     h.clock.advance(1);
-    const t = await h.send(DM, "thanks!");
+    const t = await h.send(TEAM, "thanks!", OWNED);
     assert.equal(t.kind === "continue" && t.method, "chat");
     assert.equal(episodeOf(t), episodeOf(r), "one chat episode per chat");
-    const e = await h.send(DM, "👍");
+    const e = await h.send(TEAM, "👍", OWNED);
     assert.equal(episodeOf(e), episodeOf(r));
     assert.equal(h.model.prompts.length, 0);
     assert.equal(h.sessions.turnOf("thanks!")?.topic, undefined);
     // Another chat has its own.
-    const g = await h.send(TEAM, "hello everyone");
+    const g = await h.send(OTHER, "hello everyone");
     assert.notEqual(episodeOf(g), episodeOf(r));
     assert.equal(getEpisode(h.db, episodeOf(g))?.kind, "chat");
   });
 
   it("the chat episode is never a candidate: with labelled work open, a follow-up the model calls new continues it", async () => {
     const h = harness();
-    const work = episodeOf(await h.work(DM, "checkout errors in region A?"));
-    const chat = episodeOf(await h.send(DM, "good morning"));
+    // Someone else's labelled work: the owner has no active episode of their own here.
+    const work = episodeOf(await h.work(TEAM, "checkout errors in region A?", { senderId: BOB }));
+    const chat = episodeOf(await h.send(TEAM, "good morning", OWNED));
     assert.notEqual(work, chat);
     h.clock.advance(1);
     h.model.answer({ decision: "new", label: "harness", confidence: 0.9 });
-    const q = await h.send(DM, "whats ur harness?");
+    const q = await h.send(TEAM, "whats ur harness?", OWNED);
     assert.equal(q.kind === "continue" && q.method, "model_new");
     assert.equal(episodeOf(q), chat, "the conversation goes on");
     const p = h.model.prompts.at(-1) as string;
@@ -2104,7 +2444,7 @@ describe("router: casual chat", () => {
     assert.match(p, /recent: owner: good morning/);
     h.clock.advance(1);
     h.model.answer({ decision: "continue", id: "E1", label: "checkout errors", confidence: 0.9 });
-    assert.equal(episodeOf(await h.send(DM, "and region B?")), work);
+    assert.equal(episodeOf(await h.send(TEAM, "and region B?", OWNED)), work);
     assert.equal(getEpisode(h.db, chat)?.label, "");
     // In a group with no labelled work there is nothing to choose: no model, the chat goes on.
     const g = harness();
@@ -2198,7 +2538,7 @@ describe("router: casual chat", () => {
   it("a question answered with tools stays chat: follow-ups in the window join it, no label, no refresh", async () => {
     const h = harness();
     const { refresher, calls, clock } = refresherFor(h);
-    const r = await h.send(DM, "whats ur harness");
+    const r = await h.send(TEAM, "whats ur harness", OWNED);
     const chat = episodeOf(r);
     assert.equal(getEpisode(h.db, chat)?.kind, "chat");
     // The session reads files, runs git, uses typed tools: none of it makes the chat last.
@@ -2207,7 +2547,7 @@ describe("router: casual chat", () => {
     refresher.turnDone({ episodeId: chat, lastReply: "Claude Code on the Agent SDK." });
     await clock.advance(5000);
     h.clock.advance(5);
-    const more = await h.send(DM, "which model does it run?");
+    const more = await h.send(TEAM, "which model does it run?", OWNED);
     assert.equal(more.kind === "continue" && episodeOf(more), chat);
     toolCall(h, chat, "Read", 9);
     refresher.turnDone({ episodeId: chat, lastReply: "Opus." });
@@ -2219,7 +2559,7 @@ describe("router: casual chat", () => {
     assert.deepEqual(promotions(h), []);
     assert.equal(h.model.prompts.length, 0);
     // A labelled episode (also one promoted by tool use before this change) is refreshed as before.
-    const work = episodeOf(await h.work(DM, "fix the checkout flake"));
+    const work = episodeOf(await h.work(TEAM, "fix the checkout flake", OWNED));
     refresher.turnDone({ episodeId: work, lastReply: "Looking." });
     await clock.advance(1000);
     assert.equal(calls.length, 1);
@@ -2228,7 +2568,7 @@ describe("router: casual chat", () => {
   it("a greeting is chat, also an odd one ('ping') in a quiet chat", async () => {
     for (const text of ["ping", "you there?", "hi"]) {
       const h = harness();
-      const r = await h.send(DM, text);
+      const r = await h.send(TEAM, text, OWNED);
       assert.equal(r.kind === "new" && r.method, "chat", text);
       assert.equal(getEpisode(h.db, episodeOf(r))?.kind, "chat");
       assert.equal(getEpisode(h.db, episodeOf(r))?.label, "");
@@ -2268,7 +2608,7 @@ describe("router: casual chat", () => {
     for (const [reason, create] of Object.entries(lasting)) {
       const h = harness();
       const { refresher, calls, clock } = refresherFor(h, "checkout flake fix");
-      const chat = episodeOf(await h.send(DM, "can you fix the checkout flake?"));
+      const chat = episodeOf(await h.send(TEAM, "can you fix the checkout flake?", OWNED));
       toolCall(h, chat, "Read", 1);
       refresher.turnDone({ episodeId: chat, lastReply: "Found it." });
       assert.equal(getEpisode(h.db, chat)?.kind, "chat", `${reason}: tool use alone`);
@@ -2284,14 +2624,14 @@ describe("router: casual chat", () => {
       // Now a candidate; the next conversation is a new chat episode.
       h.clock.advance(1);
       h.model.answer({ decision: "new", label: "x", confidence: 0.9 });
-      const next = episodeOf(await h.send(DM, "unrelated: lunch?"));
+      const next = episodeOf(await h.send(TEAM, "unrelated: lunch?", { senderId: BOB }));
       assert.deepEqual(aliases(h.model.prompts.at(-1) as string), ["E1"]);
       assert.notEqual(next, chat);
       assert.equal(getEpisode(h.db, next)?.kind, "chat");
     }
     // The idle sweep promotes a lasting chat episode instead of closing it.
     const h = harness();
-    const chat = episodeOf(await h.send(DM, "remind me about the flake tomorrow"));
+    const chat = episodeOf(await h.send(TEAM, "remind me about the flake tomorrow", OWNED));
     lasting.followup?.(h, h.sessions.sessionOf(chat)?.sessionId as string);
     h.clock.advance(CHAT_IDLE_MINUTES + 1);
     await h.router.sweep();
@@ -2301,24 +2641,24 @@ describe("router: casual chat", () => {
 
   it("coming back to a chat after the window while other labelled work is open labels it", async () => {
     const h = harness();
-    const work = episodeOf(await h.work(DM, "checkout errors in region A?"));
+    const work = episodeOf(await h.work(TEAM, "checkout errors in region A?", { senderId: BOB }));
     h.model.answer({ decision: "new", label: "harness", confidence: 0.9 });
-    const chat = episodeOf(await h.send(DM, "whats ur harness?"));
+    const chat = episodeOf(await h.send(TEAM, "whats ur harness?", OWNED));
     h.router.recordOwn(
-      DM,
+      TEAM,
       "lark:om_h",
       h.sessions.sessionOf(chat)?.sessionId,
       "Claude Code on the Agent SDK",
     );
     // Within the window a reply just goes on.
     h.clock.advance(5);
-    await h.send(DM, "nice, which version?", { parentId: "lark:om_h" });
+    await h.send(TEAM, "nice, which version?", { senderId: OWNER, parentId: "lark:om_h" });
     assert.equal(getEpisode(h.db, chat)?.kind, "chat");
     // After the window (it closed idle), a reply to it comes back while the checkout work is open.
     h.clock.advance(h.config.chatWindowMinutes + 5);
     await h.router.sweep();
     assert.equal(getEpisode(h.db, chat)?.status, "closed");
-    const back = await h.send(DM, "and does it run tools?", { parentId: "lark:om_h" });
+    const back = await h.send(TEAM, "and does it run tools?", { senderId: OWNER, parentId: "lark:om_h" });
     assert.equal(back.kind === "continue" && back.method, "reply");
     assert.equal(episodeOf(back), chat);
     const ep = getEpisode(h.db, chat);
@@ -2329,29 +2669,32 @@ describe("router: casual chat", () => {
     // From now on the router chooses between them.
     h.clock.advance(1);
     h.model.answer({ decision: "continue", id: "E1", label: "", confidence: 0.9 });
-    await h.send(DM, "anything else?");
+    await h.send(TEAM, "anything else?", { senderId: "lark:carol" });
     assert.deepEqual(aliases(h.model.prompts.at(-1) as string), ["E1", "E2"]);
     assert.equal(getEpisode(h.db, work)?.kind, "work");
     // With no other labelled work, coming back keeps it chat.
     const q = harness();
-    const c = episodeOf(await q.send(DM, "whats ur harness?"));
-    q.router.recordOwn(DM, "lark:om_q", q.sessions.sessionOf(c)?.sessionId, "Claude Code");
+    const c = episodeOf(await q.send(TEAM, "whats ur harness?", OWNED));
+    q.router.recordOwn(TEAM, "lark:om_q", q.sessions.sessionOf(c)?.sessionId, "Claude Code");
     q.clock.advance(q.config.chatWindowMinutes + 5);
     await q.router.sweep();
-    assert.equal(episodeOf(await q.send(DM, "and the model?", { parentId: "lark:om_q" })), c);
+    assert.equal(
+      episodeOf(await q.send(TEAM, "and the model?", { senderId: OWNER, parentId: "lark:om_q" })),
+      c,
+    );
     assert.equal(getEpisode(q.db, c)?.kind, "chat");
     assert.deepEqual(promotions(q), []);
   });
 
   it("'keep track of this' promotes the sender's conversation, with no model call", async () => {
     const h = harness();
-    await h.work(DM, "checkout errors in region A?");
+    await h.work(TEAM, "checkout errors in region A?", { senderId: BOB });
     h.clock.advance(1);
     h.model.answer({ decision: "new", label: "harness", confidence: 0.9 });
-    const chat = episodeOf(await h.send(DM, "whats ur harness?"));
+    const chat = episodeOf(await h.send(TEAM, "whats ur harness?", OWNED));
     const calls = h.model.prompts.length;
     h.clock.advance(2);
-    const r = await h.send(DM, "keep track of this");
+    const r = await h.send(TEAM, "keep track of this", OWNED);
     assert.equal(r.kind === "continue" && r.method, "track");
     assert.equal(episodeOf(r), chat);
     assert.equal(h.model.prompts.length, calls);
@@ -2364,7 +2707,7 @@ describe("router: casual chat", () => {
     await g.send(TEAM, "track this as a topic: deploy freeze");
     assert.equal(getEpisode(g.db, c)?.label, "deploy freeze");
     const n = harness();
-    const first = await n.send(DM, "track this: the lark app review");
+    const first = await n.send(TEAM, "track this: the lark app review", OWNED);
     assert.equal(first.kind, "new");
     assert.equal(getEpisode(n.db, episodeOf(first))?.kind, "work");
     assert.equal(getEpisode(n.db, episodeOf(first))?.label, "the lark app review");
@@ -2372,16 +2715,17 @@ describe("router: casual chat", () => {
 
   it("the turn names a subject only when the router chose among two or more open episodes", async () => {
     const h = harness();
-    await h.work(DM, "checkout errors in region A?");
+    await h.work(TEAM, "checkout errors in region A?", OWNED);
     h.clock.advance(30);
     h.model.answer({ decision: "continue", id: "E1", label: "checkout errors", confidence: 0.9 });
-    const one = await h.send(DM, "and region B?");
+    const one = await h.send(TEAM, "and region B?", OWNED);
     assert.equal(one.kind === "continue" && one.topic, undefined);
     assert.equal(h.sessions.turnOf("and region B?")?.topic, undefined, "one candidate: nothing to name");
-    await h.fresh(DM, "MR 77 review");
-    h.clock.advance(1);
+    await h.fresh(TEAM, "MR 77 review", { senderId: BOB });
+    // Past the active window: the owner's last turn in the checkout one no longer settles it.
+    h.clock.advance(h.config.activeWindowMinutes + 1);
     h.model.answer({ decision: "continue", id: "E2", label: "checkout errors", confidence: 0.9 });
-    await h.send(DM, "and region C?");
+    await h.send(TEAM, "and region C?", OWNED);
     const turn = h.sessions.turnOf("and region C?");
     assert.equal(turn?.topic, "checkout errors in region A?");
     assert.equal(turn?.chosenAmong, 2);
@@ -2389,19 +2733,19 @@ describe("router: casual chat", () => {
 });
 
 describe("router: self-contained messages are chat", () => {
-  /** The owner's DM with two labelled episodes open, the second the owner's active one. */
+  /** A group with two labelled episodes open (someone else's: the owner has no active one), the second the latest. */
   async function twoOpen(): Promise<{ h: H; e1: string; e2: string }> {
     const h = harness();
-    const e1 = episodeOf(await h.work(DM, "checkout errors in region A?"));
+    const e1 = episodeOf(await h.work(TEAM, "checkout errors in region A?", { senderId: BOB }));
     h.clock.advance(30);
-    const e2 = episodeOf(await h.work(DM, "MR 77 review please"));
+    const e2 = episodeOf(await h.work(TEAM, "MR 77 review please", { senderId: BOB }));
     h.clock.advance(2);
     return { h, e1, e2 };
   }
 
   it("the live message: a self-contained question is chat, with no model call and no question", async () => {
     const { h, e1, e2 } = await twoOpen();
-    const r = await h.send(DM, "how do u handle random chats");
+    const r = await h.send(TEAM, "how do u handle random chats", OWNED);
     assert.equal(r.kind === "new" && r.method, "self_contained");
     assert.notEqual(episodeOf(r), e1);
     assert.notEqual(episodeOf(r), e2);
@@ -2409,10 +2753,10 @@ describe("router: self-contained messages are chat", () => {
     assert.equal(getEpisode(h.db, episodeOf(r))?.label, "");
     assert.equal(h.model.prompts.length, 0, "no model call");
     assert.deepEqual(h.chat.texts(), [], "no question");
-    assert.equal(decisionsOf(h.db, DM).filter((d) => d.method === "ask").length, 0);
+    assert.equal(decisionsOf(h.db, TEAM).filter((d) => d.method === "ask").length, 0);
     // Its own follow-up stays in that conversation, still without the model.
     h.clock.advance(1);
-    const f = await h.send(DM, "how many tools can a group session use at once?");
+    const f = await h.send(TEAM, "how many tools can a group session use at once?", OWNED);
     assert.equal(f.kind === "continue" && f.method, "self_contained");
     assert.equal(episodeOf(f), episodeOf(r));
     assert.equal(h.model.prompts.length, 0);
@@ -2434,7 +2778,7 @@ describe("router: self-contained messages are chat", () => {
         confidence: 0.9,
         context: "depends",
       });
-      const r = await h.send(DM, text);
+      const r = await h.send(TEAM, text, OWNED);
       assert.equal(h.model.prompts.length, 1, text);
       assert.match(h.model.prompts[0] as string, /seems to depend on earlier context/, text);
       assert.equal(r.kind === "continue" && r.method, "model_continue", text);
@@ -2446,7 +2790,7 @@ describe("router: self-contained messages are chat", () => {
   it("a context-dependent follow-up that fits two candidates asks", async () => {
     const { h } = await twoOpen();
     h.model.answer({ decision: "ask", ids: ["E1", "E2"], label: "?", confidence: 0.5, context: "depends" });
-    const r = await h.send(DM, "is it still failing?");
+    const r = await h.send(TEAM, "is it still failing?", OWNED);
     assert.equal(r.kind, "ask");
     assert.equal(h.chat.texts().length, 1);
     assert.match(h.chat.texts()[0] as string, /^Where does "is it still failing\?" belong\?/);
@@ -2455,7 +2799,7 @@ describe("router: self-contained messages are chat", () => {
   it("naming a candidate's label is a reference: the model continues it", async () => {
     const { h, e1 } = await twoOpen();
     h.model.answer({ decision: "continue", id: "E2", label: "checkout errors", confidence: 0.9 });
-    const r = await h.send(DM, "how is checkout looking now");
+    const r = await h.send(TEAM, "how is checkout looking now", OWNED);
     assert.equal(h.model.prompts.length, 1);
     assert.equal(r.kind === "continue" && r.method, "model_continue");
     assert.equal(episodeOf(r), e1);
@@ -2466,7 +2810,7 @@ describe("router: self-contained messages are chat", () => {
     // The model asks without saying the message depends on context: no question, chat.
     let { h } = await twoOpen();
     h.model.answer({ decision: "ask", ids: ["E1", "E2"], label: "?", confidence: 0.5 });
-    let r = await h.send(DM, text);
+    let r = await h.send(TEAM, text, OWNED);
     assert.equal(h.model.prompts.length, 1);
     assert.match(h.model.prompts[0] as string, /may be self-contained/);
     assert.equal(r.kind === "new" && r.method, "model_new");
@@ -2481,18 +2825,18 @@ describe("router: self-contained messages are chat", () => {
       confidence: 0.95,
       context: "self_contained",
     });
-    r = await h.send(DM, text);
+    r = await h.send(TEAM, text, OWNED);
     assert.equal(r.kind === "new" && r.method, "model_new");
     // A model failure on such a message never asks either.
     ({ h } = await twoOpen());
     h.model.reply = () => ({ ok: false, reason: "timeout", ms: 5000 });
-    r = await h.send(DM, text);
+    r = await h.send(TEAM, text, OWNED);
     assert.equal(r.kind === "new" && r.method, "model_fallback");
     assert.deepEqual(h.chat.texts(), []);
     // The model says it depends and fits both: it asks.
     ({ h } = await twoOpen());
     h.model.answer({ decision: "ask", ids: ["E1", "E2"], label: "?", confidence: 0.5, context: "depends" });
-    assert.equal((await h.send(DM, text)).kind, "ask");
+    assert.equal((await h.send(TEAM, text, OWNED)).kind, "ask");
   });
 
   it("the check: markers, short follow-ups and label words depend; plain new questions are self-contained", () => {

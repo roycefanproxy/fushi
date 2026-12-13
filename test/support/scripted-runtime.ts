@@ -39,7 +39,7 @@ export interface ScriptContext {
 export type Script = (ctx: ScriptContext) => Step[];
 
 /** A restart note's first words (src/core/sessions/ruleoftwo.ts `restartedInput`). */
-const RESTARTED = "[fushid] This conversation read outside content";
+const RESTARTED = "[fushid] Only your process was restarted";
 /** A step's refusal while the process restarts (src/core/sessions/ruleoftwo.ts `restartRefusal`). */
 const RESTARTING = /FUSHI is restarting it with outside-content limits/;
 

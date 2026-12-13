@@ -12,6 +12,14 @@ export type EpisodeOrigin = "message" | "alert" | "coding" | "job";
  */
 export type EpisodeKind = "work" | "chat";
 
+/**
+ * Which conversation of the owner's DM an episode is (migration 36, owner decision 2026-12-13): `main`,
+ * the one every message in the DM's main timeline goes to, or `thread`, a chat thread posted there. Both
+ * are chat episodes that never close when idle, are never promoted and are never routing candidates; the
+ * main one ends only on `/fushi new`. Undefined for every other episode.
+ */
+export type EpisodeConversation = "main" | "thread";
+
 export interface EpisodeRow {
   episodeId: string;
   chatId: string;
@@ -27,6 +35,9 @@ export interface EpisodeRow {
   lastActivityAt: string;
   closedAt: string | undefined;
   closedBy: string | undefined;
+  conversation: EpisodeConversation | undefined;
+  /** When the platform refused to post in its thread: its messages go into the chat itself since. */
+  threadlessAt: string | undefined;
 }
 
 interface EpisodeDbRow {
@@ -44,6 +55,8 @@ interface EpisodeDbRow {
   last_activity_at: string;
   closed_at: string | null;
   closed_by: string | null;
+  conversation?: EpisodeConversation | null;
+  threadless_at?: string | null;
 }
 
 const episodeOf = (r: EpisodeDbRow): EpisodeRow => ({
@@ -61,6 +74,8 @@ const episodeOf = (r: EpisodeDbRow): EpisodeRow => ({
   lastActivityAt: r.last_activity_at,
   closedAt: r.closed_at ?? undefined,
   closedBy: r.closed_by ?? undefined,
+  conversation: r.conversation ?? undefined,
+  threadlessAt: r.threadless_at ?? undefined,
 });
 
 export function getEpisode(db: Db, episodeId: string): EpisodeRow | undefined {
@@ -82,14 +97,16 @@ export function createEpisode(
     topicId?: string;
     rootMessageId?: string;
     summary?: string;
+    /** The owner's DM's main conversation or one of its threads (a chat episode). */
+    conversation?: EpisodeConversation;
     at: Date;
   },
 ): EpisodeRow {
   const at = e.at.toISOString();
   db.prepare(
     `INSERT INTO episodes (episode_id, chat_id, thread_id, label, origin, kind, topic_id, root_message_id, summary,
-       created_at, last_activity_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       created_at, last_activity_at, conversation)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     e.episodeId,
     e.chatId,
@@ -102,8 +119,38 @@ export function createEpisode(
     (e.summary ?? "").slice(0, 2000),
     at,
     at,
+    e.conversation ?? null,
   );
   return getEpisode(db, e.episodeId) as EpisodeRow;
+}
+
+/**
+ * The owner's DM's open main conversation (the most recent, if more than one is somehow open), or
+ * undefined: the next message in the main timeline starts one.
+ */
+export function mainConversation(db: Db, chatId: string): EpisodeRow | undefined {
+  const r = db
+    .prepare(
+      "SELECT * FROM episodes WHERE chat_id = ? AND conversation = 'main' AND status = 'open' ORDER BY last_activity_at DESC, episode_id DESC LIMIT 1",
+    )
+    .get(chatId) as EpisodeDbRow | undefined;
+  return r ? episodeOf(r) : undefined;
+}
+
+/**
+ * Makes an episode from before conversations one of the owner's DM's (migration 36): `main`, an open chat
+ * episode outside threads (the first message after the upgrade carries on the conversation the owner was
+ * in); `thread`, the episode bound to a thread. False when it isn't such an episode (or already is one).
+ */
+export function adoptConversation(db: Db, episodeId: string, which: EpisodeConversation): boolean {
+  const r = db
+    .prepare(
+      which === "main"
+        ? "UPDATE episodes SET conversation = 'main' WHERE episode_id = ? AND status = 'open' AND kind = 'chat' AND thread_id IS NULL AND conversation IS NULL"
+        : "UPDATE episodes SET conversation = 'thread' WHERE episode_id = ? AND thread_id IS NOT NULL AND conversation IS NULL",
+    )
+    .run(episodeId);
+  return Number(r.changes) === 1;
 }
 
 /** The episode bound to a thread of this chat, open or closed. */
@@ -186,13 +233,14 @@ export function openChatEpisode(
 
 /**
  * Open episodes of a kind, any chat, idle since before `before`: the idle sweep's list. A work episode with
- * a follow-up still waiting stays open (T13); a chat episode with one is promoted by the sweep instead.
+ * a follow-up still waiting stays open (T13); a chat episode with one is promoted by the sweep instead. The
+ * owner's DM's conversations never idle out (owner decision 2026-12-13).
  */
 export function idleEpisodes(db: Db, before: Date, kind?: EpisodeKind): EpisodeRow[] {
   return (
     db
       .prepare(
-        `SELECT * FROM episodes WHERE status = 'open' AND last_activity_at < ?${kind ? " AND kind = ?" : ""}${
+        `SELECT * FROM episodes WHERE status = 'open' AND conversation IS NULL AND last_activity_at < ?${kind ? " AND kind = ?" : ""}${
           kind === "chat"
             ? ""
             : ` AND NOT EXISTS (SELECT 1 FROM jobs j JOIN sessions s ON s.session_id = j.session_id
@@ -203,10 +251,15 @@ export function idleEpisodes(db: Db, before: Date, kind?: EpisodeKind): EpisodeR
   ).map(episodeOf);
 }
 
-/** A chat episode becomes a work episode with this label; false when it isn't (or no longer) a chat one. */
+/**
+ * A chat episode becomes a work episode with this label; false when it isn't (or no longer) a chat one, or
+ * it is one of the owner's DM's conversations (never promoted: there is nothing to route among).
+ */
 export function promoteEpisode(db: Db, episodeId: string, label: string): boolean {
   const r = db
-    .prepare("UPDATE episodes SET kind = 'work', label = ? WHERE episode_id = ? AND kind = 'chat'")
+    .prepare(
+      "UPDATE episodes SET kind = 'work', label = ? WHERE episode_id = ? AND kind = 'chat' AND conversation IS NULL",
+    )
     .run(label.slice(0, 60), episodeId);
   return Number(r.changes) === 1;
 }
@@ -888,6 +941,126 @@ export function topicsWithAnchors(
 }
 
 /** The newest rolling summary of any session of the episode (what a fresh session is seeded from). */
+/**
+ * The runtime conversation a conversation of the owner's DM resumes in its next session (owner decision
+ * 2026-12-13): the latest session's (its SDK session ID), job runs left out, only when the skills check
+ * ended that session (fushid's own housekeeping, like a restart). A session the owner killed, or one
+ * `/fushi new` closed, is never resumed: that drops what steered it, so the next one starts fresh.
+ */
+export function resumableConversationRef(db: Db, episodeId: string): string | undefined {
+  const r = db
+    .prepare(
+      "SELECT session_id, sdk_session_id FROM sessions WHERE episode_id = ? AND sdk_session_id IS NOT NULL AND job_id IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    )
+    .get(episodeId) as { session_id: string; sdk_session_id: string } | undefined;
+  if (!r) return undefined;
+  const ended = db
+    .prepare(
+      "SELECT actor FROM audit WHERE kind = 'session.kill' AND json_extract(refs, '$.sessionId') = ? ORDER BY audit_id DESC LIMIT 1",
+    )
+    .get(r.session_id) as { actor: string } | undefined;
+  return ended?.actor === "skills-check" ? r.sdk_session_id : undefined;
+}
+
+/**
+ * Binds a thread to an episode that has none (a coding session's or a job run's side lane in the owner's
+ * DM, owner decision 2026-12-13), so the thread's later messages find it by the thread alone; false when the
+ * episode has a thread or the chat's thread is another episode's.
+ */
+export function bindEpisodeThread(db: Db, episodeId: string, chatId: string, threadId: string): boolean {
+  const r = db
+    .prepare(
+      `UPDATE episodes SET thread_id = ? WHERE episode_id = ? AND thread_id IS NULL
+         AND NOT EXISTS (SELECT 1 FROM episodes WHERE chat_id = ? AND thread_id = ?)`,
+    )
+    .run(threadId, episodeId, chatId, threadId);
+  return Number(r.changes) === 1;
+}
+
+/**
+ * The platform refused to post in the episode's thread (owner decision 2026-12-13): its messages go into the
+ * chat itself from now on, labelled with its lane. True the first time.
+ */
+export function markThreadless(db: Db, episodeId: string, at: Date): boolean {
+  const r = db
+    .prepare("UPDATE episodes SET threadless_at = ? WHERE episode_id = ? AND threadless_at IS NULL")
+    .run(at.toISOString(), episodeId);
+  return Number(r.changes) === 1;
+}
+
+/**
+ * The label a lane's message carries in the chat itself when it can't have its thread: FUSHI's own words
+ * and IDs, never a session's text (`coding <brief>`, `job <job>`, `thread`); undefined for any other episode.
+ */
+export function laneLabel(db: Db, episodeId: string): string | undefined {
+  const ep = getEpisode(db, episodeId);
+  if (!ep) return undefined;
+  const s = db
+    .prepare(
+      "SELECT brief_id, job_id FROM sessions WHERE episode_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    )
+    .get(episodeId) as { brief_id: string | null; job_id: string | null } | undefined;
+  if (ep.origin === "coding" || s?.brief_id) return `coding ${s?.brief_id ?? ep.episodeId}`;
+  if (ep.origin === "job" || s?.job_id) return `job ${s?.job_id ?? ep.episodeId}`;
+  if (ep.conversation === "thread") return "thread";
+  return undefined;
+}
+
+/**
+ * Records an episode's first message (its root) when it has none: a job run's first message in the owner's
+ * DM starts its thread, as a coding session's header does (owner decision 2026-12-13).
+ */
+export function setEpisodeRoot(db: Db, episodeId: string, messageId: string): boolean {
+  const r = db
+    .prepare("UPDATE episodes SET root_message_id = ? WHERE episode_id = ? AND root_message_id IS NULL")
+    .run(messageId, episodeId);
+  return Number(r.changes) === 1;
+}
+
+/**
+ * The thread a session's cards and lines go in, in the owner's DM (owner decision 2026-12-13): the root
+ * (first message) of a thread conversation, a coding session's or an owner job run's episode, its episode,
+ * what kind of lane it is and whether the platform refused its thread; undefined for the main conversation,
+ * a group, or one with no root yet.
+ */
+export function sessionThread(
+  db: Db,
+  sessionId: string,
+): { root: string; episodeId: string; kind: "coding" | "job" | "thread"; threadless: boolean } | undefined {
+  const r = db
+    .prepare(
+      `SELECT e.episode_id AS episodeId, e.root_message_id AS root, e.conversation AS conversation, e.origin AS origin,
+         e.threadless_at AS threadless, s.profile AS profile, s.job_id AS jobId
+       FROM sessions s JOIN episodes e ON e.episode_id = s.episode_id
+       WHERE s.session_id = ? AND s.profile <> 'group'
+         AND (e.conversation = 'thread' OR e.origin IN ('coding', 'job') OR s.profile = 'coding' OR s.job_id IS NOT NULL)`,
+    )
+    .get(sessionId) as
+    | {
+        episodeId: string;
+        root: string | null;
+        conversation: string | null;
+        origin: string;
+        threadless: string | null;
+        profile: string;
+        jobId: string | null;
+      }
+    | undefined;
+  if (!r?.root) return undefined;
+  const kind =
+    r.origin === "coding" || r.profile === "coding"
+      ? "coding"
+      : r.origin === "job" || r.jobId !== null
+        ? "job"
+        : "thread";
+  return { root: r.root, episodeId: r.episodeId, kind, threadless: r.threadless !== null };
+}
+
+/** The root of a session's thread in the owner's DM (`sessionThread`), if it has one. */
+export function threadRootOfSession(db: Db, sessionId: string): string | undefined {
+  return sessionThread(db, sessionId)?.root;
+}
+
 export function lastSessionSummary(db: Db, episodeId: string): string | undefined {
   const r = db
     .prepare(

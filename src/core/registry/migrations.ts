@@ -1978,6 +1978,19 @@ CREATE TRIGGER card_tokens_used_once BEFORE UPDATE OF used_at ON card_tokens
   BEGIN SELECT RAISE(ABORT, 'a card token is used once'); END;
 `;
 
+// Migration 36 (owner decision 2026-12-13, reversing 2026-11-12's "the model decides in the DM"): the owner's
+// DM is one main conversation, and a thread posted there is a conversation of its own. `conversation` names
+// which one an episode is (`main`, `thread`; NULL for every other episode: groups, coding sessions, job
+// runs and the DM's episodes from before). Neither closes when idle: the main one ends only on `/fushi new`.
+// `threadless_at`: when the platform refused to post in the episode's thread (a coding session's or a job
+// run's side lane, or a thread conversation); from then on its messages go into the chat itself, labelled.
+// Additive: an older release reads them as plain chat episodes.
+const v36 = `
+ALTER TABLE episodes ADD COLUMN conversation TEXT CHECK (conversation IS NULL OR conversation IN ('main', 'thread'));
+ALTER TABLE episodes ADD COLUMN threadless_at TEXT;
+CREATE INDEX episodes_conversation ON episodes (chat_id, conversation, status) WHERE conversation IS NOT NULL;
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, sql: v1 },
   { version: 2, sql: v2 },
@@ -2034,5 +2047,11 @@ export const MIGRATIONS: readonly Migration[] = [
     sql: v35,
     kind: "expand",
     name: "what marked a session by kind, and the owner's Trust this",
+  },
+  {
+    version: 36,
+    sql: v36,
+    kind: "expand",
+    name: "the owner's DM: one main conversation, and threads as conversations",
   },
 ];
