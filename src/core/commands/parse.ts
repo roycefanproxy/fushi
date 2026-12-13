@@ -180,7 +180,7 @@ export const COMMANDS: readonly CommandHelp[] = [
     group: "Stop and start",
     usage: "/fushi new",
     detail:
-      "Closes our conversations that read outside content (web pages, logs, forwards, other people's messages), so your next message starts a clean one: with your environment, the web and your folder grants again. Nothing from before it is read back into a conversation here: not its history, and a reply to an earlier message starts without it. Also those still running with the skills they started with before a `/fushi skills enable` or `disable`, so the next one has the new set. Only here in our DM.",
+      "Closes our conversations that read outside content (web pages, logs, forwards, other people's messages), so your next message starts a clean one: with your environment, the web and your folder grants again. Nothing from before it is read back into a conversation here: not its history, and a reply to an earlier message starts without it (unless your `sessions.ownerDm.whenMarked` is `keep`: then they stay readable). Also those still running with the skills they started with before a `/fushi skills enable` or `disable`, so the next one has the new set. Only here in our DM.",
     example: "/fushi new",
     where: "dm",
   },

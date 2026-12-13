@@ -3,7 +3,8 @@
 // in it, and the read never names another. Each entry is labelled (the owner, FUSHI, an alert source, a
 // person; never a raw person ID), its text cut, media as placeholders. A `post_only` chat is never read.
 // The owner's `/fushi` commands and fushid's answers to them are left out (T18), and so is everything from
-// before the chat's last `/fushi new` (its floor, owner decision 2026-12-11): a read never reaches past it.
+// before the chat's last `/fushi new` (its floor, owner decision 2026-12-11): a read never reaches past it,
+// but for a session under the owner's `sessions.ownerDm.whenMarked: keep` (owner decision 2026-12-13).
 // The session manager adds the per-turn cap, the outside-content mark and the audit record.
 import type { Acl } from "../config/schema.ts";
 import { beforeFloor, chatFloor, chatMessage, type Db, isCommandMessage } from "../registry/index.ts";
@@ -76,7 +77,17 @@ export class ChatLog {
     return this.#o.acl().chats.find((c) => c.id === chatId)?.mode;
   }
 
-  async read(chatId: string, chatKind: ChatKind, q: ChatLogQuery): Promise<ChatLogResult> {
+  /**
+   * `o.pastFloor` is fushid's, never the model's: the reading session is under the owner's
+   * `sessions.ownerDm.whenMarked: keep` (owner decision 2026-12-13), where a mark only records, so the chat's
+   * last `/fushi new` doesn't limit the read. What it reads still marks as anywhere else.
+   */
+  async read(
+    chatId: string,
+    chatKind: ChatKind,
+    q: ChatLogQuery,
+    o: { pastFloor?: boolean } = {},
+  ): Promise<ChatLogResult> {
     if (this.mode(chatId) === "post_only")
       return { ok: false, reason: "this chat is post_only: its history is never read" };
     const adapter = this.#o.adapter();
@@ -89,8 +100,8 @@ export class ChatLog {
     const now = (this.#o.now ?? (() => new Date()))();
     const back = this.#o.lookBackMs ?? CHAT_LOG_LOOKBACK_MS;
     const anchorId = q.before ?? q.around;
-    // The chat's last `/fushi new`: no read reaches back past it.
-    const floor = chatFloor(this.#o.db, chatId)?.at;
+    // The chat's last `/fushi new`: no read reaches back past it, unless the session keeps its history.
+    const floor = o.pastFloor === true ? undefined : chatFloor(this.#o.db, chatId)?.at;
     const from = (t: number) => new Date(floor === undefined ? t : Math.max(t, floor.getTime()));
     try {
       if (anchorId === undefined) {

@@ -29,6 +29,7 @@ import { AuditLog } from "../src/core/audit/index.ts";
 import {
   type CommandSessions,
   FLOOR_LINE,
+  HISTORY_KEPT_LINE,
   hhmm,
   OwnerCommandHandler,
   queuedEvent,
@@ -104,7 +105,7 @@ interface Sent {
   message: OutboundMessage;
 }
 
-function setup(o: { logins?: LoginConfig[]; controls?: boolean } = {}) {
+function setup(o: { logins?: LoginConfig[]; controls?: boolean; historyKept?: boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "fushi-commands-"));
   const aclFile = join(dir, "acl.yaml");
   writeFileSync(aclFile, ACL_YAML, { mode: 0o600 });
@@ -317,6 +318,7 @@ function setup(o: { logins?: LoginConfig[]; controls?: boolean } = {}) {
         return closedMarked.length === 1 ? 2 : 0;
       },
       closeStale: () => staleSkills.shift() ?? 0,
+      ...(o.historyKept !== undefined ? { historyKept: () => o.historyKept === true } : {}),
     },
     // T19: `/fushi stats [last]`.
     stats: { command: (args) => `stats ${args.join(" ") || "this week"}` },
@@ -2237,6 +2239,48 @@ describe("owner commands: g. memory, jobs, saved, voice, stickers", () => {
     assert.deepEqual(chatFloor(s.db, DM), later);
     setChatFloor(s.db, { chatId: DM, at: NOW, by: OWNER });
     assert.deepEqual(chatFloor(s.db, DM), later);
+  });
+
+  it("/fushi new under whenMarked: keep still closes and records the floor, which limits no read (owner decision 2026-12-13)", async () => {
+    const s = setup({ historyKept: true });
+    await s.msg({ id: "early", chat: "dm", sender: "owner", text: "a question from before" });
+    s.setNow(new Date(NOW.getTime() + MIN));
+    const said = (await s.owner("/fushi new")).said;
+    assert.deepEqual(said, [
+      `Closed 2 conversations here that read outside content: your next message starts a clean one. A turn still running there was stopped, and its scratch files are gone. ${HISTORY_KEPT_LINE} Coding sessions and job runs stay as they are.`,
+    ]);
+    assert.ok(!said.join("\n").includes(FLOOR_LINE));
+    assert.deepEqual(s.closedMarked, [[DM, OWNER]]);
+    // Still recorded, so going back to restrict restores the floor.
+    assert.deepEqual(chatFloor(s.db, DM), {
+      at: new Date(NOW.getTime() + MIN),
+      setAt: new Date(NOW.getTime() + MIN),
+    });
+    s.setNow(new Date(NOW.getTime() + 2 * MIN));
+    await s.msg({ id: "late", chat: "dm", sender: "owner", text: "a question from after" });
+    const log = new ChatLog({
+      db: s.db,
+      acl: s.acl,
+      adapter: () => s.adapter,
+      now: () => new Date(NOW.getTime() + 3 * MIN),
+    });
+    // A keep session's read (fushid's `pastFloor`) reaches past it; any other read stops at it.
+    const kept = await log.read(DM, "dm", { limit: 50 }, { pastFloor: true });
+    assert.deepEqual(kept.ok ? kept.entries.map((e) => e.text) : kept, [
+      "a question from before",
+      "a question from after",
+    ]);
+    const around = await log.read(DM, "dm", { around: f("early") }, { pastFloor: true });
+    assert.deepEqual(around.ok ? around.entries.map((e) => e.text) : around, [
+      "a question from before",
+      "a question from after",
+    ]);
+    const floored = await log.read(DM, "dm", { limit: 50 });
+    assert.deepEqual(floored.ok ? floored.entries.map((e) => e.text) : floored, ["a question from after"]);
+    assert.equal(
+      (await s.owner("/fushi new")).said[0],
+      `Nothing here read outside content, so no conversation was closed. ${HISTORY_KEPT_LINE}`,
+    );
   });
 
   it("T19: /fushi stats [last] is answered by the usage reports, in the DM", async () => {

@@ -131,6 +131,9 @@ export const SETUP_BATCH_MS = 3000;
 /** `/fushi new`'s word on its floor (owner decision 2026-12-11), in every answer. */
 export const FLOOR_LINE =
   "Nothing from before this point is read back into a conversation here: not its history, and a reply to an earlier message starts without it.";
+/** The same word under the owner's `sessions.ownerDm.whenMarked: keep` (owner decision 2026-12-13). */
+export const HISTORY_KEPT_LINE =
+  "Earlier messages here stay readable, as your `sessions.ownerDm.whenMarked: keep` says: a conversation can still read them, and a reply to one keeps its quote.";
 /** A setup card's buttons work this long (`/fushi groups <n>` reissues). */
 export const SETUP_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 /** The kill switch's confirmation card's Start works this long. */
@@ -257,6 +260,11 @@ export interface OwnerCommandsOptions {
     closeMarked(chatId: string, by: string): number;
     /** Skills management: closes those whose running process has other skills than the lock gives now. */
     closeStale?(chatId: string, by: string): number;
+    /**
+     * The owner's `sessions.ownerDm.whenMarked: keep`, as read at start (owner decision 2026-12-13): the floor
+     * is still recorded, but doesn't limit what the DM's conversations read back. Absent: `restrict`.
+     */
+    historyKept?(): boolean;
   };
   /** T17: `/fushi evals on|off`, config.yaml's `evals.record` (read live; written by fushid). */
   evals?: { recording(): boolean; setRecording(on: boolean): void };
@@ -669,7 +677,9 @@ export class OwnerCommandHandler implements OwnerCommands {
    * clean one (with the owner's own environment, the web and its grants: safeguards §4 step 4). It is a hard
    * boundary (owner decision 2026-12-11): the chat's floor moves to now, so nothing from before it is read
    * back into a conversation here (`chat_history`, a quote, a closed conversation's route), whatever it
-   * closed. Memory facts and topic entries keep their own marks.
+   * closed. Memory facts and topic entries keep their own marks. Under the owner's `whenMarked: keep` (owner
+   * decision 2026-12-13) the floor is still recorded, for a return to `restrict`, but limits nothing, and
+   * the answer says earlier messages stay readable.
    */
   async #newConversation(c: Ctx): Promise<Done> {
     if (!this.#o.conversations) {
@@ -703,9 +713,8 @@ export class OwnerCommandHandler implements OwnerCommands {
       n + m > 0
         ? [marked, skills].filter((x) => x !== "").join(" ")
         : "Nothing here read outside content, so no conversation was closed.";
-    await this.#say(
-      `${head} ${FLOOR_LINE}${n + m > 0 ? " Coding sessions and job runs stay as they are." : ""}`,
-    );
+    const floor = this.#o.conversations.historyKept?.() === true ? HISTORY_KEPT_LINE : FLOOR_LINE;
+    await this.#say(`${head} ${floor}${n + m > 0 ? " Coding sessions and job runs stay as they are." : ""}`);
     return { outcome: "done", refs: { closed: n, ...(m > 0 ? { stale: m } : {}) } };
   }
 

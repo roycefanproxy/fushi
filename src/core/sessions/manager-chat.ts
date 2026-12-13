@@ -72,9 +72,9 @@ export async function names(
 }
 
 /**
- * `chat_history`: the session's own chat only, refused in a `post_only` chat and past the per-turn cap;
- * what FUSHI can't vouch for sets the outside-content mark (`historyMark`); audited `session.chat_history`
- * (counts only).
+ * `chat_history`: the session's own chat only, refused in a `post_only` chat and past the per-turn cap, from
+ * the chat's last `/fushi new` on unless the session keeps its capabilities once marked; what FUSHI can't
+ * vouch for sets the outside-content mark (`historyMark`); audited `session.chat_history` (counts only).
  */
 export async function chatHistory(
   o: ChatToolOptions,
@@ -107,11 +107,18 @@ export async function chatHistory(
   const chatKind =
     t.messages.at(-1)?.chatKind ??
     (inGroup(profileDef(row.profile)) || !hasChat(profileDef(row.profile)) ? "group" : "dm");
-  const r = await log.read(row.chatId, chatKind, {
-    ...(q.before !== undefined ? { before: q.before } : {}),
-    ...(q.around !== undefined ? { around: q.around } : {}),
-    limit,
-  });
+  // Owner decision 2026-12-13: a session under the owner's `sessions.ownerDm.whenMarked: keep` (`Live.keep`,
+  // as read at start) reads past the chat's last `/fushi new`; what it reads marks as it does anywhere else.
+  const r = await log.read(
+    row.chatId,
+    chatKind,
+    {
+      ...(q.before !== undefined ? { before: q.before } : {}),
+      ...(q.around !== undefined ? { around: q.around } : {}),
+      limit,
+    },
+    live.keep !== undefined ? { pastFloor: true } : {},
+  );
   if (!r.ok) return refuse(r.reason);
   // The turn may have ended (or another begun) while the read ran: count against the one that asked.
   t.historyRead += r.entries.length;

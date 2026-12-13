@@ -36,6 +36,7 @@ import {
   anchorsOf,
   askByMessage,
   beforeFloor,
+  type ChatFloor,
   chatFloor,
   chatMessage,
   closeEpisodeRow,
@@ -85,7 +86,7 @@ import {
 } from "../registry/index.ts";
 import { fixedText } from "../replychecks/fixed.ts";
 import type { ChatPort, DeliverResult, SessionsForRouter } from "../sessions/manager.ts";
-import { hasVariant } from "../sessions/profile-registry.ts";
+import { hasVariant, keepWhenMarked, type OwnerDmSetting } from "../sessions/profile-registry.ts";
 import {
   type ComposedTurn,
   cut,
@@ -186,6 +187,11 @@ export interface ChatRouterOptions {
   readMessage?: (chatId: string, messageId: string, chatKind: ChatKind) => Promise<ReadBack | undefined>;
   /** One quoted-message read waits at most this long (default 3 s); past it the chain stops there. */
   quoteReadTimeoutMs?: number;
+  /**
+   * The owner's `sessions.ownerDm`, as read at start (owner decision 2026-12-13). Under `whenMarked: keep`
+   * the owner's DM routes as if no `/fushi new` had set a floor (`#floor`). Absent: `restrict`.
+   */
+  ownerDm?: () => OwnerDmSetting | undefined;
   /** Model calls at once across chats (each chat routes one message at a time anyway). */
   maxConcurrentModel?: number;
   now?: () => Date;
@@ -542,8 +548,9 @@ export class ChatRouter implements Router {
     this.#ack(c);
     // What it quotes, walked up the chain (same chat only), for the session and the model step; never past
     // the chat's last `/fushi new` (owner decision 2026-12-11), but for a reply to what that leaves as it was:
-    // a coding session's or a job run's message, or FUSHI's routing question.
-    const floor = chatFloor(db, c.chatId);
+    // a coding session's or a job run's message, or FUSHI's routing question, and in the owner's DM under
+    // `whenMarked: keep` (`#floor`).
+    const floor = this.#floor(c);
     const kept = c.parentId !== undefined && this.#untouchedByNew(c.chatId, c.parentId);
     const { chain, parentBeforeFloor } = await this.#quoteChain(e, kept ? undefined : floor?.at);
     if (parentBeforeFloor) this.#dropQuote(c);
@@ -685,6 +692,18 @@ export class ChatRouter implements Router {
       if (got && !beforeFloor(floor, got.entry.sentAt)) newestFirst.push({ ...got.entry, root: true });
     }
     return { chain: newestFirst.reverse(), parentBeforeFloor: false };
+  }
+
+  /**
+   * The chat's last `/fushi new` as routing heeds it, or undefined. Undefined in the owner's DM under the
+   * owner's `sessions.ownerDm.whenMarked: keep` (owner decision 2026-12-13): a marked conversation there keeps
+   * its capabilities, so the floor would only cut the owner off from their own history. A quote then keeps
+   * its text and a reply, an ID or a thread may take a closed conversation up again, as before the floor;
+   * what it reads marks as it does anywhere else. The floor stays recorded, for a return to `restrict`.
+   */
+  #floor(c: Ctx): ChatFloor | undefined {
+    if (c.ownerDm && keepWhenMarked(c.profile, false, this.#o.ownerDm?.()) !== undefined) return undefined;
+    return chatFloor(this.#o.db, c.chatId);
   }
 
   /**
@@ -888,8 +907,9 @@ export class ChatRouter implements Router {
     const db = this.#o.db;
     // `/fushi new` is a hard boundary (owner decision 2026-12-11): a conversation closed by the time it ran
     // is never taken up again (an ID it held, its thread), so its mark can't come back; the message is chat
-    // instead. A coding session's or a job run's conversation is left as it was, as the command leaves them.
-    const floor = chatFloor(db, c.chatId);
+    // instead. A coding session's or a job run's conversation is left as it was, as the command leaves them,
+    // and so is every one in the owner's DM under `whenMarked: keep` (`#floor`).
+    const floor = this.#floor(c);
     if (
       found.status === "closed" &&
       found.origin !== "coding" &&
@@ -1389,7 +1409,8 @@ export class ChatRouter implements Router {
    * ended while the conversation stayed open (its next session would start marked from it). Never a coding
    * session's episode (closed by the coding desk only: its tree and branch) or a job run's. The command then sets the chat's floor, so
    * nothing takes the owner back into one: a quote-reply to one of their messages starts without it, and an
-   * ID or thread they hold starts a new conversation (`#continue`). Returns how many it closed.
+   * ID or thread they hold starts a new conversation (`#continue`); under the owner's `whenMarked: keep` they
+   * route as before the floor (`#floor`). Returns how many it closed.
    */
   closeMarked(chatId: string, by: string): number {
     const db = this.#o.db;

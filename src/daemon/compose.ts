@@ -1002,6 +1002,8 @@ export function compose(o: ComposeOptions): Fushid {
     conversations: {
       closeMarked: (chatId, by) => s.router.closeMarked(chatId, by),
       closeStale: (chatId, by) => s.router.closeStaleSkills(chatId, by, (id) => s.sessions.skillsChanged(id)),
+      // Owner decision 2026-12-13: under `sessions.ownerDm.whenMarked: keep` the floor limits no read.
+      historyKept: () => keepWhenMarked("owner", false, o.config.persona.sessions.ownerDm) !== undefined,
     },
     // Safeguards §2.5: `/fushi send <group>` forwards one of FUSHI's DM messages, verbatim, as the owner's
     // instruction (a `post_only` group takes it), through the outbox and its membership check.
@@ -2581,6 +2583,8 @@ function sessionsAndRouting(
     // A quoted message the registry doesn't hold: read through the adapter, same chat only.
     readMessage: async (chatId, messageId, chatKind) =>
       live.current()?.readMessage(chatId, messageId, { chatKind }),
+    // Owner decision 2026-12-13: under `sessions.ownerDm.whenMarked: keep` the DM routes past `/fushi new`.
+    ownerDm: () => config.persona.sessions.ownerDm,
     log,
   });
   notices.on("chat.ownSent", (m) => router.recordOwn(m.chatId, m.messageId, m.sessionId, m.text));

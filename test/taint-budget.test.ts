@@ -1318,9 +1318,11 @@ const oldMarkLine = (source: string) =>
  * messages, the real outbox (so a fixed line's row is marked as fushid marks it), the real router (quote
  * chains, routes back) and `chat_history` (ChatLog), one clock for all. `/fushi new` is fushid's: the router
  * closes the marked conversations, then the chat's floor moves to now (test/commands.test.ts checks the
- * command records it).
+ * command records it). `ownerDm`: the owner's `sessions.ownerDm` (owner decision 2026-12-13), for the
+ * sessions and the router alike; absent, restrict.
  */
-function dmWorld() {
+function dmWorld(o: { ownerDm?: Record<string, unknown> } = {}) {
+  const persona = o.ownerDm ? { sessions: { ...PERSONA.sessions, ownerDm: o.ownerDm } } : PERSONA;
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fushi-budget-dm-")));
   const db = migratedRegistry(join(root, "home", "fushi", "registry", "fushi.sqlite"));
   let now = new Date(AT);
@@ -1353,7 +1355,7 @@ function dmWorld() {
   const h = harness({
     db,
     home: join(root, "home"),
-    persona: PERSONA,
+    persona,
     chatLog: new ChatLog({ db, acl: () => acl, adapter: () => adapter, now: clock }),
     extra: {
       chat: recordingChatPort(
@@ -1387,6 +1389,7 @@ function dmWorld() {
       },
     },
     readMessage: (chatId, messageId) => adapter.readMessage(chatId, messageId),
+    ...(o.ownerDm ? { ownerDm: () => PersonaConfig.parse(persona).sessions.ownerDm } : {}),
     now: clock,
   });
   ref.router = router;
@@ -1836,5 +1839,104 @@ describe("taint budget (owner decision 2026-12-11): a clean start after /fushi n
     const command = "acme-cli auth status";
     assert.equal((await B.q.pre("Bash", { command }, "b1")).permissionDecision, "allow");
     assert.deepEqual(getSession(w.db, B.sid)?.outsideSources, ["output of acme-cli"]);
+  });
+});
+
+describe("taint budget (owner decision 2026-12-13): under whenMarked: keep, /fushi new keeps the old chat readable", () => {
+  const KEEP = { whenMarked: "keep" };
+
+  /**
+   * A kept session after its mark: recorded, then one silent restart that locks the credentials (the default
+   * sub-option), into the kept owner: the web and the network floor's hosts still there.
+   */
+  const keptAfterMark = async (w: ReturnType<typeof dmWorld>, q: FakeQuery, sid: string) => {
+    assert.equal(getSession(w.db, sid)?.outsideContent, true, "the mark is recorded");
+    const d = await q.pre("Bash", { command: "echo ok" }, `after-${sid}`);
+    assert.equal(d.permissionDecision, "deny");
+    assert.match(String(d.permissionDecisionReason), /restarting it to lock the owner's credentials/);
+    const next = await restarted(w.h, q, sid);
+    assert.ok((next.options.tools as string[]).includes("WebFetch"), "the web stays");
+    assert.ok(network(next).length > 0, "the network floor's hosts stay");
+    return next;
+  };
+
+  it("9, keep: /fushi new, then a first turn that reads chat_history sees what came before; the read marks, nothing is restricted", async () => {
+    const w = dmWorld({ ownerDm: KEEP });
+    const a = await w.owner("read https://blog.example.org/post for me");
+    const A = await w.session(a.r, a.before);
+    await w.markedTurn(A.q, A.sid, "the page says hi");
+    assert.equal(w.fushiNew(), 1, "it still closes the marked conversation");
+    const b = await w.owner("what did we talk about?");
+    const B = await w.session(b.r, b.before);
+    assert.notEqual(B.ep, A.ep, "a new conversation: a fresh context");
+    assert.equal(getSession(w.db, B.sid)?.outsideContent, false, "clean until it reads");
+    const hist = await B.q.tool("chat_history", {});
+    assert.equal(hist.isError, false, hist.text);
+    for (const before of ["read https://blog.example.org/post", "the page says hi"])
+      assert.ok(hist.text.includes(before), `from before the floor: ${before}`);
+    assert.match(hist.text, /what did we talk about\?/);
+    // The read marks as it does anywhere else: FUSHI's line that the marked conversation wrote.
+    assert.deepEqual(getSession(w.db, B.sid)?.outsideSources, [
+      "a FUSHI message a marked session wrote (web page (WebFetch))",
+    ]);
+    const next = await keptAfterMark(w, B.q, B.sid);
+    await finish(w.h, next, B.sid);
+    await settle();
+    assert.ok(!w.fushiTexts().includes(markLine().text), "never the restricted notice");
+  });
+
+  it("10, keep: a quote-reply to a message from before /fushi new keeps its quote and goes back to its conversation, with no fixed line", async () => {
+    const w = dmWorld({ ownerDm: KEEP });
+    const a = await w.owner("read https://blog.example.org/post for me");
+    const A = await w.session(a.r, a.before);
+    await w.markedTurn(A.q, A.sid, "the page says hi");
+    w.fushiNew();
+    const quoted = w.idOf("the page says hi");
+    const c = await w.owner("what did you mean by that?", { parent: quoted });
+    assert.ok(
+      c.r.kind === "continue" && c.r.method === "reply" && c.r.episodeId === A.ep,
+      JSON.stringify(c.r),
+    );
+    const C = await w.session(c.r, c.before);
+    const prompt = promptText(C.q);
+    assert.match(prompt, /what did you mean by that\?/);
+    assert.ok(prompt.includes("the page says hi"), "the quoted text reaches it");
+    await settle();
+    assert.ok(!w.fushiTexts().includes(FIXED_LINES.quoteBeforeNew));
+    // The mark is recorded, and the conversation keeps the web and the network.
+    assert.equal(getSession(w.db, C.sid)?.outsideContent, true);
+    assert.ok((C.q.options.tools as string[]).includes("WebFetch"));
+    assert.ok(network(C.q).length > 0);
+  });
+
+  it("a DM job run under keep still reads only from the floor: keep is never a job run's", async () => {
+    const w = dmWorld({ ownerDm: KEEP });
+    const a = await w.owner("read https://blog.example.org/post for me");
+    const A = await w.session(a.r, a.before);
+    await w.markedTurn(A.q, A.sid, "the page says hi");
+    w.fushiNew();
+    w.tick();
+    const before = w.h.sdk.queries.length;
+    const sid = w.h.mgr.start({
+      episodeId: "ej",
+      chatId: DM,
+      profile: "owner",
+      first: [
+        dm('[scheduled run] Job j1 "Digest". Brief (from the owner): send me a digest', {
+          sender: "fushid",
+          senderIsOwner: false,
+          scheduled: { kind: "job", jobId: "j1", ownerSetUp: true },
+        }),
+      ],
+      job: { jobId: "j1", slot: "2026-11-12T10:00", minutes: 10, usd: 1 },
+    });
+    await until(() => w.h.sdk.queries.length > before && w.h.sdk.last.prompts.length === 1);
+    const q = w.h.sdk.last;
+    q.emit(init("sdk-ej"));
+    await until(() => getSession(w.db, sid)?.sdkSessionId === "sdk-ej");
+    const hist = await q.tool("chat_history", {});
+    assert.equal(hist.isError, false, hist.text);
+    for (const before of ["read https://blog.example.org/post", "the page says hi"])
+      assert.ok(!hist.text.includes(before), `nothing from before the floor: ${before}`);
   });
 });

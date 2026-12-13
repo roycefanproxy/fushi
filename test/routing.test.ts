@@ -298,6 +298,8 @@ function harness(
     sessions?: SessionsForRouter;
     readMessage?: ChatRouterOptions["readMessage"];
     topics?: ChatRouterOptions["topics"];
+    /** The owner's `sessions.ownerDm` (owner decision 2026-12-13); absent: restrict. */
+    ownerDm?: ChatRouterOptions["ownerDm"];
   } = {},
 ): H {
   const db = o.db ?? tempDb();
@@ -335,6 +337,7 @@ function harness(
     anchorPatterns: () => compileAnchorPatterns([{ kind: "alert", pattern: "ALR-\\d+" }]),
     ...(o.readMessage ? { readMessage: o.readMessage, quoteReadTimeoutMs: 50 } : {}),
     ...(o.topics ? { topics: o.topics } : {}),
+    ...(o.ownerDm ? { ownerDm: o.ownerDm } : {}),
     now: () => clock.now,
     timeZone: "UTC",
     newId: (kind) => `${kind === "episode" ? "E" : "Q"}${++ids}`,
@@ -1067,24 +1070,24 @@ async function askedIn(h: H): Promise<{ e1: string; e2: string }> {
   return { e1, e2 };
 }
 
-describe("router: `/fushi new` is a hard boundary (owner decision 2026-12-11)", () => {
-  /** A marked conversation in the DM, closed by `/fushi new`, then the floor; FUSHI's line in it is `om_h`. */
-  const closedByNew = async (h: H, o: { text?: string; threadId?: string; label?: string } = {}) => {
-    const ep = episodeOf(
-      o.label
-        ? await h.work(DM, o.text ?? "whats ur harness?", {}, o.label)
-        : await h.send(DM, o.text ?? "whats ur harness?", o.threadId ? { threadId: o.threadId } : {}),
-    );
-    const sid = h.sessions.sessionOf(ep)?.sessionId as string;
-    h.router.recordOwn(DM, "lark:om_h", sid, "Claude Code on the Agent SDK");
-    updateSession(h.db, sid, { outsideContent: true, outsideSources: ["web page (WebFetch)"] });
-    h.clock.advance(1);
-    assert.equal(h.router.closeMarked(DM, OWNER), 1);
-    setChatFloor(h.db, { chatId: DM, at: h.clock.now, by: OWNER });
-    h.clock.advance(1);
-    return ep;
-  };
+/** A marked conversation in the DM, closed by `/fushi new`, then the floor; FUSHI's line in it is `om_h`. */
+const closedByNew = async (h: H, o: { text?: string; threadId?: string; label?: string } = {}) => {
+  const ep = episodeOf(
+    o.label
+      ? await h.work(DM, o.text ?? "whats ur harness?", {}, o.label)
+      : await h.send(DM, o.text ?? "whats ur harness?", o.threadId ? { threadId: o.threadId } : {}),
+  );
+  const sid = h.sessions.sessionOf(ep)?.sessionId as string;
+  h.router.recordOwn(DM, "lark:om_h", sid, "Claude Code on the Agent SDK");
+  updateSession(h.db, sid, { outsideContent: true, outsideSources: ["web page (WebFetch)"] });
+  h.clock.advance(1);
+  assert.equal(h.router.closeMarked(DM, OWNER), 1);
+  setChatFloor(h.db, { chatId: DM, at: h.clock.now, by: OWNER });
+  h.clock.advance(1);
+  return ep;
+};
 
+describe("router: `/fushi new` is a hard boundary (owner decision 2026-12-11)", () => {
   it("a quote-reply to a message from before it starts without it: no route back, no quote, one fixed line", async () => {
     const h = harness();
     const old = await closedByNew(h);
@@ -1255,6 +1258,89 @@ describe("router: `/fushi new` is a hard boundary (owner decision 2026-12-11)", 
     const q = harness();
     await q.send(DM, "this one?", { parentId: "lark:om_unknown" });
     assert.ok(!q.chat.texts().includes(FIXED_LINES.quoteBeforeNew));
+  });
+});
+
+describe("router: under the owner's whenMarked: keep, the DM routes past /fushi new (owner decision 2026-12-13)", () => {
+  const KEEP = () => ({ whenMarked: "keep", credentialsWhenMarked: "locked" }) as const;
+  const RESTRICT = () => ({ whenMarked: "restrict", credentialsWhenMarked: "locked" }) as const;
+  const floorRows = (h: H) =>
+    (h.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'routing.floor'").get() as { n: number }).n;
+
+  it("a quote-reply to a message from before it goes back to its conversation, quote and all, with no fixed line", async () => {
+    const h = harness({ ownerDm: KEEP });
+    const old = await closedByNew(h);
+    assert.equal(getEpisode(h.db, old)?.status, "closed");
+    const r = await h.send(DM, "and does it run tools?", { parentId: "lark:om_h" });
+    assert.ok(r.kind === "continue" && r.method === "reply" && r.episodeId === old, JSON.stringify(r));
+    assert.equal(getEpisode(h.db, old)?.status, "open", "taken up again, as before the floor");
+    // Its session closed with it, so the conversation starts a new one, seeded, with the quote.
+    const first = h.sessions.started.at(-1)?.first[0];
+    assert.equal(first?.text, "and does it run tools?");
+    assert.deepEqual(
+      first?.quoteChain?.map((q) => q.text),
+      ["Claude Code on the Agent SDK"],
+    );
+    assert.equal(first?.quoted?.text, "Claude Code on the Agent SDK");
+    assert.ok(!h.chat.texts().includes(FIXED_LINES.quoteBeforeNew));
+    assert.equal(floorRows(h), 0, "no quote dropped");
+  });
+
+  it("an ID or a thread a conversation closed by then holds takes it up again, as before the floor", async () => {
+    const h = harness({ ownerDm: KEEP });
+    const work = await closedByNew(h, { text: `please review ${MR}`, label: "MR 1234 review" });
+    const r = await h.send(DM, `any news on ${MR}?`);
+    assert.ok(r.kind === "continue" && r.method === "anchor" && r.episodeId === work, JSON.stringify(r));
+    const t = harness({ ownerDm: KEEP });
+    const thread = await closedByNew(t, { threadId: "lark:omt_x" });
+    const again = await t.send(DM, "and in this thread?", { threadId: "lark:omt_x" });
+    assert.ok(
+      again.kind === "continue" && again.method === "thread" && again.episodeId === thread,
+      JSON.stringify(again),
+    );
+  });
+
+  it("a message that points nowhere still starts a new conversation after it", async () => {
+    const h = harness({ ownerDm: KEEP });
+    const old = await closedByNew(h);
+    const r = await h.send(DM, "hello again");
+    assert.equal(r.kind, "new");
+    assert.notEqual(episodeOf(r), old);
+    assert.equal(getEpisode(h.db, old)?.status, "closed");
+  });
+
+  it("restrict, named or absent, keeps the boundary", async () => {
+    for (const ownerDm of [RESTRICT, undefined]) {
+      const h = harness(ownerDm ? { ownerDm } : {});
+      const old = await closedByNew(h);
+      const r = await h.send(DM, "and does it run tools?", { parentId: "lark:om_h" });
+      assert.equal(r.kind, "new");
+      assert.notEqual(episodeOf(r), old);
+      assert.equal(h.sessions.started.at(-1)?.first[0]?.quoteChain, undefined);
+      assert.ok(h.chat.texts().includes(FIXED_LINES.quoteBeforeNew));
+    }
+  });
+
+  it("groups are unaffected: a group's floor still holds under keep", async () => {
+    const h = harness({ ownerDm: KEEP });
+    const ep = episodeOf(await h.send(TEAM, "whats ur harness?"));
+    h.router.recordOwn(
+      TEAM,
+      "lark:om_g",
+      h.sessions.sessionOf(ep)?.sessionId,
+      "Claude Code on the Agent SDK",
+    );
+    h.clock.advance(1);
+    setChatFloor(h.db, { chatId: TEAM, at: h.clock.now, by: OWNER });
+    h.clock.advance(1);
+    const r = await h.send(TEAM, "and does it run tools?", { parentId: "lark:om_g" });
+    assert.ok(r.kind === "new" || r.kind === "continue", JSON.stringify(r));
+    const turn = h.sessions.delivered.at(-1)?.turn ?? h.sessions.started.at(-1)?.first[0];
+    assert.equal(turn?.text, "and does it run tools?");
+    assert.equal(turn?.quoteChain, undefined);
+    assert.equal(turn?.quoted, undefined);
+    assert.ok(h.chat.texts().includes(FIXED_LINES.quoteBeforeNew));
+    assert.equal(floorRows(h), 1);
   });
 });
 
