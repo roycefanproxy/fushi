@@ -17,7 +17,9 @@ import { describe, it } from "node:test";
 import { aclSchema, type ResolvedRepo } from "../src/core/config/schema.ts";
 import { type GroupRow, getEpisode, getSession, setChatFloor } from "../src/core/registry/index.ts";
 import { fixedText } from "../src/core/replychecks/fixed.ts";
+import { unknownLinksReason } from "../src/core/replychecks/path.ts";
 import { type GroupEntry, groupEntries, groupNote } from "../src/core/sessions/groups.ts";
+import { upgradeNote } from "../src/core/sessions/manager-types.ts";
 import {
   check,
   type LogEntry,
@@ -96,6 +98,7 @@ for (const mode of MODEL_MODES) {
         repos?: ResolvedRepo[];
         home?: string;
         groups?: NonNullable<WorldOptions["groups"]>;
+        version?: string;
       } = {},
     ) => new World({ mode: mode as ModelMode, ...o });
 
@@ -356,6 +359,70 @@ for (const mode of MODEL_MODES) {
         ctx.join("\n"),
       );
       assert.ok(!ctx.some((x) => /can't post|outside-content block/.test(x)));
+    });
+
+    it("replays 2026-12-14 17:39–17:46 fixed: a post with a link nobody confirmed is refused before the card; pasted, it posts live", async () => {
+      const groups = { acl: GROUPS_ACL, rows: [groupRow(TEAM, "Team Alpha", "allowed")] };
+      const w = world({ whenMarked: "keep", groups });
+      const text = `Doc link: ${DOC_LINK}`;
+      // 17:43: "post the doc link": the conversation read outside content, and no one confirmed the link here.
+      const ask = await w.owner("post the doc link to the group", {
+        plan: { mark: true, post: { group: "Team Alpha", text } },
+      });
+      assert.deepEqual(w.brain.posts, [`deny ${unknownLinksReason([DOC_LINK])}`]);
+      assert.equal(w.h.approvals.pending().length, 0, "no card");
+      assert.equal(w.log.filter((e) => e.kind === "group").length, 0, "nothing posted");
+      assert.ok(!w.log.some((e) => (e.kind === "fushi" || e.kind === "group") && e.text.includes("hxxp")));
+      // The owner pastes it: the post goes on the card with the link live, and out so on the tap.
+      const paste = await w.owner(`here it is ${DOC_LINK}`, {
+        plan: { post: { group: "Team Alpha", text } },
+        wait: false,
+      });
+      await w.until(() => w.h.approvals.pending().length === 1);
+      const [card] = w.h.approvals.pending();
+      assert.equal(card?.action.detail, `To: "Team Alpha" (short name alpha)\n\n${text}`);
+      w.h.approvals.decide(card?.approvalId as string, card?.actionHash as string, "approve", "chat", OWNER);
+      await w.quiet();
+      assert.deepEqual(
+        w.log.flatMap((e) => (e.kind === "group" ? [[e.chatId, e.text]] : [])),
+        [[TEAM, text]],
+      );
+      assert.equal(w.landed(paste)?.sessionId, w.landed(ask)?.sessionId, "one conversation");
+      holds(w);
+    });
+
+    it("replays 2026-12-13 → 12-14: the doc link pasted before links were kept, then an upgrade; the post goes out live and the session hears of the upgrade", async () => {
+      const groups = { acl: GROUPS_ACL, rows: [groupRow(TEAM, "Team Alpha", "allowed")] };
+      const w = world({ whenMarked: "keep", groups, version: "v0.3.43" });
+      // 2026-12-13: the owner pastes the doc link. That release kept no links for the conversation.
+      const pasted = await w.owner(`the plan doc is ${DOC_LINK}`);
+      const sid = w.landed(pasted)?.sessionId as string;
+      w.h.db.prepare("DELETE FROM session_links WHERE session_id = ?").run(sid);
+      // FUSHI is upgraded overnight.
+      w.at("2026-12-14T09:39:00.000Z");
+      w.version = "v0.3.44";
+      await w.restart();
+      // 17:39: "post the doc link"; the conversation has read outside content, as the live one had.
+      const text = `Doc link: ${DOC_LINK}`;
+      const ask = await w.owner("post the doc link to the group", {
+        plan: { mark: true, post: { group: "Team Alpha", text } },
+        wait: false,
+      });
+      await w.until(() => w.h.approvals.pending().length === 1);
+      const [card] = w.h.approvals.pending();
+      assert.equal(card?.action.detail, `To: "Team Alpha" (short name alpha)\n\n${text}`, "live on the card");
+      w.h.approvals.decide(card?.approvalId as string, card?.actionHash as string, "approve", "chat", OWNER);
+      await w.quiet();
+      assert.deepEqual(
+        w.log.flatMap((e) => (e.kind === "group" ? [[e.chatId, e.text]] : [])),
+        [[TEAM, text]],
+      );
+      assert.equal(w.landed(ask)?.sessionId, sid, "the same conversation, resumed");
+      // Its turn was told of the upgrade, with both releases.
+      const ctx = w.brain.chains.get(w.landed(ask)?.chain as string) ?? [];
+      const turn = ctx.find((x) => x.startsWith("U: ") && x.includes(ask.tag)) ?? "";
+      assert.ok(turn.includes(`[fushid] ${upgradeNote("v0.3.43", "v0.3.44")}`), turn);
+      holds(w);
     });
 
     it("a pending approval card plus an unrelated message: the card stays, the message waits for it, then joins", async () => {

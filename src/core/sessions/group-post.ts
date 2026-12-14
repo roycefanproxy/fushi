@@ -4,12 +4,14 @@
 // clean, goes to the owner on an approval card first. The guard's `pinned` hook (`groupPostHold`) checks it
 // as the reply path would send it (`TurnOut.preparePost`: the owner's own words this turn, an allowed group,
 // the form, the platform's limit, the group reply checks, a marked session's links held to the ones the
-// conversation knows) and refuses it back to the session with the reason; or it pins the group's ID and the
-// exact text and shows both, whole, on the card (the approval desk's publish card, sent through the
-// owner-card helper: owner only, single use, expiring, cancelled by the kill switch; the first line says the
-// chat read outside content when it did). The tap releases exactly that input, once (`approvedPosts`), and
-// the tool sends it as it is (`TurnOut.postApproved`). Restrict (the default) is unchanged: a clean session
-// posts with no card, a marked one is refused and the owner sends its text on with `/fushi send`.
+// conversation knows or the group already saw, and refused for any other: a defanged link never reaches a
+// card or a group, owner decision 2026-12-15) and refuses it back to the session with the reason; or it
+// pins the group's ID and the exact text and shows both, whole, on the card (the approval desk's publish
+// card, sent through the owner-card helper: owner only, single use, expiring, cancelled by the kill switch;
+// the first line says the chat read outside content when it did). The tap releases exactly that input, once
+// (`approvedPosts`), and the tool sends it as it is (`TurnOut.postApproved`). Restrict (the default) is
+// unchanged: a clean session posts with no card, a marked one is refused and the owner sends its text on
+// with `/fushi send`.
 import { redactor } from "../approvals/redact.ts";
 import { APPROVAL_DETAIL_MAX, GROUP_POST_KIND, type PublishShown } from "../approvals/store.ts";
 import type { SessionRow } from "../registry/index.ts";

@@ -4,6 +4,7 @@
 
 import type { SessionSummary } from "../../../protocol/v1.ts";
 import type { ChatLog } from "../adapter/chatlog.ts";
+import type { HistoryRead } from "../adapter/contract.ts";
 import type { ImageReader } from "../adapter/images.ts";
 import type { ImageSender } from "../adapter/imagesend.ts";
 import type { ProgressCard } from "../adapter/stream.ts";
@@ -63,6 +64,17 @@ export const HELD_QUIET_MS = 60_000;
 /** The first turn after fushid restarted, for a session that has an earlier conversation to resume. */
 export const RESTARTED_NOTE =
   "FUSHI restarted since your last turn and may have been updated: tool rules and limits can have changed. If a tool refused something earlier, call it again rather than relying on that refusal.";
+
+/**
+ * fushid's note to a conversation whose turn runs on another release than its last one did (owner decision
+ * 2026-12-15: live on 2026-12-14, a session repeated its own pre-upgrade "posting is still blocked" after the
+ * upgrade that allowed it). A closed template: only FUSHI's own versions are filled in; `from` is undefined for
+ * a session from before FUSHI recorded them.
+ */
+export function upgradeNote(from: string | undefined, to: string): string {
+  const v = (s: string) => s.replace(/[^\w.+ -]/g, "").slice(0, 40);
+  return `FUSHI was upgraded (${from === undefined ? "an earlier release" : v(from)} → ${v(to)}): your tools and rules may have changed since earlier in this conversation. Check them; don't rely on what you said before the upgrade.`;
+}
 
 /** fushid's note to a session whose turn ended with text but sent nothing (once per turn). */
 export const UNSENT_NUDGE =
@@ -255,6 +267,17 @@ export interface SessionManagerOptions {
   maxCostUsd?: (profile: SessionProfile) => number | undefined;
   /** T17 G8: a note for a new session's first turn (the eval replay's time note for owner sessions). */
   startNote?: (profile: SessionProfile) => string | undefined;
+  /**
+   * The release fushid runs (`v0.3.45`, or `dev <commit>`): a conversation resuming on another release than
+   * its last turn ran on is told FUSHI was upgraded (`upgradeNote`, owner decision 2026-12-15). Absent: none.
+   */
+  version?: string;
+  /**
+   * The owner's person ID (the ACL's): an owner session that starts or resumes knowing none of the owner's
+   * links takes them from the owner's typed messages stored for its chat (owner decision 2026-12-15,
+   * src/core/replychecks/known.ts `ownerTypedLinks`). Absent: no such look.
+   */
+  ownerId?: () => string;
   chat?: ChatPort;
   /**
    * The running chat adapter's checks (genericity §4.1.1): `fits` before a post, and its extra code lines
@@ -435,6 +458,12 @@ export interface SessionManagerOptions {
    * ./groups.ts): `groups_list`'s answer, and the reason a post to one that isn't allowed is refused.
    */
   groupList?: () => readonly GroupEntry[];
+  /**
+   * A group's recent messages through the running chat adapter's history read (owner decision 2026-12-15):
+   * what a marked session's post to it checks its links against, then drops (src/core/replychecks/path.ts
+   * `groupHistory`). Throws when the adapter can't read them. Absent: only the stored messages count.
+   */
+  groupHistory?: (chatId: string, o: { since: Date; until: Date; limit: number }) => Promise<HistoryRead>;
   /** Whether a sticker reference is in the sticker library. */
   stickerKnown?: (ref: string) => boolean;
   /** `/fushi stickers off` (T18). */
@@ -673,6 +702,8 @@ export interface Live {
    * session's DM reply may link to them. Kept with the session in the registry, across a restart of fushid.
    */
   know?: (urls: readonly string[], source: SessionLinkSource) => void;
+  /** This process looked whether the session's last turn ran on another release (`upgradeNote`). */
+  versionChecked?: boolean;
   /**
    * Safeguards §5: `research` questions the session wrote that the guard allowed while it was clean
    * (`questionKey`: one question, or a batch), each taken once by the tool. The guard marks the session as it allows the call, before

@@ -6,7 +6,7 @@
 // secrets). A blocked reply goes back to the session with a reason it can act on, at most `maxRewrites`
 // times; then fushid sends a fallback note to the asker. Everything sent goes through the chat port (the
 // outbox in fushid), which keeps the gap between messages and the stop flag.
-import type { ChatAdapter, OutboundMessage, ReactEmoji } from "../adapter/contract.ts";
+import type { ChatAdapter, HistoryRead, OutboundMessage, ReactEmoji } from "../adapter/contract.ts";
 import type { AuditLog } from "../audit/index.ts";
 import type { PersonaConfig } from "../config/schema.ts";
 import {
@@ -39,6 +39,13 @@ import {
   textFields,
 } from "./fields.ts";
 import { FIXED_LINES, type FixedText, fixedText } from "./fixed.ts";
+import {
+  groupLinks,
+  linksInHistory,
+  SAID_LINKS_LOOKBACK_MS,
+  SAID_LINKS_READ,
+  SAID_LINKS_READ_MS,
+} from "./known.ts";
 import { HELD_NOTE, heldLinks, STRIPPED_NOTE, stripLinkQueries } from "./links.ts";
 import { normaliseForward } from "./normalise.ts";
 import type { ChatPort } from "./port.ts";
@@ -222,6 +229,13 @@ export interface ReplyPathOptions {
   groups?: () => ReadonlyArray<{ chatId: string; name?: string; handle?: string; kind?: string }>;
   /** Every group FUSHI knows of, with its status: why a post to one that isn't allowed is refused. */
   groupList?: () => readonly GroupEntry[];
+  /**
+   * A group's recent messages, read through the chat adapter's history read (capability `historyRead`) with
+   * FUSHI's own included; throws when it can't read them. Read when a marked session's post to the group
+   * holds a link nothing else confirmed (owner decision 2026-12-15, `groupLinks`), used for that check only,
+   * never stored or shown to the session.
+   */
+  groupHistory?: (chatId: string, o: { since: Date; until: Date; limit: number }) => Promise<HistoryRead>;
   stickerKnown?: (ref: string) => boolean;
   /** `/fushi stickers off` (T18). */
   stickersOff?: () => boolean;
@@ -242,15 +256,21 @@ export interface ReplyPathOptions {
   log?: (message: string) => void;
 }
 
+/** What a ReplyPath's turns share: the reasons a group's history read failed, each logged once. */
+interface PathShared {
+  historyFailures: Set<string>;
+}
+
 export class ReplyPath {
   readonly #o: ReplyPathOptions;
+  readonly #shared: PathShared = { historyFailures: new Set() };
 
   constructor(options: ReplyPathOptions) {
     this.#o = options;
   }
 
   turn(info: TurnInfo): TurnOut {
-    return new TurnOut(this.#o, info);
+    return new TurnOut(this.#o, info, this.#shared);
   }
 }
 
@@ -277,6 +297,9 @@ interface SentMessage {
 
 export class TurnOut {
   readonly #o: ReplyPathOptions;
+  readonly #shared: PathShared;
+  /** Each group's recent messages' links, read at most once a turn (`#readGroupLinks`). */
+  readonly #groupReads = new Map<string, Promise<ReadonlySet<string>>>();
   readonly info: TurnInfo;
   readonly style: ChatStyle;
   #messages = 0;
@@ -313,8 +336,9 @@ export class TurnOut {
   /** The session manager's progress-card split (T9): set once per turn. */
   segments: ReplySegments | undefined;
 
-  constructor(o: ReplyPathOptions, info: TurnInfo) {
+  constructor(o: ReplyPathOptions, info: TurnInfo, shared: PathShared = { historyFailures: new Set() }) {
     this.#o = o;
+    this.#shared = shared;
     this.info = info;
     this.style = chatStyle(profileDef(info.profile));
   }
@@ -508,10 +532,11 @@ export class TurnOut {
    * owner on a card first (owner decision 2026-12-14). The same checks as `post`, in the same order (the
    * owner's own instruction in this turn, an allowlisted group, the form, the platform's limit, the group
    * reply checks over every field, each block counted toward the turn's rewrites), and the link rules of the
-   * session's DM replies: queries and fragments stripped, and once the session read outside content every
-   * link but one the conversation knows defanged (safeguards §2.5), with code held like the rest, and the
-   * text normalised as `/fushi send` normalises a forward (nothing the owner can't see on the card). Not
-   * refused for the mark: the owner's tap is the boundary.
+   * session's DM replies: queries and fragments stripped, and once the session read outside content the
+   * text normalised as `/fushi send` normalises a forward (nothing the owner can't see on the card) and its
+   * links held to the ones the conversation knows or that group already saw (safeguards §2.5), code included.
+   * A post that holding would change is refused, naming the links (owner decision 2026-12-15): a defanged
+   * link never reaches a card or a group. Not refused for the mark: the owner's tap is the boundary.
    */
   async preparePost(
     req: PostRequest,
@@ -563,7 +588,8 @@ export class TurnOut {
 
   /**
    * A post's group, its message as it would go out, and the checks over it (`post`, `preparePost`). `hold`:
-   * the session read outside content, so its links are held to the ones the conversation knows.
+   * the session read outside content, so its links are held to the ones the conversation knows and the ones
+   * already said in that group (`#postKnown`), and a post with any other link is refused.
    */
   async #checkedPost(
     req: PostRequest,
@@ -585,8 +611,9 @@ export class TurnOut {
       hold ? normaliseForward(t, links) : stripLinkQueries(t, links).text,
     );
     // Safeguards §2.5: a marked session's links, held as its DM replies' are, code included (a group's
-    // client may show code as prose).
-    const read = hold ? (this.info.readUrls?.() ?? new Set<string>()) : undefined;
+    // client may show code as prose), to the ones the conversation knows and the ones already said in that
+    // group (owner decision 2026-12-15).
+    const read = hold ? await this.#postKnown(group.chatId, stripped, links) : undefined;
     const m = read ? mapText(stripped, (t) => heldLinks(t, read, links).text) : stripped;
     // The platform's own limit (genericity §4.1.1, L8): a post it wouldn't take is refused, never cut.
     const fit = this.#o.platform?.()?.fits(m) ?? { ok: true };
@@ -616,7 +643,90 @@ export class TurnOut {
       await this.#answer(() => this.line(`Not posted to ${name}: ${plainReason(check)}`));
       return { ok: false, reason: `blocked ${this.#postBlocks} times; the owner was told it wasn't posted` };
     }
+    // Owner decision 2026-12-15: a defanged link never reaches a card or a group. Live on 2026-12-14 the
+    // owner tapped a post whose doc link was defanged (pasted before the conversation's links were kept),
+    // and the group got it so. The post is refused before the card, naming each link.
+    if (read) {
+      const before = joinedText(stripped);
+      const after = joinedText(m);
+      if (before !== after) {
+        const words = heldWords(before, after);
+        this.#o.audit.write({
+          actor: this.info.sessionId,
+          kind: "post.blocked",
+          decision: "blocked",
+          reason: "unknown_link",
+          refs: { chatId: group.chatId, links: words.length },
+        });
+        return { ok: false, reason: unknownLinksReason(words) };
+      }
+    }
     return { ok: true, group, message: m };
+  }
+
+  /**
+   * The links a marked session's post `m` to `chatId` keeps clickable: the ones the conversation knows, and
+   * (owner decision 2026-12-15) the ones already said in that group, for this post only, when FUSHI reads
+   * the group (allowed, not `post_only`): its members have seen them, so repeating one there carries
+   * nothing new. Said there means in the group's messages FUSHI stored (`groupLinks`), or, when the post
+   * still holds a link neither confirms, in its recent messages read now through the adapter
+   * (`#readGroupLinks`). A link found nowhere stays unknown.
+   */
+  async #postKnown(
+    chatId: string,
+    m: SessionText,
+    links: ((text: string) => readonly string[]) | undefined,
+  ): Promise<ReadonlySet<string>> {
+    const known = new Set(this.info.readUrls?.() ?? []);
+    const g = this.#o.groupList?.().find((x) => x.chatId === chatId);
+    if (g?.status !== "allowed" || g.mode === "post_only") return known;
+    const now = this.#o.now?.() ?? new Date();
+    for (const k of groupLinks(this.#o.db, chatId, now)) known.add(k);
+    const fields = textFields(m);
+    const held = textFields(mapText(m, (t) => heldLinks(t, known, links).text));
+    if (held.every((t, i) => t === fields[i])) return known;
+    let read = this.#groupReads.get(chatId);
+    if (!read) {
+      read = this.#readGroupLinks(chatId, now);
+      this.#groupReads.set(chatId, read);
+    }
+    for (const k of await read) known.add(k);
+    return known;
+  }
+
+  /**
+   * The links in the group's recent messages, read through the adapter (`groupHistory`), at most once a
+   * turn, and kept for this turn's post checks only. A read that fails or takes past SAID_LINKS_READ_MS gives
+   * none (the stored messages still count), its reason logged once a run.
+   */
+  async #readGroupLinks(chatId: string, now: Date): Promise<ReadonlySet<string>> {
+    const read = this.#o.groupHistory;
+    if (!read) return new Set();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const r = await Promise.race([
+        read(chatId, {
+          since: new Date(now.getTime() - SAID_LINKS_LOOKBACK_MS),
+          until: now,
+          limit: SAID_LINKS_READ,
+        }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("timed out")), SAID_LINKS_READ_MS);
+        }),
+      ]);
+      return linksInHistory(r);
+    } catch (err) {
+      const why = (err as Error).message.slice(0, 200);
+      if (!this.#shared.historyFailures.has(why)) {
+        this.#shared.historyFailures.add(why);
+        this.#o.log?.(
+          `a group post's link check couldn't read the group's recent messages (${why}); only the messages FUSHI stored count`,
+        );
+      }
+      return new Set();
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 
   /** A checked post into its group, and fushid's line about it in the session's chat. */
@@ -1381,4 +1491,38 @@ function plainReason(c: Extract<CheckResult, { ok: false }>): string {
 function oneLine(s: string, max: number): string {
   const t = s.replace(/\s+/g, " ").trim();
   return t.length > max ? `${t.slice(0, max - 1)}…` : t;
+}
+
+/** A refusal names at most this many links, each cut to HELD_WORD_MAX characters. */
+const HELD_WORDS_SHOWN = 5;
+const HELD_WORD_MAX = 200;
+
+/**
+ * The words of `before` that holding its links changed (`after`): the links a post would carry defanged, as
+ * the session wrote them, for its refusal. Each once, without the punctuation around it.
+ */
+function heldWords(before: string, after: string): string[] {
+  const kept = new Set(after.split(/\s+/));
+  const out = new Set<string>();
+  for (const w of before.split(/\s+/)) {
+    if (w === "" || kept.has(w)) continue;
+    const t = w.replace(/^[(<"'`[]+|[)>"'`\].,;:!?]+$/g, "");
+    if (t !== "") out.add(t.length > HELD_WORD_MAX ? `${t.slice(0, HELD_WORD_MAX - 1)}…` : t);
+  }
+  return [...out];
+}
+
+/**
+ * Why a post with a link FUSHI would defang is refused before its card (owner decision 2026-12-15), in
+ * FUSHI's words, naming the links (`heldWords`).
+ */
+export function unknownLinksReason(words: readonly string[]): string {
+  const one = words.length <= 1;
+  const shown = words
+    .slice(0, HELD_WORDS_SHOWN)
+    .map((w) => `"${w}"`)
+    .join(", ");
+  const more = words.length > HELD_WORDS_SHOWN ? ` and ${words.length - HELD_WORDS_SHOWN} more` : "";
+  const what = words.length === 0 ? "a link or host name in it" : `${shown}${more}`;
+  return `not posted, and nothing went to the owner's card: ${what} ${one ? "is not a link" : "are not links"} you or a tool confirmed in this conversation, nor already said in that group, and a group post never carries a defanged link. Ask the owner to paste ${one ? "it" : "them"} here, then post again`;
 }

@@ -14,6 +14,7 @@ import {
   controlsCard,
   countAway,
   countInbound,
+  createEpisode,
   type Db,
   enqueueInbound,
   enqueueTaken,
@@ -22,9 +23,11 @@ import {
   fingerprintKey,
   getCardToken,
   getIdempotency,
+  getSession,
   headSeq,
   holdTakenAtShutdown,
   insertCardToken,
+  insertSession,
   isStopped,
   killSwitchState,
   listChatCursors,
@@ -47,7 +50,9 @@ import {
   requeueBusyAsStopped,
   resolveInbound,
   schemaVersion,
+  sessionVersion,
   setControlsCardPlacement,
+  setSessionVersion,
   setStopped,
   skipArrivedList,
   stickerKnown,
@@ -1188,6 +1193,34 @@ describe("registry migration 15 (follow-ups §2.7)", () => {
 });
 
 // Upgrade walkthrough §2.9: a clean shutdown keeps a turn's rows; a scheduled turn's are resolved.
+describe("registry migration 38 (owner decision 2026-12-15)", () => {
+  it("records the release a session last ran on; a session from before it has none", () => {
+    const file = join(mkdtempSync(join(tmpdir(), "fushi-v38-")), "fushi.sqlite");
+    const v37 = openRegistry(file, { migrations: MIGRATIONS.slice(0, 37) });
+    const at = new Date("2026-12-14T09:39:00.000Z");
+    createEpisode(v37, { episodeId: "e1", chatId: "lark:dm", label: "main", origin: "message", at });
+    insertSession(v37, {
+      sessionId: "s1",
+      chatId: "lark:dm",
+      episodeId: "e1",
+      profile: "owner",
+      model: "m",
+      cwd: "/tmp",
+      dial: "relaxed",
+      at,
+    });
+    v37.close();
+    const db = openRegistry(file, { migrations: MIGRATIONS.slice(0, 38) });
+    assert.equal(schemaVersion(db), 38);
+    assert.equal(sessionVersion(db, "s1"), undefined, "it ran on a release before the column");
+    setSessionVersion(db, "s1", "v0.3.45");
+    assert.equal(sessionVersion(db, "s1"), "v0.3.45");
+    assert.equal(getSession(db, "s1")?.sessionId, "s1", "the session row reads as before");
+    assert.equal(sessionVersion(db, "nobody"), undefined);
+    db.close();
+  });
+});
+
 describe("registry: rows kept at a clean shutdown", () => {
   it("held rows come back uncounted; scheduled ones are resolved; a crash counts once, a second drops", () => {
     const db = openRegistry(tempFile());

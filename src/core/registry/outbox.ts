@@ -452,6 +452,15 @@ export function sessionLinks(db: Db, sessionId: string): string[] {
   ).map((r) => r.link);
 }
 
+/** Whether the session knows any link from `source`. */
+export function sessionHasLinks(db: Db, sessionId: string, source: SessionLinkSource): boolean {
+  return (
+    db
+      .prepare("SELECT 1 AS x FROM session_links WHERE session_id = ? AND source = ? LIMIT 1")
+      .get(sessionId, source) !== undefined
+  );
+}
+
 /** Adds links up to `room`, each once (the first source stays); returns how many were new. */
 export function addSessionLinks(
   db: Db,

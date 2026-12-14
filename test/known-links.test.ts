@@ -19,13 +19,29 @@ import {
   getSession,
   openRegistry,
   pruneOutbox,
+  recordChatMessage,
+  recordCommandMessage,
   sessionLinks,
+  setChatFloor,
   updateSession,
 } from "../src/core/registry/index.ts";
 import { mcpName } from "../src/core/sessions/profiles.ts";
 import { type FakeQuery, init, until } from "./support/fake-sdk.ts";
 import { HOMES } from "./support/homes.ts";
-import { ALICE, dm, finish, type Harness, harness, restarted, started } from "./support/sessions-world.ts";
+import {
+  ALICE,
+  AT,
+  DM,
+  dm,
+  finish,
+  GROUP,
+  grp,
+  type Harness,
+  harness,
+  OWNER,
+  restarted,
+  started,
+} from "./support/sessions-world.ts";
 
 /** The live case's shape: a doc on the docs host, its URL the owner pasted. */
 const DOC = "https://docs.example.com/docx/AbCdEf0123456789";
@@ -235,6 +251,106 @@ describe("known links: the live case (owner decision 2026-12-14)", () => {
     const { h, q } = await markedSession("rewrite the plan doc");
     assert.equal((await q.tool("docs_read", { doc: `${DOC}?from=copylink` })).isError, false);
     assert.equal(await reply(h, q, `Done: ${DOC}`), `Done: ${DOC}`);
+  });
+});
+
+describe("known links: the owner's links from before (owner decision 2026-12-15)", () => {
+  /** As fushid wires it: the ACL's owner. */
+  const OWNED = { ownerId: () => OWNER };
+  let m = 0;
+  /** A message the router stored for the owner's DM: the owner's typed text by default. */
+  const stored = (
+    h: Harness,
+    text: string,
+    o: {
+      chatId?: string;
+      sender?: string;
+      fromFushi?: boolean;
+      contentType?: string;
+      at?: string;
+      command?: boolean;
+    } = {},
+  ) => {
+    const messageId = `lark:om_before${++m}`;
+    recordChatMessage(h.db, {
+      chatId: o.chatId ?? DM,
+      messageId,
+      sender: o.sender ?? OWNER,
+      fromFushi: o.fromFushi ?? false,
+      sentAt: new Date(o.at ?? AT),
+      text,
+      ...(o.contentType ? { contentType: o.contentType } : {}),
+    });
+    if (o.command) recordCommandMessage(h.db, { chatId: DM, messageId, role: "command", at: new Date(AT) });
+  };
+  const doc = (id: string) => `https://docs.example.com/docx/${id}0123456789`;
+
+  it("the live case: the doc link the owner pasted before the conversation's links were kept is known after a resume", async () => {
+    const h = harness({ manifest: MANIFEST, extra: OWNED });
+    // 2026-12-13: the owner pasted the doc link; the router stored the message.
+    const { q, sid } = await started(h, "e1", dm(`the plan is at ${DOC}`));
+    stored(h, `the plan is at ${DOC}`);
+    await finish(h, q, sid);
+    // The conversation's links weren't kept then (no session_links before migration 37).
+    h.db.prepare("DELETE FROM session_links WHERE session_id = ?").run(sid);
+    // FUSHI is upgraded; the conversation resumes and reads outside content.
+    const h2 = h.restart();
+    h2.mgr.deliver("e1", dm("thoughts?", { quoted: { sender: ALICE, senderIsOwner: false, text: "hi" } }));
+    await until(() => h2.sdk.queries.length === 1 && h2.sdk.last.prompts.length === 1);
+    const q2 = h2.sdk.last;
+    q2.emit(init("sdk-e1"));
+    assert.equal(getSession(h2.db, sid)?.outsideContent, true);
+    assert.equal(await reply(h2, q2, `Doc link: ${DOC}`), `Doc link: ${DOC}`);
+    assert.deepEqual(links(h2, sid), [{ link: DOC, source: "owner" }]);
+  });
+
+  it("only the owner's own typed text counts, as the live record takes it; restrict reads from the last /fushi new on", async () => {
+    const h = harness({ manifest: MANIFEST, extra: OWNED });
+    stored(h, `forwarded ${doc("Forward")}`, { contentType: "forward" });
+    stored(h, `[forwarded history: 1 message] ${doc("Pasted")}`);
+    stored(h, `[image ref=img_1] ${doc("Image")}`);
+    stored(h, `a file ${doc("File")}`, { contentType: "file" });
+    stored(h, `alice's ${doc("Alice")}`, { sender: ALICE });
+    stored(h, `FUSHI's ${doc("Fushi")}`, { sender: "fushi", fromFushi: true });
+    stored(h, `/fushi research ${doc("Command")}`, { command: true });
+    stored(h, `before the floor ${doc("Before")}`, { at: "2026-11-12T09:00:00.000Z" });
+    setChatFloor(h.db, { chatId: DM, at: new Date("2026-11-12T09:30:00.000Z"), by: OWNER });
+    stored(h, `after it ${doc("After")}.`, { at: "2026-11-12T09:45:00.000Z" });
+    const { sid } = await started(h, "e1", dm("hello"));
+    assert.deepEqual(links(h, sid), [{ link: doc("After"), source: "owner" }]);
+    // Keep reads past the floor, as its chat_history does.
+    const k = harness({
+      manifest: MANIFEST,
+      persona: { sessions: { ownerDm: { whenMarked: "keep" } } },
+      extra: OWNED,
+    });
+    stored(k, `before the floor ${doc("Before")}`, { at: "2026-11-12T09:00:00.000Z" });
+    setChatFloor(k.db, { chatId: DM, at: new Date("2026-11-12T09:30:00.000Z"), by: OWNER });
+    stored(k, `after it ${doc("After")}`, { at: "2026-11-12T09:45:00.000Z" });
+    const s2 = await started(k, "e1", dm("hello"));
+    assert.deepEqual(
+      links(k, s2.sid).map((l) => l.link),
+      [doc("After"), doc("Before")],
+    );
+  });
+
+  it("once: a session that already knows one of the owner's links takes nothing from before", async () => {
+    const h = harness({ manifest: MANIFEST, extra: OWNED });
+    const { q, sid } = await started(h, "e1", dm(`the plan is at ${DOC}`));
+    await finish(h, q, sid);
+    stored(h, `an older one ${doc("Older")}`);
+    const h2 = h.restart();
+    h2.mgr.deliver("e1", dm("go on"));
+    await until(() => h2.sdk.queries.length === 1);
+    assert.deepEqual(links(h2, sid), [{ link: DOC, source: "owner" }]);
+  });
+
+  it("only an owner session: a group session takes no one's links from before, the owner's included", async () => {
+    const h = harness({ manifest: MANIFEST, extra: OWNED });
+    stored(h, `the plan is at ${DOC}`, { chatId: GROUP });
+    const { sid } = await started(h, "g1", grp("hello"));
+    assert.equal(getSession(h.db, sid)?.profile, "group");
+    assert.deepEqual(links(h, sid), []);
   });
 });
 

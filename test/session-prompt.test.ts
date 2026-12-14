@@ -8,6 +8,7 @@ import {
   type ComposedTurn,
   INCIDENT_LINE,
   KNOWLEDGE_RULE,
+  PROMISE_RULE,
   renderFollowup,
   renderTurn,
   systemPrompt,
@@ -51,6 +52,17 @@ describe("session prompt: the fixed rules", () => {
       /Never send a message that only says you're done, that you're still working, or points to a message you sent/,
     );
     assert.match(CORE_RULES, /after your last reply end the turn without plain text/);
+  });
+
+  it("never promise an action no tool does, in every session (owner decision 2026-12-15)", () => {
+    // Live on 2026-12-14 a session promised "I'll tell FUSHI's maintainer", which no tool does.
+    assert.match(
+      PROMISE_RULE,
+      /^Never promise an action you have no tool for \(such as "I'll tell the maintainer"/,
+    );
+    assert.match(PROMISE_RULE, /say plainly what you can't do\.$/);
+    assert.ok(CORE_RULES.split("\n").includes(PROMISE_RULE));
+    for (const p of ["owner", "group", "coding"] as const) assert.ok(text(p).includes(PROMISE_RULE), p);
   });
 
   it("give the knowledge rule to owner and group sessions, never to coding ones (no knowledge tools)", () => {

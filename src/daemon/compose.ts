@@ -2317,6 +2317,10 @@ function sessionsAndRouting(
   });
   const sessions = new SessionManager({
     ...(b.now ? { now: b.now } : {}),
+    // Owner decision 2026-12-15: a conversation resuming on another release is told so; an owner session
+    // knowing none of the owner's links takes them from the owner's typed messages stored for its chat.
+    ...(b.version ? { version: b.version } : {}),
+    ownerId: () => acl().owner.id,
     leftovers,
     trust: trustCards,
     ...(b.shell ? { sessionEnv: (profile, mark) => b.shell?.forSession(profile, mark) } : {}),
@@ -2440,6 +2444,14 @@ function sessionsAndRouting(
       }),
     // Owner decision 2026-12-14: every group FUSHI knows of, with its status, for `groups_list`.
     groupList: () => groupEntries(acl(), listGroupRows(db)),
+    // Owner decision 2026-12-15: a marked post's links checked against the group's recent messages, read
+    // with the app's own access, then dropped; a failed read leaves the stored messages alone to count.
+    groupHistory: (chatId, o) => {
+      const adapter = live.current();
+      if (!adapter?.capabilities.historyRead)
+        return Promise.reject(new Error("the chat platform can't read history"));
+      return adapter.readHistory(chatId, { chatKind: "group", ...o, includeOwn: true });
+    },
     stickerKnown: (ref) => stickerKnown(db, ref),
     // `/fushi voice off` and `/fushi stickers off` (T18): config.yaml's `voice`, as the owner last set it.
     voiceOff: () => !b.voice.get().on,

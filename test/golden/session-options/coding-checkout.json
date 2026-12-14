@@ -559,9 +559,9 @@
     "preset": "claude_code",
     "snapshot": true,
     "append": {
-      "sha256": "2c37df832c144253",
-      "chars": 3791,
-      "lines": 25
+      "sha256": "2cc4fefc49dc6dea",
+      "chars": 3928,
+      "lines": 26
     }
   },
   "env": {

@@ -447,6 +447,9 @@ const messageOf = (r: ChatMessageDbRow): ChatMessageRow => ({
   contentType: r.content_type ?? undefined,
 });
 
+/** A stored message's text is cut to this many characters (the table's CHECK). */
+export const CHAT_MESSAGE_TEXT_MAX = 4096;
+
 /** Chat message rows are kept this long (reply chains to older messages start fresh). */
 export const CHAT_MESSAGE_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
 
@@ -483,7 +486,7 @@ export function recordChatMessage(
     m.threadId ?? null,
     m.parentId ?? null,
     m.rootId ?? null,
-    m.text.slice(0, 4096),
+    m.text.slice(0, CHAT_MESSAGE_TEXT_MAX),
     m.contentType === undefined || m.contentType === "text" || m.contentType === "post"
       ? null
       : m.contentType,
@@ -493,7 +496,7 @@ export function recordChatMessage(
 /** Fills in a stored message's text (one recorded empty, read back later from the platform). */
 export function setChatMessageText(db: Db, chatId: string, messageId: string, text: string): void {
   db.prepare("UPDATE chat_messages SET text = ? WHERE chat_id = ? AND message_id = ?").run(
-    text.slice(0, 4096),
+    text.slice(0, CHAT_MESSAGE_TEXT_MAX),
     chatId,
     messageId,
   );
@@ -548,6 +551,37 @@ export function recentMessages(db: Db, episodeId: string, n: number): ChatMessag
   )
     .map(messageOf)
     .reverse();
+}
+
+/**
+ * A chat's stored messages that are typed text (no content type: plain text or a post, never a forward, a
+ * file, an image, a card or a sticker), newest first, at most `limit`: where src/core/replychecks/known.ts
+ * finds links already said there. The owner's `/fushi` commands and fushid's answers to them are left out.
+ * `sender`: only that person's own (never FUSHI's); `since`: sent at or after it.
+ */
+export function typedChatTexts(
+  db: Db,
+  chatId: string,
+  o: { sender?: string; since?: Date; limit: number },
+): Array<{ sender: string; fromFushi: boolean; text: string }> {
+  const since = o.since?.toISOString() ?? null;
+  const sender = o.sender ?? null;
+  return (
+    db
+      .prepare(
+        `SELECT sender, from_fushi, text FROM chat_messages m
+         WHERE chat_id = ? AND content_type IS NULL
+           AND (? IS NULL OR sent_at >= ?)
+           AND (? IS NULL OR (sender = ? AND from_fushi = 0))
+           AND NOT EXISTS (SELECT 1 FROM command_messages c WHERE c.chat_id = m.chat_id AND c.message_id = m.message_id)
+         ORDER BY sent_at DESC, message_id DESC LIMIT ?`,
+      )
+      .all(chatId, since, since, sender, sender, o.limit) as Array<{
+      sender: string;
+      from_fushi: number;
+      text: string;
+    }>
+  ).map((r) => ({ sender: r.sender, fromFushi: r.from_fushi === 1, text: r.text }));
 }
 
 export function pruneChatMessages(db: Db, now: Date): number {

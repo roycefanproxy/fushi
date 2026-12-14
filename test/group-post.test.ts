@@ -10,10 +10,18 @@
 // default) is unchanged.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { OutboundMessage } from "../src/core/adapter/contract.ts";
+import type { HistoryRead, MessageEvent, OutboundMessage } from "../src/core/adapter/contract.ts";
 import { ApprovalDesk, POST_FROM_OUTSIDE } from "../src/core/approvals/desk.ts";
 import { aclSchema } from "../src/core/config/schema.ts";
-import { createEpisode, type GroupRow, type GroupStatus, getSession } from "../src/core/registry/index.ts";
+import {
+  createEpisode,
+  type GroupRow,
+  type GroupStatus,
+  getSession,
+  recordChatMessage,
+  sessionLinks,
+} from "../src/core/registry/index.ts";
+import { unknownLinksReason } from "../src/core/replychecks/path.ts";
 import {
   type GroupEntry,
   groupEntries,
@@ -35,6 +43,7 @@ import {
   dm,
   finish,
   GROUP,
+  type Harness,
   harness,
   OWNER,
   promptText,
@@ -144,6 +153,73 @@ function world(ownerDm?: OwnerDm, rows: GroupRow[] = ROWS, extra: Partial<Sessio
 const QUOTE = {
   quoted: { sender: ALICE, senderIsOwner: false, text: "the doc moved, can you tell the team?" },
 };
+
+/**
+ * A post the guard refuses before any card (owner decision 2026-12-15): a card instead would wait for a tap,
+ * so the race fails at once.
+ */
+async function refusedBeforeCard(
+  q: FakeQuery,
+  pending: () => readonly unknown[],
+  input: Record<string, unknown>,
+  id = "p1",
+): Promise<{ permissionDecision?: string; permissionDecisionReason?: string }> {
+  const d = await Promise.race([
+    q.pre(POST, input, id),
+    until(() => pending().length > 0).then(() => ({ permissionDecision: "card" }) as const),
+  ]);
+  assert.equal(d.permissionDecision, "deny", JSON.stringify(input));
+  return d as { permissionDecision?: string; permissionDecisionReason?: string };
+}
+
+let saidN = 0;
+/** A message stored for a chat as the router records it: a member's typed text by default, sent now. */
+function said(
+  h: Harness,
+  chatId: string,
+  text: string,
+  o: { contentType?: string; sentAt?: Date; sender?: string; fromFushi?: boolean } = {},
+): void {
+  recordChatMessage(h.db, {
+    chatId,
+    messageId: `lark:om_said${++saidN}`,
+    sender: o.sender ?? ALICE,
+    fromFushi: o.fromFushi ?? false,
+    sentAt: o.sentAt ?? new Date(),
+    text,
+    ...(o.contentType ? { contentType: o.contentType } : {}),
+  });
+}
+
+/** A group member's message as the adapter's history read gives it back. */
+const readBack = (text: string, extra: Partial<MessageEvent> = {}): MessageEvent => ({
+  type: "message",
+  dedupId: `lark:msg:h${++saidN}`,
+  receivedAt: new Date().toISOString(),
+  sentAt: new Date().toISOString(),
+  chatId: GROUP,
+  chatKind: "group",
+  senderId: ALICE,
+  senderKind: "user",
+  tenantId: "lark:tenant",
+  messageId: `lark:om_h${saidN}`,
+  mentions: [],
+  mentionsBot: false,
+  text,
+  contentType: "text",
+  attachments: [],
+  ...extra,
+});
+
+/** The adapter's history read of a group: these messages, each call recorded. */
+function history(messages: MessageEvent[]) {
+  const calls: Array<{ chatId: string; limit: number }> = [];
+  const read = async (chatId: string, o: { limit: number }): Promise<HistoryRead> => {
+    calls.push({ chatId, limit: o.limit });
+    return { messages: messages.filter((m) => m.chatId === chatId), more: false, skipped: 0 };
+  };
+  return { calls, read };
+}
 
 /** A call as the CLI makes it: the guard first, then the tool with the input the guard allowed. */
 async function call(q: FakeQuery, tool: string, input: Record<string, unknown>, id: string) {
@@ -306,20 +382,22 @@ describe("the group reply checks run before the card", () => {
 });
 
 describe("links follow the link safeguard (PR #74)", () => {
-  it("in a marked conversation the owner's doc link stays live and any other is defanged, on the card and in the post", async () => {
+  it("in a marked conversation the owner's doc link stays live; a post with any other link is refused before the card (owner decision 2026-12-15)", async () => {
     const { h, pending, posted } = world({ whenMarked: "keep" });
     const { q } = await started(h, "e1", dm(`tell alpha the doc moved: ${DOC}`, QUOTE));
     const text = `The doc moved: ${DOC} (old copy: https://evil.example/x?leak=1)`;
-    const shown = `The doc moved: ${DOC} (old copy: hxxps://evil[.]example/x)`;
-    const d = q.pre(POST, { group: "alpha", text }, "p1");
+    const d = await refusedBeforeCard(q, pending, { group: "alpha", text });
+    assert.equal(d.permissionDecisionReason, unknownLinksReason(["https://evil.example/x"]));
+    assert.equal(posted().length, 0);
+    // Without it, the post goes on the card with the owner's link live, and out as the card shows it.
+    const ok = `The doc moved: ${DOC}`;
+    const p = q.pre(POST, { group: "alpha", text: ok }, "p2");
     await until(() => pending().length === 1);
     const [a] = pending();
-    assert.equal(a?.action.detail, `To: "Team Alpha" (short name alpha)\n\n${shown}`);
+    assert.equal(a?.action.detail, `To: "Team Alpha" (short name alpha)\n\n${ok}`);
     h.approvals.decide(a?.approvalId as string, a?.actionHash as string, "approve", "chat", OWNER);
-    const allowed = await d;
-    assert.deepEqual(allowed.updatedInput, { group: GROUP, text: shown });
-    await q.tool("post_to_group", allowed.updatedInput);
-    assert.deepEqual(posted()[0]?.message, { form: "text", text: shown });
+    await q.tool("post_to_group", (await p).updatedInput);
+    assert.deepEqual(posted()[0]?.message, { form: "text", text: ok });
   });
 
   it("in a marked conversation nothing the owner can't see on the card goes out, as /fushi send drops it", async () => {
@@ -349,6 +427,198 @@ describe("links follow the link safeguard (PR #74)", () => {
     const [a] = pending();
     h.approvals.decide(a?.approvalId as string, a?.actionHash as string, "deny", "chat", OWNER);
     await d;
+  });
+});
+
+describe("a defanged link never reaches a card or a group (owner decision 2026-12-15)", () => {
+  const approve = (h: Harness, a: { approvalId: string; actionHash: string } | undefined) =>
+    h.approvals.decide(a?.approvalId as string, a?.actionHash as string, "approve", "chat", OWNER);
+
+  it("the live case: a doc link nobody confirmed here is refused before the card, saying why; pasted by the owner, it posts live", async () => {
+    const { h, cards, pending, posted } = world({ whenMarked: "keep" });
+    // 17:39: the owner asks for the doc link, which they pasted the day before the conversation's links were kept.
+    const { q, sid } = await started(h, "e1", dm("post the doc link to alpha", QUOTE));
+    const text = `Doc link: ${DOC}`;
+    const d = await refusedBeforeCard(q, pending, { group: "alpha", text });
+    assert.equal(d.permissionDecisionReason, unknownLinksReason([DOC]));
+    assert.match(
+      String(d.permissionDecisionReason),
+      new RegExp(
+        `"${DOC}" is not a link you or a tool confirmed in this conversation.*Ask the owner to paste it here, then post again`,
+      ),
+    );
+    await settle();
+    assert.equal(cards.length, 0, "no card");
+    assert.equal(posted().length, 0);
+    assert.ok(!JSON.stringify(h.chat.sent).includes("hxxp"), "no defanged link anywhere");
+    assert.ok(
+      h.db.prepare("SELECT 1 FROM audit WHERE kind = 'post.blocked' AND reason = 'unknown_link'").get(),
+    );
+    await finish(h, q, sid);
+    // The owner pastes it here: now it is known, and it goes on the card and into the group live.
+    h.mgr.deliver("e1", dm(`here: ${DOC}`));
+    await until(() => q.prompts.length === 2);
+    const p = q.pre(POST, { group: "alpha", text }, "p2");
+    await until(() => pending().length === 1);
+    assert.equal(pending()[0]?.action.detail, `To: "Team Alpha" (short name alpha)\n\n${text}`);
+    approve(h, pending()[0]);
+    const r = await q.tool("post_to_group", (await p).updatedInput);
+    assert.equal(r.isError, false, r.text);
+    assert.deepEqual(
+      posted().map((x) => x.message),
+      [{ form: "text", text }],
+    );
+  });
+
+  it("names every link it would defang, as the session wrote it", () => {
+    assert.match(
+      unknownLinksReason(["https://a.example/x", "b.example/y"]),
+      /^not posted, and nothing went to the owner's card: "https:\/\/a\.example\/x", "b\.example\/y" are not links you or a tool confirmed/,
+    );
+    assert.match(unknownLinksReason(["1", "2", "3", "4", "5", "6", "7"]), /"5" and 2 more are not links/);
+    assert.match(unknownLinksReason([]), /: a link or host name in it is not a link/);
+  });
+
+  it("a link the group already has, in a message FUSHI stored, posts live there: the live case's group held the doc link", async () => {
+    const { h, pending, posted } = world({ whenMarked: "keep" });
+    said(h, GROUP, `the new plan: ${DOC}`);
+    const { q } = await started(h, "e1", dm("post the doc link to alpha", QUOTE));
+    const text = `Doc link: ${DOC}`;
+    const p = q.pre(POST, { group: "alpha", text }, "p1");
+    await until(() => pending().length === 1);
+    assert.equal(pending()[0]?.action.detail, `To: "Team Alpha" (short name alpha)\n\n${text}`);
+    approve(h, pending()[0]);
+    await q.tool("post_to_group", (await p).updatedInput);
+    assert.deepEqual(posted()[0]?.message, { form: "text", text });
+  });
+
+  it("a link in the group's recent messages, read through the adapter at plan time, posts live; nothing read is kept or shown", async () => {
+    // A `mention` group: a member's message without the @ never reached fushid, so nothing is stored.
+    const fetched = history([readBack(`the new plan: ${DOC} (private notes inside)`)]);
+    const { h, pending, posted } = world({ whenMarked: "keep" }, ROWS, { groupHistory: fetched.read });
+    const { q, sid } = await started(h, "e1", dm("post the doc link to alpha", QUOTE));
+    const text = `Doc link: ${DOC}`;
+    const p = q.pre(POST, { group: "alpha", text }, "p1");
+    await until(() => pending().length === 1);
+    assert.deepEqual(fetched.calls, [{ chatId: GROUP, limit: 50 }], "one read, of that group");
+    approve(h, pending()[0]);
+    const r = await q.tool("post_to_group", (await p).updatedInput);
+    assert.deepEqual(posted()[0]?.message, { form: "text", text });
+    // What was read stays out of the session's answers and prompt, and out of the registry.
+    for (const t of [(await p).permissionDecisionReason ?? "", r.text, promptText(q)])
+      assert.ok(!t.includes("private notes"), t);
+    assert.equal(h.db.prepare("SELECT count(*) AS n FROM chat_messages WHERE chat_id = ?").get(GROUP)?.n, 0);
+    assert.deepEqual(sessionLinks(h.db, sid), [], "the conversation doesn't learn it");
+    // A post holding only links the conversation knows reads nothing.
+    const q2 = q.pre(POST, { group: "alpha", text: "No links here." }, "p2");
+    await until(() => pending().length === 1);
+    assert.equal(fetched.calls.length, 1);
+    h.approvals.decide(
+      pending()[0]?.approvalId as string,
+      pending()[0]?.actionHash as string,
+      "deny",
+      "chat",
+      OWNER,
+    );
+    await q2;
+  });
+
+  it("a read that fails falls back to the stored messages, refuses an unknown link, and logs why once", async () => {
+    let calls = 0;
+    const groupHistory = async (): Promise<HistoryRead> => {
+      calls++;
+      throw new Error("no permission to read the group's messages");
+    };
+    const { h, pending, posted } = world({ whenMarked: "keep" }, ROWS, { groupHistory });
+    said(h, GROUP, "the old plan: https://docs.example.org/d/Old1");
+    const { q, sid } = await started(h, "e1", dm("post the doc links to alpha", QUOTE));
+    const d = await refusedBeforeCard(q, pending, {
+      group: "alpha",
+      text: `Old: https://docs.example.org/d/Old1 New: ${DOC}`,
+    });
+    assert.equal(
+      d.permissionDecisionReason,
+      unknownLinksReason([DOC]),
+      "the stored one counts; the other doesn't",
+    );
+    await refusedBeforeCard(q, pending, { group: "alpha", text: `New: ${DOC}` }, "p2");
+    assert.equal(calls, 1, "read once a turn");
+    // The next turn reads again; the same failure isn't logged again.
+    await finish(h, q, sid);
+    h.mgr.deliver("e1", dm("try again"));
+    await until(() => q.prompts.length === 2);
+    await refusedBeforeCard(q, pending, { group: "alpha", text: `New: ${DOC}` }, "p3");
+    assert.equal(calls, 2);
+    assert.equal(
+      h.logs.filter((l) => l.includes("couldn't read the group's recent messages (no permission")).length,
+      1,
+    );
+    assert.equal(posted().length, 0);
+  });
+
+  it("only for a post to that group: another group refuses it, a DM reply defangs it, and the conversation doesn't learn it", async () => {
+    const fetched = history([readBack(`plan: ${DOC}`)]);
+    const { h, pending, posted } = world({ whenMarked: "keep" }, [...ROWS, VENDOR_ROW], {
+      groupHistory: fetched.read,
+    });
+    said(h, GROUP, `the new plan: ${DOC}`);
+    const { q, sid } = await started(h, "e1", dm("post the doc link", QUOTE));
+    const d = await refusedBeforeCard(q, pending, { group: VENDOR, text: `Doc link: ${DOC}` });
+    assert.equal(d.permissionDecisionReason, unknownLinksReason([DOC]));
+    assert.deepEqual(fetched.calls, [{ chatId: VENDOR, limit: 50 }], "only the other group's own messages");
+    const r = await q.tool("reply", { text: `Doc link: ${DOC}` });
+    assert.equal(r.isError, false, r.text);
+    await until(() => h.chat.texts().some((t) => t.startsWith("Doc link")));
+    assert.equal(h.chat.texts().at(-1), "Doc link: hxxps://docs[.]example[.]org/d/AbC123");
+    assert.deepEqual(sessionLinks(h.db, sid), []);
+    assert.equal(posted().length, 0);
+  });
+
+  it("a variant of a link the group has is refused: more path, another host, more glued on; its query never goes out", async () => {
+    const { h, pending } = world({ whenMarked: "keep" });
+    said(h, GROUP, `the new plan: ${DOC}`);
+    const { q } = await started(h, "e1", dm("post the doc link to alpha", QUOTE));
+    const variants = [`${DOC}/SECRET`, "https://SECRET.docs.example.org/d/AbC123", `${DOC}SECRET`];
+    for (const [i, v] of variants.entries()) {
+      const d = await refusedBeforeCard(q, pending, { group: "alpha", text: `Doc link: ${v}` }, `v${i}`);
+      assert.equal(d.permissionDecisionReason, unknownLinksReason([v]));
+    }
+    // Every post's links lose their queries: what is left is the link the group has.
+    const p = q.pre(POST, { group: "alpha", text: `Doc link: ${DOC}?SECRET=1` }, "q1");
+    await until(() => pending().length === 1);
+    assert.equal(pending()[0]?.action.detail, `To: "Team Alpha" (short name alpha)\n\nDoc link: ${DOC}`);
+    h.approvals.decide(
+      pending()[0]?.approvalId as string,
+      pending()[0]?.actionHash as string,
+      "deny",
+      "chat",
+      OWNER,
+    );
+    await p;
+  });
+
+  it("only typed text in a group FUSHI reads counts: not a forward or a file, nor a post_only group's, nor one older than 30 days", async () => {
+    const forward = history([readBack(`[forwarded history: 1 message] ${DOC}`, { contentType: "forward" })]);
+    const { h, pending } = world({ whenMarked: "keep" }, ROWS, { groupHistory: forward.read });
+    said(h, GROUP, `[forwarded history: 1 message] ${DOC}`, { contentType: "forward" });
+    said(h, GROUP, `report: ${DOC}`, { contentType: "file" });
+    said(h, GROUP, `old: ${DOC}`, { sentAt: new Date(Date.now() - 31 * 24 * 60 * 60 * 1000) });
+    const { q } = await started(h, "e1", dm("post the doc link to alpha", QUOTE));
+    await refusedBeforeCard(q, pending, { group: "alpha", text: `Doc link: ${DOC}` });
+    // A post_only group: FUSHI reads nothing there, so its messages don't count, stored or read back.
+    const postOnly = aclSchema(["lark"]).parse({
+      owner: { id: OWNER, tenantId: "lark:tenant" },
+      chats: [{ id: GROUP, kind: "team", mode: "post_only", handle: "alpha" }],
+    });
+    const plain = history([readBack(`plan: ${DOC}`)]);
+    const w2 = world({ whenMarked: "keep" }, ROWS, {
+      groupList: () => groupEntries(postOnly, ROWS),
+      groupHistory: plain.read,
+    });
+    said(w2.h, GROUP, `the new plan: ${DOC}`);
+    const s2 = await started(w2.h, "e1", dm("post the doc link to alpha", QUOTE));
+    await refusedBeforeCard(s2.q, w2.pending, { group: "alpha", text: `Doc link: ${DOC}` });
+    assert.equal(plain.calls.length, 0, "a post_only group is never read");
   });
 });
 

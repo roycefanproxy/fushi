@@ -249,6 +249,7 @@ export {
   SESSION_LINKS_MAX,
   SESSION_READS_MAX,
   type SessionLinkSource,
+  sessionHasLinks,
   sessionLinks,
   sessionReadHashes,
   sessionSendsSince,
@@ -269,6 +270,7 @@ export {
   askByMessage,
   bindEpisodeThread,
   CHAT_MESSAGE_RETENTION_MS,
+  CHAT_MESSAGE_TEXT_MAX,
   type ChatMessageRow,
   chatMessage,
   closeEpisodeRow,
@@ -327,6 +329,7 @@ export {
   touchEpisode,
   touchPerson,
   touchTopic,
+  typedChatTexts,
 } from "./routing.ts";
 export {
   appendTranscript,
@@ -350,6 +353,8 @@ export {
   type SessionRow,
   sessionMarkNow,
   sessionsWithGroups,
+  sessionVersion,
+  setSessionVersion,
   type TranscriptRow,
   type TrustedUpload,
   trustedAway,

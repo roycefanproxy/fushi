@@ -371,7 +371,7 @@ This is built once and shared by `/fushi upgrade`, `fushi restart`, a terminal d
 - what that turn ran, from fushid's own `transcript` table (`role: tool` entries since the turn's first row's `taken_at`), one line each: the step label (`describeToolCall`, already sanitised) and an outcome of `ok`, `failed (exit 1)` or `cut by the restart (no result)`. At most 20 lines, oldest first, then "+ N earlier";
 - "Every process the turn started was killed. Check the state before repeating anything (git status, the files, whether a push, a send or an approval went through): don't redo what finished.";
 - for a cancelled approval: "Your request to approve `git push origin fushi/fix-retry` was cancelled by the restart; it was not refused. Ask again if you still need it.";
-- `RESTARTED_NOTE` as today (tool rules may have changed).
+- `RESTARTED_NOTE` as today (tool rules may have changed); after an upgrade, the closed `upgradeNote` (vA → vB) in its place, once per conversation (owner decision 2026-12-15, sessions walkthrough item 43).
 
 A tool call with no result when the interrupt lands (`#onEvent` knows it from `t.toolUses`) is written to the transcript by `#interrupt`, as `cut: <step>`. The note doesn't read the runtime's session files: the coordinator rule stands.
 

@@ -531,6 +531,8 @@ export interface WorldOptions {
   home?: string;
   /** The groups FUSHI knows, as fushid wires them (owner decision 2026-12-14): `post_to_group`'s and `groups_list`'s. */
   groups?: { acl: Acl; rows: GroupRow[] };
+  /** The release fushid runs at first (`World.version`). */
+  version?: string;
 }
 
 export class World {
@@ -541,6 +543,8 @@ export class World {
   readonly personaRaw: Record<string, unknown>;
   readonly opts: WorldOptions;
   now: Date = T0;
+  /** The release fushid runs (owner decision 2026-12-15): set it before `restart()` for an upgrade. */
+  version: string | undefined;
   h: Harness;
   router: ChatRouter;
   brain: Brain;
@@ -554,6 +558,7 @@ export class World {
 
   constructor(o: WorldOptions) {
     this.opts = o;
+    this.version = o.version;
     this.model = new AdversarialModel(o.mode);
     this.personaRaw = { sessions: { ownerDm: { whenMarked: o.whenMarked ?? "keep" } } };
     this.persona = PersonaConfig.parse(this.personaRaw);
@@ -578,7 +583,13 @@ export class World {
       persona: this.personaRaw,
       ...(this.opts.repos ? { repos: this.opts.repos } : {}),
       ...(db ? { db } : {}),
-      extra: { chat: this.#chat, ...groupOptions(this.opts.groups) },
+      extra: {
+        chat: this.#chat,
+        ...groupOptions(this.opts.groups),
+        // As fushid wires them: the ACL's owner, and the release it runs.
+        ownerId: () => OWNER,
+        ...(this.version !== undefined ? { version: this.version } : {}),
+      },
     });
   }
 

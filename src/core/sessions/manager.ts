@@ -48,6 +48,7 @@ import { HandlerError } from "../protocol/server.ts";
 import {
   type AckScope,
   appendTranscript,
+  chatFloor,
   dropForSession,
   dropWaitingOutbox,
   enqueueInbound,
@@ -78,15 +79,18 @@ import {
   type SessionListFilter,
   type SessionProfile,
   type SessionRow,
+  sessionHasLinks,
   sessionsWithGroups,
   sessionsWithQueued,
+  sessionVersion,
+  setSessionVersion,
   takeFollowup,
   trustedInEpisode,
   updateSession,
 } from "../registry/index.ts";
 import { builtinIdentifiers, compileIdentifiers } from "../replychecks/checks.ts";
 import { fixedText } from "../replychecks/fixed.ts";
-import { KnownLinks } from "../replychecks/known.ts";
+import { KnownLinks, ownerTypedLinks } from "../replychecks/known.ts";
 import { type ReplyOutcome, ReplyPath, type ReplyRequest, type TurnOut } from "../replychecks/path.ts";
 import { SessionReads } from "../replychecks/reads.ts";
 import { CLEAN, type MarkKinds, NO_KINDS, type OwnerUpload, trustable } from "../risk/outside.ts";
@@ -149,6 +153,7 @@ import {
   type Live,
   OTHER_THREADS_MAX,
   OTHER_THREADS_WINDOW_MS,
+  RESTARTED_NOTE,
   type ScheduleContext,
   type SessionManagerOptions,
   type SessionsForRouter,
@@ -158,6 +163,7 @@ import {
   type TurnEnded,
   type TurnOutcome,
   UNSENT_NUDGE,
+  upgradeNote,
 } from "./manager-types.ts";
 import { type PersonaMemory, snapshotDir } from "./memory.ts";
 import { hasVariant, inGroup, offers, othersAsk, profileDef, variantKey } from "./profile-registry.ts";
@@ -324,6 +330,7 @@ export class SessionManager implements SessionsForRouter {
       audit: options.audit,
       ...(options.groups ? { groups: options.groups } : {}),
       ...(options.groupList ? { groupList: options.groupList } : {}),
+      ...(options.groupHistory ? { groupHistory: options.groupHistory } : {}),
       ...(options.stickerKnown ? { stickerKnown: options.stickerKnown } : {}),
       ...(options.stickersOff ? { stickersOff: options.stickersOff } : {}),
       ...(options.stickers
@@ -1159,8 +1166,26 @@ export class SessionManager implements SessionsForRouter {
     live.know = (urls, source) => {
       this.#links.add(row.sessionId, urls, source);
     };
+    this.#ownerLinksBefore(live, row);
     this.#live.set(row.sessionId, live);
     return live;
+  }
+
+  /**
+   * Owner decision 2026-12-15: an owner session (not a job run's) that starts or resumes knowing none of the
+   * owner's links takes them from the owner's typed messages already stored for its chat, as the live
+   * record would have taken them (src/core/replychecks/known.ts `ownerTypedLinks`): live on 2026-12-14 a doc
+   * link the owner pasted the day before the conversation's links were kept was defanged in a group post.
+   * From the chat's last `/fushi new` on, unless the session reads past it (`Live.keep`, as `chat_history`
+   * does). Once a process: a session that knows one of the owner's links already has what this gives.
+   */
+  #ownerLinksBefore(live: Live, row: SessionRow): void {
+    const owner = this.#o.ownerId?.();
+    if (owner === undefined || row.profile !== "owner" || row.jobId !== undefined || live.job) return;
+    if (sessionHasLinks(this.#o.db, row.sessionId, "owner")) return;
+    const floor = live.keep !== undefined ? undefined : chatFloor(this.#o.db, row.chatId)?.at;
+    const urls = ownerTypedLinks(this.#o.db, row.chatId, owner, floor);
+    if (urls.length > 0) this.#links.add(row.sessionId, urls, "owner");
   }
 
   // ---- What taint changes (safeguards §4 step 4) ----
@@ -2013,10 +2038,29 @@ export class SessionManager implements SessionsForRouter {
           messages.map((m) => m.text).join("\n"),
         ),
       );
+    this.#upgradeNote(live, row);
     const notes = live.notes.splice(0);
     const card = live.boundaries > live.restored ? this.#card(row.sessionId) : undefined;
     if (card !== undefined) live.restored = live.boundaries;
     return { notes, card };
+  }
+
+  /**
+   * Owner decision 2026-12-15: a conversation whose turn runs on another release than its last turn did is
+   * told so (`upgradeNote`, in place of the plain restart note), once; the release is recorded either way.
+   * A new conversation, or one starting over without its context, has nothing from before to doubt.
+   */
+  #upgradeNote(live: Live, row: SessionRow): void {
+    const now = this.#o.version;
+    if (now === undefined || live.versionChecked) return;
+    live.versionChecked = true;
+    const was = sessionVersion(this.#o.db, row.sessionId);
+    if (was === now) return;
+    setSessionVersion(this.#o.db, row.sessionId, now);
+    if (row.sdkSessionId === undefined || live.fresh) return;
+    const restart = live.notes.indexOf(RESTARTED_NOTE);
+    if (restart >= 0) live.notes.splice(restart, 1);
+    live.notes.push(upgradeNote(was, now));
   }
 
   /** An owner session of the DM's main conversation, not a job run's (owner decision 2026-12-13). */

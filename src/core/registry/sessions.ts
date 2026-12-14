@@ -343,6 +343,22 @@ export function getSession(db: Db, sessionId: string): SessionRow | undefined {
 }
 
 /**
+ * The release a session last ran a turn on (migration 38, owner decision 2026-12-15): undefined for one that
+ * never ran a turn since the column came, or that the registry doesn't know.
+ */
+export function sessionVersion(db: Db, sessionId: string): string | undefined {
+  const r = db.prepare("SELECT fushi_version FROM sessions WHERE session_id = ?").get(sessionId) as
+    | { fushi_version: string | null }
+    | undefined;
+  return r?.fushi_version ?? undefined;
+}
+
+/** Records the release a session runs a turn on now. */
+export function setSessionVersion(db: Db, sessionId: string, version: string): void {
+  db.prepare("UPDATE sessions SET fushi_version = ? WHERE session_id = ?").run(version, sessionId);
+}
+
+/**
  * A session's outside-content mark as it stands now (safeguards §4): its first source when it is marked,
  * undefined when it is clean. A session the registry doesn't know counts as marked (fail closed). The mark
  * only goes up, so a reader that goes by it for what the session wrote earlier errs only towards marking;

@@ -10,6 +10,7 @@ import type { AskFrom } from "../src/core/approvals/index.ts";
 import { KillSwitch } from "../src/core/killswitch/index.ts";
 import { getSession, listInbound, queuedForSession, updateSession } from "../src/core/registry/index.ts";
 import { type ComposedTurn, memoryControl, sessionStopHooks } from "../src/core/sessions/index.ts";
+import { RESTARTED_NOTE, upgradeNote } from "../src/core/sessions/manager-types.ts";
 import { daemonStatus } from "../src/daemon/status.ts";
 import { settle } from "./support/clock.ts";
 import {
@@ -17,6 +18,7 @@ import {
   compactBoundary,
   type FakeQuery,
   failure,
+  init,
   streamEvent,
   until,
 } from "./support/fake-sdk.ts";
@@ -231,6 +233,59 @@ describe("sessions: restart, resume and compaction", () => {
     assert.match(card, /Deployed commit: a1b2c3d/);
     assert.match(card, /Audience: the owner only/);
     assert.ok(Buffer.byteLength(card) <= 2048 + 20);
+  });
+
+  it("a conversation resuming on another release hears FUSHI was upgraded, from what to what, once (owner decision 2026-12-15)", async () => {
+    // Live on 2026-12-14 a session repeated its own pre-upgrade "posting is still blocked" after the upgrade.
+    const on = (version: string, h0?: Harness) =>
+      harness({ ...(h0 ? { db: h0.db, home: h0.home } : {}), extra: { version } });
+    const resumed = async (h: Harness, text: string) => {
+      h.mgr.deliver("e1", dm(text));
+      await until(() => h.sdk.queries.length === 1 && h.sdk.last.prompts.length === 1);
+      const q = h.sdk.last;
+      q.emit(init("sdk-e1"));
+      return q;
+    };
+    const h = on("v0.3.43");
+    const { q, sid } = await started(h, "e1", dm("can you post to the group?"));
+    assert.doesNotMatch(promptText(q), /FUSHI was upgraded/, "a new conversation has nothing from before");
+    await finish(h, q, sid);
+    // A plain restart on the same release: the restart note, no upgrade.
+    const h2 = on("v0.3.43", h);
+    const q2 = await resumed(h2, "still there?");
+    assert.ok(promptText(q2).includes(`[fushid] ${RESTARTED_NOTE}`), promptText(q2));
+    assert.doesNotMatch(promptText(q2), /FUSHI was upgraded/);
+    await finish(h2, q2, sid);
+    // The upgrade: the note names both releases, in place of the restart note.
+    const h3 = on("v0.3.44", h);
+    const q3 = await resumed(h3, "do this");
+    const note = upgradeNote("v0.3.43", "v0.3.44");
+    assert.equal(
+      note,
+      "FUSHI was upgraded (v0.3.43 → v0.3.44): your tools and rules may have changed since earlier in this conversation. Check them; don't rely on what you said before the upgrade.",
+    );
+    assert.ok(promptText(q3).includes(`[fushid] ${note}`), promptText(q3));
+    assert.ok(!promptText(q3).includes(RESTARTED_NOTE));
+    await finish(h3, q3, sid);
+    // Once: the next turn on the same release says nothing of it.
+    h3.mgr.deliver("e1", dm("and then?"));
+    await until(() => q3.prompts.length === 2);
+    assert.doesNotMatch(promptText(q3, 1), /FUSHI was upgraded/);
+  });
+
+  it("a conversation from before FUSHI recorded its release hears of an upgrade from an earlier release", async () => {
+    const h = harness();
+    const { q, sid } = await started(h, "e1", dm("can you post to the group?"));
+    await finish(h, q, sid);
+    const h2 = harness({ db: h.db, home: h.home, extra: { version: "v0.3.45" } });
+    h2.mgr.deliver("e1", dm("do this"));
+    await until(() => h2.sdk.queries.length === 1 && h2.sdk.last.prompts.length === 1);
+    assert.ok(
+      promptText(h2.sdk.last).includes(
+        "[fushid] FUSHI was upgraded (an earlier release → v0.3.45): your tools and rules may have changed",
+      ),
+      promptText(h2.sdk.last),
+    );
   });
 
   it("a resume whose transcript is gone starts fresh once, from the summary and the card", async () => {

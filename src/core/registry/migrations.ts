@@ -2007,6 +2007,14 @@ CREATE TABLE session_links (
 ) STRICT, WITHOUT ROWID;
 `;
 
+// Migration 38 (owner decision 2026-12-15, walkthrough sessions.md): the release a session last ran a turn
+// on (`v0.3.45`, or `dev <commit>`), so a conversation resuming on another release is told FUSHI was
+// upgraded. NULL for a session from before the column, which then ran on an earlier release. Additive: an
+// older release never reads it.
+const v38 = `
+ALTER TABLE sessions ADD COLUMN fushi_version TEXT;
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, sql: v1 },
   { version: 2, sql: v2 },
@@ -2071,4 +2079,5 @@ export const MIGRATIONS: readonly Migration[] = [
     name: "the owner's DM: one main conversation, and threads as conversations",
   },
   { version: 37, sql: v37, kind: "expand", name: "the links a conversation knows" },
+  { version: 38, sql: v38, kind: "expand", name: "the release a session last ran on" },
 ];
