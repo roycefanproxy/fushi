@@ -158,6 +158,7 @@ import {
   type PackGit,
   repoName,
 } from "./commit.ts";
+import { fenceFor, HIDDEN, hidesArg, toolDefinition } from "./definition.ts";
 import { draftProblems, draftRefusal } from "./draft.ts";
 import type { ToolHealth } from "./health.ts";
 import {
@@ -298,7 +299,10 @@ export function readInstalledFrom(packDir: string, key: Buffer): InstalledFrom |
 export interface PackRequestInput {
   action: "show" | "install" | "change" | "diagnose" | "schema" | "help";
   pack?: string;
-  /** For `diagnose`: the loaded tool to look at; for `help`, the tool whose program's help to read. */
+  /**
+   * For `diagnose`: the loaded tool to look at; for `help`, the tool whose program's help to read; for `show`
+   * with `pack` (owner decision 2026-12-14), the tool whose definition to read.
+   */
   tool?: string;
   /** For `help` (owner decision 2026-12-14): the subcommand words before `--help`, plain words only. */
   words?: string[];
@@ -325,10 +329,24 @@ export function asPackRequest(input: Record<string, unknown>): PackRequestInput 
   )
     return { refused: "only `action`, `pack`, `ops`, `tool`, `words` and `pinned`" };
   if (input.words !== undefined && input.action !== "help") return { refused: "`words` is for `help`" };
-  if (input.action === "show" || input.action === "schema") {
+  if (input.action === "schema") {
     if (input.pack !== undefined || input.tool !== undefined || input.ops !== undefined)
-      return { refused: `\`${input.action}\` takes nothing else` };
-    return { action: input.action };
+      return { refused: "`schema` takes nothing else" };
+    return { action: "schema" };
+  }
+  if (input.action === "show") {
+    if (input.ops !== undefined) return { refused: "`show` takes no `ops`" };
+    if (input.pack === undefined && input.tool === undefined) return { action: "show" };
+    // One tool's definition (owner decision 2026-12-14): the pack and the tool, together.
+    if (input.pack === undefined || input.tool === undefined)
+      return {
+        refused: "`show` takes `pack` and `tool` together (one tool's definition), or neither (the list)",
+      };
+    if (typeof input.pack !== "string" || !PACK_NAME.test(input.pack))
+      return { refused: "`pack` is a pack name: lowercase letters, digits and dashes" };
+    if (typeof input.tool !== "string" || !TOOL_NAME.test(input.tool))
+      return { refused: "`tool` is a loaded tool's name, lower_snake_case" };
+    return { action: "show", pack: input.pack, tool: input.tool };
   }
   if (input.action === "diagnose" || input.action === "help") {
     if (input.pack !== undefined || input.pinned !== undefined || input.ops !== undefined)
@@ -350,7 +368,7 @@ export function asPackRequest(input: Record<string, unknown>): PackRequestInput 
       };
     return { action: "help", tool: input.tool, words: [...(words as string[])] };
   }
-  if (input.tool !== undefined) return { refused: "`tool` is for `diagnose` and `help`" };
+  if (input.tool !== undefined) return { refused: "`tool` is for `show`, `diagnose` and `help`" };
   if (input.action !== "install" && input.action !== "change")
     return { refused: "`action` is show, schema, help, install, change or diagnose" };
   if (typeof input.pack !== "string" || !PACK_NAME.test(input.pack))
@@ -473,6 +491,12 @@ export interface PackRequestsOptions {
    * Without it, `help` is refused.
    */
   runHelp?: HelpRunner;
+  /**
+   * FUSHI's loaded secret values, read at each `show` of a tool's definition (owner decision 2026-12-14): a
+   * string holding one is shown as `<hidden>` (./definition.ts). Without it, only credential-looking strings
+   * and environment values are hidden.
+   */
+  secrets?: () => Iterable<string>;
 }
 
 /** How `help` runs a program's help (compose.ts wires `helpRunner`). */
@@ -764,6 +788,7 @@ export class PackRequests {
     // the fields it declares as installed. Field names only, never a value: a pack's text stays out, but for
     // the program's name, the plain words its command starts with and its identity flags (2026-12-14,
     // `runsLine`), what a session needs to read the program's help and write a tool like it.
+    const secrets = [...(this.#o.secrets?.() ?? [])];
     const changeable = live.packs
       .filter(
         (x) => !x.bundled && c.packSources[x.name] !== undefined && "dir" in (c.packSources[x.name] ?? {}),
@@ -771,19 +796,114 @@ export class PackRequests {
       .flatMap((x) =>
         x.tools.map(
           (t) =>
-            `- ${code(t.name)} (pack ${x.name}): ${runsLine(t)}; fields ${declaredFields(t).join(", ")}${this.#likeOk(t, x) ? "; can be a `like` for `add_tool`" : ""}`,
+            `- ${code(t.name)} (pack ${x.name}): ${runsLine(t, secrets)}; fields ${declaredFields(t).join(", ")}${this.#likeOk(t, x) ? "; can be a `like` for `add_tool`" : ""}`,
         ),
       );
     if (changeable.length > 0)
       out.push(
         "",
-        "Tools `change` can edit (each in a pack whose source is a folder; its program and the fixed words its command starts with, the identity it acts as, and the fields it declares as installed, no values). To fix a pack (a tool's declaration such as `keychain`, its policy.yaml or pack.yaml), propose `change` with typed operations, naming a tool by its name: fushid edits the source folder only on the owner's tap of its card, bumps the version and installs it. To add a tool the owner asked for, `add_tool` names one marked as a possible `like`, in the same pack (`remove_tool` takes one away): read the tool format first (`schema`), and the program's own help (`help` with the `like` tool and its subcommand words), never asking the owner for a command. Never edit a pack's files or tell the owner to edit them by hand:",
+        "Tools `change` can edit (each in a pack whose source is a folder; its program and the fixed words its command starts with, the identity it acts as, and the fields it declares as installed, no values). To fix a pack (a tool's declaration such as `keychain`, its policy.yaml or pack.yaml), propose `change` with typed operations, naming a tool by its name: fushid edits the source folder only on the owner's tap of its card, bumps the version and installs it. To change a tool's values (its command, a fixed text in it, its arguments), read its definition first (`show` with `pack` and `tool`: every field as installed, secret values hidden), then set them. To add a tool the owner asked for, `add_tool` names one marked as a possible `like`, in the same pack (`remove_tool` takes one away): read the tool format first (`schema`), and the program's own help (`help` with the `like` tool and its subcommand words), never asking the owner for a command. Never edit a pack's files or tell the owner to edit them by hand:",
         ...changeable.slice(0, SHOW_MAX_TOOLS),
         ...(changeable.length > SHOW_MAX_TOOLS
           ? [`- … and ${changeable.length - SHOW_MAX_TOOLS} more, not listed.`]
           : []),
       );
     return { ok: true, text: out.join("\n") };
+  }
+
+  /**
+   * `show` with `pack` and `tool` (owner decision 2026-12-14; ./definition.ts): the tool's full definition as
+   * loaded, in YAML, every value FUSHI hides written `<hidden>`, so a session proposes an exact `change`
+   * instead of asking the owner to paste a command. Only a tool of a bundled pack or of one FUSHI installed
+   * from its registered source: its install record verifies for the loaded files, or the source holds those
+   * files now. Never a file of the pack's folder: the loaded manifest only. Reads only.
+   */
+  definition(pack: string, tool: string): { ok: boolean; text: string } {
+    const c = this.#o.config();
+    const live = this.#o.live();
+    const p = live.packs.find((x) => x.name === pack);
+    const t = p?.tools.find((x) => x.name === tool);
+    if (!p || !t) {
+      const owner = live.packs.find((x) => x.tools.some((y) => y.name === tool));
+      if (!p)
+        return {
+          ok: false,
+          text: `no loaded pack \`${pack}\`: \`show\` lists the installed packs and whether each loads`,
+        };
+      return {
+        ok: false,
+        text: `pack ${pack} has no loaded tool \`${tool}\`${owner ? ` (pack ${owner.name} has it)` : ""}: \`show\` lists the tools`,
+      };
+    }
+    let origin: string;
+    let editable: string;
+    if (p.bundled) {
+      origin = "bundled with FUSHI";
+      editable = "`change` doesn't edit it: a bundled pack changes only with a FUSHI upgrade.";
+    } else {
+      const source = c.packSources[pack];
+      if (!source)
+        return {
+          ok: false,
+          text: `pack ${pack} has no registered source: FUSHI shows a tool's definition only for a bundled pack or one it installed from its registered source (\`show\` gives the \`config_request\` change that registers one)`,
+        };
+      if (this.#record(pack, p.hash).state !== "ok" && !this.#sourceHolds(pack, source, p.hash))
+        return {
+          ok: false,
+          text: `pack ${pack}'s installed files aren't ones FUSHI installed from its registered source (changed since, or put there by hand): \`install\` from its source first (\`show\` says what it holds), then ask again`,
+        };
+      origin = `installed from its registered source, ${sourceWhere(source)}`;
+      editable =
+        "dir" in source
+          ? "To change it, propose `change` naming the tool, with `set` on the key paths shown here (a list or an argument is set whole: copy it from here and change only what the owner asked), or `add`/`drop` for one item of a list; never ask the owner to paste it."
+          : "`change` doesn't edit it: its source is a skills source, pinned by the lock (a change goes upstream).";
+    }
+    const d = toolDefinition(t, [...(this.#o.secrets?.() ?? [])]);
+    if ("refused" in d) return { ok: false, text: d.refused };
+    const version = isPackVersion(p.version) ? p.version : "(version unknown)";
+    const fence = fenceFor(d.yaml + (d.programEnv ?? ""));
+    const program = t.command[0] ?? "";
+    const envKey = Object.keys(p.programs).find(
+      (k) => programBase(k) === programBase(program) && Object.keys(p.programs[k]?.env ?? {}).length > 0,
+    );
+    const out = [
+      `Tool \`${t.name}\` of pack ${p.name} ${version}, as FUSHI loaded it (${origin}). Its tools.yaml declares ${declaredFields(t).join(", ")}; every other field shows the default FUSHI loaded it with.`,
+      `${fence}yaml`,
+      d.yaml.trimEnd(),
+      fence,
+    ];
+    if (d.programEnv !== undefined)
+      out.push(
+        `FUSHI also sets this for it from pack.yaml's \`programs.${visibleName(envKey ?? programBase(program))}.env\` (names only):`,
+        `${fence}yaml`,
+        d.programEnv.trimEnd(),
+        fence,
+      );
+    if (t.env.length > 0)
+      out.push(
+        "`env` names variables FUSHI passes from its own environment at run time; their values are never shown.",
+      );
+    if (d.hidden > 0 || d.programEnv !== undefined)
+      out.push(
+        `Where it reads \`${HIDDEN}\`, FUSHI hid a value (an environment value, or text that holds one of FUSHI's secrets or looks like a credential): a \`change\` that writes \`${HIDDEN}\` is refused, so leave that place to the owner.`,
+      );
+    if (d.writtenOut)
+      out.push(
+        "A `\\u{…}` here is an invisible character written out: a `change` that copies it is refused, so leave that item to the owner.",
+      );
+    out.push(editable);
+    return { ok: true, text: out.join("\n") };
+  }
+
+  /** Whether registered source `source` holds exactly the files `hash` names now (pack `name`'s). */
+  #sourceHolds(name: string, source: PackSource, hash: string): boolean {
+    const r = this.check(name, source);
+    if (r.state !== "holds") return false;
+    try {
+      return filesHash(readPackDir(r.from, { files: MAX_PACK_FILES, bytes: MAX_PACK_BYTES })) === hash;
+    } catch {
+      return false;
+    }
   }
 
   /** Whether loaded tool `t` of pack `pack` can be a session-written tool's `like` (./authored.ts). */
@@ -2612,17 +2732,30 @@ const PLAIN_IDENTITY = /^--?[A-Za-z][A-Za-z0-9_.-]{0,30}(?:[= ][A-Za-z0-9_.:@+-]
  * command starts with (its subcommand, before any option or placeholder), and the identity flags it acts
  * as: what a session needs to read the program's help (`help`) and write a tool `like` it. The loaded
  * tool's own, as installed on the owner's card and as trusted as its description, which sessions read
- * already; and only plain words (`HELP_WORD`), so no free text of a pack reaches a session this way.
+ * already; and only plain words (`HELP_WORD`), so no free text of a pack reaches a session this way. Never a
+ * word FUSHI hides in a tool's definition (2026-12-14, ./definition.ts `hides`): the words stop before it.
  */
-function runsLine(t: ToolSpec): string {
+function runsLine(t: ToolSpec, secrets: readonly string[]): string {
   const base = programBase(t.command[0] ?? "");
-  if (!PLAIN_PROGRAM.test(base)) return "runs a program whose name FUSHI doesn't show";
+  if (!PLAIN_PROGRAM.test(base) || hidesArg(base, undefined, secrets))
+    return "runs a program whose name FUSHI doesn't show";
   const words: string[] = [];
-  for (const w of t.command.slice(1)) {
-    if (words.length === PLAIN_WORDS_MAX || !HELP_WORD.test(w) || w.includes("..")) break;
+  for (const [i, w] of t.command.slice(1).entries()) {
+    if (
+      words.length === PLAIN_WORDS_MAX ||
+      !HELP_WORD.test(w) ||
+      w.includes("..") ||
+      hidesArg(w, t.command[i], secrets)
+    )
+      break;
     words.push(w);
   }
-  const ids = identitiesOf(t.command).filter((x) => PLAIN_IDENTITY.test(x));
+  const ids = identitiesOf(t.command).filter(
+    (x) =>
+      PLAIN_IDENTITY.test(x) &&
+      !hidesArg(x, undefined, secrets) &&
+      !x.split(" ").some((y, j, a) => hidesArg(y, a[j - 1], secrets)),
+  );
   return `runs ${code([base, ...words].join(" "))}${ids.length > 0 ? `, acting as ${ids.map(code).join(" ")}` : ""}`;
 }
 

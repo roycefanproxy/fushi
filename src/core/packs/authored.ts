@@ -36,7 +36,7 @@ import {
   type ToolSpec,
 } from "../manifests/schema.ts";
 import { FUSHI_RESULTS } from "../risk/outside.ts";
-import { IDENTITY_FLAG, IDENTITY_NAMES } from "./card.ts";
+import { editScript, IDENTITY_FLAG, IDENTITY_NAMES } from "./card.ts";
 import { COPY_FIELDS } from "./change.ts";
 import type { ScriptRef } from "./load.ts";
 import { type SourceLimits, sourceDirProblem } from "./source-dir.ts";
@@ -646,6 +646,110 @@ export interface ToolEntries {
   name: string;
   before: Readonly<Record<string, unknown>> | undefined;
   after: Readonly<Record<string, unknown>> | undefined;
+  /**
+   * A tool a session wrote (fushid's comment above its entry, ./change.ts `SESSION_WRITTEN_NOTE`): its
+   * changed literals are held to the whole literal rule, never only their changed words.
+   */
+  bySession?: boolean;
+}
+
+/** An item's leading guards (`{if:…}`), as written. */
+const LEAD_GUARDS = /^(?:\{if:[^{}]*\})*/;
+
+/**
+ * Each new command item that rewrites an old one, by its index: in each stretch the edit script from `was`
+ * to `now` changes, an added item takes the first removed item with the same leading guards and the same
+ * option before its `=` (or, positional, none), in order. An added item with none is a new item.
+ */
+function rewrites(was: readonly string[], now: readonly string[]): Map<number, string> {
+  const key = (x: string) => {
+    const lead = LEAD_GUARDS.exec(x)?.[0] ?? "";
+    const rest = x.slice(lead.length);
+    const eq = rest.indexOf("=");
+    return `${lead}\0${rest.startsWith("-") ? (eq < 0 ? rest : rest.slice(0, eq + 1)) : ""}`;
+  };
+  const out = new Map<number, string>();
+  let removed: string[] = [];
+  let ni = 0;
+  for (const o of editScript(was, now)) {
+    if (o.op === " ") {
+      removed = [];
+      ni++;
+    } else if (o.op === "-") removed.push(o.text);
+    else {
+      const j = removed.findIndex((r) => key(r) === key(o.text));
+      if (j >= 0) {
+        out.set(ni, removed[j] as string);
+        removed.splice(j, 1);
+      }
+      ni++;
+    }
+  }
+  return out;
+}
+
+/** An item's placeholders, guards and source paths, as a sorted list: the same when one only moved. */
+function marks(parts: readonly Part[]): string[] {
+  return parts
+    .filter((p) => p.kind !== "lit")
+    .map((p) => JSON.stringify(p))
+    .sort();
+}
+
+/**
+ * Why a session's rewrite of an owner's command item isn't allowed, or undefined; `null` when the item isn't
+ * a literal rewrite (an option with no `=`), so the whole literal rule applies (owner decision 2026-12-14).
+ * `rewrites` pairs it with an old item of the same leading guards and option, so neither changes here. The
+ * owner approved the item's text, so only the words the change removes or inserts (whole words, by
+ * whitespace: a change inside a link is a change of the link) are held to the literal rules: printable
+ * ASCII, no `/`, `@`, `~`, `..` or `file:`, at most `LITERAL_MAX` characters inserted. Its placeholders and
+ * guards stay as they were (one may only move within the item), an option's value isn't a lone `-`, and a
+ * positional item doesn't come to start with a placeholder where it started with text.
+ */
+function rewriteProblem(was: string, now: string, at: string): string | undefined | null {
+  let pw: Part[];
+  let pn: Part[];
+  try {
+    pw = parseElement(was);
+    pn = parseElement(now);
+  } catch {
+    return `${at}: it doesn't parse`;
+  }
+  const kept = `${at}: its placeholders and guards stay as they were (one may only move within the item)`;
+  if (!isDeepStrictEqual(marks(pw), marks(pn))) return kept;
+  const lead = (LEAD_GUARDS.exec(was)?.[0] ?? "").length;
+  const rest = was.slice(lead);
+  if (rest.startsWith("-")) {
+    const eq = rest.indexOf("=");
+    // A flag, or a value that is a lone `-` (standard input): the whole rule.
+    if (eq < 0 || now.slice(lead + eq + 1) === "-") return null;
+  } else {
+    const first = (ps: Part[]) => ps.find((p) => p.kind !== "if");
+    const a = first(pw);
+    const b = first(pn);
+    if (a?.kind !== b?.kind || (a?.kind !== "lit" && !isDeepStrictEqual(a, b))) return kept;
+  }
+  // The words changed: whole words, so a change inside one (a link's host) answers for the whole word.
+  const tw = was.match(/\s+|\S+/g) ?? [];
+  const tn = now.match(/\s+|\S+/g) ?? [];
+  let pre = 0;
+  while (pre < tw.length && pre < tn.length && tw[pre] === tn[pre]) pre++;
+  let suf = 0;
+  while (
+    suf < tw.length - pre &&
+    suf < tn.length - pre &&
+    tw[tw.length - 1 - suf] === tn[tn.length - 1 - suf]
+  )
+    suf++;
+  const removed = tw.slice(pre, tw.length - suf);
+  const inserted = tn.slice(pre, tn.length - suf);
+  const words = [...removed, ...inserted];
+  if (words.some((w) => !PRINTABLE_ASCII.test(w)))
+    return `${at}: the words it changes are printable ASCII only`;
+  if (words.some((w) => PATH_IN_LITERAL.test(w)))
+    return `${at}: the words it changes hold a path or a file reference (/, @, ~, .. or file:), or are part of a word that does (a link): that edit is the owner's own`;
+  if (inserted.join("").length > LITERAL_MAX) return `${at}: it inserts more than ${LITERAL_MAX} characters`;
+  return undefined;
 }
 
 /** Whether command item `element` names argument `name` (a placeholder or a guard). */
@@ -693,13 +797,22 @@ export function changedToolProblem(e: ToolEntries, others: readonly string[]): s
     fresh,
   );
   if (id) return id;
+  // A rewrite of an owner's item is held to the literal rules for the words it changes only (owner decision
+  // 2026-12-14); a new item, an item naming a changed argument and a session-written tool's, whole.
+  const rewritten = e.bySession === true ? new Map<number, string>() : rewrites(bc, ac);
   for (const [i, element] of ac.entries()) {
     if (i === 0 || !(fresh.has(i) || changed.some((n) => usesArg(element, n)))) continue;
-    const why = itemProblem(element, aargs, `${who}'s command item ${i + 1}`, {
-      items: had,
-      identity: identityNames(bc),
-      has: "the tool already had",
-    });
+    const at = `${who}'s command item ${i + 1}`;
+    const was = changed.some((n) => usesArg(element, n)) ? undefined : rewritten.get(i);
+    const loose = was === undefined ? null : rewriteProblem(was, element, at);
+    const why =
+      loose !== null
+        ? loose
+        : itemProblem(element, aargs, at, {
+            items: had,
+            identity: identityNames(bc),
+            has: "the tool already had",
+          });
     if (why) return why;
   }
   for (const n of changed) {

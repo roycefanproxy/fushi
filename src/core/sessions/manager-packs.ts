@@ -16,7 +16,9 @@
 // changes, and its tap writes the edit into the source folder (fushid, never the session) and installs it.
 // `schema` and `help` (owner decision 2026-12-14) need no card either, from any owner session: the tool
 // format in FUSHI's words, and a possible `like` tool's program's own help, run with no network or
-// credentials; a `change`'s problems in the session's own values come back to it before any card.
+// credentials; a `change`'s problems in the session's own values come back to it before any card. Nor does
+// `show` with `pack` and `tool` (owner decision 2026-12-14): one tool's definition as loaded, secret values
+// hidden (src/core/packs/definition.ts), clean as `show`'s list.
 import { packOpsPaths } from "../packs/change.ts";
 import { asPackRequest, packRequestKey } from "../packs/install.ts";
 import type { SessionRow } from "../registry/index.ts";
@@ -103,6 +105,19 @@ async function request(
   if (!requests) return { ok: false, reason: "packs can't be read or installed here" };
   const input = asPackRequest(args);
   if ("refused" in input) return { ok: false, reason: input.refused };
+  if (input.action === "show" && input.tool !== undefined) {
+    // Owner decision 2026-12-14: one tool's definition as loaded, every value FUSHI hides written `<hidden>`,
+    // FUSHI-mediated pack text like `show`'s (the session stays clean), so a session proposes an exact `change`
+    // instead of asking the owner to paste a command. The audit keeps which tool was read, never its text.
+    const r = requests.definition(input.pack ?? "", input.tool);
+    o.audit.write({
+      actor: live.sessionId,
+      kind: "pack.request",
+      decision: r.ok ? "shown" : "not_shown",
+      refs: { action: "show", pack: input.pack ?? null, tool: input.tool },
+    });
+    return r.ok ? { ok: true, text: r.text } : { ok: false, reason: r.text };
+  }
   if (input.action === "show") {
     const r = requests.show();
     return r.ok ? { ok: true, text: r.text } : { ok: false, reason: r.text };

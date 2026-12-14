@@ -13,12 +13,15 @@
 // in FUSHI's words (`args.title: unknown key "maxLength" (did you mean maxLen?)`), never to the owner. A
 // `set` or `add` is checked against the part of the schema its path names when that part is known without
 // the source (a whole argument, a top-level field, a list's item); a path into one argument's own keys is
-// left to the plan, which knows the argument's type. Pure.
+// left to the plan, which knows the argument's type. A value holding `<hidden>`, the mark a tool's definition
+// puts where FUSHI hid a value, or a written-out character (`\u{…}`) as it shows an invisible one
+// (./definition.ts), is refused wherever it is. Pure.
 import { z } from "zod";
 import { ArgSpec } from "../manifests/args.ts";
 import { ToolSpec } from "../manifests/schema.ts";
 import { distance, draftToolProblems } from "./authored.ts";
 import { ADDED_DEFAULTS, type AddToolOp, type FieldOp, isFieldOp, opWhere, type PackOp } from "./change.ts";
+import { copiedPlaces, HIDDEN } from "./definition.ts";
 import { visibleName } from "./visible.ts";
 
 /** The program a draft is checked with: none of the schema's rules on a program applies to it. */
@@ -48,12 +51,26 @@ export function draftProblems(ops: readonly PackOp[], ctx: DraftContext): string
   const out: string[] = [];
   for (const [n, o] of ops.entries()) {
     const label = `operation ${n + 1} (\`${o.op === "add_tool" ? `add_tool ${o.tool}` : `${o.op} ${opWhere(o)}`}\`)`;
-    const lines =
+    // A value copied from a tool's definition with FUSHI's mark for a hidden value in it (owner decision
+    // 2026-12-14, ./definition.ts): written, it would replace the owner's value with the mark.
+    const copied =
       o.op === "add_tool"
+        ? copiedPlaces(o.value)
+        : isFieldOp(o) && o.op !== "unset"
+          ? copiedPlaces(o.value, o.path)
+          : [];
+    const lines = [
+      ...copied.map((c) =>
+        c.what === "hidden"
+          ? `${c.at}: \`${HIDDEN}\` is where \`show\` hid a value: writing it would put that mark in place of the owner's value. Leave that place out (set a narrower key path), or ask the owner to make that edit themselves`
+          : `${c.at}: a written-out character (\\u{…} or \\uXXXX) is how \`show\` writes an invisible one: writing it would put that text in place of the owner's character. Leave that place out, or ask the owner to make that edit themselves`,
+      ),
+      ...(o.op === "add_tool"
         ? addToolProblems(o, ctx)
         : isFieldOp(o) && o.tool !== undefined && (o.op === "set" || o.op === "add")
           ? fieldOpProblems(o)
-          : [];
+          : []),
+    ];
     for (const l of lines) out.push(`${label}: ${l}`);
   }
   return out;

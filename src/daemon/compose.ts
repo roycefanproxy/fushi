@@ -1428,6 +1428,11 @@ export interface RequestsParts {
    * no network, no Keychain, no credential file. Without it, `help` is refused.
    */
   runHelp?: HelpRunner;
+  /**
+   * FUSHI's loaded secret values, read at each use: a tool's definition `pack_request show` gives hides a
+   * string holding one (owner decision 2026-12-14).
+   */
+  secretValues?: () => Iterable<string>;
   reposNotes: (raw: RepoRegistry) => string[];
   hooks: ConfigHooks;
   /** git in a pack source's checkout: the card's look at which files hold uncommitted changes (2026-12-12). */
@@ -1507,6 +1512,7 @@ export function packAndConfigRequests(p: RequestsParts): {
     ...(p.packs.health ? { health: p.packs.health } : {}),
     ...(p.programPath ? { programPath: p.programPath } : {}),
     ...(p.runHelp ? { runHelp: p.runHelp } : {}),
+    ...(p.secretValues ? { secrets: p.secretValues } : {}),
     ...(p.packGit ? { git: p.packGit } : {}),
     ...(p.now ? { now: p.now } : {}),
   });
@@ -1703,6 +1709,8 @@ function sessionsAndRouting(
         secrets: lifecycle.secrets,
         log,
       })(argv, h),
+    // A tool's definition hides a string holding one of FUSHI's secrets as loaded now (2026-12-14).
+    secretValues: () => lifecycle.secrets.values(),
     reposNotes: (raw) => {
       const r = checkRegistry(raw, paths, homedir(), (id) => cloneBook.get(id));
       return [...r.refused.map((x) => `${x.repo}: ${x.reason}.`), ...r.notes];

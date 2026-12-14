@@ -281,7 +281,7 @@ describe("pack requests: reading a request", () => {
     );
     assert.match(refused({ action: "install", pack: "acme", ops: [] }), /`ops` is for `change`/);
     assert.match(refused({ action: "install", pack: "../x" }), /a pack name/);
-    assert.match(refused({ action: "show", pack: "acme" }), /takes nothing else/);
+    assert.match(refused({ action: "show", pack: "acme" }), /takes `pack` and `tool` together/);
     assert.equal(
       packRequestKey({ pack: "acme", action: "install" }),
       packRequestKey({ action: "install", pack: "acme" }),
@@ -3349,8 +3349,11 @@ describe("pack requests: tool health (owner decision 2026-12-10)", () => {
     assert.match(refused({ action: "diagnose" }), /a loaded tool's name/);
     assert.match(refused({ action: "diagnose", tool: "Doc Read" }), /a loaded tool's name/);
     assert.match(refused({ action: "diagnose", tool: "doc_read", pack: "acme" }), /takes only `tool`/);
-    assert.match(refused({ action: "show", tool: "doc_read" }), /takes nothing else/);
-    assert.match(refused({ action: "install", pack: "acme", tool: "doc_read" }), /`tool` is for `diagnose`/);
+    assert.match(refused({ action: "show", tool: "doc_read" }), /takes `pack` and `tool` together/);
+    assert.match(
+      refused({ action: "install", pack: "acme", tool: "doc_read" }),
+      /`tool` is for `show`, `diagnose` and `help`/,
+    );
   });
 
   it("`show` lists each loaded tool's health in FUSHI's words; `diagnose` asks tool health", async () => {

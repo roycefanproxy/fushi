@@ -27,7 +27,9 @@ import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
   type Document,
+  isAlias,
   isMap,
+  isNode,
   isPair,
   isScalar,
   isSeq,
@@ -113,6 +115,26 @@ export type PackOp = FieldOp | AddToolOp | RemoveToolOp;
 /** Whether `o` is a key path's operation (`set`, `unset`, `add`, `drop`), not a tool added or removed. */
 export function isFieldOp(o: PackOp): o is FieldOp {
   return o.op !== "add_tool" && o.op !== "remove_tool";
+}
+
+/**
+ * The comment fushid writes above a tool a session wrote (`add_tool`): how a later `change` knows it, so its
+ * literals stay held to the whole literal rule (./authored.ts `changedToolProblem`). The owner adopts such a
+ * tool as their own by deleting the comment.
+ */
+export const SESSION_WRITTEN_NOTE = "Added through FUSHI: proposed by a session";
+
+/** Whether the tool at `index` of a tools.yaml's list carries `SESSION_WRITTEN_NOTE` above it. */
+function writtenBySession(doc: Document, index: number): boolean {
+  const list = doc.get("tools", true);
+  if (!isSeq(list)) return false;
+  const item = list.items[index];
+  const notes = [
+    isNode(item) ? item.commentBefore : undefined,
+    // The first item's comment is the list's own.
+    index === 0 ? list.commentBefore : undefined,
+  ];
+  return notes.some((c) => typeof c === "string" && c.includes(SESSION_WRITTEN_NOTE));
 }
 
 /** Defaults for an added tool's required fields the session left out. */
@@ -340,6 +362,8 @@ export interface PackEdit {
     name: string;
     before: Record<string, unknown> | undefined;
     after: Record<string, unknown> | undefined;
+    /** A tool a session wrote (`SESSION_WRITTEN_NOTE` above its entry). */
+    bySession: boolean;
   }>;
 }
 
@@ -412,6 +436,8 @@ export function editPack(files: ReadonlyMap<string, Buffer>, ops: readonly PackO
   const named = new Map<string, string[][]>();
   /** The tools key path operations name, by the file that declares each. */
   const fieldTools = new Map<string, string>();
+  /** The tools key path operations name that a session wrote. */
+  const bySession = new Set<string>();
   for (const [n, o] of ops.entries()) {
     if (!isFieldOp(o)) {
       const t = o.op === "add_tool" ? addTool(o, locate, declared, open) : removeTool(o, declared, open);
@@ -437,7 +463,10 @@ export function editPack(files: ReadonlyMap<string, Buffer>, ops: readonly PackO
       };
     const logical = o.tool !== undefined ? ["tools", o.tool, ...o.path] : [...o.path];
     named.set(w.file, [...(named.get(w.file) ?? []), logical]);
-    if (o.tool !== undefined) fieldTools.set(o.tool, w.file);
+    if (o.tool !== undefined) {
+      fieldTools.set(o.tool, w.file);
+      if (writtenBySession(d.doc, w.at[1] as number)) bySession.add(o.tool);
+    }
   }
   // Each edited file as plain JSON. An operation that replaced or removed a node an alias elsewhere still
   // names leaves that alias unresolvable, and the YAML library throws, naming the source's anchor: that is
@@ -519,6 +548,7 @@ export function editPack(files: ReadonlyMap<string, Buffer>, ops: readonly PackO
       name,
       before: entry(before.get(f), name),
       after: entry(afterOf.get(f), name),
+      bySession: bySession.has(name),
     })),
   };
 }
@@ -614,7 +644,7 @@ function addTool(
   if (!isSeq(list)) return { ok: false, reason: "a tools.yaml in the source has no list of tools" };
   const node = d.doc.createNode(ordered) as Node;
   flowSmall(node);
-  node.commentBefore = ` Added through FUSHI: proposed by a session, like ${o.like}.`;
+  node.commentBefore = ` ${SESSION_WRITTEN_NOTE}, like ${o.like}.`;
   const next = (list.items[at.index + 1] ?? list.items[at.index]) as Node | undefined;
   if (next?.spaceBefore) node.spaceBefore = true;
   list.items.splice(at.index + 1, 0, node);
@@ -651,13 +681,64 @@ function flowSmall(node: Node): void {
   });
 }
 
+/**
+ * A `set`'s new node `made`, with the node it replaces (`was`) kept wherever the two agree (owner decision
+ * 2026-12-14): a list item or a map's value the set leaves as it was is the old node itself (its quoting, its
+ * comments, its anchor), matched by its value first, then by its place; a collection keeps its flow or block
+ * style; a changed text in an old one's place keeps that one's quoting. So `set tools[x].command` with one
+ * literal changed writes, and the card's diff shows, that one item.
+ */
+function keepNodes(doc: Document, was: unknown, made: Node): Node {
+  if (!isNode(was) || isAlias(was)) return made;
+  const value = (n: unknown) => (isNode(n) ? n.toJS(doc) : n);
+  if (isSeq(was) && isSeq(made)) {
+    if (was.flow !== undefined) made.flow = was.flow;
+    const used = new Set<number>();
+    const olds = was.items.map(value);
+    // The unchanged items first, wherever they moved, so a changed one never takes a kept one's node.
+    const kept = made.items.map((x) => {
+      const v = value(x);
+      const j = olds.findIndex((o, k) => !used.has(k) && !isAlias(was.items[k]) && isDeepStrictEqual(o, v));
+      if (j < 0) return undefined;
+      used.add(j);
+      return was.items[j] as Node;
+    });
+    made.items = made.items.map(
+      (x, i) => kept[i] ?? (used.has(i) ? x : keepNodes(doc, was.items[i], x as Node)),
+    ) as typeof made.items;
+    return made;
+  }
+  if (isMap(was) && isMap(made)) {
+    if (was.flow !== undefined) made.flow = was.flow;
+    for (const pair of made.items) {
+      const key = isScalar(pair.key) ? pair.key.value : pair.key;
+      const old = was.items.find((q) => isScalar(q.key) && q.key.value === key);
+      if (!old) continue;
+      pair.key = old.key;
+      pair.value = isDeepStrictEqual(value(old.value), value(pair.value))
+        ? old.value
+        : keepNodes(doc, old.value, pair.value as Node);
+    }
+    return made;
+  }
+  if (
+    isScalar(was) &&
+    isScalar(made) &&
+    typeof was.value === "string" &&
+    typeof made.value === "string" &&
+    was.type
+  )
+    made.type = was.type;
+  return made;
+}
+
 /** One operation on the document at `at` (a tool's entry by its index), or why it can't be made. */
 function applyOp(doc: Document, at: ReadonlyArray<string | number>, o: FieldOp): string | undefined {
   try {
     switch (o.op) {
       case "set":
         if (isDeepStrictEqual(js(doc.getIn(at)), o.value)) return undefined;
-        doc.setIn(at, doc.createNode(o.value));
+        doc.setIn(at, keepNodes(doc, doc.getIn(at, true), doc.createNode(o.value) as Node));
         return undefined;
       case "unset":
         if (doc.hasIn(at)) doc.deleteIn(at);
@@ -804,14 +885,15 @@ let defaults: Record<string, unknown> | undefined;
 
 /**
  * The fields a loaded tool declares (values not shown): `show`'s list, so a session can name an operation.
- * A field the loader filled in with its default (`risky: false`, `okExitCodes: [0]`, an empty list) isn't one.
+ * A field the loader filled in with its default (`risky: false`, `okExitCodes: [0]`, an empty list) isn't one,
+ * nor is one the loader sets from elsewhere (`packHash`; `programEnv`, from pack.yaml's `programs`).
  */
 export function declaredFields(t: ToolSpec): string[] {
   defaults ??= ToolSpec.parse(MINIMAL) as Record<string, unknown>;
   const d = defaults;
   return Object.entries(t)
     .filter(([k, v]) => {
-      if (k === "name" || k === "packHash" || v === undefined) return false;
+      if (k === "name" || k === "packHash" || k === "programEnv" || v === undefined) return false;
       return k in MINIMAL || !(k in d) || !isDeepStrictEqual(d[k], v);
     })
     .map(([k]) => k)
