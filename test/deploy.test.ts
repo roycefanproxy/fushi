@@ -6,7 +6,16 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { satisfies } from "../tools/engines.ts";
-import { exists, makeOrigin, makeWorld, SQLITE, sha12, slots } from "./support/deploy-world.ts";
+import {
+  DEPLOY_TEST_MS,
+  exists,
+  makeOrigin,
+  makeWorld,
+  SQLITE,
+  sha12,
+  slots,
+  type World,
+} from "./support/deploy-world.ts";
 
 describe("tools/engines.ts", () => {
   it("reads engines.node ranges", () => {
@@ -33,7 +42,9 @@ describe("tools/deploy-live.sh: prepare", {
   skip: !existsSync(SQLITE) && "needs sqlite3",
   concurrency: true,
 }, () => {
-  it("prepare: a plain export, deps, the release file and the check; then reused", async (t) => {
+  it("prepare: a plain export, deps, the release file and the check; then reused", {
+    timeout: DEPLOY_TEST_MS,
+  }, async (t) => {
     const origin = await makeOrigin(t);
     const w = await makeWorld(origin);
     const sha = origin.c.v900 as string;
@@ -91,7 +102,9 @@ describe("tools/deploy-live.sh: prepare", {
     assert.match(human.out, /deploy: ready: v9\.0\.0 \(v9\.0\.0, [0-9a-f]{12}\) in .* · schema 19, floor 18/);
   });
 
-  it("prepare: an old release without tools/schema.ts takes schema and floor from its tag message", async (t) => {
+  it("prepare: an old release without tools/schema.ts takes schema and floor from its tag message", {
+    timeout: DEPLOY_TEST_MS,
+  }, async (t) => {
     const origin = await makeOrigin(t);
     const w = await makeWorld(origin);
     const r = await w.prepareJson("v9.0.2");
@@ -100,31 +113,45 @@ describe("tools/deploy-live.sh: prepare", {
     assert.equal(r.j.floor, 17);
   });
 
-  it("prepare: refusals name the step, and nothing is put in place", async (t) => {
+  /** `prepare --json <tag>` in `w`, refused at `step` for `reason`: in the JSON and on stderr. */
+  const refused = async (
+    w: World,
+    tag: string,
+    step: string,
+    reason: RegExp,
+    extra: Record<string, string> = {},
+  ) => {
+    const r = await w.prepareJson(tag, extra);
+    assert.equal(r.code, 1, `${tag}: ${r.err}`);
+    assert.equal(r.j.ok, false);
+    assert.equal(r.j.step, step, `${tag}: ${String(r.j.reason)}`);
+    assert.match(String(r.j.reason), reason);
+    assert.match(r.err, new RegExp(`deploy: FAILED at ${step}: `));
+  };
+
+  // The refusals, a test for each kind (each test runs the script up to 7 times: under load a run takes
+  // 20 to 40 s, and one test of all 13 ran past 120 s).
+  it("prepare: refusals name the step: the tag, and the registry's ledger of tags", {
+    timeout: DEPLOY_TEST_MS,
+  }, async (t) => {
     const origin = await makeOrigin(t);
     const w = await makeWorld(origin);
-    const refused = async (tag: string, step: string, reason: RegExp, extra: Record<string, string> = {}) => {
-      const r = await w.prepareJson(tag, extra);
-      assert.equal(r.code, 1, `${tag}: ${r.err}`);
-      assert.equal(r.j.ok, false);
-      assert.equal(r.j.step, step, `${tag}: ${String(r.j.reason)}`);
-      assert.match(String(r.j.reason), reason);
-      assert.match(r.err, new RegExp(`deploy: FAILED at ${step}: `));
-    };
-    await refused("v2-test", "tag", /^v2-test isn't a release tag\. Only release tags can be installed/);
-    await refused("main", "tag", /isn't a release tag/);
+    await refused(w, "v2-test", "tag", /^v2-test isn't a release tag\. Only release tags can be installed/);
+    await refused(w, "main", "tag", /isn't a release tag/);
     await refused(
+      w,
       "v9.0.3",
       "tag",
       /^v9\.0\.3 isn't an annotated release tag \(tools\/release\.sh makes those\)$/,
     );
     const side7 = (origin.c.side as string).slice(0, 7);
     await refused(
+      w,
       "v9.2.0",
       "tag",
       new RegExp(`^v9\\.2\\.0 \\(${side7}\\) isn't on main\\. Only commits on main are installed\\.$`),
     );
-    await refused("v9.9.9", "tag", /^v9\.9\.9 isn't a release on GitHub \(owner\/fushi\)$/);
+    await refused(w, "v9.9.9", "tag", /^v9\.9\.9 isn't a release on GitHub \(owner\/fushi\)$/);
 
     // The registry's release_tags ledger: another commit than first seen, or a move it recorded.
     await w.sql("DELETE FROM release_tags;");
@@ -134,27 +161,36 @@ describe("tools/deploy-live.sh: prepare", {
       `INSERT INTO release_tags VALUES ('v9.0.0', '${origin.c.v900}', 'x', '${"b".repeat(40)}', 'y');`,
     );
     await refused(
+      w,
       "v9.0.1",
       "tag",
       new RegExp(
         `^v9\\.0\\.1 moved \\(was aaaaaaa, now ${v901.slice(0, 7)}\\)\\. I won't install a moved tag: release a new version\\.$`,
       ),
     );
-    await refused("v9.0.0", "tag", /^v9\.0\.0 moved \(was [0-9a-f]{7}, now bbbbbbb\)/);
-    await w.sql("DELETE FROM release_tags;");
+    await refused(w, "v9.0.0", "tag", /^v9\.0\.0 moved \(was [0-9a-f]{7}, now bbbbbbb\)/);
+    assert.deepEqual(slots(w), [], "no slot was put in place");
+  });
 
+  it("prepare: refusals name the step: Node's version, the disk, the packages", {
+    timeout: DEPLOY_TEST_MS,
+  }, async (t) => {
+    const origin = await makeOrigin(t);
+    const w = await makeWorld(origin);
     const node = process.versions.node.replaceAll(".", "\\.");
     await refused(
+      w,
       "v9.1.0",
       "engines",
       new RegExp(
         `^v9\\.1\\.0 needs Node >=99; this machine has ${node}\\. Upgrade Node at the terminal first\\.$`,
       ),
     );
-    await refused("v9.0.1", "disk", /^Not enough disk for a new slot \(\d+\.\d GiB free\)\.$/, {
+    await refused(w, "v9.0.1", "disk", /^Not enough disk for a new slot \(\d+\.\d GiB free\)\.$/, {
       FUSHI_MIN_FREE_GIB: "100000000",
     });
     await refused(
+      w,
       "v9.0.1",
       "deps",
       /^v9\.0\.1 needs packages this machine doesn't have, and the package registry couldn't be reached\.$/,
@@ -164,9 +200,17 @@ describe("tools/deploy-live.sh: prepare", {
       "install --frozen-lockfile --offline",
       "install --frozen-lockfile --prefer-offline",
     ]);
+    assert.deepEqual(slots(w), [], "no slot was put in place");
+  });
 
+  it("prepare: a refused check puts nothing in place; then the online retry: offline fails, --prefer-offline works", {
+    timeout: DEPLOY_TEST_MS,
+  }, async (t) => {
+    const origin = await makeOrigin(t);
+    const w = await makeWorld(origin);
+    const v901 = origin.c.v901 as string;
     writeFileSync(join(w.home, "CHECK_FAIL"), "sessions.maxCodingTurns: at most 3\n");
-    await refused("v9.0.1", "check", /^sessions\.maxCodingTurns: at most 3$/);
+    await refused(w, "v9.0.1", "check", /^sessions\.maxCodingTurns: at most 3$/);
     assert.ok(exists(join(w.app, `.${sha12(v901)}.partial`)), "the partial stays for a look");
     assert.deepEqual(slots(w), [], "no slot was put in place");
     rmSync(join(w.home, "CHECK_FAIL"));

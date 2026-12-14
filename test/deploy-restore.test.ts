@@ -3,14 +3,26 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { exists, liveOn, makeOrigin, makeWorld, SQLITE, sh, sha12, slots } from "./support/deploy-world.ts";
+import {
+  DEPLOY_TEST_MS,
+  exists,
+  liveOn,
+  makeOrigin,
+  makeWorld,
+  SQLITE,
+  sh,
+  sha12,
+  slots,
+} from "./support/deploy-world.ts";
 import { git } from "./support/gitrepo.ts";
 
 describe("tools/deploy-live.sh: --restore, pruning and usage", {
   skip: !existsSync(SQLITE) && "needs sqlite3",
   concurrency: true,
 }, () => {
-  it("--restore: asks, stops fushid, replaces the registry, points current directly, removes next", async (t) => {
+  it("--restore: asks, stops fushid, replaces the registry, points current directly, removes next", {
+    timeout: DEPLOY_TEST_MS,
+  }, async (t) => {
     const origin = await makeOrigin(t);
     const w = await makeWorld(origin);
     await w.sql("CREATE TABLE t (x TEXT); INSERT INTO t VALUES ('now');");
@@ -73,7 +85,7 @@ describe("tools/deploy-live.sh: --restore, pruning and usage", {
     assert.ok(!w.log("launchctl.log").some((l) => l.startsWith("bootout")), "nothing stopped");
   });
 
-  it("--restore scans GitHub for a tag the last scan hasn't seen", async (t) => {
+  it("--restore scans GitHub for a tag the last scan hasn't seen", { timeout: DEPLOY_TEST_MS }, async (t) => {
     const origin = await makeOrigin(t);
     const w = await makeWorld(origin);
     const o = origin.repo.dir;
@@ -86,7 +98,9 @@ describe("tools/deploy-live.sh: --restore, pruning and usage", {
     assert.equal(w.current(), sha12(c));
   });
 
-  it("pruning keeps current, next, the new slot and the newest 3 others; 10 backups; 20 upgrade folders", async (t) => {
+  it("pruning keeps current, next, the new slot and the newest 3 others; 10 backups; 20 upgrade folders", {
+    timeout: DEPLOY_TEST_MS,
+  }, async (t) => {
     const origin = await makeOrigin(t);
     const w = await makeWorld(origin);
     mkdirSync(w.app, { recursive: true });
@@ -154,7 +168,7 @@ describe("tools/deploy-live.sh: --restore, pruning and usage", {
     assert.equal(ups.length, 20);
   });
 
-  it("usage errors exit 2", async (t) => {
+  it("usage errors exit 2", { timeout: DEPLOY_TEST_MS }, async (t) => {
     const origin = await makeOrigin(t);
     const w = await makeWorld(origin);
     for (const args of [

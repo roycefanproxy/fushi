@@ -4,14 +4,25 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { exists, FAKE_CLI, liveOn, makeOrigin, makeWorld, SQLITE, sha12 } from "./support/deploy-world.ts";
+import {
+  DEPLOY_TEST_MS,
+  exists,
+  FAKE_CLI,
+  liveOn,
+  makeOrigin,
+  makeWorld,
+  SQLITE,
+  sha12,
+} from "./support/deploy-world.ts";
 import { git } from "./support/gitrepo.ts";
 
 describe("tools/deploy-live.sh: the switch", {
   skip: !existsSync(SQLITE) && "needs sqlite3",
   concurrency: true,
 }, () => {
-  it("the switch, not installed: current points at the slot, no next, nothing started", async (t) => {
+  it("the switch, not installed: current points at the slot, no next, nothing started", {
+    timeout: DEPLOY_TEST_MS,
+  }, async (t) => {
     const origin = await makeOrigin(t);
     const w = await makeWorld(origin);
     const r = await w.run(["v9.0.0"]);
@@ -29,7 +40,9 @@ describe("tools/deploy-live.sh: the switch", {
     );
   });
 
-  it("the switch refuses what a failed trial couldn't fall back from, and the one-time rollout's cases", async (t) => {
+  it("the switch refuses what a failed trial couldn't fall back from, and the one-time rollout's cases", {
+    timeout: DEPLOY_TEST_MS,
+  }, async (t) => {
     const origin = await makeOrigin(t);
     const w = await makeWorld(origin);
     await liveOn(w, "v9.0.0");
@@ -66,7 +79,9 @@ describe("tools/deploy-live.sh: the switch", {
     assert.ok(!exists(join(w.app, "next")));
   });
 
-  it("the switch with fushid down: GitHub scanned here, next, kickstart; a moved tag refused", async (t) => {
+  it("the switch with fushid down: GitHub scanned here, next, kickstart; a moved tag refused", {
+    timeout: DEPLOY_TEST_MS,
+  }, async (t) => {
     const origin = await makeOrigin(t);
     const w = await makeWorld(origin);
     await liveOn(w, "v9.0.0");

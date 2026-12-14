@@ -677,7 +677,7 @@ describe("coding (g): the disk floor and the caps", () => {
     await w.coding.tick();
     await w.coding.idle();
     assert.ok(w.owner.texts().some((t) => /^Disk OK \(31 GiB free\): "checkout retry timeout/.test(t)));
-    await until(() => q.prompts.length === 2 && worktreesIn(w.db, ["active"]).length === 2, 2000);
+    await until(() => q.prompts.length === 2 && worktreesIn(w.db, ["active"]).length === 2);
     const kinds = (
       w.db.prepare("SELECT kind FROM audit WHERE kind LIKE 'coding.%'").all() as Array<{ kind: string }>
     ).map((x) => x.kind);
@@ -707,7 +707,6 @@ describe("coding (g): the disk floor and the caps", () => {
     await w.coding.idle();
     await until(
       () => worktreesIn(w.db, ["queued"]).length === 0 && worktreesIn(w.db, ["active"]).length === 2,
-      2000,
     );
     await w.coding.idle();
     assert.ok(

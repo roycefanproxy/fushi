@@ -72,8 +72,12 @@ export const DM = "lark:oc_dm";
 export const MIN = 60_000;
 export const DAY = 24 * 60 * MIN;
 
-/** Waits on the wall clock (real git runs here), up to `ms`. */
-export async function until(fn: () => boolean, ms = 5000): Promise<void> {
+/**
+ * Waits on the wall clock (real git runs here), up to `ms`: a guard against a state that never comes, not a
+ * time limit. On a Mac whose endpoint scanner checks each new process, during the whole suite, git's
+ * processes start seconds late.
+ */
+export async function until(fn: () => boolean, ms = 60_000): Promise<void> {
   const end = Date.now() + ms;
   while (!fn()) {
     if (Date.now() > end) throw new Error("condition never held");

@@ -1461,7 +1461,9 @@ describe("[mac] send_image: SVG through the real resvg, in the image tool's sand
   // own (the tool's and the sender's `timeoutMs`). A smaller chart wouldn't help: the time goes on the
   // fonts, which any text needs, and the CJK text is the point. Their renders, fushid's and their own, get
   // three minutes, a send (a render, then a re-encode) six, a test that renders text nine, and the one that
-  // renders twice fifteen: a hung resvg still fails, a slow Mac doesn't.
+  // renders twice fifteen: a hung resvg still fails, a slow Mac doesn't. The send's re-encode (the real
+  // `sips`, under the same 20 s product limit) gets three minutes too: it failed twice in a full run, as the
+  // sips tests' re-encodes did past 20 s.
   const RENDER_MS = 180_000;
   const svgTool = () =>
     platformSvgTool({
@@ -1472,7 +1474,7 @@ describe("[mac] send_image: SVG through the real resvg, in the image tool's sand
     });
   const realWorld = () =>
     senderWorld({
-      tool: platformImageTool({ secrets: () => new Map(), platform: "darwin" }),
+      tool: platformImageTool({ secrets: () => new Map(), platform: "darwin", timeoutMs: RENDER_MS }),
       svg: svgTool(),
       timeoutMs: 2 * RENDER_MS,
     });
