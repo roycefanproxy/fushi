@@ -98,6 +98,7 @@ const TABLES = [
   "route_asks",
   "routing_decisions",
   "schema_compat",
+  "session_links",
   "session_reads",
   "session_service_hints",
   "sessions",
@@ -1064,6 +1065,8 @@ describe("registry: squashed baseline", () => {
       "chat_floors",
       // Migration 35: the owner's Trust this cards.
       "trust_cards",
+      // Migration 37: the links a conversation knows.
+      "session_links",
     ];
     assert.deepEqual(
       Object.keys(got.tables).sort(),

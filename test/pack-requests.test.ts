@@ -1021,6 +1021,31 @@ describe("pack requests: what a version changes is never invisible", () => {
       assert.throws(() => ToolSpec.parse({ ...spec, credentials: bad }), JSON.stringify(bad));
   });
 
+  it("an argument that comes to vouch for its URL, or an output link, warns; a new tool says so on its line", async () => {
+    const vouch = (f: Record<string, string>) => {
+      f[STATS] = (f[STATS] as string)
+        .replace("        maxLen: 60\n", "        maxLen: 60\n        knownLink: true\n")
+        .replace(
+          "    profiles: [owner, group]",
+          "    profiles: [owner, group]\n    outputLinks: { path: data.url, host: 'docs\\.example\\.com' }",
+        );
+    };
+    const p = await world({ installed: acmeFiles(), source: edited(vouch) }).requests.plan(install);
+    assert.ok(p.ok, !p.ok ? p.reason : "");
+    assert.match(
+      p.plan.shown.detail,
+      /⚠ Tool `acme_stats`'s argument `service` comes to vouch for its URL: after a successful call, replies keep that URL clickable, even in a conversation that read outside content\./,
+    );
+    assert.match(p.plan.shown.detail, /⚠ Tool `acme_stats`'s output link at `data\.url`/);
+    const first = await world({ installed: null, source: edited(vouch) }).requests.plan(install);
+    assert.ok(first.ok, !first.ok ? first.reason : "");
+    assert.match(first.plan.shown.detail, /`acme_stats`.*a successful call vouches for `service`'s URL/);
+    assert.match(
+      first.plan.shown.detail,
+      /`acme_stats`.*its output link at `data\.url` stays clickable in replies/,
+    );
+  });
+
   it("description and args shown; env, program env, identity, passthrough, risky, a role and a data class downgrade warn", async () => {
     const src = edited((f) => {
       f[STATS] = (f[STATS] as string)

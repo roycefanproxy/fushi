@@ -62,8 +62,8 @@ export function identityFlags(command: readonly string[]): string[] {
 /**
  * A tool's fields as the card shows them, one per line, each whole: its description line by line, each
  * argument's spec, each command item, hosts, who can use it, writable folders, the identity flags in its
- * command, data class, environment, role, passthrough, risky, retry, error tokens, every other field, and its
- * taint setting.
+ * command, data class, environment, role, passthrough, risky, retry, error tokens, the arguments and output
+ * links it vouches for, its check, every other field, and its taint setting.
  */
 export function toolLines(t: ToolSpec, taint: string | undefined): string[] {
   const {
@@ -85,6 +85,7 @@ export function toolLines(t: ToolSpec, taint: string | undefined): string[] {
     keychain,
     credentials,
     check,
+    outputLinks,
     packHash: _packHash,
     ...other
   } = t;
@@ -94,6 +95,11 @@ export function toolLines(t: ToolSpec, taint: string | undefined): string[] {
     ...(Object.keys(args).length === 0
       ? ["args: none"]
       : Object.entries(args).map(([k, v]) => `arg ${k}: ${JSON.stringify(v)}`)),
+    ...Object.entries(args).flatMap(([k, v]) =>
+      v.type === "pattern" && v.knownLink === true
+        ? [`knownLink ${k}: a successful call vouches for this argument's URL: replies keep it clickable`]
+        : [],
+    ),
     ...command.map((c) => `command: ${c}`),
     `hosts: ${hosts.length > 0 ? hosts.join(", ") : "none"}`,
     `profiles: ${profiles.join(", ")}`,
@@ -118,6 +124,11 @@ export function toolLines(t: ToolSpec, taint: string | undefined): string[] {
     ...(errorTokens
       ? [
           `errorTokens: ${errorTokens.tokens.join(", ")} (whole words, in ${errorTokens.from === "stderr" ? "stderr" : errorTokens.from.join(", ")} of a failure)`,
+        ]
+      : []),
+    ...(outputLinks
+      ? [
+          `outputLinks: ${outputLinks.path} on a host matching ${outputLinks.host} (after a successful call, that link stays clickable in replies of a conversation that read outside content)`,
         ]
       : []),
     ...(check

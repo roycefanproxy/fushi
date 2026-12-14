@@ -29,7 +29,7 @@ import type { PeopleAccess } from "../people/index.ts";
 import type { StreamingChild } from "../process/spawn.ts";
 import type { RunProcesses, SweepReads } from "../process/tree.ts";
 import type { Emit, EventHub } from "../protocol/hub.ts";
-import type { AckScope, Db, SessionProfile } from "../registry/index.ts";
+import type { AckScope, Db, SessionLinkSource, SessionProfile } from "../registry/index.ts";
 import type { IdentifierPattern } from "../replychecks/checks.ts";
 import { FIXED_LINES, type FixedText } from "../replychecks/fixed.ts";
 import { MESSAGES_PER_TURN, type PlatformChecks, type TurnInfo, type TurnOut } from "../replychecks/path.ts";
@@ -663,10 +663,10 @@ export interface Live {
    */
   ownerUrls?: Set<string>;
   /**
-   * The pages its `WebFetch` read, and the links fushid's `draft_mr` and `push_branch` answered with, in
-   * this process (safeguards §2.5: a marked session's DM reply may link to them).
+   * Records links the conversation knows (safeguards §2.5, src/core/replychecks/known.ts): a marked
+   * session's DM reply may link to them. Kept with the session in the registry, across a restart of fushid.
    */
-  fetchedUrls?: Set<string>;
+  know?: (urls: readonly string[], source: SessionLinkSource) => void;
   /**
    * Safeguards §5: `research` questions the session wrote that the guard allowed while it was clean
    * (`questionKey`: one question, or a batch), each taken once by the tool. The guard marks the session as it allows the call, before

@@ -354,6 +354,8 @@ function argProblem(name: string, spec: Readonly<Record<string, unknown>>, who: 
     return `${who}'s argument \`${name}\`: enum values are plain words (letters, digits, _ . : + -, not starting with - or @)`;
   if ((spec.type === "string" || spec.type === "pattern") && spec.noFileRef !== true)
     return `${who}'s argument \`${name}\` takes free text: declare noFileRef: true (its value then can't start with @ or be -, which many CLIs read as a file or standard input)`;
+  if (spec.knownLink === true)
+    return `${who}'s argument \`${name}\`: knownLink is the pack author's, never a session's (a link it vouches for stays clickable in replies)`;
   return undefined;
 }
 
@@ -789,6 +791,12 @@ export function changedToolProblem(e: ToolEntries, others: readonly string[]): s
   for (const n of Object.keys(aargs))
     if (bargs[n]?.noFileRef === true && aargs[n]?.noFileRef !== true)
       return `${who}'s argument \`${n}\` takes free text: declare noFileRef: true (a session's change never drops it)`;
+  // Safeguards §2.5 (owner decision 2026-12-14): what a tool vouches for as a link is the pack author's.
+  for (const n of Object.keys(aargs))
+    if (aargs[n]?.knownLink === true && bargs[n]?.knownLink !== true)
+      return `${who}'s argument \`${n}\`: knownLink is the pack author's, never a session's change (a link it vouches for stays clickable in replies)`;
+  if (after.outputLinks !== undefined && !isDeepStrictEqual(after.outputLinks, before.outputLinks))
+    return `${who}'s outputLinks is the pack author's, never a session's change (a link it names stays clickable in replies)`;
   const id = identityProblem(
     ac,
     identitiesOf(bc),

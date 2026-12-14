@@ -50,6 +50,8 @@ export const ARG_KEY_WORDS: Readonly<Record<string, string>> = {
   noNewlines: "false lets the text run over several lines",
   regex: "a regular expression the whole value matches (anchored for you, `u` flag)",
   "pattern.maxLen": "the longest value, in characters, checked before the regex",
+  knownLink:
+    "the pack author's only, never a tool a session writes: a successful call vouches for this argument's URL, so replies keep it clickable",
   values:
     "the words it takes, each once; for a tool a session writes, plain words (letters, digits, _ . : + -)",
   aliases: "other names for the values, read from a registered repo's file (see the pack-authoring guide)",

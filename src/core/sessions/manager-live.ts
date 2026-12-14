@@ -931,17 +931,9 @@ export function guardFor(
       // links fushid's own publish tools answered with (a coding session's MR, its pushed branch).
       const l = live();
       const url = (input as { url?: unknown } | undefined)?.url;
-      const read = failed
-        ? []
-        : tool === "WebFetch" && typeof url === "string"
-          ? [url]
-          : tool === mcpName("draft_mr") || tool === mcpName("push_branch")
-            ? typedUrls(resultText(response))
-            : [];
-      if (read.length > 0) {
-        l.fetchedUrls ??= new Set();
-        for (const u of read) l.fetchedUrls.add(u);
-      }
+      if (!failed && tool === "WebFetch" && typeof url === "string") l.know?.([url], "fetched");
+      if (!failed && (tool === mcpName("draft_mr") || tool === mcpName("push_branch")))
+        l.know?.(typedUrls(resultText(response)), "fushid");
       toolResult(build.reads, l, tool, failed, response);
     },
     hostBlocked: (b) => o.hostBlocked?.({ sessionId: row.sessionId, ...b }),

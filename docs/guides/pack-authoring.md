@@ -159,6 +159,7 @@ tools:
 | `output` | shaping fushid applies to JSON output before the session sees it: `reduce: log_signatures` (log lines become counted signatures, never raw lines), `reduce: timeseries_summary` (metric series become one table, [below](#time-series-output)), `project` or `drop` (keep or remove paths), `jsonStart`, `errorPath` (a failed call's error, [below](#a-failed-calls-error)) ([skills §4](../m0/walkthroughs/skills.md#4-output-reducers)) |
 | `okExitCodes`, `selectLines`, `fresh`, `window`, `replay` | exit codes that mean success (`[0, 1]` for grep); a line range from two int arguments; how fresh a repo's fetch must be; which arguments are the call's time window (for evals); how evals replay it, `live` (recorded) or `fixture` |
 | `errorTokens`, `retry`, `idempotent` | name a failure's error type by token, looked for in named fields of its output or its stderr; try again after a growing random wait when it names one of `retry.on`, within `timeoutMs`. `retry` needs `idempotent: true`, your promise that running it twice is harmless ([below](#retry-and-error-tokens)) |
+| `outputLinks` | `path` (a JSON path into the output) and `host` (a regex): where a successful call's output holds a link the tool made, such as a created doc's URL, which then stays clickable in replies ([below](#links-a-call-opens-or-makes)) |
 | `role` | `change_open_draft` or `change_status`: a code-host tool fushid runs itself for coding sessions' draft changes, with fixed arguments ([coding walkthrough](../m0/walkthroughs/coding.md)) |
 | `check` | a fixed command that shows the tool works in its sandbox: `args` after the tool's own program (no placeholders), `timeoutMs` (1 to 30 s, default 10 s), `okExitCodes` (default `[0]`). Held to a command's rules: for git, git's own (a check can't name a repo, so a git tool has none), for a passthrough tool its argv rules, and no path in a pack. Not on a `risky` or `role` tool. Your promise: it only reads (`auth status`, `--version`, a small query). FUSHI runs it in the tool's own sandbox at load, after its program changes, to diagnose a failure, and when you ask; your card shows it ([below](#health-checks-and-diagnosis)) |
 
@@ -167,7 +168,7 @@ Argument types:
 | `type` | Fields | Takes |
 |---|---|---|
 | `string` | `maxLen`, `noNewlines` (default true), `noFileRef` | free text |
-| `pattern` | `regex` (matched whole), `maxLen`, `noFileRef` | text matching the regex |
+| `pattern` | `regex` (matched whole), `maxLen`, `noFileRef`, `knownLink` | text matching the regex |
 | `int` | `min`, `max` | a whole number |
 | `duration` | `max` (`24h`) | `30m`, `6h`, `7d` |
 | `enum` | `values`, optional `aliases` | one of the values |
@@ -351,6 +352,26 @@ Some backends rate-limit each account and document the answer: wait a little, th
 - **What the session reads:** a success that took more than one try says so in its note (`succeeded on try 2 (retried after RateLimited)`); a failure says how many tries it took (`[tried 3 times, retrying after RateLimited]`). Stopping the session stops a wait, and a try that never started isn't counted.
 - **Tokens, never text:** each token is 2 to 64 ASCII letters, digits, `_`, `-` or `.`, at most 8 in `on` and 16 in `errorTokens`. The text they're matched in still goes nowhere: not to the session, not to the audit row.
 - **Records:** the call still writes one audit row. It lists each retry (the try that followed, the failed try's exit code, the token and the wait) and `matched` for the error tokens. All three settings are part of the tool's manifest hash. The pack card lists them, and a tool that newly retries, or retries more, gets the warning line "runs again on its own up to N times", ending "and writes `<folder>` on each try" when it has `writable` folders.
+
+### Links a call opens or makes
+
+Once a conversation has read outside content, a link in FUSHI's replies stays clickable only if the conversation knows that exact link; any other is defanged (`hxxps://example[.]com/…`), so no chat client fetches it and nothing a steered session wrote into it leaves ([safeguards §2.5](../m0/walkthroughs/safeguards.md#25-the-owners-dm-tainted-no-channel-out)). Your tools add two kinds, both only where you declare them, and only from a call that exited 0 with an ok outcome:
+
+- **A URL the call opened.** A `pattern` argument that declares `knownLink: true`, whose whole value is an http(s) URL, as long as it went into the command. Nothing is recorded from an argument without it. The session chooses the value within your regex, so declare it **only for a tool that fails when the URL names no real resource**: a read that exits non-zero on a missing doc. Never on a tool that exits 0 with an error in its output, opens whatever it is given, or succeeds on an ID that doesn't exist: there the session could make up a path and keep it clickable, and a chat client's preview fetches that path, following redirects. Your regex must also fix the host: FUSHI changes each character of the host in turn, and if your regex still matches, it records nothing. `https://docs\.example\.com/d/[A-Za-z0-9]{20,32}` counts; `https://[a-z.]+example\.com/d/…` doesn't (it takes any name ending in `example.com`, `secret.example.com` among them), nor does `[a-z]{2}\.docs\.example\.com`. Write a choice of hosts out in full: `(?:eu|us)\.docs\.example\.com`.
+
+  ```yaml
+      args:
+        doc: { type: pattern, regex: 'https://docs\.example\.com/d/[A-Za-z0-9]{20,32}', maxLen: 80, knownLink: true }
+  ```
+- **A link the call made.** Declare where it is:
+
+  ```yaml
+      outputLinks: { path: data.document.url, host: 'docs\.example\.com' }
+  ```
+
+  `path` names a text field of the JSON output (after `output.jsonStart`; `project` and `drop` don't apply), and `host` is matched whole against the link's host. A link there counts only in the exact form a URL parser writes it, and only if it doesn't appear in any of the call's arguments (nor any path segment of 8 or more characters of it), so a tool that hands back what the session passed adds nothing. Declare it only where the service makes the link itself (a new document's ID), never where it builds the link from what the session passed (a title's slug): the check finds an argument copied into the link, not one transformed on the way (a slug, a case or encoding change, a hash of it), so a link derived from the session's text would pass it. A link anywhere else in the output, or in its text, never counts. Not on a passthrough or `role` tool.
+
+Your card shows both (`knownLink <arg>: a successful call vouches for this argument's URL: replies keep it clickable`, and the `outputLinks` line), and an update that adds or changes either is a widening line on your card. A tool a session writes, or a session's change of yours, can't declare either.
 
 ### Health checks and diagnosis
 

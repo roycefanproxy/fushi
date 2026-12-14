@@ -387,8 +387,8 @@ export function countOutboxEdit(
 /** Outbox rows kept this long after their last change (edits reach back to a week-old episode's messages). */
 export const OUTBOX_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
-/** Finished rows older than the retention, and closed sessions' reads: run at each start. */
-export function pruneOutbox(db: Db, now: Date): { rows: number; reads: number } {
+/** Finished rows older than the retention, and closed sessions' reads and links: run at each start. */
+export function pruneOutbox(db: Db, now: Date): { rows: number; reads: number; links: number } {
   const before = new Date(now.getTime() - OUTBOX_RETENTION_MS).toISOString();
   const rows = Number(
     db.prepare("DELETE FROM outbox WHERE status NOT IN ('pending', 'sending') AND updated_at < ?").run(before)
@@ -401,7 +401,14 @@ export function pruneOutbox(db: Db, now: Date): { rows: number; reads: number } 
       )
       .run().changes,
   );
-  return { rows, reads };
+  const links = Number(
+    db
+      .prepare(
+        "DELETE FROM session_links WHERE session_id IN (SELECT session_id FROM sessions WHERE status = 'closed')",
+      )
+      .run().changes,
+  );
+  return { rows, reads, links };
 }
 
 // ---- Session reads ----
@@ -424,6 +431,43 @@ export function addSessionReads(db: Db, sessionId: string, hashes: readonly stri
   for (const h of hashes) {
     if (added >= room) break;
     added += Number(insert.run(sessionId, h).changes);
+  }
+  return added;
+}
+
+// ---- Session links (safeguards §2.5, owner decision 2026-12-14) ----
+
+/** Where a link a session knows came from (migration 37). */
+export type SessionLinkSource = "owner" | "fetched" | "fushid" | "opened" | "created";
+
+/** Links per session at most; past it the first ones stay and new ones are not added (they stay defanged). */
+export const SESSION_LINKS_MAX = 5000;
+
+/** The links a session knows, as `linkKey` gives them. */
+export function sessionLinks(db: Db, sessionId: string): string[] {
+  return (
+    db.prepare("SELECT link FROM session_links WHERE session_id = ?").all(sessionId) as Array<{
+      link: string;
+    }>
+  ).map((r) => r.link);
+}
+
+/** Adds links up to `room`, each once (the first source stays); returns how many were new. */
+export function addSessionLinks(
+  db: Db,
+  sessionId: string,
+  links: readonly string[],
+  source: SessionLinkSource,
+  room: number,
+  at: Date,
+): number {
+  const insert = db.prepare(
+    "INSERT OR IGNORE INTO session_links (session_id, link, source, added_at) VALUES (?, ?, ?, ?)",
+  );
+  let added = 0;
+  for (const l of links) {
+    if (added >= room) break;
+    added += Number(insert.run(sessionId, l, source, at.toISOString()).changes);
   }
   return added;
 }

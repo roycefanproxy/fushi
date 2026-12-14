@@ -691,6 +691,32 @@ describe("add_tool: the rules for a session-written tool (the attacks)", () => {
     assert.match(await refused(w, [addOp(big)]), /arguments' maxLen add up to 3696: at most 3500/);
   });
 
+  it("what a tool vouches for as a link (knownLink, outputLinks) is the pack author's, never a session's", async () => {
+    const w = world();
+    const vouching = valueWith({
+      args: { ...DOC_UPDATE_VALUE.args, doc: { ...DOC_UPDATE_VALUE.args.doc, knownLink: true } },
+    });
+    assert.match(
+      await refused(w, [addOp(vouching)]),
+      /the new tool's argument `doc`: knownLink is the pack author's, never a session's/,
+    );
+    assert.match(
+      await refused(w, [{ op: "set", tool: "doc_read", path: ["args", "doc", "knownLink"], value: true }]),
+      /tool `doc_read`'s argument `doc`: knownLink is the pack author's, never a session's change/,
+    );
+    assert.match(
+      await refused(w, [
+        {
+          op: "set",
+          tool: "doc_read",
+          path: ["outputLinks"],
+          value: { path: "data.url", host: "docs\\.example\\.com" },
+        },
+      ]),
+      /tool `doc_read`'s outputLinks is the pack author's, never a session's change/,
+    );
+  });
+
   it("(c) identity: only an identity flag the like tool uses, never none when it has one, never a placeholder", async () => {
     const w = world();
     const asUser = valueWith({

@@ -216,11 +216,7 @@ export async function research(
       }),
     );
   // Safeguards §2.5: a source is a page its replies may link to once it is marked.
-  for (const answer of answers) {
-    if (!answer.ok) continue;
-    live.fetchedUrls ??= new Set();
-    for (const u of answer.sources) live.fetchedUrls.add(u);
-  }
+  for (const answer of answers) if (answer.ok) live.know?.(answer.sources, "fetched");
   if (batch === undefined) {
     const one = answers[0] as ResearchAnswer;
     return one.ok ? { ok: true, text: one.text } : one;

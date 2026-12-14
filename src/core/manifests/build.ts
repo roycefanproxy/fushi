@@ -9,6 +9,7 @@ import {
   type DataClass,
   type ErrorTokensSpec,
   guardHolds,
+  type OutputLinksSpec,
   type OutputSpec,
   type Part,
   parseElement,
@@ -81,6 +82,14 @@ export interface BuiltCall {
   retry?: RetrySpec;
   /** Where a failure is looked at and the tokens looked for, named in its reason (`[matched: …]`). */
   errorTokens?: ErrorTokensSpec;
+  /**
+   * The `pattern` arguments that declare `knownLink`, whose values went into the argv and look like URLs,
+   * each with its regex: one a successful call opened is a link the session knows (./links.ts, safeguards
+   * §2.5).
+   */
+  opened?: Array<{ value: string; regex: string }>;
+  /** Where a successful call's output holds a link it made (`ToolSpec.outputLinks`, ./links.ts). */
+  outputLinks?: OutputLinksSpec;
 }
 
 export interface Refusal {
@@ -143,6 +152,8 @@ export function buildCall(tool: ToolSpec, rawArgs: unknown, ctx: BuildContext): 
   }
 
   const argv: string[] = [];
+  // The arguments that went into the argv: only those a call could have opened.
+  const used = new Set<string>();
   for (const element of tool.command) {
     const parts = parseElement(element);
     const names = parts.filter((p) => p.kind === "arg").map((p) => p.name);
@@ -160,6 +171,7 @@ export function buildCall(tool: ToolSpec, rawArgs: unknown, ctx: BuildContext): 
       if (part.kind === "source")
         return refuse(tool.name, `{source:${part.id}} isn't resolved to a pinned snapshot`);
       const rendered = render(part, values.get(part.name), ctx);
+      used.add(part.name);
       // A value that opens an element (after a guard, too) must not read as an option to the program.
       if (out === "" && rendered.startsWith("-")) {
         return refuse(tool.name, `argument "${part.name}" must not start with "-"`);
@@ -190,7 +202,19 @@ export function buildCall(tool: ToolSpec, rawArgs: unknown, ctx: BuildContext): 
     ...(tool.writable ? { writes: { dirs: [...tool.writable] } } : {}),
     ...(tool.retry ? { retry: tool.retry } : {}),
     ...(tool.errorTokens ? { errorTokens: tool.errorTokens } : {}),
+    ...(tool.outputLinks ? { outputLinks: tool.outputLinks } : {}),
   };
+  const opened = [...used].flatMap((name) => {
+    const spec = tool.args[name];
+    const v = values.get(name);
+    return spec?.type === "pattern" &&
+      spec.knownLink === true &&
+      v?.kind === "text" &&
+      /^https?:\/\//i.test(v.text)
+      ? [{ value: v.text, regex: spec.regex }]
+      : [];
+  });
+  if (opened.length > 0) built.opened = opened;
   if (tool.selectLines) {
     const from = values.get(tool.selectLines.from);
     const to = tool.selectLines.to === undefined ? undefined : values.get(tool.selectLines.to);

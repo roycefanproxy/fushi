@@ -39,6 +39,7 @@ import { secretReadDenies } from "../sessions/profiles.ts";
 import { toolFolderRefusal } from "../sessions/writescope.ts";
 import { type ArgAliases, hasAliases } from "./aliases.ts";
 import { aliasNote, type BuiltCall, buildCall, capOutput, type RepoSet, selectLines } from "./build.ts";
+import { type CallLinks, callLinks } from "./links.ts";
 import { errorFields, failureValues, shapeOutput } from "./reduce.ts";
 import {
   nameableFolder,
@@ -78,6 +79,11 @@ export interface ToolResult {
   hint?: string;
   /** How many tries the call took, when its `retry` ran it again. */
   attempts?: number;
+  /**
+   * The links the call vouches for, as `linkKey` gives them (./links.ts, safeguards §2.5): the URLs it
+   * opened and the links its output declares. Only on a call that exited 0 with an ok outcome.
+   */
+  links?: CallLinks;
 }
 
 export interface RunOptions {
@@ -477,6 +483,13 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
         "declaring it is a pack change the owner makes at the terminal; don't retry with another host or tool.]";
     }
     options.blockedHosts?.(call.tool, denied, summary === undefined);
+  }
+
+  // Safeguards §2.5 (owner decision 2026-12-14): a call that exited 0 with an ok outcome vouches for the URLs
+  // it opened and the links its output declares.
+  if (run && result.outcome === "ok" && result.exitCode === 0) {
+    const links = callLinks(call, run.stdout.text, run.stdout.truncated);
+    if (links.opened.length > 0 || links.created.length > 0) result.links = links;
   }
 
   // The session hears which aliases it gave and the values they ran as.

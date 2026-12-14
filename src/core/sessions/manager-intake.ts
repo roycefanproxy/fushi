@@ -129,12 +129,16 @@ export function takeIn(
     );
   }
   // Safeguards §2.4: the URLs the owner typed (not a forward, a quote or an alert) are the ones a clean owner
-  // session fetches with no card.
-  if (m.senderIsOwner && !m.alert && !m.scheduled && !isForwardText(m.text) && notTyped === undefined)
-    for (const u of typedUrls(m.text)) {
+  // session fetches with no card; §2.5 (owner decision 2026-12-14): and links the conversation knows, which
+  // its DM replies keep clickable once it read outside content.
+  if (m.senderIsOwner && !m.alert && !m.scheduled && !isForwardText(m.text) && notTyped === undefined) {
+    const typed = typedUrls(m.text);
+    for (const u of typed) {
       live.ownerUrls ??= new Set();
       live.ownerUrls.add(u);
     }
+    if (typed.length > 0) live.know?.(typed, "owner");
+  }
   if (m.quoteChain) {
     for (const q of m.quoteChain) {
       const why = quoteMark(o, m.chatId, q);

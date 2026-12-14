@@ -674,12 +674,22 @@ const AUTHORITY_END = new RegExp(`[${END}/?#]`);
  * autolinker that ends the link at the `,` of `/S,/../a`, sends `S` to the read host. Such a link is held.
  */
 function keeps(read: ReadonlySet<string>, url: string): boolean {
+  const k = canonicalLink(url);
+  return k !== undefined && read.has(k);
+}
+
+/**
+ * `url`'s key (`linkKey`) when it is written as `linkKey` writes it up to its query or fragment, a bare host
+ * with or without its `/`; else undefined. The exact form a marked session's reply keeps a known link in
+ * (`keeps`), and the only form a pack tool's argument or output is recorded in (src/core/manifests/links.ts).
+ */
+export function canonicalLink(url: string): string | undefined {
   const k = linkKey(url);
-  if (k === undefined || !read.has(k)) return false;
+  if (k === undefined) return undefined;
   const q = url.search(/[?#]/);
   const written = q < 0 ? url : url.slice(0, q);
   // `${k}/` is only a bare host's (`linkKey` takes no other `/` off).
-  return written === k || written === `${k}/`;
+  return written === k || written === `${k}/` ? k : undefined;
 }
 
 /**
@@ -703,6 +713,17 @@ const KEPT_TAIL =
   /(>)?(\*{1,3}|~{1,2})?([)"'])?(\*{1,3}|_{1,3}|~{1,3})?(\.{1,3}|[,;!?:])?(?:[ \t\n\v\f\r]|$)/y;
 
 /**
+ * What stands right before an inline link's destination: `](`, spaces, at most one line break. Read on the
+ * text up to a link's start.
+ */
+const INLINE_DEST = /\]\([ \t]*(?:\r?\n[ \t]*)?$/;
+/**
+ * What stands right before a link definition's destination: `[label]:` at a line's start (up to three
+ * spaces in), spaces, at most one line break. Read on the text up to a link's start.
+ */
+const DEFINITION_DEST = /(?:^|\n)[ ]{0,3}\[[^\]\n]{1,999}\]:[ \t]*(?:\r?\n[ \t]*)?$/;
+
+/**
  * Marks a link's end may hold that belong to what follows it (`KEPT_TAIL`): the finders take a sentence's
  * `.` or `:`, and emphasis, into the link (`https://read.example/a.`, `**https://read.example/a**`).
  */
@@ -717,6 +738,15 @@ const PEEL = /[.,:;!?*_~]+$/u;
  * only, and no `~` run after a quote.
  */
 function tailKept(text: string, at: number, end: number, link: string, schemed: boolean): boolean {
+  // A markdown destination the `[text](URL)` rewrite left (a space or a title before the `)`, a definition):
+  // the renderers take every mark up to whitespace into it, so only whitespace, the end, or an inline link's
+  // closing `)` may follow.
+  const before = text.slice(Math.max(0, at - 1100), at);
+  const next = text[end];
+  if (next !== undefined && !/[ \t\n\v\f\r]/.test(next)) {
+    if (DEFINITION_DEST.test(before)) return false;
+    if (INLINE_DEST.test(before) && next !== ")") return false;
+  }
   KEPT_TAIL.lastIndex = end;
   const m = KEPT_TAIL.exec(text);
   if (!m) return false;
@@ -878,6 +908,9 @@ function readLinks(
   }
   const most = 2 * longest + 256;
   return (schemed, head, text, at, end) => {
+    // A bare link after an `@` (`SECRET@read.example/a`), characters URL parsing drops between or not: where
+    // a client writes a scheme before it (a markdown destination), what precedes the `@` is the URL's user.
+    if (!schemed && USER_BEFORE.test(text.slice(Math.max(0, at - 256), at))) return false;
     // The marks at its end are what follows it, not the link (`PEEL`): a host's too (`https://read.example:`).
     const bare = head.replace(PEEL, "");
     const h = hostOf(schemed ? bare : `https://${bare}`);
@@ -887,6 +920,9 @@ function readLinks(
     return schemed ? keeps(read, link) : keeps(read, `https://${link}`) || keeps(read, `http://${link}`);
   };
 }
+
+/** An `@` right before a bare link, with characters URL parsing drops (`INVISIBLE`) after it or not. */
+const USER_BEFORE = new RegExp(`@(?:${INVISIBLE.source})*$`, "u");
 
 /** The host name of `url`, as a URL gives it (lower case, IDN in punycode), or undefined. */
 function hostOf(url: string): string | undefined {

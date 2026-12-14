@@ -2536,6 +2536,12 @@ function newToolLine(t: ToolSpec): string {
           `runs again on its own up to ${t.retry.attempts} times when a failure names ${t.retry.on.map(code).join(", ")}${retryWrites(t)}`,
         ]
       : []),
+    ...Object.entries(t.args).flatMap(([k, a]) =>
+      a.type === "pattern" && a.knownLink === true
+        ? [`a successful call vouches for ${code(k)}'s URL (replies keep it clickable)`]
+        : [],
+    ),
+    ...(t.outputLinks ? [`its output link at ${code(t.outputLinks.path)} stays clickable in replies`] : []),
     `${t.dataClass} data`,
   ].join(", ");
 }
@@ -2595,6 +2601,18 @@ function toolWarnings(n: string, a: ToolSpec, b: ToolSpec, widens: string[], war
   )
     widens.push(
       `Tool ${code(n)} runs again on its own up to ${b.retry.attempts} times when a failure names ${b.retry.on.map(code).join(", ")}${retryWrites(b)}${a.retry ? ` (was up to ${a.retry.attempts}, on ${a.retry.on.map(code).join(", ")})` : ""}.`,
+    );
+  for (const [k, spec] of Object.entries(b.args))
+    if (spec.type === "pattern" && spec.knownLink === true) {
+      const was = a.args[k];
+      if (!(was?.type === "pattern" && was.knownLink === true))
+        widens.push(
+          `Tool ${code(n)}'s argument ${code(k)} comes to vouch for its URL: after a successful call, replies keep that URL clickable, even in a conversation that read outside content.`,
+        );
+    }
+  if (b.outputLinks && !isDeepStrictEqual(a.outputLinks, b.outputLinks))
+    widens.push(
+      `Tool ${code(n)}'s output link at ${code(b.outputLinks.path)} (hosts matching ${code(b.outputLinks.host)}) stays clickable in replies after a successful call, even in a conversation that read outside content.`,
     );
   if (!isDeepStrictEqual(a.errorTokens?.from, b.errorTokens?.from) && b.errorTokens)
     warns.push(

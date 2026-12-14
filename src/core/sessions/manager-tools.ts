@@ -401,6 +401,12 @@ export async function runManifest(
           captured,
         )
       : ran;
+    // Safeguards §2.5 (owner decision 2026-12-14): the URLs a successful call opened and the links its output
+    // declares are links the conversation knows (src/core/manifests/links.ts).
+    if (r.outcome === "ok" && r.exitCode === 0 && r.links) {
+      if (r.links.opened.length > 0) live.know?.(r.links.opened, "opened");
+      if (r.links.created.length > 0) live.know?.(r.links.created, "created");
+    }
     // The Gate's note never reaches a recording: the Recorder saw the result before it.
     return gate.note ? { ...r, note: r.note ? `${gate.note} ${r.note}` : gate.note } : r;
   } finally {

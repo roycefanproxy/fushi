@@ -118,6 +118,14 @@ const PatternArg = z
     maxLen: z.int().min(1).max(4096),
     default: z.string().optional(),
     noFileRef: NO_FILE_REF,
+    /**
+     * Owner decision 2026-12-14 (safeguards §2.5): a call that exits 0 with an ok outcome vouches for this
+     * argument's value when it is an http(s) URL on a host the regex fixes (../manifests/links.ts), so a
+     * marked conversation's replies keep that URL clickable. Only for a tool that fails when the URL names
+     * no real resource. Absent: nothing is recorded, and the spec hashes as before. Never on a tool a
+     * session writes (src/core/packs/authored.ts).
+     */
+    knownLink: z.boolean().optional(),
     ...common,
   })
   .strict();

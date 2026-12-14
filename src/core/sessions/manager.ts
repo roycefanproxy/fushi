@@ -86,7 +86,7 @@ import {
 } from "../registry/index.ts";
 import { builtinIdentifiers, compileIdentifiers } from "../replychecks/checks.ts";
 import { fixedText } from "../replychecks/fixed.ts";
-import { linkKey } from "../replychecks/links.ts";
+import { KnownLinks } from "../replychecks/known.ts";
 import { type ReplyOutcome, ReplyPath, type ReplyRequest, type TurnOut } from "../replychecks/path.ts";
 import { SessionReads } from "../replychecks/reads.ts";
 import { CLEAN, type MarkKinds, NO_KINDS, type OwnerUpload, trustable } from "../risk/outside.ts";
@@ -262,6 +262,8 @@ export class SessionManager implements SessionsForRouter {
   readonly #issued = new Set<string>();
   readonly #deltas: DeltaCoalescer;
   readonly #reads: SessionReads;
+  /** The links each conversation knows (safeguards §2.5): what a marked session's DM reply may link to. */
+  readonly #links: KnownLinks;
   readonly #replies: ReplyPath;
   /** Told when a turn or a process starts, ends or changes (the controls card's counts). */
   readonly #liveListeners = new Set<() => void>();
@@ -298,6 +300,7 @@ export class SessionManager implements SessionsForRouter {
       db: options.db,
       minChars: () => options.persona.replies.overlapMinChars,
     });
+    this.#links = new KnownLinks({ db: options.db, now: this.#now });
     this.#replies = new ReplyPath({
       db: options.db,
       chat: () => options.chat,
@@ -1133,6 +1136,9 @@ export class SessionManager implements SessionsForRouter {
     const guard = new Guard(guardFor(build, this.#calls, () => live, row, coding, job, server));
     live = newLive(this.#o, row, server, guard, coding, job);
     live.marked = () => this.#marked(live);
+    live.know = (urls, source) => {
+      this.#links.add(row.sessionId, urls, source);
+    };
     this.#live.set(row.sessionId, live);
     return live;
   }
@@ -2054,8 +2060,8 @@ export class SessionManager implements SessionsForRouter {
       outsideSource: () =>
         this.#live.get(row.sessionId)?.integrity.sources[0] ??
         getSession(this.#o.db, row.sessionId)?.outsideSources[0],
-      // Safeguards §2.5: the URLs a marked session's DM reply may link to (what it read).
-      readUrls: () => readUrlsOf(this.#live.get(row.sessionId)),
+      // Safeguards §2.5: the links a marked session's DM reply may keep (what the conversation knows).
+      readUrls: () => this.#links.keys(row.sessionId),
       ...(last?.scheduled
         ? {
             scheduled: {
@@ -3446,17 +3452,4 @@ function isFollowUpRow(q: QueuedInbound): boolean {
 /** A process's sandbox network, compared at each coding turn: a change starts the next process with it. */
 function openedKey(net: { allowed: readonly string[]; denied: readonly string[] }): string {
   return `${net.allowed.join(",")}|${net.denied.join(",")}`;
-}
-
-/**
- * The URLs a session read (safeguards §2.5), as a marked session's links compare them: the owner's own
- * typed ones and the pages it fetched, in this process.
- */
-function readUrlsOf(live: Live | undefined): ReadonlySet<string> {
-  const out = new Set<string>();
-  for (const u of [...(live?.ownerUrls ?? []), ...(live?.fetchedUrls ?? [])]) {
-    const k = linkKey(u);
-    if (k !== undefined) out.add(k);
-  }
-  return out;
 }

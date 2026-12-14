@@ -1991,6 +1991,22 @@ ALTER TABLE episodes ADD COLUMN threadless_at TEXT;
 CREATE INDEX episodes_conversation ON episodes (chat_id, conversation, status) WHERE conversation IS NOT NULL;
 `;
 
+// Migration 37 (owner decision 2026-12-14, safeguards §2.5): the links a conversation knows, which its DM
+// replies keep clickable once it read outside content, kept with the session so a restart of fushid keeps
+// them (they lived in its memory): the URLs in the owner's own typed messages, the pages it fetched, the
+// links fushid's own tools answered with, the URLs a pack tool's successful call opened and the links one
+// made. Each as `linkKey` gives it (no query or fragment), with where it came from. Additive: an older
+// release never reads it.
+const v37 = `
+CREATE TABLE session_links (
+  session_id  TEXT NOT NULL REFERENCES sessions (session_id),
+  link        TEXT NOT NULL,
+  source      TEXT NOT NULL CHECK (source IN ('owner', 'fetched', 'fushid', 'opened', 'created')),
+  added_at    TEXT NOT NULL,
+  PRIMARY KEY (session_id, link)
+) STRICT, WITHOUT ROWID;
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, sql: v1 },
   { version: 2, sql: v2 },
@@ -2054,4 +2070,5 @@ export const MIGRATIONS: readonly Migration[] = [
     kind: "expand",
     name: "the owner's DM: one main conversation, and threads as conversations",
   },
+  { version: 37, sql: v37, kind: "expand", name: "the links a conversation knows" },
 ];

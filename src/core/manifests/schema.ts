@@ -362,6 +362,32 @@ export const OutputSpec = z
   });
 export type OutputSpec = z.infer<typeof OutputSpec>;
 
+/**
+ * Where a successful call's JSON output holds a link the call made (owner decision 2026-12-14, safeguards
+ * §2.5): a created doc's URL. `path` (the whole output, after `output.jsonStart`; `project` and `drop` don't
+ * apply) names a text field; `host` is a regex the link's host must match whole (`u` flag). Such a link stays
+ * clickable in the replies of a conversation that read outside content, unless it appears in the call's
+ * arguments (src/core/manifests/links.ts). Declare it only where the service makes the link itself.
+ */
+export const OutputLinksSpec = z
+  .object({
+    path: JsonPath,
+    host: z
+      .string()
+      .min(1)
+      .max(500)
+      .refine((r) => {
+        try {
+          new RegExp(r, "u");
+          return true;
+        } catch {
+          return false;
+        }
+      }, "regex does not compile"),
+  })
+  .strict();
+export type OutputLinksSpec = z.infer<typeof OutputLinksSpec>;
+
 /** Splits a command element into literal and placeholder parts; throws on malformed braces. */
 export function parseElement(element: string): Part[] {
   const parts: Part[] = [];
@@ -571,6 +597,8 @@ export const ToolSpec = z
      * session can tell a rate limit from another failure without the output (`ErrorTokensSpec`).
      */
     errorTokens: ErrorTokensSpec.optional(),
+    /** Where a successful call's output holds a link it made (`OutputLinksSpec`, owner decision 2026-12-14). */
+    outputLinks: OutputLinksSpec.optional(),
     writable: z
       .array(
         z
@@ -677,6 +705,12 @@ export const ToolSpec = z
     }
     if (tool.output && tool.selectLines)
       issue("output shaping reads the whole JSON output: drop selectLines", ["selectLines"]);
+    // A link a call made comes from a typed tool's own JSON: a passthrough tool runs the session's argv, and a
+    // role tool is fushid's alone.
+    if (tool.outputLinks && tool.passthrough)
+      issue("a passthrough tool runs the session's argv: no outputLinks", ["outputLinks"]);
+    if (tool.outputLinks && tool.role)
+      issue("a role tool is fushid's to run: no outputLinks", ["outputLinks"]);
 
     // A retry runs the command again with no one asked: only for a read-only tool. A risky tool waits for the
     // owner's tap per call, a role tool writes for fushid, a passthrough tool runs whatever argv it is given.

@@ -1122,6 +1122,48 @@ describe("links inside code (safeguards §2.5)", () => {
       }
   });
 
+  it("a read link as a markdown destination keeps nothing glued to it", () => {
+    // Fuzz of the known-links PR: a link the `[text](URL)` rewrite leaves (a space before the `)`, a title, a
+    // definition) is a destination, and markdown-it, marked and micromark take every mark up to whitespace
+    // into it: `[doc](https://docs.example.org/a'**. )` linked `/a'**.` on the read host.
+    const read = new Set([...READ, "https://docs.example.org/a"]);
+    const kept = [
+      "[doc](https://docs.example.org/a )",
+      '[doc](https://docs.example.org/a "the doc")',
+      "[doc]( https://docs.example.org/a )",
+      "[doc](\nhttps://docs.example.org/a )",
+      "see [r]\n\n[r]: https://docs.example.org/a",
+      "see [r]\n\n[r]: https://docs.example.org/a 'the doc'",
+    ];
+    for (const input of kept)
+      for (const linksInCode of [true, false])
+        assert.equal(heldLinks(input, read, undefined, { linksInCode }).text, input, JSON.stringify(input));
+    const defanged: Array<[string, string]> = [
+      ["[doc](https://docs.example.org/a' )", "[doc](hxxps://docs[.]example[.]org/a' )"],
+      ["[doc](https://docs.example.org/a'**. )", "[doc](hxxps://docs[.]example[.]org/a'**. )"],
+      ['[doc]( https://docs.example.org/a" )', '[doc]( hxxps://docs[.]example[.]org/a" )'],
+      ["[doc](docs.example.org/a. )", "[doc](docs[.]example[.]org/a. )"],
+      ["[doc](\nhttps://docs.example.org/a* )", "[doc](\nhxxps://docs[.]example[.]org/a* )"],
+      ["see [r]\n\n[r]: https://docs.example.org/a'**", "see [r]\n\n[r]: hxxps://docs[.]example[.]org/a'**"],
+      ["see [r]\n\n[r]: https://docs.example.org/a)", "see [r]\n\n[r]: hxxps://docs[.]example[.]org/a)"],
+      [
+        "see [r]\n\n  [r]:\n https://docs.example.org/a.",
+        "see [r]\n\n  [r]:\n hxxps://docs[.]example[.]org/a.",
+      ],
+      // A bare read link after an `@`: a destination a client writes a scheme before sends what precedes it
+      // as the URL's user.
+      ["[doc](SECRET@docs.example.org/a )", "[doc](SECRET@docs[.]example[.]org/a )"],
+      ["see SECRET@docs.example.org/a", "see SECRET@docs[.]example[.]org/a"],
+      ["see SECRET@\u200bdocs.example.org/a", "see SECRET@\u200bdocs[.]example[.]org/a"],
+    ];
+    for (const [input, want] of defanged)
+      for (const linksInCode of [true, false]) {
+        const out = heldLinks(input, read, undefined, { linksInCode }).text;
+        assert.equal(out, want, JSON.stringify(input));
+        assert.equal(heldAlready(out, read), true, JSON.stringify(out));
+      }
+  });
+
   it("other ways a host hid from the finder", () => {
     const cases: Array<[string, string]> = [
       // A dotted "scheme" is a www. link to some renderers.
