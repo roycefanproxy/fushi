@@ -1228,6 +1228,13 @@ describe("send_image: the outbox's backstop", () => {
 });
 
 describe("send_image: the real image tool", () => {
+  // `sips` takes well under a second on an idle Mac, but on a loaded one (an endpoint scanner checking
+  // every new process) a re-encode ran past the 20 s fushid gives it (imagetool.ts `REENCODE_TIMEOUT_MS`),
+  // a product limit these tests don't check. They pass their own: a minute a re-encode, two a send, and
+  // five a test.
+  const SIPS_MS = 60_000;
+  const realTool = () =>
+    platformImageTool({ secrets: () => new Map(), platform: "darwin", timeoutMs: SIPS_MS });
   /** A PNG and a JPEG, each with metadata and trailing bytes, made by the real `sips` from a gradient. */
   async function fixtures(dir: string) {
     const png = leakyPng(300, 200);
@@ -1254,8 +1261,9 @@ describe("send_image: the real image tool", () => {
 
   it("[mac] sips re-encodes; fushid's strip leaves no metadata or trailing bytes in a PNG or a JPEG", {
     skip: !existsSync("/usr/bin/sips") && "sips is macOS's",
+    timeout: 5 * SIPS_MS,
   }, async () => {
-    const w = senderWorld({ tool: platformImageTool({ secrets: () => new Map(), platform: "darwin" }) });
+    const w = senderWorld({ tool: realTool(), timeoutMs: 2 * SIPS_MS });
     await fixtures(w.scratch);
     for (const [name, type] of [
       ["meta.png", "image/png"],
@@ -1284,6 +1292,7 @@ describe("send_image: the real image tool", () => {
 
   it("[mac] a tainted session's image goes out scaled, as JPEG, and an LSB pattern in it comes back at chance", {
     skip: !existsSync("/usr/bin/sips") && "sips is macOS's",
+    timeout: 5 * SIPS_MS,
   }, async () => {
     // An attacker's best case for a scale of 0.8: one bit per 5×5 block of flat colour in the green
     // channel's lowest bit, so each block is still a flat 4×4 block after the scale. Sent as a clean PNG
@@ -1325,8 +1334,8 @@ describe("send_image: the real image tool", () => {
         }
       return same / (bw * bh);
     };
-    const tool = platformImageTool({ secrets: () => new Map(), platform: "darwin" });
-    const control = senderWorld({ tool });
+    const tool = realTool();
+    const control = senderWorld({ tool, timeoutMs: 2 * SIPS_MS });
     writeFileSync(join(control.scratch, "pattern.png"), rgbPng(W, H, rgb, false));
     // The control: the scale alone (a clean session's image past 4096 px is scaled the same way).
     await run([
@@ -1341,7 +1350,7 @@ describe("send_image: the real image tool", () => {
       join(control.root, "scaled.png"),
     ]);
     assert.ok((await recovered(readFileSync(join(control.root, "scaled.png")), "control.png")) > 0.95);
-    const w = senderWorld({ tool });
+    const w = senderWorld({ tool, timeoutMs: 2 * SIPS_MS });
     writeFileSync(join(w.scratch, "pattern.png"), rgbPng(W, H, rgb, false));
     const r = await w.send("pattern.png", true);
     assert.ok(r.ok, JSON.stringify(r));
@@ -1446,11 +1455,14 @@ describe("[mac] send_image: SVG through the real resvg, in the image tool's sand
   skip: NO_RESVG,
 }, () => {
   // A text SVG has resvg read the system's fonts: 0.2 s warm and 4 s cold on an idle Mac, 11 to 31 s during a
-  // full `pnpm test` on the same Mac (the font files drop out of the cache and the disk is busy), past the 20 s
-  // fushid gives a render (imagetool.ts `REENCODE_TIMEOUT_MS`). That limit isn't what these tests check: their
-  // renders, fushid's and their own, get a minute, a send (a render, then a re-encode) two, and the test that
-  // renders twice five.
-  const RENDER_MS = 60_000;
+  // full `pnpm test` on the same Mac (the font files drop out of the cache and the disk is busy), and over
+  // a minute on a Mac whose endpoint scanner also keeps a core busy. That is past the 20 s fushid gives a
+  // render (imagetool.ts `REENCODE_TIMEOUT_MS`), a product limit these tests don't check, so they pass their
+  // own (the tool's and the sender's `timeoutMs`). A smaller chart wouldn't help: the time goes on the
+  // fonts, which any text needs, and the CJK text is the point. Their renders, fushid's and their own, get
+  // three minutes, a send (a render, then a re-encode) six, a test that renders text nine, and the one that
+  // renders twice fifteen: a hung resvg still fails, a slow Mac doesn't.
+  const RENDER_MS = 180_000;
   const svgTool = () =>
     platformSvgTool({
       secrets: () => new Map(),
@@ -1517,7 +1529,9 @@ describe("[mac] send_image: SVG through the real resvg, in the image tool's sand
     assert.ok(dark > 500, `the label's glyphs rendered (${dark} dark pixels)`);
   });
 
-  it("[mac] a tainted session's SVG still goes through the tainted pipeline: scaled, JPEG", async () => {
+  it("[mac] a tainted session's SVG still goes through the tainted pipeline: scaled, JPEG", {
+    timeout: 3 * RENDER_MS,
+  }, async () => {
     const w = realWorld();
     const r = await w.send({ svg: CHART }, true);
     assert.ok(r.ok, JSON.stringify(r));

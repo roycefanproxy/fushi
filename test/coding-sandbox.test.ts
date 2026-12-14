@@ -781,7 +781,8 @@ describe("[mac] coding: the real Claude Code sandbox keeps a clone-layout tree's
 // world's home is a temporary folder). Toolchains that live in the real home (a CI runner's node and pnpm)
 // are listed as the repo's `readable` paths, the owner's fallback for that case. The user temp and cache
 // folders (`/var/folders`) are unreadable too, and git runs from the real developer tools, never the xcrun
-// shim in `/usr/bin` (which reads its cache there): no error output, and each call in well under a second.
+// shim in `/usr/bin` (which reads its cache there): not the shim's path, no error output (the shim's
+// "couldn't create cache file" among it), and no call that stalls.
 /** A command that prints `<label>=<exit code> ms=<wall time>`, timed with node (macOS `date` has no ms). */
 const timed = (command: string, label: string) =>
   `t0=$(node -e 'console.log(Date.now())'); ${command}; rc=$?; t1=$(node -e 'console.log(Date.now())'); echo "${label}=$rc ms=$((t1 - t0))"`;
@@ -908,16 +909,23 @@ describe("[mac] coding: the real sandbox keeps the home unreadable, and node, pn
       ["git log", log],
       ["git commit", commit],
     ] as const)
-      assert.doesNotMatch(text, /operation not permitted|unable to access|error:/i, name);
+      assert.doesNotMatch(
+        text,
+        /couldn't create cache file|operation not permitted|unable to access|error:/i,
+        name,
+      );
     // Every command ran cleanly, the CLI's own cwd file included (its folder is the session's own).
     for (const [i, text] of out.entries())
       assert.doesNotMatch(text, /^Exit code \d+$|claude-\d+\/cwd-/m, `${i}: ${text}`);
-    // Each git call (and the node that times it) in well under a second; the shim took about two.
+    // No git call stalls. The shim (about two seconds a call) is caught above, by its path and its error,
+    // not here: the wall time includes the second `node` that times it, so on a loaded Mac (an endpoint
+    // scanner that checks every new process) a quick add+commit took 1.2 s. Ten seconds is ten times the
+    // old bound, a stall and not a slow machine.
     const times = [status, log, commit].map((text) => Number(/ ms=(\d+)$/m.exec(text)?.[1]));
     t.diagnostic(
       `git ${gitPath.trim()}: status ${times[0]} ms, log ${times[1]} ms, add+commit ${times[2]} ms`,
     );
-    for (const [i, ms] of times.entries()) assert.ok(ms < 1000, `${ms} ms:\n${[status, log, commit][i]}`);
+    for (const [i, ms] of times.entries()) assert.ok(ms < 10_000, `${ms} ms:\n${[status, log, commit][i]}`);
   });
 });
 

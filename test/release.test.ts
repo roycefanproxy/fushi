@@ -917,7 +917,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     await refused(s, await s.release("0.1.0"), "ci", /CI run 7 tested head d{12}, not PR #12's head/);
   });
 
-  it("takes the PR head's latest CI run by startedAt, whatever order gh lists them in: past a cancelled older duplicate, to a re-run older run, to the higher id on a tie", async (t) => {
+  // Three tests, a world each: one test with all three worlds and their five releases ran past the 120 s
+  // test timeout once on a loaded Mac.
+  it("takes the PR head's latest CI run by startedAt, whatever order gh lists them in: past a cancelled older duplicate", async (t) => {
     const s = await setup(t);
     const cancelled = { status: "completed", conclusion: "cancelled" };
     // A push that started CI twice: the older run cancelled, the newer one passed. gh lists the older first.
@@ -950,7 +952,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
       "the older run unread",
     );
     assert.match(s.notes(), /^ci run 44921636070 \(PR #12\) · /);
+  });
 
+  it("takes the PR head's latest CI run by startedAt: to a re-run older run", async (t) => {
     // The older run re-run: its startedAt is its newest attempt's, now the latest; the newer run failed.
     const s2 = await setup(t);
     s2.gh.runs([
@@ -963,9 +967,12 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     assert.equal(r2.code, 0, r2.err + r2.out);
     assert.match(r2.out, /the latest is run 8 \(attempt 2\)/);
     assert.match(s2.notes(), /^ci run 8 \(PR #12\) · /);
+  });
 
+  it("takes the PR head's latest CI run by startedAt: to the higher id on a tie, by createdAt without startedAt", async (t) => {
     // The same startedAt: the higher id. The latest is what counts: cancelled refuses, though 8 passed.
     const s3 = await setup(t);
+    const cancelled = { status: "completed", conclusion: "cancelled" };
     const at = "2026-11-21T15:54:13Z";
     s3.gh.runs([
       { databaseId: 8, attempt: 1, createdAt: at, startedAt: at },
@@ -1000,12 +1007,14 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     await refused(s, await s.release("0.1.0"), "ci", /CI run 7 \(PR #12\)'s mac job is in_progress, -/);
   });
 
-  it("--mac-local, with a mac job that never got a runner and every other job passed, runs the [mac] tests here once and tags, saying so", async (t) => {
-    // Queued still, so the run is in progress; then cancelled before it got a runner, so the run failed.
-    for (const [mac, run] of [
-      [QUEUED, { status: "in_progress", conclusion: null }],
-      [NEVER_STARTED, { conclusion: "failure" }],
-    ] as const) {
+  // A world per test: one test with these three worlds and their three releases took 71 to 91 s of its
+  // 120 s test timeout, and ran past it on a loaded Mac.
+  // Queued still, so the run is in progress; then cancelled before it got a runner, so the run failed.
+  for (const [mac, run] of [
+    [QUEUED, { status: "in_progress", conclusion: null }],
+    [NEVER_STARTED, { conclusion: "failure" }],
+  ] as const) {
+    it(`--mac-local, with a mac job that never got a runner (${mac.status}, ${mac.conclusion ?? "-"}) and every other job passed, runs the [mac] tests here once and tags, saying so`, async (t) => {
       const s = await setup(t);
       s.gh.run(run);
       s.gh.jobs(allJobs(mac));
@@ -1031,7 +1040,10 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
       assert.equal(s.notes(), `${line}\n\nPull requests merged:\n- feat: b (#12)\n`);
       assert.match(r.out, /release: install check passed: v0\.1\.0 /);
       assert.equal(s.releaseState("v0.1.0"), "published");
-    }
+    });
+  }
+
+  it("--mac-local, when the offline install fails, installs with --prefer-offline, then runs the [mac] tests here once", async (t) => {
     // An offline install that fails (pnpm's store lacks a package) is tried again with --prefer-offline.
     const s = await setup(t);
     s.gh.run({ conclusion: "failure" });
@@ -1612,7 +1624,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     assert.deepEqual(s.localDirs(), []);
   });
 
-  it("--local refuses a file that fails again when run alone, and a failure it can't run again alone", async (t) => {
+  // A world per test: one test with these six worlds and their six --local runs took 93 to 107 s of its
+  // 120 s test timeout, run alone on a loaded Mac.
+  it("--local refuses a file that fails again when run alone", async (t) => {
     // The full suite's a.test.ts fails twice.
     const s = await setup(t, { squash: true, local: true });
     writeFileSync(join(s.state, "test.log"), nodeTestLog({ pass: 9, failed: ["test/a.test.ts"] }));
@@ -1627,7 +1641,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     assert.ok(existsSync(join(kept, "rerun-test.log")));
     assert.equal(s.ran().match(/^test:files /gm)?.length, 1, "run again once, never twice");
     assert.doesNotMatch(s.ran(), /test:mac/, "nothing after it");
+  });
 
+  it("--local refuses a test:mac file that fails again when run alone", async (t) => {
     // test:mac's m.test.ts fails twice, the second time with a [mac] test skipped.
     const s2 = await setup(t, { squash: true, local: true });
     writeFileSync(join(s2.state, "mac.log"), nodeTestLog({ pass: 2, failed: ["test/m.test.ts"], files: 1 }));
@@ -1639,10 +1655,12 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
       /FAILED at local: pnpm test:mac: run again, test\/m\.test\.ts skipped 1 tests: every one must run here .*: it failed twice/,
     );
     assert.equal(s2.ran().match(/^test:files /gm)?.length, 1);
+  });
 
-    // A failed test that node places in test/support/ (a shared test), or in a file the clone hasn't: no test
-    // file to run alone, so nothing is run again.
-    for (const at of ["test/support/shared.ts", "test/gone.test.ts", "/elsewhere/test/a.test.ts"]) {
+  // A failed test that node places in test/support/ (a shared test), or in a file the clone hasn't: no test
+  // file to run alone, so nothing is run again.
+  for (const at of ["test/support/shared.ts", "test/gone.test.ts", "/elsewhere/test/a.test.ts"]) {
+    it(`--local refuses a failure it can't run again alone: one at ${at}`, async (t) => {
       const s3 = await setup(t, { squash: true, local: true });
       writeFileSync(join(s3.state, "test.log"), nodeTestLog({ pass: 9, failed: ["test/a.test.ts", at] }));
       writeFileSync(join(s3.state, "test-exit"), "1\n");
@@ -1654,7 +1672,10 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
         ),
       );
       assert.doesNotMatch(s3.ran(), /test:files/);
-    }
+    });
+  }
+
+  it("--local refuses failures it can't run again alone: none with a place named", async (t) => {
     // Failures, but no place named for them.
     const s4 = await setup(t, { squash: true, local: true });
     writeFileSync(
