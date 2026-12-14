@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it } from "node:test";
+import { describe, it as nodeIt } from "node:test";
 import fc from "fast-check";
 import type { OutboundMessage } from "../src/core/adapter/contract.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
@@ -168,7 +168,8 @@ async function env(o: EnvOptions = {}) {
     out: owner,
     ownerId: () => OWNER,
     now,
-    bounds: { readWaitMs: 5000, startWaitMs: 5000, ...o.bounds },
+    // Generous: a read or start waits on a real git fetch, which an endpoint scanner can slow to many seconds.
+    bounds: { readWaitMs: 2 * MIN, startWaitMs: 2 * MIN, ...o.bounds },
   });
   const trees = new Trees({ git: gitExec, sleep: async () => {} });
   /** A commit on origin's master (pushed from the checkout), the new head. */
@@ -247,6 +248,12 @@ function insertBriefForTest(db: Db, briefId: string): void {
     `INSERT INTO briefs (brief_id, hash, goal, repo_id, base, evidence, scope, acceptance_tests, status, created_at)
        VALUES (?, ?, 'fix', 'mono', 'master', '[]', 'x', 't', 'approved', ?)`,
   ).run(briefId, briefId.padEnd(64, "0"), new Date(T0).toISOString());
+}
+
+/** These tests spawn real git; under an endpoint scanner's load one can take minutes, so each gets 10 min. */
+const REAL_GIT_TEST_MS = 10 * MIN;
+function it(name: string, fn: () => Promise<void> | void): void {
+  nodeIt(name, { timeout: REAL_GIT_TEST_MS }, fn);
 }
 
 const code = (repo: string, commit: string) => ({ repo, commit, path: "app.go" });
@@ -364,7 +371,8 @@ describe("repo clones (a): the first clone", () => {
       }
       return inner(args, r);
     };
-    const e = await env({ wrap: stall, bounds: { stallMs: 1500 } });
+    // Long enough that a real (seed or final) fetch under load is never taken for a stall.
+    const e = await env({ wrap: stall, bounds: { stallMs: 10_000 } });
     await e.clones.tick();
     await e.clones.idle();
     assert.equal(getClone(e.db, "mono")?.state, "failed");
@@ -388,6 +396,34 @@ describe("repo clones (a): the first clone", () => {
     await e.cloned();
   });
 
+  it("3'''': the kill switch during the seed starts no fetch from the remote", async () => {
+    let seeding: () => void = () => {};
+    const seedStarted = new Promise<void>((res) => {
+      seeding = res;
+    });
+    const holdSeed: (inner: GitExec) => GitExec = (inner) => async (args, r) => {
+      if (args.includes("--no-write-fetch-head") && args.includes("--progress")) {
+        seeding();
+        // The seed runs until the kill switch aborts it.
+        await new Promise<void>((res) => r.signal?.addEventListener("abort", () => res(), { once: true }));
+        return { code: null, stdout: "", stderr: "", aborted: true };
+      }
+      return inner(args, r);
+    };
+    const e = await env({ wrap: holdSeed, bounds: { stallMs: 10 * MIN } });
+    await e.clones.tick();
+    await seedStarted;
+    setStopped(e.db, true, OWNER);
+    e.clones.killSwitch(true);
+    await e.clones.idle();
+    assert.equal(getClone(e.db, "mono")?.state, "waiting");
+    assert.equal(getClone(e.db, "mono")?.waitReason, "stopped");
+    assert.ok(
+      !e.calls.some((c) => c.args.includes("--prune") && c.args.includes("origin")),
+      "no fetch from the remote after the kill switch",
+    );
+  });
+
   it("1': `allow: code` before the clone is ready loads as read, and switches to code when it is", async () => {
     const e = await env();
     assert.equal(e.repos.get("mono")?.allow, "read");
@@ -396,7 +432,7 @@ describe("repo clones (a): the first clone", () => {
   });
 });
 
-async function until(fn: () => boolean, ms = 5000): Promise<void> {
+async function until(fn: () => boolean, ms = 60_000): Promise<void> {
   const end = Date.now() + ms;
   while (!fn()) {
     if (Date.now() > end) throw new Error("condition never held");

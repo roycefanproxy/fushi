@@ -628,6 +628,9 @@ export class Clones {
     deadline: number,
     run: (onStderr: (t: string) => void, signal: AbortSignal) => Promise<GitResult>,
   ): Promise<GitResult & { stalled?: boolean }> {
+    // Already aborted (the kill switch or a removal during an earlier step): an abort listener added now would
+    // never fire, so the transfer would run in full. Start none.
+    if (controller.signal.aborted) return { code: null, stdout: "", stderr: "", aborted: true };
     const inner = new AbortController();
     const onOuter = () => inner.abort();
     controller.signal.addEventListener("abort", onOuter, { once: true });
