@@ -13,6 +13,7 @@ import {
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import {
+  DEPLOY_TEST_MS,
   exists,
   liveOn,
   makeOrigin,
@@ -23,20 +24,27 @@ import {
   slots,
 } from "./support/deploy-world.ts";
 
+// Each test is one setup with its own world (the origin, which no test changes, is shared): under load a run
+// of the script takes 20 to 40 s, and one test of six runs passed 120 s (`DEPLOY_TEST_MS`).
 describe("tools/deploy-live.sh: the switch with fushid up", {
   skip: !existsSync(SQLITE) && "needs sqlite3",
+  concurrency: true,
 }, () => {
   let origin: Origin;
-  before(async () => {
-    origin = await makeOrigin();
-  });
+  before(
+    async () => {
+      origin = await makeOrigin();
+    },
+    { timeout: DEPLOY_TEST_MS },
+  );
   after(() => origin.gh.close());
 
-  it("the switch with fushid up: refused while an upgrade is open or next exists; else next and a restart", async () => {
+  it("the switch with fushid up: refused while an upgrade is open or next exists", {
+    timeout: DEPLOY_TEST_MS,
+  }, async () => {
     const w = await makeWorld(origin);
     await liveOn(w, "v9.0.0");
     const v900 = sha12(origin.c.v900 as string);
-    const v901 = sha12(origin.c.v901 as string);
 
     writeFileSync(join(w.state, "upgrade"), "");
     let r = await w.run(["v9.0.1"]);
@@ -50,9 +58,14 @@ describe("tools/deploy-live.sh: the switch with fushid up", {
     rmSync(join(w.app, "next"));
     assert.ok(!w.log("cli.log").some((l) => l.startsWith("shutdown")), "nothing stopped");
     assert.deepEqual(slots(w), [v900], "nothing prepared");
+  });
 
-    rmSync(join(w.state, "cli.log"));
-    r = await w.run(["v9.0.1"]);
+  it("the switch with fushid up: next and a restart", { timeout: DEPLOY_TEST_MS }, async () => {
+    const w = await makeWorld(origin);
+    await liveOn(w, "v9.0.0");
+    const v901 = sha12(origin.c.v901 as string);
+
+    const r = await w.run(["v9.0.1"]);
     assert.equal(r.code, 0, r.err + r.out);
     assert.match(r.out, /scanned GitHub's releases/);
     assert.match(r.out, /v9\.0\.1 is up; on trial/);
@@ -82,17 +95,33 @@ describe("tools/deploy-live.sh: the switch with fushid up", {
       !w.log("launchctl.log").some((l) => l.startsWith("kickstart")),
       "no kickstart: launchd restarts it",
     );
+  });
 
-    // A trial that doesn't confirm: the old commit answers again.
+  it("the switch with fushid up: a trial that doesn't confirm, the old commit answers again", {
+    timeout: DEPLOY_TEST_MS,
+  }, async () => {
+    const w = await makeWorld(origin);
+    await liveOn(w, "v9.0.1");
+    const v901 = sha12(origin.c.v901 as string);
+
     writeFileSync(join(w.state, "trial_fails"), "");
-    r = await w.run(["v9.0.2"]);
+    const r = await w.run(["v9.0.2"]);
     assert.equal(r.code, 1);
     assert.match(r.err, /FAILED at trial: v9\.0\.2 didn't confirm; still on v9\.0\.1; see fushi status/);
     assert.equal(w.current(), v901);
+  });
 
-    // GitHub unreachable: only a warning; v9.0.0 was downloaded and verified before, so it installs from there.
-    rmSync(join(w.state, "trial_fails"));
-    r = await w.run(["v9.0.0"], {
+  it("the switch with fushid up: GitHub unreachable is only a warning; a release downloaded and verified before installs from there", {
+    timeout: DEPLOY_TEST_MS,
+  }, async () => {
+    const w = await makeWorld(origin);
+    // v9.0.0 downloaded and verified (a deploy with fushid down), then fushid live on v9.0.1.
+    const first = await w.run(["v9.0.0"]);
+    assert.equal(first.code, 0, first.err);
+    await liveOn(w, "v9.0.1");
+    const v900 = sha12(origin.c.v900 as string);
+
+    const r = await w.run(["v9.0.0"], {
       FUSHI_GITHUB_API: "http://127.0.0.1:1",
       FUSHI_GITHUB_CODELOAD: "http://127.0.0.1:1",
     });

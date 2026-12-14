@@ -162,13 +162,23 @@ mkdir -p node_modules
 exit 0
 `;
 
+/**
+ * The time a deploy test, and one run of the script in it, may take. A run starts dozens of processes (git,
+ * node, tar, sqlite3, the fakes); on a Mac whose endpoint scanner checks each new one, with the whole suite
+ * running beside it, a run took 20 to 40 s and a test of six runs past 120 s. These only stop a hung run:
+ * a test that waits on the script ends with it, and no wait of the script's own is counted in time (its
+ * waits for fushid are counted in looks, `FUSHI_WAIT_SECONDS` / `FUSHI_POLL_SECONDS`).
+ */
+export const RUN_MS = 5 * 60_000;
+export const DEPLOY_TEST_MS = 10 * 60_000;
+
 export async function sh(cwd: string, argv: string[], env: Record<string, string> = {}) {
   const r = await spawnProcess(argv, {
     env: { kind: "allowlist" },
     secrets: new Map(),
     set: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", ...env },
     cwd,
-    timeoutMs: 90_000,
+    timeoutMs: RUN_MS,
   });
   return { code: r.exitCode, out: r.stdout.text, err: r.stderr.text };
 }

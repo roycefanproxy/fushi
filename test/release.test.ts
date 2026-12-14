@@ -230,6 +230,16 @@ const ENV = {
   GIT_COMMITTER_EMAIL: "t@example.invalid",
 };
 
+/**
+ * The time one run (of the script, git or the install check) and one test may take. A release run starts
+ * dozens of processes (git, node, the fakes, the install check's download and unpack), and this file runs 8
+ * tests at once: on a Mac whose endpoint scanner checks each new process, during the whole suite, a run took
+ * past 60 s and a test of one world 111 s. These only stop a hung run (the script's own waits are counted
+ * in tries, `FUSHI_RELEASE_CHECK_WAIT` / `FUSHI_RELEASE_CHECK_FOR`), so they are 5 times that.
+ */
+const RUN_MS = 5 * 60_000;
+const TEST_MS = 10 * 60_000;
+
 /** Runs `argv`; with `signal` (a test's), it is killed once that test has ended, at its timeout too. */
 async function sh(
   cwd: string,
@@ -243,7 +253,7 @@ async function sh(
     secrets: new Map(),
     set: { ...ENV, ...env },
     cwd,
-    timeoutMs: 60_000,
+    timeoutMs: RUN_MS,
     ...(input === undefined ? {} : { input }),
     ...(signal ? { signal } : {}),
   });
@@ -606,7 +616,9 @@ async function refusedLocal(s: Setup, r: { code: number | null; err: string }, r
 }
 
 describe("tools/release.sh", { concurrency: 8 }, () => {
-  it("tags after the merged PR's CI passed on the base it landed on with its mac job, pushes the tag only, creates the GitHub Release as a pre-release, checks it installs, then publishes it", async (t) => {
+  it("tags after the merged PR's CI passed on the base it landed on with its mac job, pushes the tag only, creates the GitHub Release as a pre-release, checks it installs, then publishes it", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const s = await setup(t);
     assert.equal(await git(s.remote, "rev-parse", "refs/heads/main"), s.merge);
     const r = await s.release("0.1.0");
@@ -681,7 +693,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     assert.equal(s.notes(), `${line}\n\nPull requests merged since v0.1.0:\n- none\n`);
   });
 
-  it("notes the PRs merged since the previous release, newest first, the tag fetched if only on origin", async (t) => {
+  it("notes the PRs merged since the previous release, newest first, the tag fetched if only on origin", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const s = await setup(t, { history: true });
     assert.deepEqual(await s.localTags(), [], "v0.1.0 only on the remote");
     const r = await s.release("0.2.0");
@@ -702,7 +716,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     assert.deepEqual(await s.remoteTags(), ["v0.1.0", "v0.2.0"]);
   });
 
-  it("drops a merge's #N when this repo has no such PR, or its PR #N is another merge (a recreated repo)", async (t) => {
+  it("drops a merge's #N when this repo has no such PR, or its PR #N is another merge (a recreated repo)", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const s = await setup(t, { history: true });
     // No PR #12 here; PR #11 here is some other merge.
     rmSync(join(s.state, "pull-12"));
@@ -744,7 +760,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     assert.match(s2.notes(), /\n- fix: follow-up to PR 6\n$/);
   });
 
-  it("a failing release create leaves the pushed tag, prints the command to run by hand, and exits at release", async (t) => {
+  it("a failing release create leaves the pushed tag, prints the command to run by hand, and exits at release", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const s = await setup(t);
     writeFileSync(join(s.state, "release-exit"), "1\n");
     const r = await s.release("0.1.0");
@@ -766,7 +784,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     assert.deepEqual(await s.remoteTags(), ["v0.1.0"], "the tag stays");
   });
 
-  it("the install check asks GitHub the same five requests and one download, whatever the number of tags", async (t) => {
+  it("the install check asks GitHub the same five requests and one download, whatever the number of tags", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const s = await setup(t);
     // Eight older release tags on GitHub, each with a published Release.
     for (let i = 1; i <= 8; i++) {
@@ -787,7 +807,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     assert.deepEqual(s.github.downloads, [`/owner/fushi/legacy.tar.gz/${s.merge}`]);
   });
 
-  it("a failed install check leaves the Release a pre-release, says why, prints the publish command and exits at install-check", async (t) => {
+  it("a failed install check leaves the Release a pre-release, says why, prints the publish command and exits at install-check", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const publish = /^ {2}gh release edit v0\.1\.0 --draft=false --prerelease=false --latest$/m;
     const unpublished = async (s: Setup, r: { code: number | null; out: string; err: string }) => {
       assert.equal(r.code, 1, r.err);
@@ -844,7 +866,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     assert.equal(s3.github.count("releases"), 2, "tried, then once more");
   });
 
-  it("the install check tries again while GitHub's cached answers don't show the new Release yet, then passes", async (t) => {
+  it("the install check tries again while GitHub's cached answers don't show the new Release yet, then passes", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const s = await setup(t);
     // GitHub's first release lists predate the new Release (its unauthenticated answers are cached 60 s).
     const shown = s.github.releaseOf;
@@ -867,7 +891,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     assert.equal(s.github.authorized, 0, "no token sent");
   });
 
-  it("a failing release edit leaves the checked Release a pre-release, prints the publish command and exits at publish", async (t) => {
+  it("a failing release edit leaves the checked Release a pre-release, prints the publish command and exits at publish", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const s = await setup(t);
     writeFileSync(join(s.state, "edit-exit"), "1\n");
     const r = await s.release("0.1.0");
@@ -883,7 +909,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     assert.deepEqual(await s.remoteTags(), ["v0.1.0"]);
   });
 
-  it("refuses a HEAD that isn't a PR's merge commit: every change reaches main through a PR", async (t) => {
+  it("refuses a HEAD that isn't a PR's merge commit: every change reaches main through a PR", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const through = /every change reaches main through a PR/;
     // A commit pushed straight to main.
     const s = await setup(t);
@@ -902,7 +930,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     await refused(s2, await s2.release("0.1.0"), "ci", /PR #12's head f{12} isn't HEAD's second parent/);
   });
 
-  it("refuses when the PR's CI hasn't passed: missing, still running, failed, or not the PR's run", async (t) => {
+  it("refuses when the PR's CI hasn't passed: missing, still running, failed, or not the PR's run", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const s = await setup(t);
     s.gh.runs([]);
     await refused(s, await s.release("0.1.0"), "ci", /PR #12 has no CI run for its head [0-9a-f]{12}/);
@@ -919,7 +949,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
 
   // Three tests, a world each: one test with all three worlds and their five releases ran past the 120 s
   // test timeout once on a loaded Mac.
-  it("takes the PR head's latest CI run by startedAt, whatever order gh lists them in: past a cancelled older duplicate", async (t) => {
+  it("takes the PR head's latest CI run by startedAt, whatever order gh lists them in: past a cancelled older duplicate", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const s = await setup(t);
     const cancelled = { status: "completed", conclusion: "cancelled" };
     // A push that started CI twice: the older run cancelled, the newer one passed. gh lists the older first.
@@ -954,7 +986,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     assert.match(s.notes(), /^ci run 44921636070 \(PR #12\) · /);
   });
 
-  it("takes the PR head's latest CI run by startedAt: to a re-run older run", async (t) => {
+  it("takes the PR head's latest CI run by startedAt: to a re-run older run", {
+    timeout: TEST_MS,
+  }, async (t) => {
     // The older run re-run: its startedAt is its newest attempt's, now the latest; the newer run failed.
     const s2 = await setup(t);
     s2.gh.runs([
@@ -969,7 +1003,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     assert.match(s2.notes(), /^ci run 8 \(PR #12\) · /);
   });
 
-  it("takes the PR head's latest CI run by startedAt: to the higher id on a tie, by createdAt without startedAt", async (t) => {
+  it("takes the PR head's latest CI run by startedAt: to the higher id on a tie, by createdAt without startedAt", {
+    timeout: TEST_MS,
+  }, async (t) => {
     // The same startedAt: the higher id. The latest is what counts: cancelled refuses, though 8 passed.
     const s3 = await setup(t);
     const cancelled = { status: "completed", conclusion: "cancelled" };
@@ -994,7 +1030,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     assert.match(r3.out, /the latest is run 8 \(attempt 1\)/);
   });
 
-  it("refuses a run without a passing mac job: one from before that job, or one whose mac job didn't succeed", async (t) => {
+  it("refuses a run without a passing mac job: one from before that job, or one whose mac job didn't succeed", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const s = await setup(t);
     const check = { id: 70, name: "check", status: "completed", conclusion: "success" };
     s.gh.jobs([check]);
@@ -1014,7 +1052,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     [QUEUED, { status: "in_progress", conclusion: null }],
     [NEVER_STARTED, { conclusion: "failure" }],
   ] as const) {
-    it(`--mac-local, with a mac job that never got a runner (${mac.status}, ${mac.conclusion ?? "-"}) and every other job passed, runs the [mac] tests here once and tags, saying so`, async (t) => {
+    it(`--mac-local, with a mac job that never got a runner (${mac.status}, ${mac.conclusion ?? "-"}) and every other job passed, runs the [mac] tests here once and tags, saying so`, {
+      timeout: TEST_MS,
+    }, async (t) => {
       const s = await setup(t);
       s.gh.run(run);
       s.gh.jobs(allJobs(mac));
@@ -1043,7 +1083,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     });
   }
 
-  it("--mac-local, when the offline install fails, installs with --prefer-offline, then runs the [mac] tests here once", async (t) => {
+  it("--mac-local, when the offline install fails, installs with --prefer-offline, then runs the [mac] tests here once", {
+    timeout: TEST_MS,
+  }, async (t) => {
     // An offline install that fails (pnpm's store lacks a package) is tried again with --prefer-offline.
     const s = await setup(t);
     s.gh.run({ conclusion: "failure" });
@@ -1062,7 +1104,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     );
   });
 
-  it("--mac-local refuses a mac job that ran in CI and failed, or was cancelled after it started", async (t) => {
+  it("--mac-local refuses a mac job that ran in CI and failed, or was cancelled after it started", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const failed =
       /FAILED at ci: mac failed in CI; --mac-local is only for a mac job that never got a runner/;
     const s = await setup(t);
@@ -1097,7 +1141,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     );
   });
 
-  it("--mac-local refuses when a job other than mac didn't pass, or the run lacks one", async (t) => {
+  it("--mac-local refuses when a job other than mac didn't pass, or the run lacks one", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const s = await setup(t);
     s.gh.run({ conclusion: "failure" });
     const jobs = allJobs(NEVER_STARTED);
@@ -1139,7 +1185,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     await refused(s, await s.releaseMacLocal("0.1.0"), "ci", /CI run 7 \(PR #12\) has no mac job/);
   });
 
-  it("without --mac-local, a mac job that never got a runner refuses and names --mac-local", async (t) => {
+  it("without --mac-local, a mac job that never got a runner refuses and names --mac-local", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const named =
       /release: FAILED at ci: CI's mac job never got a runner \(GitHub macOS capacity\); re-run it, or use --mac-local to run the \[mac\] tests here\n/;
     const s = await setup(t);
@@ -1156,7 +1204,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     assert.doesNotMatch(r.err, /--mac-local/);
   });
 
-  it("--mac-local with a mac job that passed in CI isn't needed: it says so and releases as without it", async (t) => {
+  it("--mac-local with a mac job that passed in CI isn't needed: it says so and releases as without it", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const s = await setup(t);
     s.gh.jobs(allJobs(ran("success")));
     const r = await s.releaseMacLocal("0.1.0");
@@ -1176,7 +1226,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     );
   });
 
-  it("--mac-local refuses, with no tag, when a [mac] test skips here, none ran, one failed, or this isn't macOS", async (t) => {
+  it("--mac-local refuses, with no tag, when a [mac] test skips here, none ran, one failed, or this isn't macOS", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const s = await setup(t);
     s.gh.run({ conclusion: "failure" });
     s.gh.jobs(allJobs(NEVER_STARTED));
@@ -1216,7 +1268,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     assert.deepEqual(s.ghLog(), [], "gh never asked");
   });
 
-  it("releases a squash commit on main: the PR merged as it, CI tested its files on its base", async (t) => {
+  it("releases a squash commit on main: the PR merged as it, CI tested its files on its base", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const s = await setup(t, { squash: true });
     assert.equal(await git(s.repo, "rev-list", "--count", "--merges", "HEAD"), "0", "linear history");
     const r = await s.release("0.1.0");
@@ -1239,7 +1293,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     );
   });
 
-  it("refuses a squash or merge commit whose files aren't the ones CI tested", async (t) => {
+  it("refuses a squash or merge commit whose files aren't the ones CI tested", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const s = await setup(t, { squash: true });
     s.gh.tested([s.base, s.prHead], "9".repeat(40));
     const r = await s.release("0.1.0");
@@ -1261,7 +1317,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     );
   });
 
-  it("refuses a squash commit on a base CI didn't test on, or whose PR CI didn't test", async (t) => {
+  it("refuses a squash commit on a base CI didn't test on, or whose PR CI didn't test", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const s = await setup(t, { squash: true });
     s.gh.tested(["c".repeat(40), s.prHead]);
     await refused(
@@ -1279,7 +1337,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     await refused(s, await s.release("0.1.0"), "ci", /isn't the commit of a PR merged into main/);
   });
 
-  it("notes squash commits by their subjects, a (#N) kept only when this repo's PR #N is that commit", async (t) => {
+  it("notes squash commits by their subjects, a (#N) kept only when this repo's PR #N is that commit", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const s = await setup(t, { squash: true, squashHistory: true });
     const r = await s.release("0.2.0");
     assert.equal(r.code, 0, r.err + r.out);
@@ -1304,7 +1364,7 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     );
   });
 
-  it("refuses a PR whose CI ran against an older main", async (t) => {
+  it("refuses a PR whose CI ran against an older main", { timeout: TEST_MS }, async (t) => {
     const older = /the PR's CI ran against an older main: update the PR and let CI run again/;
     const s = await setup(t);
     s.gh.tested(["c".repeat(40), s.prHead]);
@@ -1321,7 +1381,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     await refused(s, await s.release("0.1.0"), "ci", /CI run 7's merge 1234abcd1234 isn't of PR #12's head/);
   });
 
-  it("runs the install check with gh's token on a private repo, and says so without printing it", async (t) => {
+  it("runs the install check with gh's token on a private repo, and says so without printing it", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const s = await setup(t);
     writeFileSync(join(s.state, "private"), "true\n");
     const r = await s.release("0.1.0");
@@ -1334,7 +1396,7 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     assert.equal(s.releaseState("v0.1.0"), "published");
   });
 
-  it("refuses when gh names no GitHub repo for the Release", async (t) => {
+  it("refuses when gh names no GitHub repo for the Release", { timeout: TEST_MS }, async (t) => {
     const s = await setup(t);
     writeFileSync(join(s.state, "repo"), "not a repo\n");
     await refused(
@@ -1345,26 +1407,26 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     );
   });
 
-  it("refuses a dirty tree, an untracked file included", async (t) => {
+  it("refuses a dirty tree, an untracked file included", { timeout: TEST_MS }, async (t) => {
     const s = await setup(t);
     writeFileSync(join(s.repo, "stray.txt"), "x\n");
     await refused(s, await s.release("0.1.0"), "tree", /isn't clean/);
   });
 
-  it("refuses a branch other than main", async (t) => {
+  it("refuses a branch other than main", { timeout: TEST_MS }, async (t) => {
     const s = await setup(t);
     await git(s.repo, "checkout", "-q", "-b", "side");
     await refused(s, await s.release("0.1.0"), "tree", /the branch is side, not main/);
   });
 
-  it("refuses HEAD ahead of origin/main", async (t) => {
+  it("refuses HEAD ahead of origin/main", { timeout: TEST_MS }, async (t) => {
     const s = await setup(t);
     writeFileSync(join(s.repo, "README.md"), "b\n");
     await git(s.repo, "commit", "-q", "-am", "b");
     await refused(s, await s.release("0.1.0"), "tree", /HEAD [0-9a-f]{12} isn't origin\/main/);
   });
 
-  it("refuses a node that doesn't match .node-version", async (t) => {
+  it("refuses a node that doesn't match .node-version", { timeout: TEST_MS }, async (t) => {
     const s = await setup(t);
     writeFileSync(join(s.repo, ".node-version"), "1.2.3\n");
     await git(s.repo, "commit", "-q", "-am", "old node");
@@ -1372,13 +1434,13 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     await refused(s, await s.release("0.1.0"), "node", /\.node-version says 1\.2\.3/);
   });
 
-  it("refuses a version that isn't semver", async (t) => {
+  it("refuses a version that isn't semver", { timeout: TEST_MS }, async (t) => {
     const s = await setup(t);
     await refused(s, await s.release("1.2"), "version", /isn't semver/);
     await refused(s, await s.release("v1.02.0"), "version", /isn't semver/);
   });
 
-  it("refuses an existing tag, local or only on the remote", async (t) => {
+  it("refuses an existing tag, local or only on the remote", { timeout: TEST_MS }, async (t) => {
     const s = await setup(t);
     await git(s.repo, "tag", "-a", "v0.1.0", "-m", "v0.1.0");
     await refused(s, await s.release("0.1.0"), "version", /v0\.1\.0 already exists/, ["v0.1.0"]);
@@ -1394,7 +1456,7 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     assert.deepEqual(await s2.remoteTags(), ["v0.1.0"]);
   });
 
-  it("refuses a version not above the newest tag, compared numerically", async (t) => {
+  it("refuses a version not above the newest tag, compared numerically", { timeout: TEST_MS }, async (t) => {
     const s = await setup(t);
     await git(s.repo, "tag", "-a", "v0.10.0", "-m", "v0.10.0");
     await refused(s, await s.release("0.9.0"), "version", /v0\.9\.0 isn't above the newest tag v0\.10\.0/, [
@@ -1411,7 +1473,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     assert.deepEqual(await s2.remoteTags(), ["v2.0.0"]);
   });
 
-  it("--local, with no CI run at all, checks HEAD in a fresh clone here as CI would, tags 'ci: local' with the counts, and releases as without it", async (t) => {
+  it("--local, with no CI run at all, checks HEAD in a fresh clone here as CI would, tags 'ci: local' with the counts, and releases as without it", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const s = await setup(t, { squash: true, local: true });
     // GitHub Actions ran nothing; --local never asks.
     s.gh.runs([]);
@@ -1485,7 +1549,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     );
   });
 
-  it("--local refuses when a check fails or breaks CI's rules, with no tag or Release, its logs kept", async (t) => {
+  it("--local refuses when a check fails or breaks CI's rules, with no tag or Release, its logs kept", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const cases: [string, (state: string) => void, RegExp, string][] = [
       [
         "typecheck",
@@ -1567,7 +1633,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     );
   });
 
-  it("--local runs the files of a failed or cancelled test again, once, alone, and goes on when they pass, recording them", async (t) => {
+  it("--local runs the files of a failed or cancelled test again, once, alone, and goes on when they pass, recording them", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const s = await setup(t, { squash: true, local: true });
     // The full suite: a test failed in a.test.ts, two timed out in b.test.ts; then those two files pass.
     writeFileSync(
@@ -1626,7 +1694,7 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
 
   // A world per test: one test with these six worlds and their six --local runs took 93 to 107 s of its
   // 120 s test timeout, run alone on a loaded Mac.
-  it("--local refuses a file that fails again when run alone", async (t) => {
+  it("--local refuses a file that fails again when run alone", { timeout: TEST_MS }, async (t) => {
     // The full suite's a.test.ts fails twice.
     const s = await setup(t, { squash: true, local: true });
     writeFileSync(join(s.state, "test.log"), nodeTestLog({ pass: 9, failed: ["test/a.test.ts"] }));
@@ -1643,7 +1711,7 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     assert.doesNotMatch(s.ran(), /test:mac/, "nothing after it");
   });
 
-  it("--local refuses a test:mac file that fails again when run alone", async (t) => {
+  it("--local refuses a test:mac file that fails again when run alone", { timeout: TEST_MS }, async (t) => {
     // test:mac's m.test.ts fails twice, the second time with a [mac] test skipped.
     const s2 = await setup(t, { squash: true, local: true });
     writeFileSync(join(s2.state, "mac.log"), nodeTestLog({ pass: 2, failed: ["test/m.test.ts"], files: 1 }));
@@ -1660,7 +1728,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
   // A failed test that node places in test/support/ (a shared test), or in a file the clone hasn't: no test
   // file to run alone, so nothing is run again.
   for (const at of ["test/support/shared.ts", "test/gone.test.ts", "/elsewhere/test/a.test.ts"]) {
-    it(`--local refuses a failure it can't run again alone: one at ${at}`, async (t) => {
+    it(`--local refuses a failure it can't run again alone: one at ${at}`, {
+      timeout: TEST_MS,
+    }, async (t) => {
       const s3 = await setup(t, { squash: true, local: true });
       writeFileSync(join(s3.state, "test.log"), nodeTestLog({ pass: 9, failed: ["test/a.test.ts", at] }));
       writeFileSync(join(s3.state, "test-exit"), "1\n");
@@ -1675,7 +1745,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     });
   }
 
-  it("--local refuses failures it can't run again alone: none with a place named", async (t) => {
+  it("--local refuses failures it can't run again alone: none with a place named", {
+    timeout: TEST_MS,
+  }, async (t) => {
     // Failures, but no place named for them.
     const s4 = await setup(t, { squash: true, local: true });
     writeFileSync(
@@ -1690,7 +1762,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     );
   });
 
-  it("--local refuses before anything is asked or run: without the private vocabulary list, off macOS, or with --mac-local", async (t) => {
+  it("--local refuses before anything is asked or run: without the private vocabulary list, off macOS, or with --mac-local", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const s = await setup(t, { squash: true, local: true });
     const list = join(s.t, ".config", "fushi", "private-vocab.txt");
     rmSync(list);
@@ -1738,7 +1812,9 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     assert.equal(r2.err, "usage: tools/release.sh <version> [--mac-local | --local]\n");
   });
 
-  it("without --local, the PR's CI run decides as before, though all --local needs is there", async (t) => {
+  it("without --local, the PR's CI run decides as before, though all --local needs is there", {
+    timeout: TEST_MS,
+  }, async (t) => {
     const s = await setup(t, { squash: true, local: true });
     writeFileSync(join(s.bin, "uname"), fakeUname("Darwin"), { mode: 0o755 });
     s.gh.runs([]);

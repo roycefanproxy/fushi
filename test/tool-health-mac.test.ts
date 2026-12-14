@@ -105,6 +105,20 @@ const runOptions = (db: ReturnType<typeof migratedRegistry>, over: Partial<RunOp
   ...over,
 });
 
+/**
+ * A watched call's waits (`ToolHealth`'s `callAttachMs`, and its `sleep` for the lines after a failure) in
+ * the tests that check a call's diagnosis: fushid's own (`CALL_ATTACH_MS`, 750 ms for the reader's header,
+ * and `LINES_GRACE_MS`, 50 ms for the lines) are product limits these tests don't check. On a Mac whose
+ * endpoint scanner checks every new process, during the whole suite, a watched call's diagnosis came back
+ * empty (its result was the tool's own words) three times, and passed alone: what a reader whose header comes
+ * late, or a sandboxd report written late, gives. Here each gets seconds; a call whose reader never starts,
+ * or whose line never comes, still fails.
+ */
+const WATCH = {
+  callAttachMs: 10_000,
+  sleep: () => new Promise<void>((r) => setTimeout(r, 3_000)),
+};
+
 describe("tool health on the real sandbox", () => {
   it("[mac] a CLI that needs the Keychain, undeclared: FUSHI's words, the owner told once, doctor warns, a fix brings it back", {
     skip: NO_REAL_SANDBOX,
@@ -302,6 +316,7 @@ describe("tool health on the real sandbox: a tool FUSHI can't otherwise diagnose
       },
       openStream: openDenialStream(),
       captureCalls: () => true,
+      ...WATCH,
       stopped: () => false,
     });
     const h = harness({
@@ -457,6 +472,7 @@ catch (e) { process.exit(e.status || 1); }
       },
       openStream: openDenialStream(),
       captureCalls: () => true,
+      ...WATCH,
       stopped: () => false,
     });
     const h = harness({
