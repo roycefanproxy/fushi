@@ -124,6 +124,7 @@ import {
   getGroup,
   getSession,
   isStopped,
+  listGroupRows,
   listSessions,
   liveGrants,
   MIGRATIONS,
@@ -149,6 +150,7 @@ import { type ResearchAsk, Researcher } from "../core/research/researcher.ts";
 import { ChatRouter, EpisodeRefresher, recordingChatPort } from "../core/routing/index.ts";
 import { Scheduler } from "../core/scheduler/index.ts";
 import { loadSecrets } from "../core/secrets/file.ts";
+import { groupEntries, groupEntry, groupNote } from "../core/sessions/groups.ts";
 import {
   approvalControl,
   memoryControl,
@@ -979,6 +981,16 @@ export function compose(o: ComposeOptions): Fushid {
     },
     // A group the owner's change made polled for alerts starts from now.
     aclChanged: () => alertPoll.aclChanged(),
+    // Owner decision 2026-12-14: the owner DM's main conversation hears when a group was added, allowed,
+    // ignored or left, in one fixed line in its next turn's notes (never a chat message).
+    groupChanged: (chatId, event) =>
+      s.sessions.noteMain(
+        groupNote(
+          event,
+          groupEntry(acl(), getGroup(db, chatId), chatId),
+          keepWhenMarked("owner", false, o.config.persona.sessions.ownerDm) !== undefined,
+        ),
+      ),
     // Skills and packs: `/fushi skills …`.
     skills: { command: (a, by) => skillsCommand(s, a, by) },
     // Write grants: `/fushi grants [revoke <n>]`.
@@ -2426,6 +2438,8 @@ function sessionsAndRouting(
           ...(c.handle ? { handle: c.handle } : {}),
         };
       }),
+    // Owner decision 2026-12-14: every group FUSHI knows of, with its status, for `groups_list`.
+    groupList: () => groupEntries(acl(), listGroupRows(db)),
     stickerKnown: (ref) => stickerKnown(db, ref),
     // `/fushi voice off` and `/fushi stickers off` (T18): config.yaml's `voice`, as the owner last set it.
     voiceOff: () => !b.voice.get().on,

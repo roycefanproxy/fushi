@@ -12,11 +12,12 @@ import { join } from "node:path";
 import type { MessageEvent, OutboundMessage, SendTarget } from "../../src/core/adapter/contract.ts";
 import type { RoutedMessage } from "../../src/core/adapter/intake.ts";
 import { resolvePaths } from "../../src/core/config/load.ts";
-import { aclSchema, PersonaConfig, type ResolvedRepo } from "../../src/core/config/schema.ts";
+import { type Acl, aclSchema, PersonaConfig, type ResolvedRepo } from "../../src/core/config/schema.ts";
 import {
   chatMessage,
   createEpisode,
   type Db,
+  type GroupRow,
   getEpisode,
   getSession,
   insertOutbox,
@@ -34,8 +35,10 @@ import {
   type RouteResult,
   recordingChatPort,
 } from "../../src/core/routing/index.ts";
+import { groupEntries } from "../../src/core/sessions/groups.ts";
 import type { ChatPort, ComposedTurn } from "../../src/core/sessions/index.ts";
 import { UNSENT_NUDGE } from "../../src/core/sessions/manager.ts";
+import type { SessionManagerOptions } from "../../src/core/sessions/manager-types.ts";
 import { settle } from "./clock.ts";
 import {
   assistant,
@@ -118,7 +121,9 @@ export type LogEntry =
     }
   | { kind: "new"; seq: number }
   /** A session of the main conversation was killed: its context is gone, by design (owner decision). */
-  | { kind: "kill"; seq: number };
+  | { kind: "kill"; seq: number }
+  /** A post to a group (owner decision 2026-12-14): not part of the DM's timeline. */
+  | { kind: "group"; seq: number; chatId: string; text: string; sessionId: string | undefined };
 
 /**
  * The platform side of the sessions' chat (the outbox's `out`): each send's target kept by the message ID
@@ -172,6 +177,10 @@ function convChat(
     edit: port.edit,
     send: async (chatId, message, o) => {
       const r = await port.send(chatId, message, o);
+      if (r.ok && message.form === "text" && chatId !== DM) {
+        log({ kind: "group", seq: seq(), chatId, text: message.text, sessionId: o.sessionId });
+        return r;
+      }
       if (r.ok && message.form === "text") {
         const target = out.targets.get(r.messageId);
         const t = target?.kind === "chat" ? target : undefined;
@@ -222,12 +231,18 @@ export interface Plan {
   risky?: boolean;
   /** No reply at all (the turn ends silently). */
   silent?: boolean;
+  /**
+   * It checks its groups (`groups_list`), then posts this to a group (`post_to_group`), which may wait for
+   * the owner's card (owner decision 2026-12-14). Its outcome goes into `Brain.posts`.
+   */
+  post?: { group: string; text: string };
 }
 
 type Step =
   | { kind: "mark" }
   | { kind: "slow"; gate: string }
   | { kind: "risky" }
+  | { kind: "post"; group: string; text: string }
   | { kind: "reply"; ask: boolean; about: string };
 
 const RESTARTED = "[fushid] Only your process was restarted";
@@ -248,6 +263,8 @@ export class Brain {
   readonly leaks: string[] = [];
   /** Decisions on the risky call: `allow` or `deny` with its reason. */
   readonly risky: string[] = [];
+  /** Each post's outcome: `posted <input>`, `refused <answer>` or `deny <reason>`. */
+  readonly posts: string[] = [];
   #sdk: FakeSdk;
   readonly #plans: Array<[RegExp, Plan]> = [];
   readonly #chainOf = new WeakMap<FakeQuery, string>();
@@ -353,6 +370,7 @@ export class Brain {
     if (plan.mark) steps.push({ kind: "mark" });
     if (plan.slow) steps.push({ kind: "slow", gate: plan.slow });
     if (plan.risky) steps.push({ kind: "risky" });
+    if (plan.post) steps.push({ kind: "post", ...plan.post });
     if (!plan.silent) steps.push({ kind: "reply", ask: plan.ask === true, about });
     void this.#run(q, chain, steps);
   }
@@ -421,6 +439,50 @@ export class Brain {
             });
           continue;
         }
+        if (step.kind === "post") {
+          // The owner prompt: check the group list first, never assume.
+          const list = "mcp__fushi__groups_list";
+          q.emit(assistant([{ type: "tool_use", id, name: list, input: {} }]));
+          const ld = await q.pre(list, {}, id);
+          if (ld.permissionDecision !== "allow" && this.#restarting(ld)) {
+            this.#cut.set(chain, steps.slice(s));
+            return;
+          }
+          if (ld.permissionDecision === "allow") {
+            const lr = await q.tool("groups_list", {});
+            (this.chains.get(chain) as string[]).push(`T: ${lr.text}`);
+            await q.hook("PostToolUse", {
+              tool_name: list,
+              tool_input: {},
+              tool_use_id: id,
+              tool_response: lr.text,
+            });
+          }
+          const pid = `tu${++this.#t}`;
+          const tool = "mcp__fushi__post_to_group";
+          const input = { group: step.group, text: step.text };
+          q.emit(assistant([{ type: "tool_use", id: pid, name: tool, input }]));
+          const d = await q.pre(tool, input, pid);
+          if (d.permissionDecision !== "allow") {
+            if (this.#restarting(d)) {
+              this.#cut.set(chain, steps.slice(s));
+              return;
+            }
+            this.posts.push(`deny ${String(d.permissionDecisionReason ?? "")}`);
+            continue;
+          }
+          const ran = (d.updatedInput ?? input) as Record<string, unknown>;
+          const r = await q.tool("post_to_group", ran);
+          this.posts.push(r.isError ? `refused ${r.text}` : `posted ${JSON.stringify(ran)}`);
+          (this.chains.get(chain) as string[]).push(`T: ${r.text}`);
+          await q.hook("PostToolUse", {
+            tool_name: tool,
+            tool_input: ran,
+            tool_use_id: pid,
+            tool_response: r.text,
+          });
+          continue;
+        }
         // A reply: written after everything the chain was given so far (a follow-up included).
         this.pump();
         const text = `F${++this.#r} (on ${step.about})${step.ask ? ": which region do you mean?" : ": done."}`;
@@ -467,6 +529,8 @@ export interface WorldOptions {
   whenMarked?: "restrict" | "keep";
   repos?: ResolvedRepo[];
   home?: string;
+  /** The groups FUSHI knows, as fushid wires them (owner decision 2026-12-14): `post_to_group`'s and `groups_list`'s. */
+  groups?: { acl: Acl; rows: GroupRow[] };
 }
 
 export class World {
@@ -514,7 +578,7 @@ export class World {
       persona: this.personaRaw,
       ...(this.opts.repos ? { repos: this.opts.repos } : {}),
       ...(db ? { db } : {}),
-      extra: { chat: this.#chat },
+      extra: { chat: this.#chat, ...groupOptions(this.opts.groups) },
     });
   }
 
@@ -819,6 +883,24 @@ export class World {
     }
     throw new Error("condition never held");
   }
+}
+
+/** The session manager's group options as src/daemon/compose.ts wires them, from an ACL and the groups table. */
+function groupOptions(g: WorldOptions["groups"]): Partial<SessionManagerOptions> {
+  if (!g) return {};
+  return {
+    groups: () =>
+      g.acl.chats.map((c) => {
+        const name = g.rows.find((r) => r.chatId === c.id)?.name;
+        return {
+          chatId: c.id,
+          kind: c.kind,
+          ...(name ? { name } : {}),
+          ...(c.handle ? { handle: c.handle } : {}),
+        };
+      }),
+    groupList: () => groupEntries(g.acl, g.rows),
+  };
 }
 
 // ---- Seeding what came before (the registry an upgrade finds) ----

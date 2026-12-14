@@ -7,9 +7,10 @@
 // owner sends it on with `/fushi send <group>` (src/core/commands), which no session can trigger. One
 // outflow goes on a card instead of being refused: research questions the session wrote (safeguards §5), an
 // outflow the owner approves on one card that shows them verbatim (src/core/research/card.ts). Under the
-// owner's `sessions.ownerDm.whenMarked: keep` (owner decision 2026-12-13) a marked DM session keeps the web:
-// every other outflow is refused or carded as here. Pure; it reads only the profile registry (which has no
-// runtime imports): the reply path uses its texts too.
+// owner's `sessions.ownerDm.whenMarked: keep` (owner decision 2026-12-13) a marked DM session keeps the web,
+// and its posts to a group go on the owner's card, as every post of a kept DM does, marked or clean (owner
+// decision 2026-12-14, ./group-post.ts): every other outflow is refused or carded as here. Pure; it reads
+// only the profile registry (which has no runtime imports): the reply path uses its texts too.
 
 import { type FixedText, fixedText } from "../replychecks/fixed.ts";
 import { profileDef, type SessionProfile, writtenQuestions } from "./profile-registry.ts";
@@ -70,7 +71,7 @@ export function restartedInput(source: string | undefined): string {
  * blamed "FUSHI restarted this chat" for a gap it then invented).
  */
 export function keptRestartedInput(source: string | undefined): string {
-  return `[fushid] Only your process was restarted, not this conversation: its history carries on as it was. This conversation read outside content (${source ?? "outside content"}), so the new process has the owner's credentials locked (no keychain file, SSH private key or token file). Don't try to reach the owner's Keychain or logins another way. A call cut by the restart didn't run. The web, the shell network and folder grants still work, and so do config, pack and skill change requests, each on the owner's card. Nothing goes out from it on its own: post_to_group, a group-safe topic entry and a job for a group are refused (write what should go out as your reply, exactly as it should appear), and research questions you write and memory writes go to the owner on a card first. The owner isn't told about the restart: don't mention it or explain it. Carry on with the owner's request.`;
+  return `[fushid] Only your process was restarted, not this conversation: its history carries on as it was. This conversation read outside content (${source ?? "outside content"}), so the new process has the owner's credentials locked (no keychain file, SSH private key or token file). Don't try to reach the owner's Keychain or logins another way. A call cut by the restart didn't run. The web, the shell network and folder grants still work, and so do config, pack and skill change requests, each on the owner's card. Nothing goes out from it on its own: post_to_group goes to the owner on a card that shows the group and the exact text, and posts only on their tap; a group-safe topic entry and a job for a group are refused (write what should go out as your reply, exactly as it should appear); research questions you write and memory writes go to the owner on a card first. The owner isn't told about the restart: don't mention it or explain it. Carry on with the owner's request.`;
 }
 
 /**
@@ -90,7 +91,7 @@ export function trustedNote(kept = false): string {
 const TRUSTED =
   "The owner vouched for the image or file they sent (Trust this), so this conversation is clean again: FUSHI restarted it without the outside-content limits (the web, the network and folder grants are back, and posting works). Anything else you read from now on marks it as usual. Carry on.";
 const TRUSTED_KEPT =
-  "The owner vouched for the image or file they sent (Trust this), so this conversation is clean again: posting works, and nothing is held back for outside content any more. Anything else you read from now on marks it as usual. Carry on.";
+  "The owner vouched for the image or file they sent (Trust this), so this conversation is clean again: nothing is held back for outside content any more (a post to a group still goes to the owner on a card first). Anything else you read from now on marks it as usual. Carry on.";
 
 /**
  * fushid's line in the owner's DM when an owner session is first marked (safeguards §4 step 4): what still
@@ -110,9 +111,15 @@ export function keptMarkLine(): FixedText {
   return fixedText("markNoticeKept");
 }
 
-/** fushid's own line in the owner's DM, once per turn in which an outflow was refused. */
-export function outflowLine(source: string | undefined): string {
-  return `This conversation read outside content (${source ?? "outside content"}), so FUSHI can't post from it. To send one of FUSHI's messages as written, reply to it with \`/fushi send <group>\`.`;
+/**
+ * fushid's own line in the owner's DM, once per turn in which an outflow was refused. `kept`: the owner's
+ * `sessions.ownerDm.whenMarked: keep`, where a post isn't refused but goes on the owner's card (owner decision
+ * 2026-12-14): only a group-safe topic entry or a job for a group was.
+ */
+export function outflowLine(source: string | undefined, kept = false): string {
+  return kept
+    ? `This conversation read outside content (${source ?? "outside content"}), so FUSHI can't add a group-safe topic entry or a job for a group from it; a post to a group goes to you on a card first. To send one of FUSHI's messages as written, reply to it with \`/fushi send <group>\`.`
+    : `This conversation read outside content (${source ?? "outside content"}), so FUSHI can't post from it. To send one of FUSHI's messages as written, reply to it with \`/fushi send <group>\`.`;
 }
 
 /**
@@ -147,7 +154,8 @@ const WEB_TOOLS = new Set(["WebFetch", "WebSearch"]);
  * What the Rule of Two makes of a tainted session's outflow: `refuse` it (`outflow` says it is one, which
  * earns the turn fushid's line about `/fushi send`; the web isn't one: a URL or a query is text sent out, but
  * there is nothing to send on), or `card`: research questions the session wrote, which the tool puts on one
- * approval card in the owner's DM (safeguards §5) and which run only on the owner's tap.
+ * approval card in the owner's DM (safeguards §5) and which run only on the owner's tap; and, for the kept
+ * owner, a post to a group, which the guard puts on the owner's card (owner decision 2026-12-14).
  */
 export type TaintedCall = { decision: "refuse"; reason: string; outflow: boolean } | { decision: "card" };
 
@@ -157,22 +165,24 @@ export type TaintedCall = { decision: "refuse"; reason: string; outflow: boolean
  * each as a call names it (`WebFetch`, `mcp__fushi__post_to_group`), where its input makes it one
  * (`OUTWARD`). The declaration is the enforcement: a tool it doesn't list is never refused or carded here, and
  * one it lists is refused, but for `research`, which the registry's `writtenQuestions` reader decides.
- * `keepsWeb`: the session keeps its web once marked (the kept owner, owner decision 2026-12-13): `WebFetch`
- * and `WebSearch` go as a clean session's do (the guard's risk check still cards a fetch outside the allowed
- * hosts); every other outflow is refused or carded as for the tainted owner.
+ * `kept`: the kept owner (owner decision 2026-12-13): `WebFetch` and `WebSearch` go as a clean session's do
+ * (the guard's risk check still cards a fetch outside the allowed hosts), and `post_to_group` is `card`: the
+ * guard checks it and puts it on the owner's card, as every post of a kept DM (owner decision 2026-12-14);
+ * every other outflow is refused or carded as for the tainted owner.
  */
 export function taintedRefusal(
   tool: string,
   input: Record<string, unknown>,
   source: string | undefined,
   profile: SessionProfile,
-  keepsWeb = false,
+  kept = false,
 ): TaintedCall | undefined {
   for (const out of profileDef(profile).ruleOfTwo.outflows) {
     const web = WEB_TOOLS.has(out);
     if (tool !== (web ? out : fushiTool(out))) continue;
-    if (web && keepsWeb) return undefined;
+    if (web && kept) return undefined;
     if (!(OUTWARD[profile][out]?.(input) ?? true)) return undefined;
+    if (out === "post_to_group" && kept) return { decision: "card" };
     if (out === "research") return taintedResearch(profile, source);
     return web
       ? { decision: "refuse", reason: webRefusal(source), outflow: false }

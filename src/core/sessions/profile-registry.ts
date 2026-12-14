@@ -277,6 +277,8 @@ const OWNER: ProfileDef = {
     fushi: [
       "reply",
       "post_to_group",
+      // 2026-12-14: the groups FUSHI is in, from its own records (`post_to_group` names one of them).
+      "groups_list",
       "remember",
       "recall",
       "forget",

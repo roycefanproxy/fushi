@@ -25,7 +25,7 @@ No session holds all three, by construction. Each kind of session is built witho
 | Coding | private data: it reads only its tree, FUSHI's clone, toolchains, caches and its temp folder (a repo marked `readsHome` reads your home, and then every push and draft takes your tap). In every coding session your Keychains, SSH private keys and token files stay unreadable |
 | The researcher | private data: a throwaway run with only web search and fetch |
 | Your DM, clean | untrusted content: the session is clean until it reads something FUSHI can't vouch for |
-| Your DM, tainted | the channel out: posts, group-safe topic entries, group jobs and the web are refused. To send its text on, quote-reply it with `/fushi send <group>`. With `sessions.ownerDm.whenMarked: keep` you give back the web, the shell network and folder grants and accept the risk ([below](#keeping-a-marked-dms-capabilities)) |
+| Your DM, tainted | the channel out: posts, group-safe topic entries, group jobs and the web are refused. To send its text on, quote-reply it with `/fushi send <group>`. With `sessions.ownerDm.whenMarked: keep` you give back the web, the shell network and folder grants and accept the risk, and a post to a group comes to you on a card instead ([below](#keeping-a-marked-dms-capabilities)) |
 
 Detail, and each mechanism with its code: [safeguards §2](m0/walkthroughs/safeguards.md#2-the-rule-of-two). How to send from a tainted conversation: [runbook](runbook.md#what-fushi-sends-out-and-fushi-send).
 
@@ -80,6 +80,7 @@ FUSHI's own tools, the web, messages, alerts, what you forward and Bash can't be
 Owner decision 2026-12-13, `sessions.ownerDm.whenMarked: keep` in `config.yaml`, off by default (`restrict`, everything above). Almost every conversation in your DM gets marked (reading logs, docs and other people's messages is most of the work), so the restricted profile was in practice your real one. With `keep`, a conversation in your DM that reads outside content isn't restarted restricted:
 - it keeps the web tools, the shell network (the same allowlist, and the same host cards, which then open with "This chat read outside content") and your folder grants;
 - it may still ask for config, pack and skill changes: each card opens with "This chat read outside content: check this change carefully.", and every check on the change is the same;
+- **it may post to a group on your tap** (owner decision 2026-12-14, "only group posts and outgoing actions need your tap"). Under `keep` every post to a group from your DM, marked or not, comes to you first on one card: the group's name and short name as FUSHI records them, then the exact text, whole. Your tap posts exactly that text to that group, once; nothing else goes. Before the card FUSHI runs the checks a group post always gets (a group you allowed; no code, no lines quoted from what it read, no person-identifying data, no secrets), and once the conversation read outside content it normalises the text as `/fushi send` does (nothing on it you can't see) and keeps a link clickable only if the conversation knows it (a doc link you sent stays live, any other is defanged). A refusal goes back to the conversation with the reason, and you get no card. When the conversation read outside content the card opens with "This chat read outside content: check this post carefully before it goes to the group."; a group with members from outside your organisation gets its warning. The kill switch cancels a waiting card;
 - at the mark FUSHI says once, in a fixed line, what it keeps and what still needs you. There is no restart message.
 
 Only your own edit sets it: `config_request` can't change it, from any chat.
@@ -88,7 +89,7 @@ Only your own edit sets it: `config_request` can't change it, from any chat.
 
 **What still holds.**
 - The mark: recorded, kept in the session's row, and carried into what it writes (memory facts, topic entries, briefs, jobs), so groups, jobs and later readers treat those as outside content.
-- Posts to groups, group-safe topic entries and jobs for a group stay refused. To send its text on, quote-reply it with `/fushi send <group>`.
+- Group-safe topic entries and jobs for a group stay refused, and a post to a group needs your tap on its card. To send one of its messages on as written, quote-reply it with `/fushi send <group>`.
 - Research questions it writes, memory writes, pushes, risky pack tools and every other card still ask you, each card noting that the session read outside content. A `WebFetch` outside your internal hosts, public doc hosts and the URLs you typed still asks you, as in a clean conversation.
 - The link rules on its replies ([safeguards §2.5](m0/walkthroughs/safeguards.md#25-the-owners-dm-tainted-no-channel-out)), the network floor, and FUSHI's own files.
 - **Your credentials, unless you open them** (`sessions.ownerDm.credentialsWhenMarked`, default `locked`), within what `locked` can do:
@@ -113,7 +114,8 @@ What the design knowingly doesn't stop. Among them:
 - what you send on or approve can hide data in visible text (word choice, look-alike letters, a link's path);
 - text you paste counts as your own;
 - an image or file you trust (Trust this) can carry hidden instructions, and the conversation then runs clean with it;
-- with `sessions.ownerDm.whenMarked: keep` (off by default, owner decision 2026-12-13), a DM conversation that read outside content uses the web, the shell network and your granted folders without a tap: steered, it can send out what it read or holds in a URL, a search or a request to a reachable host, or plant a file in a granted folder. Posts and the other outflows stay refused, and the cards stay;
+- with `sessions.ownerDm.whenMarked: keep` (off by default, owner decision 2026-12-13), a DM conversation that read outside content uses the web, the shell network and your granted folders without a tap: steered, it can send out what it read or holds in a URL, a search or a request to a reachable host, or plant a file in a granted folder. A post to a group goes on your tap, where your read of the exact text is the boundary, as with `/fushi send`; the other outflows stay refused, and the cards stay;
+- a group's name is its members' words: your DM conversations get groups by ID (the line when a group is added, allowed, ignored or left; refusals), and an allowed group's name only from the group list, which marks the conversation as outside content first. Under `restrict`, a conversation that read the list then sends through `/fushi send`;
 - with `keep` and credentials `locked`, the data protection keychain stays reachable: a program using the Keychain API can read the items there it may access, and the web or the network can carry them out. Your keychain files' items, FUSHI's Claude login among them, stay unreadable;
 - trusted sources stay trusted: text planted in a registered repo, or a label an outsider controls in an `aggregate` tool's output, can steer a clean DM session, which can post to an allowlisted group with no card (the DM line reports it);
 - code in granted folders and pushed branches runs later; review covers branches;

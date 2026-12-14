@@ -29,6 +29,13 @@ export interface FushiToolsOptions {
   reply(args: ReplyRequest): Promise<ReplyOutcome>;
   /** `post_to_group` (owner sessions): the DM→group post on the owner's instruction. */
   post?(args: PostRequest): Promise<ReplyOutcome>;
+  /**
+   * Every `post_to_group` goes to the owner on a card first (the owner's `sessions.ownerDm.whenMarked: keep`,
+   * owner decision 2026-12-14): the tool's description says so.
+   */
+  postOnCard?: boolean;
+  /** `groups_list` (owner sessions): the groups FUSHI is in, from its own records (owner decision 2026-12-14). */
+  groupsList?(): string;
   remember?(args: RememberInput): RememberResult;
   /**
    * `remember` with a `person` target (owner sessions, T18): that person's record in the people notes, on

@@ -3,7 +3,8 @@
     "owner": {
       "tools": [
         "reply#5dba5531",
-        "post_to_group#e112a52d",
+        "post_to_group#3cdbff89",
+        "groups_list#9c616cf4",
         "remember#19c337ec",
         "person_info#ed6bf3ee",
         "recall#75c50b09",
@@ -44,6 +45,7 @@
       "names": [
         "mcp__fushi__reply",
         "mcp__fushi__post_to_group",
+        "mcp__fushi__groups_list",
         "mcp__fushi__remember",
         "mcp__fushi__recall",
         "mcp__fushi__forget",
@@ -109,6 +111,7 @@
     "owner job run": {
       "tools": [
         "reply#5dba5531",
+        "groups_list#9c616cf4",
         "remember#19c337ec",
         "person_info#ed6bf3ee",
         "recall#75c50b09",
@@ -129,6 +132,7 @@
       ],
       "names": [
         "mcp__fushi__reply",
+        "mcp__fushi__groups_list",
         "mcp__fushi__remember",
         "mcp__fushi__recall",
         "mcp__fushi__session_note",
@@ -175,7 +179,8 @@
     "owner core topics": {
       "tools": [
         "reply#5dba5531",
-        "post_to_group#e112a52d",
+        "post_to_group#3cdbff89",
+        "groups_list#9c616cf4",
         "remember#19c337ec",
         "person_info#ed6bf3ee",
         "recall#75c50b09",
@@ -212,6 +217,7 @@
       "names": [
         "mcp__fushi__reply",
         "mcp__fushi__post_to_group",
+        "mcp__fushi__groups_list",
         "mcp__fushi__remember",
         "mcp__fushi__recall",
         "mcp__fushi__forget",
@@ -300,6 +306,114 @@
         },
         "mcp__fushi__acme_code": {
           "dataClass": "code"
+        }
+      }
+    },
+    "owner keep": {
+      "tools": [
+        "reply#5dba5531",
+        "post_to_group#23a5518e",
+        "groups_list#9c616cf4",
+        "remember#19c337ec",
+        "person_info#ed6bf3ee",
+        "recall#75c50b09",
+        "forget#b1ccc1bb",
+        "undo#ba3d5891",
+        "sticker_update#38652a47",
+        "tidy#78b69ae5",
+        "session_note#cb7f6fde",
+        "chat_history#05695de4",
+        "view_image#7aeb649a",
+        "research#18be726f",
+        "send_image#41016ab1",
+        "misrouted#4e147ea8",
+        "brief#6815b2ec",
+        "topic_read#0141b296",
+        "topic_add#b94cf0ea",
+        "suggest_topic#c6cb468f",
+        "topics_list#e4ddeb3c",
+        "topic_link#f6c9dbd1",
+        "topic_unlink#417c1701",
+        "topic_relate#384ec1bb",
+        "workspace_request#c236ac05",
+        "workspace#fddbd779",
+        "workspace_fetch#61a3d9cf",
+        "skills_list#c5af5d30",
+        "skills_request#a10eaed3",
+        "config_request#95f085b2",
+        "pack_request#4ae36384",
+        "job_draft#a9f3cb4f",
+        "follow_up#8815b88e",
+        "follow_up_cancel#8ac84c24",
+        "knowledge_search#df7bc4d1",
+        "knowledge_read#81e80cf8",
+        "service_lookup#1a3d7516",
+        "acme_stats#41a734ee",
+        "acme_code#69c18a2f"
+      ],
+      "names": [
+        "mcp__fushi__reply",
+        "mcp__fushi__post_to_group",
+        "mcp__fushi__groups_list",
+        "mcp__fushi__remember",
+        "mcp__fushi__recall",
+        "mcp__fushi__forget",
+        "mcp__fushi__undo",
+        "mcp__fushi__tidy",
+        "mcp__fushi__session_note",
+        "mcp__fushi__misrouted",
+        "mcp__fushi__chat_history",
+        "mcp__fushi__view_image",
+        "mcp__fushi__send_image",
+        "mcp__fushi__person_info",
+        "mcp__fushi__knowledge_search",
+        "mcp__fushi__knowledge_read",
+        "mcp__fushi__service_lookup",
+        "mcp__fushi__sticker_update",
+        "mcp__fushi__topic_read",
+        "mcp__fushi__topic_add",
+        "mcp__fushi__suggest_topic",
+        "mcp__fushi__topics_list",
+        "mcp__fushi__topic_link",
+        "mcp__fushi__topic_unlink",
+        "mcp__fushi__topic_relate",
+        "mcp__fushi__job_draft",
+        "mcp__fushi__follow_up",
+        "mcp__fushi__follow_up_cancel",
+        "mcp__fushi__brief",
+        "mcp__fushi__workspace_request",
+        "mcp__fushi__workspace",
+        "mcp__fushi__workspace_fetch",
+        "mcp__fushi__skills_list",
+        "mcp__fushi__skills_request",
+        "mcp__fushi__config_request",
+        "mcp__fushi__pack_request",
+        "mcp__fushi__research",
+        "mcp__fushi__acme_stats",
+        "mcp__fushi__acme_code"
+      ],
+      "codeTools": [
+        "mcp__fushi__acme_code"
+      ],
+      "riskyTools": [
+        "mcp__fushi__acme_code"
+      ],
+      "riskySpecs": [
+        "mcp__fushi__acme_code"
+      ],
+      "manifestTools": {
+        "mcp__fushi__acme_stats": {
+          "dataClass": "aggregate",
+          "pack": "acme"
+        },
+        "mcp__fushi__acme_code": {
+          "dataClass": "code",
+          "pack": "acme",
+          "taint": {
+            "mode": "clean",
+            "pack": "acme",
+            "hash": "h1"
+          }
         }
       }
     },
@@ -730,8 +844,8 @@
       },
       "alwaysLoad": true
     },
-    "post_to_group#e112a52d": {
-      "description": "Post a message to an allowlisted group, only when the owner told you to in this turn: `text`, or a card (`title`, `summary` and optional `sections`, each a title and a body, collapsed; at most 10 sections and 3000 characters in all), never both. It is checked like a group reply, every field of it (no code, no lines quoted from what you read, no person-identifying data, no secrets; links lose their query strings); fushid shows the owner what was posted (a card as it went out), or why not. No buttons or images. After you read outside content (web pages, other people's messages, logs) it is refused: write the text as your reply instead, and the owner can send it on.",
+    "post_to_group#3cdbff89": {
+      "description": "Post a message to an allowed group, named by its ID (`groups_list` lists them), only when the owner told you to in this turn: `text`, or a card (`title`, `summary` and optional `sections`, each a title and a body, collapsed; at most 10 sections and 3000 characters in all), never both. It is checked like a group reply, every field of it (no code, no lines quoted from what you read, no person-identifying data, no secrets; links lose their query strings); fushid shows the owner what was posted (a card as it went out), or why not. No buttons or images. After you read outside content (web pages, other people's messages, logs) it is refused: write the text as your reply instead, and the owner can send it on.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -788,6 +902,15 @@
         "required": [
           "group"
         ]
+      },
+      "alwaysLoad": true
+    },
+    "groups_list#9c616cf4": {
+      "description": "The groups FUSHI is in or was in, from FUSHI's own records, by ID: each one's status (allowed, undecided, ignored or left) and whether members from outside the owner's organisation are in it, and an allowed group's name and short name. Only an allowed group takes a post: name it by its ID. A group's name is its members' words, so a list that shows one counts as outside content.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {}
       },
       "alwaysLoad": true
     },
@@ -2138,6 +2261,67 @@
       },
       "alwaysLoad": true
     },
+    "post_to_group#23a5518e": {
+      "description": "Post a message to an allowed group, named by its ID (`groups_list` lists them), only when the owner told you to in this turn: `text`, or a card (`title`, `summary` and optional `sections`, each a title and a body, collapsed; at most 10 sections and 3000 characters in all), never both. It is checked first like a group reply, every field of it (no code, no lines quoted from what you read, no person-identifying data, no secrets; links lose their query strings, and once you read outside content a link stays clickable only if this conversation knows it). Then it goes to the owner on a card that shows the group and the exact text; the call waits for their tap, which posts exactly that. A refusal says why: fix the text and call again. No buttons or images.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "group": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "The group's internal ID, or its exact name."
+          },
+          "text": {
+            "description": "A text post: the message, written for everyone in that group.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8000
+          },
+          "title": {
+            "description": "A card post: its title.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "summary": {
+            "description": "A card post: the summary, shown under the title.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 3000
+          },
+          "sections": {
+            "description": "A card post: collapsed sections, each a title and a body.",
+            "maxItems": 10,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "title": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200
+                },
+                "body": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 3000
+                }
+              },
+              "required": [
+                "title",
+                "body"
+              ]
+            }
+          }
+        },
+        "required": [
+          "group"
+        ]
+      },
+      "alwaysLoad": true
+    },
     "reply#b1155bdf": {
       "description": "Post to the chat this session serves: the only way people see anything. One beat per message: at most 2 messages a turn, one more per follow-up you read, at most 3; a minimum gap between them. Past that a reply is refused: edit your last message instead. Never send one that only says you're done, that you're still working, or points to a message you sent this turn; after your last reply, end the turn without plain text. To correct what you sent, edit it (`edit`: \"last\" or its message ID); never post a correction as a new message. News (a milestone, a result) is a new message, never an edit. Forms: `text` (default); `details` (`title`, `text` as the summary, `sections`); `react` (`emoji`: laugh, thanks, agree, love, clap, party, fire, thinking; on the asker's message unless `on`); `sticker` (`sticker`: a reference from the sticker library; the owner's DM only, sent when the turn ends well). A reply here is checked first: no code blocks, no lines quoted from code you read, no user-level data. A blocked reply comes back with the reason: rewrite it and call `mcp__fushi__reply` again.",
       "inputSchema": {
@@ -2457,18 +2641,30 @@
     "reply#5dba5531 bare all": {"calls":[{"call":"reply","on":"options","args":[{"form":"details","edit":"last","text":"hello","title":"Ti","sections":[{"title":"s","body":"b"}],"emoji":"agree","on":"m1","sticker":"st1"}]}],"failed":[],"result":{"content":[{"type":"text","text":"not sent: R2"}],"isError":true}},
     "reply#5dba5531 throws none": {"calls":[{"call":"reply","on":"options","args":[{}]}],"failed":[["reply","reply threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
     "reply#5dba5531 throws all": {"calls":[{"call":"reply","on":"options","args":[{"form":"details","edit":"last","text":"hello","title":"Ti","sections":[{"title":"s","body":"b"}],"emoji":"agree","on":"m1","sticker":"st1"}]}],"failed":[["reply","reply threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
-    "post_to_group#e112a52d ok none": {"calls":[{"call":"post","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"N"}]}},
-    "post_to_group#e112a52d ok all": {"calls":[{"call":"post","on":"unbound","args":[{"group":"g1","text":"hello","title":"Ti","summary":"S","sections":[{"title":"s","body":"b"}]}]}],"failed":[],"result":{"content":[{"type":"text","text":"N"}]}},
-    "post_to_group#e112a52d alt none": {"calls":[{"call":"post","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"N2"}]}},
-    "post_to_group#e112a52d alt all": {"calls":[{"call":"post","on":"unbound","args":[{"group":"g1","text":"hello","title":"Ti","summary":"S","sections":[{"title":"s","body":"b"}]}]}],"failed":[],"result":{"content":[{"type":"text","text":"N2"}]}},
-    "post_to_group#e112a52d empty none": {"calls":[{"call":"post","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}]}},
-    "post_to_group#e112a52d empty all": {"calls":[{"call":"post","on":"unbound","args":[{"group":"g1","text":"hello","title":"Ti","summary":"S","sections":[{"title":"s","body":"b"}]}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}]}},
-    "post_to_group#e112a52d refused none": {"calls":[{"call":"post","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"not posted: R"}],"isError":true}},
-    "post_to_group#e112a52d refused all": {"calls":[{"call":"post","on":"unbound","args":[{"group":"g1","text":"hello","title":"Ti","summary":"S","sections":[{"title":"s","body":"b"}]}]}],"failed":[],"result":{"content":[{"type":"text","text":"not posted: R"}],"isError":true}},
-    "post_to_group#e112a52d bare none": {"calls":[{"call":"post","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"not posted: R2"}],"isError":true}},
-    "post_to_group#e112a52d bare all": {"calls":[{"call":"post","on":"unbound","args":[{"group":"g1","text":"hello","title":"Ti","summary":"S","sections":[{"title":"s","body":"b"}]}]}],"failed":[],"result":{"content":[{"type":"text","text":"not posted: R2"}],"isError":true}},
-    "post_to_group#e112a52d throws none": {"calls":[{"call":"post","on":"unbound","args":[{}]}],"failed":[["post_to_group","post threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
-    "post_to_group#e112a52d throws all": {"calls":[{"call":"post","on":"unbound","args":[{"group":"g1","text":"hello","title":"Ti","summary":"S","sections":[{"title":"s","body":"b"}]}]}],"failed":[["post_to_group","post threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
+    "post_to_group#3cdbff89 ok none": {"calls":[{"call":"post","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"N"}]}},
+    "post_to_group#3cdbff89 ok all": {"calls":[{"call":"post","on":"unbound","args":[{"group":"g1","text":"hello","title":"Ti","summary":"S","sections":[{"title":"s","body":"b"}]}]}],"failed":[],"result":{"content":[{"type":"text","text":"N"}]}},
+    "post_to_group#3cdbff89 alt none": {"calls":[{"call":"post","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"N2"}]}},
+    "post_to_group#3cdbff89 alt all": {"calls":[{"call":"post","on":"unbound","args":[{"group":"g1","text":"hello","title":"Ti","summary":"S","sections":[{"title":"s","body":"b"}]}]}],"failed":[],"result":{"content":[{"type":"text","text":"N2"}]}},
+    "post_to_group#3cdbff89 empty none": {"calls":[{"call":"post","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}]}},
+    "post_to_group#3cdbff89 empty all": {"calls":[{"call":"post","on":"unbound","args":[{"group":"g1","text":"hello","title":"Ti","summary":"S","sections":[{"title":"s","body":"b"}]}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}]}},
+    "post_to_group#3cdbff89 refused none": {"calls":[{"call":"post","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"not posted: R"}],"isError":true}},
+    "post_to_group#3cdbff89 refused all": {"calls":[{"call":"post","on":"unbound","args":[{"group":"g1","text":"hello","title":"Ti","summary":"S","sections":[{"title":"s","body":"b"}]}]}],"failed":[],"result":{"content":[{"type":"text","text":"not posted: R"}],"isError":true}},
+    "post_to_group#3cdbff89 bare none": {"calls":[{"call":"post","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"not posted: R2"}],"isError":true}},
+    "post_to_group#3cdbff89 bare all": {"calls":[{"call":"post","on":"unbound","args":[{"group":"g1","text":"hello","title":"Ti","summary":"S","sections":[{"title":"s","body":"b"}]}]}],"failed":[],"result":{"content":[{"type":"text","text":"not posted: R2"}],"isError":true}},
+    "post_to_group#3cdbff89 throws none": {"calls":[{"call":"post","on":"unbound","args":[{}]}],"failed":[["post_to_group","post threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
+    "post_to_group#3cdbff89 throws all": {"calls":[{"call":"post","on":"unbound","args":[{"group":"g1","text":"hello","title":"Ti","summary":"S","sections":[{"title":"s","body":"b"}]}]}],"failed":[["post_to_group","post threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
+    "groups_list#9c616cf4 ok none": {"calls":[{"call":"groupsList","on":"unbound","args":[]}],"failed":[],"result":{"content":[{"type":"text","text":"groups (ok)"}]}},
+    "groups_list#9c616cf4 ok all": {"calls":[{"call":"groupsList","on":"unbound","args":[]}],"failed":[],"result":{"content":[{"type":"text","text":"groups (ok)"}]}},
+    "groups_list#9c616cf4 alt none": {"calls":[{"call":"groupsList","on":"unbound","args":[]}],"failed":[],"result":{"content":[{"type":"text","text":"groups (alt)"}]}},
+    "groups_list#9c616cf4 alt all": {"calls":[{"call":"groupsList","on":"unbound","args":[]}],"failed":[],"result":{"content":[{"type":"text","text":"groups (alt)"}]}},
+    "groups_list#9c616cf4 empty none": {"calls":[{"call":"groupsList","on":"unbound","args":[]}],"failed":[],"result":{"content":[{"type":"text","text":"groups (empty)"}]}},
+    "groups_list#9c616cf4 empty all": {"calls":[{"call":"groupsList","on":"unbound","args":[]}],"failed":[],"result":{"content":[{"type":"text","text":"groups (empty)"}]}},
+    "groups_list#9c616cf4 refused none": {"calls":[{"call":"groupsList","on":"unbound","args":[]}],"failed":[],"result":{"content":[{"type":"text","text":"groups (refused)"}]}},
+    "groups_list#9c616cf4 refused all": {"calls":[{"call":"groupsList","on":"unbound","args":[]}],"failed":[],"result":{"content":[{"type":"text","text":"groups (refused)"}]}},
+    "groups_list#9c616cf4 bare none": {"calls":[{"call":"groupsList","on":"unbound","args":[]}],"failed":[],"result":{"content":[{"type":"text","text":"groups (bare)"}]}},
+    "groups_list#9c616cf4 bare all": {"calls":[{"call":"groupsList","on":"unbound","args":[]}],"failed":[],"result":{"content":[{"type":"text","text":"groups (bare)"}]}},
+    "groups_list#9c616cf4 throws none": {"calls":[{"call":"groupsList","on":"unbound","args":[]}],"failed":[["groups_list","groupsList threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
+    "groups_list#9c616cf4 throws all": {"calls":[{"call":"groupsList","on":"unbound","args":[]}],"failed":[["groups_list","groupsList threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
     "remember#19c337ec ok none": {"calls":[{"call":"remember","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"remembered (persona memory, other, f1): T\npersona memory now holds 3 entries: you may suggest a tidy-up to the owner; never run `tidy` unasked."}]}},
     "remember#19c337ec ok all": {"calls":[{"call":"rememberPerson","on":"options","args":[{"person":"Pat","role":"lead","team":"core","text":"hello"}]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
     "remember#19c337ec ok fact": {"calls":[{"call":"remember","on":"unbound","args":[{"type":"other","title":"Ti","text":"Tx"}]}],"failed":[],"result":{"content":[{"type":"text","text":"remembered (persona memory, other, f1): T\npersona memory now holds 3 entries: you may suggest a tidy-up to the owner; never run `tidy` unasked."}]}},
@@ -2931,6 +3127,18 @@
     "job_result#fd83c63c bare all": {"calls":[{"call":"jobResult","on":"unbound","args":[{"state":{"n":1}}]}],"failed":[],"result":{"content":[{"type":"text","text":"not recorded: R2"}],"isError":true}},
     "job_result#fd83c63c throws none": {"calls":[{"call":"jobResult","on":"unbound","args":[{}]}],"failed":[["job_result","jobResult threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
     "job_result#fd83c63c throws all": {"calls":[{"call":"jobResult","on":"unbound","args":[{"state":{"n":1}}]}],"failed":[["job_result","jobResult threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
+    "post_to_group#23a5518e ok none": {"calls":[{"call":"post","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"N"}]}},
+    "post_to_group#23a5518e ok all": {"calls":[{"call":"post","on":"unbound","args":[{"group":"g1","text":"hello","title":"Ti","summary":"S","sections":[{"title":"s","body":"b"}]}]}],"failed":[],"result":{"content":[{"type":"text","text":"N"}]}},
+    "post_to_group#23a5518e alt none": {"calls":[{"call":"post","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"N2"}]}},
+    "post_to_group#23a5518e alt all": {"calls":[{"call":"post","on":"unbound","args":[{"group":"g1","text":"hello","title":"Ti","summary":"S","sections":[{"title":"s","body":"b"}]}]}],"failed":[],"result":{"content":[{"type":"text","text":"N2"}]}},
+    "post_to_group#23a5518e empty none": {"calls":[{"call":"post","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}]}},
+    "post_to_group#23a5518e empty all": {"calls":[{"call":"post","on":"unbound","args":[{"group":"g1","text":"hello","title":"Ti","summary":"S","sections":[{"title":"s","body":"b"}]}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}]}},
+    "post_to_group#23a5518e refused none": {"calls":[{"call":"post","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"not posted: R"}],"isError":true}},
+    "post_to_group#23a5518e refused all": {"calls":[{"call":"post","on":"unbound","args":[{"group":"g1","text":"hello","title":"Ti","summary":"S","sections":[{"title":"s","body":"b"}]}]}],"failed":[],"result":{"content":[{"type":"text","text":"not posted: R"}],"isError":true}},
+    "post_to_group#23a5518e bare none": {"calls":[{"call":"post","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"not posted: R2"}],"isError":true}},
+    "post_to_group#23a5518e bare all": {"calls":[{"call":"post","on":"unbound","args":[{"group":"g1","text":"hello","title":"Ti","summary":"S","sections":[{"title":"s","body":"b"}]}]}],"failed":[],"result":{"content":[{"type":"text","text":"not posted: R2"}],"isError":true}},
+    "post_to_group#23a5518e throws none": {"calls":[{"call":"post","on":"unbound","args":[{}]}],"failed":[["post_to_group","post threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
+    "post_to_group#23a5518e throws all": {"calls":[{"call":"post","on":"unbound","args":[{"group":"g1","text":"hello","title":"Ti","summary":"S","sections":[{"title":"s","body":"b"}]}]}],"failed":[["post_to_group","post threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
     "reply#b1155bdf ok none": {"calls":[{"call":"reply","on":"options","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"N"}]}},
     "reply#b1155bdf ok all": {"calls":[{"call":"reply","on":"options","args":[{"form":"details","edit":"last","text":"hello","title":"Ti","sections":[{"title":"s","body":"b"}],"emoji":"agree","on":"m1","sticker":"st1"}]}],"failed":[],"result":{"content":[{"type":"text","text":"N"}]}},
     "reply#b1155bdf alt none": {"calls":[{"call":"reply","on":"options","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"N2"}]}},

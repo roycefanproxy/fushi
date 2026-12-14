@@ -1,6 +1,6 @@
 // What people see: `reply`, the only way to post to the session's chat (through T9's reply path and
-// outbox); `post_to_group`, the owner's DM→group post; `send_image`, an image the session made, into the
-// owner's DM.
+// outbox); `post_to_group`, the owner's DM→group post, and `groups_list`, the groups it may name (owner
+// decision 2026-12-14); `send_image`, an image the session made, into the owner's DM.
 import { z } from "zod";
 import { SEND_IMAGE_SVG_MAX_BYTES } from "../../adapter/svg.ts";
 import type { SessionProfile } from "../../registry/index.ts";
@@ -68,10 +68,18 @@ export const reply = defineTool({
   },
 });
 
+/** `post_to_group`'s description: as it always was, or with every post on the owner's card (keep). */
+function postDescription(onCard: boolean): string {
+  const what = `Post a message to an allowed group, named by its ID (\`groups_list\` lists them), only when the owner told you to in this turn: \`text\`, or a card (\`title\`, \`summary\` and optional \`sections\`, each a title and a body, collapsed; at most ${POST_CARD_SECTIONS_MAX} sections and ${POST_CARD_MAX_CHARS} characters in all), never both.`;
+  return onCard
+    ? `${what} It is checked first like a group reply, every field of it (no code, no lines quoted from what you read, no person-identifying data, no secrets; links lose their query strings, and once you read outside content a link stays clickable only if this conversation knows it). Then it goes to the owner on a card that shows the group and the exact text; the call waits for their tap, which posts exactly that. A refusal says why: fix the text and call again. No buttons or images.`
+    : `${what} It is checked like a group reply, every field of it (no code, no lines quoted from what you read, no person-identifying data, no secrets; links lose their query strings); fushid shows the owner what was posted (a card as it went out), or why not. No buttons or images. After you read outside content (web pages, other people's messages, logs) it is refused: write the text as your reply instead, and the owner can send it on.`;
+}
+
 export const postToGroup = defineTool({
   name: "post_to_group",
   uses: (o) => o.post,
-  description: `Post a message to an allowlisted group, only when the owner told you to in this turn: \`text\`, or a card (\`title\`, \`summary\` and optional \`sections\`, each a title and a body, collapsed; at most ${POST_CARD_SECTIONS_MAX} sections and ${POST_CARD_MAX_CHARS} characters in all), never both. It is checked like a group reply, every field of it (no code, no lines quoted from what you read, no person-identifying data, no secrets; links lose their query strings); fushid shows the owner what was posted (a card as it went out), or why not. No buttons or images. After you read outside content (web pages, other people's messages, logs) it is refused: write the text as your reply instead, and the owner can send it on.`,
+  description: (o) => postDescription(o.postOnCard === true),
   shape: {
     group: z.string().min(1).max(200).describe("The group's internal ID, or its exact name."),
     text: z
@@ -102,6 +110,15 @@ export const postToGroup = defineTool({
     const r = await post(args);
     return r.ok ? ok(r.note) : refused("posted", r.reason);
   },
+});
+
+export const groupsList = defineTool({
+  name: "groups_list",
+  uses: (o) => o.groupsList,
+  description:
+    "The groups FUSHI is in or was in, from FUSHI's own records, by ID: each one's status (allowed, undecided, ignored or left) and whether members from outside the owner's organisation are in it, and an allowed group's name and short name. Only an allowed group takes a post: name it by its ID. A group's name is its members' words, so a list that shows one counts as outside content.",
+  shape: {},
+  handler: async (_args, list) => ok(list()),
 });
 
 export const sendImage = defineTool({

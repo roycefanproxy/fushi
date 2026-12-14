@@ -37,7 +37,13 @@ import { parseInstall } from "../sessions/install.ts";
 import { Serial } from "../util/serial.ts";
 import { type Brief, type BriefAction, CHANGE_HELP, changeBrief, parseBrief } from "./brief.ts";
 import { actionHash } from "./hash.ts";
-import type { Approvals, GroupRequestAction, JobAction, PublishShown } from "./store.ts";
+import {
+  type Approvals,
+  GROUP_POST_KIND,
+  type GroupRequestAction,
+  type JobAction,
+  type PublishShown,
+} from "./store.ts";
 
 export const APPROVAL_CHOICES = ["approve", "deny"] as const;
 const BUTTONS: CardButton[] = [
@@ -74,6 +80,12 @@ const EDIT_RETRY_WINDOW_MS = 48 * 60 * 60 * 1000;
  * content (owner decision 2026-12-13: one that keeps its capabilities once marked). A closed template.
  */
 export const CHANGE_FROM_OUTSIDE = "This chat read outside content: check this change carefully.";
+/**
+ * The first line of a group post's card asked from a conversation that read outside content (owner decision
+ * 2026-12-14: under keep every post goes on a card, src/core/sessions/group-post.ts). A closed template.
+ */
+export const POST_FROM_OUTSIDE =
+  "This chat read outside content: check this post carefully before it goes to the group.";
 
 const TITLES: Record<Approval["kind"], string> = {
   risky_action: "Approve this action?",
@@ -668,7 +680,9 @@ export class ApprovalDesk {
     const request = p.kind === "skills_request" || p.kind === "config_request" || p.kind === "pack_request";
     // Owner decision 2026-12-13: a config, pack or skills change from a conversation that read outside
     // content (one that keeps its capabilities once marked) leads with the warning; nothing else changes.
-    const warn = request && a.outsideContent;
+    // Owner decision 2026-12-14: so does a group post's card (`group_post`).
+    const post = p.kind === GROUP_POST_KIND;
+    const warn = (request || post) && a.outsideContent;
     const reasons = [...a.riskReasons];
     if (a.outsideContent && !warn)
       reasons.push("The session had read outside content (messages from others, alerts, logs or web pages).");
@@ -677,7 +691,7 @@ export class ApprovalDesk {
       form: "approval",
       title: redact(p.title),
       summary: [
-        ...(warn ? [CHANGE_FROM_OUTSIDE] : []),
+        ...(warn ? [post ? POST_FROM_OUTSIDE : CHANGE_FROM_OUTSIDE] : []),
         `**Asked by** session ${a.sessionId}${label ? ` (${label})` : ""} in ${where}${a.requestedBy ? `, for ${a.requestedBy}` : ""}${request ? ", on your own message" : ""}`,
         `**Expires** ${shortTime(a.expiresAt)} (then it's denied) · ${a.approvalId}`,
       ].join("\n"),

@@ -233,6 +233,8 @@ function setup(o: { logins?: LoginConfig[]; controls?: boolean; historyKept?: bo
   let intake: Intake | undefined;
   const stickerAsks: Array<{ chatId: string; parentId?: string }> = [];
   let aclChanges = 0;
+  // Owner decision 2026-12-14: what the owner DM's main conversation is told about groups.
+  const groupChanges: Array<[string, string]> = [];
   const closedMarked: Array<[string, string]> = [];
   // Owner decision 2026-12-13: whether each `/fushi new` finds the DM's main conversation open, and the calls.
   const mainOpen: boolean[] = [];
@@ -314,6 +316,7 @@ function setup(o: { logins?: LoginConfig[]; controls?: boolean; historyKept?: bo
       dropped: [{ name: "GITHUB_TOKEN", reason: "secret-like name" }],
     }),
     aclChanged: () => aclChanges++,
+    groupChanged: (chatId, event) => groupChanges.push([chatId, event]),
     // Owner decision 2026-12-13: `/fushi new` ends the DM's main conversation; safeguards §4 step 4: and
     // closes the DM's other conversations that read outside content.
     conversations: {
@@ -515,6 +518,7 @@ function setup(o: { logins?: LoginConfig[]; controls?: boolean; historyKept?: bo
     sent,
     voice: () => voice,
     aclChanges: () => aclChanges,
+    groupChanges,
     closedMarked,
     mainOpen,
     ended,
@@ -1512,6 +1516,33 @@ describe("owner commands: e. FUSHI added to a group", () => {
     await s.click(s.lastCard("setup"), "leave");
     assert.equal(s.adapter.chats.get("vendor")?.botIsMember, false);
     assert.equal(getGroup(s.db, f("vendor"))?.status, "left");
+  });
+
+  it("the owner DM's main conversation hears when FUSHI is added to a group or the owner allows, ignores or leaves one (owner decision 2026-12-14)", async () => {
+    const s = setup();
+    s.adapter.addGroup("docs", { name: "Docs team", members: { owner: HOME } });
+    s.adapter.addGroup("random", { name: "Random 2", members: { owner: HOME } });
+    s.adapter.addGroup("vendor", { name: "Vendor sync", members: { owner: HOME } });
+    await added(s, "docs");
+    assert.deepEqual(s.groupChanges, [[f("docs"), "added"]], "told after the groups table holds it");
+    await s.click(s.lastCard("setup"), "allow_team");
+    assert.deepEqual(s.groupChanges.at(-1), [f("docs"), "allowed"]);
+    assert.equal(getGroup(s.db, f("docs"))?.status, "allowed", "the change is in before it is told");
+    await added(s, "random");
+    await s.click(s.lastCard("setup"), "ignore");
+    assert.deepEqual(s.groupChanges.at(-1), [f("random"), "ignored"]);
+    await added(s, "vendor");
+    await s.click(s.lastCard("setup"), "leave");
+    assert.deepEqual(s.groupChanges.at(-1), [f("vendor"), "left"]);
+    // `/fushi ignore` too.
+    await s.msg({ chat: "dm", sender: "owner", text: "/fushi ignore docs" });
+    assert.deepEqual(s.groupChanges.at(-1), [f("docs"), "ignored"]);
+    // A tap by someone else tells nothing.
+    const n = s.groupChanges.length;
+    s.adapter.addGroup("other", { name: "Other", members: { owner: HOME } });
+    await added(s, "other");
+    assert.equal((await s.click(s.lastCard("setup"), "allow_team", f("bob"))).outcome, "ignored");
+    assert.deepEqual(s.groupChanges.slice(n), [[f("other"), "added"]]);
   });
 
   it("3⁗: a write the ACL schema refuses changes nothing: the card stays, the DM says why", async () => {

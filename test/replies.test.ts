@@ -849,7 +849,10 @@ describe("reply path: DM→group posts", () => {
       group: "payments oncall",
       text: "Checkout 5xx came from the 10:02 deploy; rolled back at 10:40.",
     });
-    assert.ok(r.ok && /posted to "Payments oncall"/.test(r.note));
+    // Owner decision 2026-12-15: the session's answer names the group by its ID (its name is its members' words).
+    assert.ok(
+      r.ok && /posted to the group \S+; the owner was shown/.test(r.note) && !r.note.includes("Payments"),
+    );
     assert.equal(s.port.sent[0]?.chatId, OTHER_GROUP);
     assert.deepEqual(s.port.sent[0]?.message, {
       form: "text",
@@ -882,7 +885,10 @@ describe("reply path: DM→group posts", () => {
     const group = await pathSetup({ profile: "group" }).turn().post({ group: OTHER_GROUP, text: "x" });
     assert.ok(!group.ok && /only the owner's sessions/.test(group.reason));
     const unknown = await pathSetup().turn().post({ group: "lark:oc_nope", text: "x" });
-    assert.ok(!unknown.ok && /allowlisted: "Team", "Payments oncall"/.test(unknown.reason));
+    // Owner decision 2026-12-15: allowed groups by ID, never their names (their members' words).
+    assert.ok(
+      !unknown.ok && /allowlisted: lark:/.test(unknown.reason) && !/Team|Payments/.test(unknown.reason),
+    );
   });
 
   it("the Rule of Two (safeguards §2.5): a marked owner session posts to no group, and the turn owes fushid's line", async () => {

@@ -3,8 +3,8 @@
 // `keep` a marked owner DM session keeps the web, the shell network and its folder grants; with its
 // credentials locked (the default) its process restarts once, silently, into the kept owner (credentials
 // denied, the owner's passed credential variables dropped), and with them open it isn't restarted at all.
-// Every outflow but the web stays gated (posts, group-safe topic entries, jobs for a group refused; a push, a
-// memory write and research questions it writes on the owner's card), the mark is still recorded and
+// Every outflow but the web stays gated (group-safe topic entries and jobs for a group refused; a post, a push,
+// a memory write and research questions it writes on the owner's card), the mark is still recorded and
 // carried, and the owner hears the kept notice once, never the restricted one. Restrict (the default) is
 // today's behaviour (taint-restart.test.ts and the goldens pin it); groups, coding sessions and job runs are
 // unaffected by `keep`. The host card's warning is in the last describe.
@@ -25,6 +25,7 @@ import {
   keptMarkLine,
   keptRestartedInput,
   markLine,
+  outflowLine,
   outflowRefusal,
   taintedRefusal,
 } from "../src/core/sessions/ruleoftwo.ts";
@@ -169,7 +170,7 @@ describe("whenMarked: keep, credentials locked (the default sub-option)", () => 
     );
   });
 
-  it("outgoing actions still need the owner: a post, a group-safe entry and a group job refused; a push carded", async () => {
+  it("outgoing actions still need the owner: a post on a card, a group-safe entry and a group job refused; a push carded", async () => {
     const { h } = keptWorld({ whenMarked: "keep" }, { groups: () => [{ chatId: GROUP, kind: "team" }] });
     const { q, sid } = await started(
       h,
@@ -182,7 +183,6 @@ describe("whenMarked: keep, credentials locked (the default sub-option)", () => 
     // The turn's own message marked it: it runs in the kept owner from its first process.
     assert.ok((q.options.tools as string[]).includes("WebFetch"));
     for (const [tool, input] of [
-      [mcpName("post_to_group"), { group: GROUP, text: "summary" }],
       [mcpName("topic_add"), { kind: "note", text: "x", class: "group_safe" }],
       [mcpName("job_draft"), { destination: "oncall", schedule: "daily" }],
     ] as const) {
@@ -190,7 +190,21 @@ describe("whenMarked: keep, credentials locked (the default sub-option)", () => 
       assert.equal(d.permissionDecision, "deny", tool);
       assert.equal(d.permissionDecisionReason, outflowRefusal("message from someone other than the owner"));
     }
-    // The post path refuses on its own too: nothing reached the group.
+    // Owner decision 2026-12-14: a post isn't refused for the mark; it waits on the owner's card.
+    const post = q.pre(mcpName("post_to_group"), { group: GROUP, text: "summary" }, "o-post");
+    await until(() => h.approvals.pending().length === 1);
+    const [postCard] = h.approvals.pending();
+    assert.equal(postCard?.action.kind, "group_post");
+    assert.equal(postCard?.outsideContent, true);
+    h.approvals.decide(
+      postCard?.approvalId as string,
+      postCard?.actionHash as string,
+      "deny",
+      "chat",
+      "lark:owner",
+    );
+    assert.equal((await post).permissionDecision, "deny");
+    // The post path refuses on its own too: nothing reached the group without the tap.
     const direct = await q.tool("post_to_group", { group: GROUP, text: "summary" });
     assert.equal(direct.isError, true);
     assert.equal(h.chat.sent.filter((s) => s.chatId === GROUP).length, 0);
@@ -206,8 +220,11 @@ describe("whenMarked: keep, credentials locked (the default sub-option)", () => 
     assert.equal((await q.pre(mcpName("reply"), { text: "here" }, "r1")).permissionDecision, "allow");
     await finish(h, q, sid);
     await settle();
-    // The turn's end tells the owner how to send it on.
-    assert.ok(h.chat.texts().some((t) => /\/fushi send <group>/.test(t)));
+    // The turn's end tells the owner what was refused, how to send it on, and that a post goes on a card.
+    assert.ok(
+      h.chat.texts().some((t) => t === outflowLine("message from someone other than the owner", true)),
+      h.chat.texts().join("\n"),
+    );
   });
 
   it("a memory fact the kept session writes takes the owner's tap and carries the mark", async () => {
@@ -234,7 +251,10 @@ describe("whenMarked: keep, credentials locked (the default sub-option)", () => 
 
 describe("whenMarked: keep, credentialsWhenMarked: open", () => {
   it("no restart at the mark: the same process runs on, with the web, the network, grants and credentials", async () => {
-    const { h, notes } = keptWorld({ whenMarked: "keep", credentialsWhenMarked: "open" });
+    const { h, notes } = keptWorld(
+      { whenMarked: "keep", credentialsWhenMarked: "open" },
+      { groups: () => [{ chatId: GROUP, kind: "team" }] },
+    );
     const { q, sid } = await started(h, "e1", dm("read this page"));
     await readPage(q);
     assert.equal(getSession(h.db, sid)?.outsideContent, true);
@@ -254,9 +274,19 @@ describe("whenMarked: keep, credentialsWhenMarked: open", () => {
     assert.equal(q.flagSettings.length, 0, "nothing narrowed live");
     assert.equal(h.sdk.queries.length, 1);
     assert.ok(allowWrite(q).includes(notes));
-    // Outflows are still refused.
-    const post = await q.pre(mcpName("post_to_group"), { group: GROUP, text: "x" }, "p1");
-    assert.equal(post.permissionDecision, "deny");
+    // Outflows still need the owner: a post goes on the owner's card (owner decision 2026-12-14).
+    const post = q.pre(mcpName("post_to_group"), { group: GROUP, text: "x" }, "p1");
+    await until(() => h.approvals.pending().length === 1);
+    const [postCard] = h.approvals.pending();
+    assert.equal(postCard?.action.kind, "group_post");
+    h.approvals.decide(
+      postCard?.approvalId as string,
+      postCard?.actionHash as string,
+      "deny",
+      "chat",
+      "lark:owner",
+    );
+    assert.equal((await post).permissionDecision, "deny");
     await finish(h, q, sid);
     // A later process opens in the kept owner with the credentials open: the clean owner's shape.
     h.mgr.deliver("e1", dm("and now?"));
@@ -299,17 +329,23 @@ describe("the owner rules under keep (owner decision 2026-12-13)", () => {
     }
   });
 
-  it("a restrict session (the default) keeps today's line, and the two rule sets differ only there", async () => {
+  it("a restrict session (the default) keeps today's lines, and the two rule sets differ only there", async () => {
     const { h } = keptWorld();
     const { q } = await started(h, "e1", dm("hi"));
     assert.ok(append(q).includes(BLOCKS));
     assert.ok(append(q).includes(OWNER_RULES));
     const [a, b] = [OWNER_RULES.split("\n"), OWNER_RULES_KEPT.split("\n")];
     assert.equal(a.length, b.length);
+    // The pack rule's reason, and the group post card (owner decision 2026-12-14).
     assert.deepEqual(
       a.flatMap((l, i) => (l === b[i] ? [] : [i])),
-      [a.findIndex((l) => l.startsWith("Your packs:"))],
+      [
+        a.findIndex((l) => l.startsWith("Your packs:")),
+        a.findIndex((l) => l.startsWith("The groups FUSHI is in:")),
+      ],
     );
+    const groups = b.find((l) => l.startsWith("The groups FUSHI is in:")) ?? "";
+    assert.match(groups, /each post goes to the owner on a card that shows the group and the exact text/);
   });
 });
 
@@ -442,12 +478,14 @@ describe("the kept owner in the registry and the Rule of Two", () => {
     assert.equal(profileDef("owner", { outside: false, keep: { credentials: "locked" } }), clean);
   });
 
-  it("only the web is let through: every other outflow is refused or carded as for the tainted owner", () => {
+  it("the web is let through and a post is carded; every other outflow is refused or carded as for the tainted owner", () => {
     for (const tool of ["WebFetch", "WebSearch"]) {
       assert.equal(taintedRefusal(tool, {}, "x", "owner", true), undefined, tool);
       assert.equal(taintedRefusal(tool, {}, "x", "owner")?.decision, "refuse", tool);
     }
-    assert.equal(taintedRefusal(mcpName("post_to_group"), {}, "x", "owner", true)?.decision, "refuse");
+    // Owner decision 2026-12-14: the kept owner's post goes on the owner's card; the tainted owner's is refused.
+    assert.deepEqual(taintedRefusal(mcpName("post_to_group"), {}, "x", "owner", true), { decision: "card" });
+    assert.equal(taintedRefusal(mcpName("post_to_group"), {}, "x", "owner")?.decision, "refuse");
     assert.equal(
       taintedRefusal(mcpName("topic_add"), { class: "group_safe" }, "x", "owner", true)?.decision,
       "refuse",

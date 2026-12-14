@@ -456,9 +456,12 @@ describe("post_only: outbound", () => {
       assert.ok(r.ok, `${group}: ${r.ok ? "" : r.reason}`);
     }
     const none = await s.ownerTurn().post({ group: "payments", text: "hi" });
+    // Owner decision 2026-12-15: a session's refusal lists allowed groups by ID, never by their names.
     assert.ok(
-      !none.ok && /not an allowlisted group; allowlisted: .*"test group" \(test-group\)/.test(none.reason),
+      !none.ok && none.reason.includes(`not an allowlisted group; allowlisted: `),
+      none.ok ? "" : none.reason,
     );
+    assert.ok(!none.ok && none.reason.includes(ANNOUNCE) && !/test group|test-group/.test(none.reason));
   });
 
   it("the post still passes the group reply checks", async () => {

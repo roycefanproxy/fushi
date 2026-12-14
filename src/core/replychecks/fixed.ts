@@ -23,11 +23,11 @@ export const FIXED_LINES = {
     "This conversation read outside content. What still works here: your pack tools for metrics, alerts, company tools, code and docs, and reading your team's doc pages. What changed: no web, no shell network, no folder grants, no config, pack or skill changes, and nothing it writes goes to a group on its own. For a clean chat, send `/fushi new`; for a broken tool FUSHI diagnosed, `/fushi fix <tool>`.",
   /**
    * The same line when the conversation keeps its capabilities once marked (owner decision 2026-12-13, the
-   * owner's `sessions.ownerDm.whenMarked: keep`): what it keeps, then what still needs the owner. No restart
-   * message, and nothing filled in: `<group>` is written as is.
+   * owner's `sessions.ownerDm.whenMarked: keep`): what it keeps, then what still needs the owner (a post to a
+   * group on a card, owner decision 2026-12-14). No restart message, and nothing filled in.
    */
   markNoticeKept:
-    "This conversation read outside content. It keeps the web, the shell network and your folder grants. Outgoing actions still need you: to post one of FUSHI's messages to a group, reply to it with `/fushi send <group>`; research questions it writes, memory writes, risky tools and config, pack or skill changes ask you on a card first. For a clean chat, send `/fushi new`.",
+    "This conversation read outside content. It keeps the web, the shell network and your folder grants. Outgoing actions still need you: a post to a group, research questions it writes, memory writes, risky tools and config, pack or skill changes ask you on a card first. For a clean chat, send `/fushi new`.",
   /** A quote-reply to a message from before the last `/fushi new`: routed without it (the router). */
   quoteBeforeNew:
     "You replied to a message from before /fushi new; I started fresh without it. Say what you need from it.",

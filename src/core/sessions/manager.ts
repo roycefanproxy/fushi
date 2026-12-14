@@ -104,6 +104,7 @@ import { readHead } from "../workspace/head.ts";
 import { describeToolCall, isBookkeeping } from "./activity.ts";
 import { cardFromRegistry } from "./card.ts";
 import { sessionFacts } from "./detail.ts";
+import { postsOnCardFor } from "./group-post.ts";
 import { Guard } from "./guard.ts";
 import type { LeftoverGroup } from "./leftovers.ts";
 import { auditFollowup, auditTurn, turnCost } from "./manager-audit.ts";
@@ -234,6 +235,9 @@ const HINTLESS_TOOLS: ReadonlySet<string> = new Set(
   ["service_lookup", "reply", "post_to_group", "session_note"].map((t) => `mcp__fushi__${t}`),
 );
 
+/** Notes at most that wait for the owner DM's main conversation's next turn (`noteMain`). */
+export const MAIN_NOTES_MAX = 10;
+
 /** How long the restart at the mark waits for the runtime to stop the session's tasks before the kill. */
 const TASK_STOP_WAIT_MS = 3_000;
 
@@ -248,6 +252,8 @@ export class SessionManager implements SessionsForRouter {
   /** This persona's part of every run tag (src/core/process/tree.ts `runScope`). */
   readonly #scope: string;
   readonly #live = new Map<string, Live>();
+  /** Notes waiting for the owner DM's main conversation's next turn (`noteMain`). */
+  readonly #mainNotes: string[] = [];
   /** Sweeps of what sessions' processes left whose SIGKILL pass is still due (`#track`). */
   readonly #sweeps = new Set<Promise<unknown>>();
   /** Runs whose whole sweep finished: nothing of theirs is left to sweep again. */
@@ -317,6 +323,7 @@ export class SessionManager implements SessionsForRouter {
       ...(options.userLevel ? { userLevel: options.userLevel } : {}),
       audit: options.audit,
       ...(options.groups ? { groups: options.groups } : {}),
+      ...(options.groupList ? { groupList: options.groupList } : {}),
       ...(options.stickerKnown ? { stickerKnown: options.stickerKnown } : {}),
       ...(options.stickersOff ? { stickersOff: options.stickersOff } : {}),
       ...(options.stickers
@@ -1040,6 +1047,19 @@ export class SessionManager implements SessionsForRouter {
   addNote(sessionId: string, note: string): void {
     const live = this.#live.get(sessionId);
     if (live) live.notes.push(note);
+  }
+
+  /**
+   * A note for the owner DM's main conversation (owner decision 2026-12-14): fushid's fixed line about a group
+   * FUSHI was added to, or the owner allowed, ignored or left (./groups.ts `groupNote`), which the main
+   * conversation's next turn carries in its header, never as a chat message. Whichever session takes that
+   * turn gets every note waiting (a conversation `/fushi new` started included); at most MAIN_NOTES_MAX
+   * wait (the oldest dropped), and a restart of fushid forgets them: `groups_list` still answers.
+   */
+  noteMain(note: string): void {
+    this.#mainNotes.push(note);
+    if (this.#mainNotes.length > MAIN_NOTES_MAX)
+      this.#mainNotes.splice(0, this.#mainNotes.length - MAIN_NOTES_MAX);
   }
 
   /**
@@ -1973,6 +1993,10 @@ export class SessionManager implements SessionsForRouter {
     // its own thread, by label only, told again when the set changes. A message here isn't forwarded to one.
     const coding = this.#codingThreadsNote(live, row);
     if (coding) live.notes.push(coding);
+    // Owner decision 2026-12-14: what changed for the groups FUSHI is in since the main conversation's last
+    // turn (`noteMain`), fushid's own lines: they don't mark it.
+    if (this.#mainNotes.length > 0 && this.#isMainConversation(row))
+      live.notes.push(...this.#mainNotes.splice(0));
     const topicNote = this.#o.topics?.turnNote(row.sessionId, row.episodeId, row.profile);
     if (topicNote) {
       live.notes.push(topicNote);
@@ -1995,13 +2019,18 @@ export class SessionManager implements SessionsForRouter {
     return { notes, card };
   }
 
+  /** An owner session of the DM's main conversation, not a job run's (owner decision 2026-12-13). */
+  #isMainConversation(row: SessionRow): boolean {
+    if (row.profile !== "owner" || row.jobId !== undefined) return false;
+    return getEpisode(this.#o.db, row.episodeId)?.conversation === "main";
+  }
+
   /**
    * The note naming the coding sessions open in the owner's DM, for its main conversation's turn: when the
    * set changed since the session was last told (labels only, as a group's other threads are named).
    */
   #codingThreadsNote(live: Live, row: SessionRow): string | undefined {
-    if (row.profile !== "owner" || row.jobId !== undefined) return undefined;
-    if (getEpisode(this.#o.db, row.episodeId)?.conversation !== "main") return undefined;
+    if (!this.#isMainConversation(row)) return undefined;
     const open = this.#o.db
       .prepare(
         "SELECT episode_id, label FROM episodes WHERE chat_id = ? AND origin = 'coding' AND status = 'open' ORDER BY created_at",
@@ -2062,6 +2091,8 @@ export class SessionManager implements SessionsForRouter {
         getSession(this.#o.db, row.sessionId)?.outsideSources[0],
       // Safeguards §2.5: the links a marked session's DM reply may keep (what the conversation knows).
       readUrls: () => this.#links.keys(row.sessionId),
+      // Owner decision 2026-12-14: under keep a post goes on the owner's card, never refused for the mark.
+      ...(postsOnCardFor(this.#o, row, this.#live.get(row.sessionId)?.job) ? { postsOnCard: true } : {}),
       ...(last?.scheduled
         ? {
             scheduled: {

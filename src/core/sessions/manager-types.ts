@@ -43,6 +43,7 @@ import type { Secrets } from "../secrets/file.ts";
 import type { StickerUpdates } from "../stickers/update.ts";
 import type { TopicLinker } from "../topics/linker.ts";
 import type { Workspace } from "../workspace/workspace.ts";
+import type { GroupEntry } from "./groups.ts";
 import type { Guard } from "./guard.ts";
 import type { LeftoverGroup } from "./leftovers.ts";
 import type { PersonaMemory } from "./memory.ts";
@@ -429,6 +430,11 @@ export interface SessionManagerOptions {
   };
   /** Allowlisted groups an owner session may post to (`post_to_group`), with their names where known. */
   groups?: () => ReadonlyArray<{ chatId: string; name?: string; handle?: string; kind?: string }>;
+  /**
+   * Every group FUSHI knows of, from its own records, with its status (owner decision 2026-12-14,
+   * ./groups.ts): `groups_list`'s answer, and the reason a post to one that isn't allowed is refused.
+   */
+  groupList?: () => readonly GroupEntry[];
   /** Whether a sticker reference is in the sticker library. */
   stickerKnown?: (ref: string) => boolean;
   /** `/fushi stickers off` (T18). */

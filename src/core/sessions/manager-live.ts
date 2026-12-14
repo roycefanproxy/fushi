@@ -30,6 +30,8 @@ import type { TrustedPlaces } from "../risk/trust.ts";
 import type { StickerUpdateInput } from "../stickers/update.ts";
 import { FETCH_ERROR_SHOWN, type WorkspaceScope } from "../workspace/workspace.ts";
 import { expandPaths, type FileScope } from "./fspaths.ts";
+import { groupPostHold, postsOnCardFor } from "./group-post.ts";
+import { GROUP_NAMES, groupsListing } from "./groups.ts";
 import type { Guard, GuardOptions, PublishHold } from "./guard.ts";
 import { chatHistory, sendImage, viewImage } from "./manager-chat.ts";
 import { CONFIG_REQUEST, configKey, configPinned, configRefusal, configRequest } from "./manager-config.ts";
@@ -180,17 +182,51 @@ export function fushiToolsFor(
   // Safeguards §4: the owner's taint per pack tool (`sessions.taint`, read at start), for this profile.
   const taintTools = o.persona.sessions.taint?.tools;
   const taintOf = (spec: ToolSpec) => toolTaint(taintTools, o.packOf?.(spec.name), spec, profile);
+  // Owner decision 2026-12-14: under the owner's `sessions.ownerDm.whenMarked: keep` every post of this DM
+  // session goes to the owner on a card (./group-post.ts).
+  const postsOnCard = postsOnCardFor(o, row, job);
   return {
     profile,
     toolFailed: (tool, err) => toolFailed(o, live(), tool, err),
     ...(o.packOf ? { packOf: o.packOf } : {}),
     ...(taintTools ? { taintOf } : {}),
     reply: (a) => calls.reply(live(), a),
+    // The groups FUSHI is in, from its own records (owner decision 2026-12-14). An allowed group's name is
+    // its members' words (owner decision 2026-12-15): a list that shows one marks the session before it
+    // returns.
+    ...(has("groups_list") && o.groupList
+      ? {
+          groupsList: () => {
+            const list = groupsListing((o.groupList as NonNullable<typeof o.groupList>)(), postsOnCard);
+            if (list.names) markCarried(o, live(), [GROUP_NAMES]);
+            return list.text;
+          },
+        }
+      : {}),
+    ...(postsOnCard ? { postOnCard: true } : {}),
     ...(has("post_to_group")
       ? {
           post: (a: PostRequest) => {
             const l = live();
             if (!l.turn) return Promise.resolve({ ok: false as const, reason: "no turn is running" });
+            // Owner decision 2026-12-14: a kept DM session's post runs only as the card the owner tapped
+            // showed it (the guard pinned it), once, and is sent exactly so.
+            if (postsOnCard) {
+              if (!l.approvedPosts?.delete(postKey(a))) {
+                o.audit.write({
+                  actor: row.sessionId,
+                  kind: "reply.blocked",
+                  decision: "refused",
+                  reason: "post-card",
+                  refs: { chatId: row.chatId },
+                });
+                return Promise.resolve({
+                  ok: false as const,
+                  reason: "a post to a group goes to the owner on a card first; it posts only on their tap",
+                });
+              }
+              return l.turn.out.postApproved(a);
+            }
             // T14: a post from a session that read owner-only or restricted knowledge needs the owner's
             // approval of this exact call (the guard held it). Every other post goes with no card (the Rule
             // of Two, safeguards §2.4): the reply path refuses it from a tainted session.
@@ -653,6 +689,8 @@ export function guardFor(
   const def = profileDef(profile);
   const defNow = () => profileDef(profile, markOf(live()));
   const has = (tool: string) => offers(profile, tool);
+  // Owner decision 2026-12-14: a kept DM session's posts go on the owner's card (./group-post.ts).
+  const postsOnCard = postsOnCardFor(o, row, job);
   // The tools a call may use, for the session's mark now: one set per variant.
   const allowedSets = new Map<string, ReadonlySet<string>>();
   const allowed = (): ReadonlySet<string> => {
@@ -775,14 +813,18 @@ export function guardFor(
             const source = l.integrity.sources[0];
             // Safeguards §5: a tainted session's own research questions are `card`, not refused: the call
             // goes on, and the tool puts them on the owner's card.
-            // The owner's `keep` (owner decision 2026-12-13): the web is no longer refused; every other
-            // outflow is, as for the tainted owner.
+            // The owner's `keep` (owner decision 2026-12-13): the web is no longer refused; and a post to a
+            // group is `card` (owner decision 2026-12-14): the guard's `pinned` hook below puts it on the
+            // owner's card. Every other outflow is refused, as for the tainted owner.
             const c = outflowsRefused(def, l.integrity.outside)
               ? taintedRefusal(tool, input, source, profile, l.keep !== undefined)
               : undefined;
-            // Only `research` may be carded; any other decision but a refusal is refused (fail closed).
+            // Only `research`, and a kept session's post, may be carded; any other decision but a refusal is
+            // refused (fail closed).
             const t =
-              c === undefined || (c.decision === "card" && tool === mcpName("research"))
+              c === undefined ||
+              (c.decision === "card" &&
+                (tool === mcpName("research") || (tool === mcpName("post_to_group") && postsOnCard)))
                 ? undefined
                 : c.decision === "refuse"
                   ? c
@@ -838,19 +880,23 @@ export function guardFor(
           },
         }
       : {}),
-    // A `skills_request` or `config_request` change: its card and the input it pins, as publish.
+    // A `skills_request` or `config_request` change: its card and the input it pins, as publish. And a kept DM
+    // session's post to a group (owner decision 2026-12-14): checked, then on the owner's card, marked or not.
     ...((has("skills_request") && o.skillRequests) ||
     (has("config_request") && o.configRequests) ||
-    (has("pack_request") && o.packRequests)
+    (has("pack_request") && o.packRequests) ||
+    postsOnCard
       ? {
           pinned: (tool: string, input: Record<string, unknown>) =>
-            tool === SKILLS_REQUEST && has("skills_request") && o.skillRequests
-              ? skillsPinned(o, input)
-              : tool === CONFIG_REQUEST && has("config_request") && o.configRequests
-                ? configPinned(o, input)
-                : tool === PACK_REQUEST && has("pack_request") && o.packRequests
-                  ? packPinned(o, input)
-                  : undefined,
+            tool === mcpName("post_to_group") && postsOnCard
+              ? groupPostHold(o, live(), row, input)
+              : tool === SKILLS_REQUEST && has("skills_request") && o.skillRequests
+                ? skillsPinned(o, input)
+                : tool === CONFIG_REQUEST && has("config_request") && o.configRequests
+                  ? configPinned(o, input)
+                  : tool === PACK_REQUEST && has("pack_request") && o.packRequests
+                    ? packPinned(o, input)
+                    : undefined,
         }
       : {}),
     // Safeguards §2.3: only a coding session whose reads aren't restricted gets publish cards. Synchronous for

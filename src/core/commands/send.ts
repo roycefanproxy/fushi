@@ -15,8 +15,10 @@ import type { OutboundMessage } from "../adapter/contract.ts";
 import { type Db, getSession, outboxSentMessage } from "../registry/index.ts";
 import { secretCheck } from "../replychecks/checks.ts";
 import { joinedText, mapText, strictText } from "../replychecks/fields.ts";
-import { stripLinkQueries } from "../replychecks/links.ts";
+import { normaliseForward } from "../replychecks/normalise.ts";
 import { findGroup, type PostGroup } from "../replychecks/path.ts";
+
+export { normaliseForward };
 
 /**
  * The forward's message: the quoted one's form, every text field normalised; an image (safeguards §2.8) as
@@ -40,27 +42,6 @@ export interface ForwardOptions {
     chatId: string,
     message: ForwardMessage,
   ) => Promise<{ ok: true; messageId?: string } | { ok: false; reason: string }>;
-}
-
-/** Unicode format characters (zero-width spaces and joiners, bidi controls, tag characters) and variation selectors. */
-const INVISIBLE = /\p{Cf}|\p{Variation_Selector}/gu;
-/** Unicode spaces other than the plain one, and the line and paragraph separators. */
-const SPACES = /[\p{Zs}]/gu;
-const LINE_BREAKS = /\u2028|\u2029/g;
-/** A markdown link: its text and its http(s) target. */
-const MD_LINK = /\[([^\]\n]*)\]\((https?:\/\/[^\s)]+)\)/g;
-
-/**
- * A forwarded text as it goes out: invisible characters removed, every Unicode space a plain space, a
- * markdown link whose text isn't its URL shown as `text (URL)`, then link query strings and fragments
- * stripped. Nothing else changes. Pure.
- */
-export function normaliseForward(text: string, extraLinks?: (text: string) => readonly string[]): string {
-  const plain = text.replace(INVISIBLE, "").replace(SPACES, " ").replace(LINE_BREAKS, "\n");
-  const shown = plain.replace(MD_LINK, (_whole, label: string, url: string) =>
-    label.trim() === "" || label.trim() === url ? url : `${label} (${url})`,
-  );
-  return stripLinkQueries(shown, extraLinks).text;
 }
 
 /** The forward: the quoted message's form and every text field, normalised (never a `mention`). */

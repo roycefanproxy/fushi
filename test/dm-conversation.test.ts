@@ -14,9 +14,10 @@ import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import type { ResolvedRepo } from "../src/core/config/schema.ts";
-import { getEpisode, getSession, setChatFloor } from "../src/core/registry/index.ts";
+import { aclSchema, type ResolvedRepo } from "../src/core/config/schema.ts";
+import { type GroupRow, getEpisode, getSession, setChatFloor } from "../src/core/registry/index.ts";
 import { fixedText } from "../src/core/replychecks/fixed.ts";
+import { type GroupEntry, groupEntries, groupNote } from "../src/core/sessions/groups.ts";
 import {
   check,
   type LogEntry,
@@ -24,8 +25,27 @@ import {
   type ModelMode,
   seedEpisode,
   World,
+  type WorldOptions,
 } from "./support/conversation-world.ts";
 import { DM, OWNER } from "./support/sessions-world.ts";
+
+/** The group of the 2026-12-14 replay, allowed as team with the short name `alpha`. */
+const TEAM = "lark:oc_team";
+const GROUPS_ACL = aclSchema(["lark"]).parse({
+  owner: { id: OWNER, tenantId: "lark:tenant" },
+  chats: [{ id: TEAM, kind: "team", mode: "mention", answer: "everyone", handle: "alpha" }],
+});
+const groupRow = (chatId: string, name: string, status: GroupRow["status"]): GroupRow => ({
+  chatId,
+  status,
+  name,
+  addedBy: undefined,
+  addedAt: "2026-12-14T15:55:23.000Z",
+  outsideMembers: 0,
+  updatedAt: "2026-12-14T15:55:33.000Z",
+  decidedBy: undefined,
+});
+const DOC_LINK = "https://docs.example.org/d/AbC123";
 
 /** The invariants hold, and the DM never asked the routing model. */
 function holds(w: World): void {
@@ -70,8 +90,14 @@ function codingRepo(): { repo: ResolvedRepo; home: string; root: string } {
 
 for (const mode of MODEL_MODES) {
   describe(`the owner's DM is one conversation (routing model: ${mode})`, () => {
-    const world = (o: { whenMarked?: "restrict" | "keep"; repos?: ResolvedRepo[]; home?: string } = {}) =>
-      new World({ mode: mode as ModelMode, ...o });
+    const world = (
+      o: {
+        whenMarked?: "restrict" | "keep";
+        repos?: ResolvedRepo[];
+        home?: string;
+        groups?: NonNullable<WorldOptions["groups"]>;
+      } = {},
+    ) => new World({ mode: mode as ModelMode, ...o });
 
     it("replays 2026-12-13 09:39–10:04: twelve messages of one discussion stay in one conversation", async () => {
       const w = world();
@@ -285,6 +311,51 @@ for (const mode of MODEL_MODES) {
       );
       const answer = ctx.findIndex((x) => x.startsWith("F: "));
       assert.ok(followup > 0 && followup < answer, ctx.join("\n"));
+    });
+
+    it("replays 2026-12-14 15:55–15:56: a group allowed a minute before, then 'tell the group…' posts on the owner's tap", async () => {
+      // The live config is keep. 15:55:23 FUSHI was added to the group, 15:55:33 the owner tapped allow_team:
+      // fushid's lines for the DM's main conversation, as the owner commands send them (src/daemon/compose.ts).
+      const groups = { acl: GROUPS_ACL, rows: [groupRow(TEAM, "Team Alpha", "allowed")] };
+      const w = world({ whenMarked: "keep", groups });
+      const alpha = groupEntries(groups.acl, groups.rows)[0] as GroupEntry;
+      w.h.mgr.noteMain(groupNote("added", { ...alpha, status: "undecided" }, true));
+      w.h.mgr.noteMain(groupNote("allowed", alpha, true));
+      // 15:56: the owner asks; the conversation has read outside content (a page), as the live one had.
+      const text = `The doc was updated: ${DOC_LINK}`;
+      const ask = await w.owner(`tell the group that doc was updated ${DOC_LINK}`, {
+        plan: { mark: true, post: { group: "Team Alpha", text } },
+        wait: false,
+      });
+      // One card: the group and the exact text, saying first that the chat read outside content.
+      await w.until(() => w.h.approvals.pending().length === 1);
+      const [card] = w.h.approvals.pending();
+      assert.equal(card?.action.kind, "group_post");
+      assert.equal(card?.action.detail, `To: "Team Alpha" (short name alpha)\n\n${text}`);
+      assert.equal(card?.outsideContent, true);
+      assert.equal(w.log.filter((e) => e.kind === "group").length, 0, "nothing posted before the tap");
+      w.h.approvals.decide(card?.approvalId as string, card?.actionHash as string, "approve", "chat", OWNER);
+      await w.quiet();
+      // The tap posted exactly the card's text to that group, once, and the session answered the owner.
+      assert.deepEqual(w.brain.posts, [`posted ${JSON.stringify({ group: TEAM, text })}`]);
+      assert.deepEqual(
+        w.log.flatMap((e) => (e.kind === "group" ? [[e.chatId, e.text]] : [])),
+        [[TEAM, text]],
+      );
+      holds(w);
+      // Its context: both of fushid's lines, and the listing it checked before posting.
+      const ctx = w.brain.chains.get(w.landed(ask)?.chain as string) ?? [];
+      const turn = ctx.find((x) => x.startsWith("U: ") && x.includes(ask.tag)) ?? "";
+      assert.ok(turn.includes(`[fushid] ${groupNote("allowed", alpha, true)}`), turn);
+      assert.ok(turn.includes(`FUSHI was just added to a group (${TEAM})`), turn);
+      assert.ok(!turn.includes("Team Alpha") && !turn.includes("alpha"), "the notes name no group");
+      assert.ok(
+        ctx.some(
+          (x) => x.startsWith("T: ") && x.includes(`${TEAM} · "Team Alpha" (short name alpha) · allowed`),
+        ),
+        ctx.join("\n"),
+      );
+      assert.ok(!ctx.some((x) => /can't post|outside-content block/.test(x)));
     });
 
     it("a pending approval card plus an unrelated message: the card stays, the message waits for it, then joins", async () => {

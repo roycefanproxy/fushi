@@ -161,7 +161,8 @@ const WEB_COMMANDS = new Set(["curl", "wget", "http", "https", "xh", "lynx", "w3
  *   - `local`: fushid's fixed text (`send_image`'s "sent"), the session's own words read back, or pack docs (`knowledge_*`, decision:
  *     docs bundled with a pack are trusted); an approval's ID; FUSHI's own state (`workspace`, whose one
  *     line from outside, a failed fetch's error, marks it in the tool itself);
- *   - `self`: the tool marks the session itself by what it returns, before it returns (`recall` and
+ *   - `self`: the tool marks the session itself by what it returns, before it returns (`groups_list` by the
+ *     group names it shows; `recall` and
  *     `person_info` by the marks the facts and notes carry; `chat_history`, `view_image` by each message's
  *     sender and FUSHI's lines by their author session; the topic tools by titles and entries;
  *     `forget`, `undo`, `tidy` by the facts they show);
@@ -172,6 +173,10 @@ const WEB_COMMANDS = new Set(["curl", "wget", "http", "https", "xh", "lynx", "w3
 export const FUSHI_RESULTS: Readonly<Record<string, "local" | "self" | "outside">> = {
   reply: "local",
   post_to_group: "local",
+  // The groups FUSHI is in (owner decision 2026-12-14): its own records. An allowed group's name and short
+  // name are its members' words (owner decision 2026-12-15): the tool marks the session when it shows one
+  // (src/core/sessions/groups.ts); the rest is IDs and statuses.
+  groups_list: "self",
   remember: "self",
   recall: "self",
   person_info: "self",

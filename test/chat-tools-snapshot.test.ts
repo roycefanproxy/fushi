@@ -135,11 +135,13 @@ const OWN_ANSWERS: Record<string, (mode: Exclude<Mode, "throws">) => unknown> = 
   whoIs: (m) => `who is (${m})`,
   workspaceView: (m) => `workspace (${m})`,
   misrouted: (m) => `misrouted (${m})`,
+  groupsList: (m) => `groups (${m})`,
   forget: (m) => (m === "refused" ? { ...ANSWERS.refused, candidates: [FACT, LONG] } : ANSWERS[m]),
 };
 
 const OPTIONAL = [
   "post",
+  "groupsList",
   "remember",
   "rememberPerson",
   "recall",
@@ -190,6 +192,8 @@ interface Wiring {
   wired: "all" | "core" | "bare";
   /** Implementations left out of `all`. */
   without?: readonly string[];
+  /** Every post goes on the owner's card (the owner's keep, owner decision 2026-12-14). */
+  postOnCard?: boolean;
 }
 
 /** fushid's tools options with stubs answering in `mode`, logging each call into `calls`. */
@@ -215,6 +219,7 @@ function options(w: Wiring, mode: Mode, calls: Call[], failed: string[][]): Fush
     manifest: MANIFEST,
     runManifest: stub("runManifest"),
     ...(w.jobRun ? { jobRun: true } : {}),
+    ...(w.postOnCard ? { postOnCard: true } : {}),
   });
   if (w.wired === "bare") return o as unknown as FushiToolsOptions;
   for (const k of OPTIONAL) if (!w.without?.includes(k)) o[k] = stub(k);
@@ -342,6 +347,10 @@ const CASES: ReadonlyArray<[string, Wiring]> = PROFILE_IDS.flatMap(
     [`${profile} job run`, { profile, jobRun: true, wired: "all" }],
     [`${profile} core topics`, { profile, wired: "core" }],
     [`${profile} bare`, { profile, wired: "bare" }],
+    // Owner decision 2026-12-14: under keep, `post_to_group` says every post goes on the owner's card.
+    ...(profile === "owner"
+      ? [[`${profile} keep`, { profile, wired: "all", postOnCard: true }] as [string, Wiring]]
+      : []),
   ],
 );
 

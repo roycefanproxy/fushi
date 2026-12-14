@@ -77,6 +77,7 @@ import {
   upsertGroup,
 } from "../registry/index.ts";
 import { describeSchedule, slotLabel } from "../scheduler/cron.ts";
+import type { GroupEvent } from "../sessions/groups.ts";
 import { Serial } from "../util/serial.ts";
 import { hhmm } from "../util/time.ts";
 import { every } from "../util/timers.ts";
@@ -227,6 +228,12 @@ export interface OwnerCommandsOptions {
   repos?: { command(args: readonly string[], by: string): Promise<string> };
   /** After an ACL change the writer made (the alert poll: a group polled now starts from now). */
   aclChanged?: () => void;
+  /**
+   * FUSHI was added to a group, or the owner allowed, ignored or left one (owner decision 2026-12-14): the owner
+   * DM's main conversation is told in one fixed line (src/core/sessions/groups.ts `groupNote`), after the
+   * groups table and the ACL hold the change.
+   */
+  groupChanged?: (chatId: string, event: GroupEvent) => void;
   /** Skills and packs: `/fushi skills …` (the lock, pins, pending updates). */
   skills?: { command(args: readonly string[], by: string): Promise<string | string[]> };
   /** Write grants: `/fushi grants` lists the folders owner sessions may write, `revoke <n>` takes one back. */
@@ -1624,6 +1631,7 @@ export class OwnerCommandHandler implements OwnerCommands {
       ...(i.event.addedBy ? { addedBy: i.event.addedBy } : {}),
       at,
     });
+    this.#o.groupChanged?.(chatId, "added");
     if (!i.metadata) {
       await this.#say(
         `FUSHI was added to a group, but its details couldn't be read${i.error ? ` (${i.error.slice(0, 200)})` : ""}. Nothing was posted there. \`/fushi groups\` brings its card once they can be read.`,
@@ -2112,6 +2120,7 @@ export class OwnerCommandHandler implements OwnerCommands {
     if (!r.ok) return { outcome: "refused", refs: { chatId } };
     upsertGroup(this.#o.db, { chatId, status: "ignored", at: this.#now() });
     setGroupStatus(this.#o.db, chatId, "ignored", c.event.senderId, this.#now());
+    this.#o.groupChanged?.(chatId, "ignored");
     const place = await this.#place(chatId);
     const n = commandList(this.#o.db, "groups").indexOf(chatId) + 1;
     await this.#say(
@@ -2149,6 +2158,7 @@ export class OwnerCommandHandler implements OwnerCommands {
         upsertGroup(this.#o.db, { chatId, status: "allowed", outsideMembers: outside, at });
       } catch {}
     }
+    this.#o.groupChanged?.(chatId, "allowed");
     return { ok: true, outside, ...(handle ? { handle } : {}) };
   }
 
@@ -2628,6 +2638,7 @@ export class OwnerCommandHandler implements OwnerCommands {
     if (membership === "left") {
       upsertGroup(this.#o.db, { chatId, status: "left", at });
       setGroupStatus(this.#o.db, chatId, "left", "fushid", at);
+      this.#o.groupChanged?.(chatId, "left");
       this.#o.audit.write({
         actor: i.by,
         kind: "group.setup",
@@ -2717,6 +2728,7 @@ export class OwnerCommandHandler implements OwnerCommands {
       }
       upsertGroup(this.#o.db, { chatId, status: "ignored", at });
       setGroupStatus(this.#o.db, chatId, "ignored", i.by, at);
+      this.#o.groupChanged?.(chatId, "ignored");
       this.#o.audit.write({
         actor: i.by,
         kind: "group.setup",
@@ -2740,6 +2752,7 @@ export class OwnerCommandHandler implements OwnerCommands {
       }
       upsertGroup(this.#o.db, { chatId, status: "left", at });
       setGroupStatus(this.#o.db, chatId, "left", i.by, at);
+      this.#o.groupChanged?.(chatId, "left");
       this.#o.audit.write({
         actor: i.by,
         kind: "chat.bot_removed",

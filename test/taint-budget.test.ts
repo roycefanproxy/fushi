@@ -898,7 +898,11 @@ describe("taint budget 5: Trust this, the owner vouches for an image or file the
     const next = await nextTurn(w.h, "e1", dm("now post it"));
     assert.equal(next.options.resume, "sdk-e1");
     assert.ok(!denied(next), "credentials back");
-    assert.match(promptText(next), /posting works, and nothing is held back for outside content/);
+    // Owner decision 2026-12-14: under keep a post still goes on the owner's card, clean or not.
+    assert.match(
+      promptText(next),
+      /nothing is held back for outside content any more \(a post to a group still goes to the owner on a card first\)/,
+    );
     await finish(w.h, next, sid);
     await w.settled();
   });

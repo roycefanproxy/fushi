@@ -19,6 +19,7 @@ import {
   outboxSentMessage,
   type SessionProfile,
 } from "../registry/index.ts";
+import { type GroupEntry, notAllowedReason } from "../sessions/groups.ts";
 import { chatStyle, offers, profileDef } from "../sessions/profile-registry.ts";
 import { outflowLine, outflowRefusal } from "../sessions/ruleoftwo.ts";
 import {
@@ -39,6 +40,7 @@ import {
 } from "./fields.ts";
 import { FIXED_LINES, type FixedText, fixedText } from "./fixed.ts";
 import { HELD_NOTE, heldLinks, STRIPPED_NOTE, stripLinkQueries } from "./links.ts";
+import { normaliseForward } from "./normalise.ts";
 import type { ChatPort } from "./port.ts";
 import type { SessionReads } from "./reads.ts";
 
@@ -133,6 +135,11 @@ export interface TurnInfo {
   /** The first thing that marked the session (`outside`), for the refusal's words. */
   outsideSource?: () => string | undefined;
   /**
+   * Every post goes to the owner on a card first (the owner's `sessions.ownerDm.whenMarked: keep`, owner
+   * decision 2026-12-14): the turn's line about a refused outflow says so.
+   */
+  postsOnCard?: boolean;
+  /**
    * The URLs the session read (safeguards §2.5): the owner's own typed ones and the pages it fetched, as
    * `linkKey` gives them. A marked session's DM reply keeps only links to these; any other is defanged.
    */
@@ -154,10 +161,16 @@ export interface PostGroup {
   kind?: string;
 }
 
-/** The allowlisted group `want` names: by ID, handle or exact name; else a unique part of a name. */
+/**
+ * The allowlisted group `want` names: by ID, handle or exact name; else a unique part of a name. `label` names
+ * a group in the refusal (by default its name and short name, for the owner; a session's refusal names it by
+ * its ID, owner decision 2026-12-15).
+ */
 export function findGroup(
   groups: readonly PostGroup[],
   want0: string,
+  label: (g: PostGroup) => string = (g) =>
+    `${g.name ? `"${g.name}"` : g.chatId}${g.handle ? ` (${g.handle})` : ""}`,
 ): { ok: true; group: PostGroup } | { ok: false; reason: string } {
   const want = want0.trim().replace(/^["'“”]|["'“”]$/g, "");
   const lower = want.toLowerCase();
@@ -166,8 +179,7 @@ export function findGroup(
   );
   const partial = lower === "" ? [] : groups.filter((g) => g.name?.toLowerCase().includes(lower));
   const found = exact.length > 0 ? exact : partial;
-  const listOf = (gs: readonly PostGroup[]) =>
-    gs.map((g) => `${g.name ? `"${g.name}"` : g.chatId}${g.handle ? ` (${g.handle})` : ""}`).join(", ");
+  const listOf = (gs: readonly PostGroup[]) => gs.map(label).join(", ");
   if (found.length > 1)
     return { ok: false, reason: `"${want}" matches more than one group: ${listOf(found)}; name one` };
   const group = found[0];
@@ -208,6 +220,8 @@ export interface ReplyPathOptions {
   audit: Pick<AuditLog, "write">;
   /** Allowlisted groups an owner session may post to, with their names where known. */
   groups?: () => ReadonlyArray<{ chatId: string; name?: string; handle?: string; kind?: string }>;
+  /** Every group FUSHI knows of, with its status: why a post to one that isn't allowed is refused. */
+  groupList?: () => readonly GroupEntry[];
   stickerKnown?: (ref: string) => boolean;
   /** `/fushi stickers off` (T18). */
   stickersOff?: () => boolean;
@@ -469,7 +483,8 @@ export class TurnOut {
    * the refusal tells it to write the text as a reply, and the turn ends with fushid's line about `/fushi
    * send`. A blocked post counts toward the turn's rewrites; past them the owner is told it wasn't posted.
    * Posted, the owner's DM gets fushid's line, and for a card the same card after it, so the owner sees
-   * exactly what went out.
+   * exactly what went out. Under the owner's `sessions.ownerDm.whenMarked: keep` a post goes through
+   * `preparePost` and the owner's card instead, then `postApproved` (owner decision 2026-12-14).
    */
   async post(req: PostRequest): Promise<ReplyOutcome> {
     const refused = this.#refusedNow();
@@ -482,7 +497,79 @@ export class TurnOut {
       this.refusedOutflow();
       return { ok: false, reason: outflowRefusal(this.info.outsideSource?.()) };
     }
-    const found = findGroup(this.#o.groups?.() ?? [], req.group);
+    const checked = await this.#checkedPost(req, false);
+    if (!checked.ok) return checked;
+    return this.#sendPost(checked.group, checked.message, this.#origin());
+  }
+
+  /**
+   * A post to a group checked and built exactly as it would go out, nothing sent: what the owner's card
+   * shows under `sessions.ownerDm.whenMarked: keep`, where every group post, marked or clean, goes to the
+   * owner on a card first (owner decision 2026-12-14). The same checks as `post`, in the same order (the
+   * owner's own instruction in this turn, an allowlisted group, the form, the platform's limit, the group
+   * reply checks over every field, each block counted toward the turn's rewrites), and the link rules of the
+   * session's DM replies: queries and fragments stripped, and once the session read outside content every
+   * link but one the conversation knows defanged (safeguards §2.5), with code held like the rest, and the
+   * text normalised as `/fushi send` normalises a forward (nothing the owner can't see on the card). Not
+   * refused for the mark: the owner's tap is the boundary.
+   */
+  async preparePost(
+    req: PostRequest,
+  ): Promise<{ ok: true; group: PostGroup; message: SessionText } | { ok: false; reason: string }> {
+    const refused = this.#refusedNow();
+    if (refused) return { ok: false, reason: refused };
+    if (!offers(this.info.profile, "post_to_group"))
+      return { ok: false, reason: "only the owner's sessions post to groups" };
+    if (!this.info.ownerInstruction)
+      return { ok: false, reason: "post to a group only on the owner's own instruction in this turn" };
+    return this.#checkedPost(req, this.info.outside?.() === true);
+  }
+
+  /**
+   * The post the owner tapped on its card (`preparePost`'s, owner decision 2026-12-14): sent exactly as the
+   * card showed it, nothing checked or rewritten again, to the group the card named by its ID, while that
+   * group is still allowlisted. Its origin is the turn's, as for `post` (`preparePost` asked for the owner's
+   * own instruction, so a `post_only` group takes it); the outbox's membership check still runs. The owner's
+   * DM gets fushid's line, as for `post`.
+   */
+  async postApproved(req: PostRequest): Promise<ReplyOutcome> {
+    const refused = this.#refusedNow();
+    if (refused) return { ok: false, reason: refused };
+    if (!offers(this.info.profile, "post_to_group"))
+      return { ok: false, reason: "only the owner's sessions post to groups" };
+    const group = (this.#o.groups?.() ?? []).find((g) => g.chatId === req.group);
+    if (!group) {
+      await this.#answer(() => this.line("Not posted: that group is no longer allowed."));
+      return { ok: false, reason: "not posted: that group is no longer allowed" };
+    }
+    const built = postMessage(req);
+    if (!built.ok) return built;
+    const fit = this.#o.platform?.()?.fits(built.message) ?? { ok: true };
+    if (!fit.ok) return { ok: false, reason: `this post doesn't fit the chat platform (${fit.reason})` };
+    return this.#sendPost(group, built.message, this.#origin());
+  }
+
+  /**
+   * The group a post names, by `findGroup`; a group FUSHI knows that isn't allowed is named as such. A
+   * refusal names groups by their IDs: a group's name and short name are its members' words (owner decision
+   * 2026-12-15), never handed to a session as fushid's own.
+   */
+  #postGroup(want: string): { ok: true; group: PostGroup } | { ok: false; reason: string } {
+    const found = findGroup(this.#o.groups?.() ?? [], want, (g) => g.chatId);
+    if (found.ok) return found;
+    const why = notAllowedReason(this.#o.groupList?.() ?? [], want);
+    return why ? { ok: false, reason: why } : found;
+  }
+
+  /**
+   * A post's group, its message as it would go out, and the checks over it (`post`, `preparePost`). `hold`:
+   * the session read outside content, so its links are held to the ones the conversation knows.
+   */
+  async #checkedPost(
+    req: PostRequest,
+    hold: boolean,
+  ): Promise<{ ok: true; group: PostGroup; message: SessionText } | { ok: false; reason: string }> {
+    const found = this.#postGroup(req.group);
     if (!found.ok) return found;
     const group = found.group;
     const name = group.name ? `"${group.name}"` : group.chatId;
@@ -491,7 +578,16 @@ export class TurnOut {
     const built = postMessage(req);
     if (!built.ok) return built;
     const links = this.#extraLinks();
-    const m = mapText(built.message, (t) => stripLinkQueries(t, links).text);
+    // A marked session's post is normalised as `/fushi send` normalises a forward (characters the owner
+    // can't see on the card removed, Unicode spaces made plain, a markdown link shown as `text (URL)`);
+    // every post's links lose their queries.
+    const stripped = mapText(built.message, (t) =>
+      hold ? normaliseForward(t, links) : stripLinkQueries(t, links).text,
+    );
+    // Safeguards §2.5: a marked session's links, held as its DM replies' are, code included (a group's
+    // client may show code as prose).
+    const read = hold ? (this.info.readUrls?.() ?? new Set<string>()) : undefined;
+    const m = read ? mapText(stripped, (t) => heldLinks(t, read, links).text) : stripped;
     // The platform's own limit (genericity §4.1.1, L8): a post it wouldn't take is refused, never cut.
     const fit = this.#o.platform?.()?.fits(m) ?? { ok: true };
     if (!fit.ok)
@@ -499,9 +595,15 @@ export class TurnOut {
         ok: false,
         reason: `this post doesn't fit the chat platform (${fit.reason}). Shorten it, or post it as more than one`,
       };
-    const all = joinedText(m);
-    const check = this.#check(all, group.chatId);
-    const person = check.ok ? this.#personCheck(all) : check;
+    // The checks read the text before its links were held too: a defanged host (`bob@example[.]com`)
+    // mustn't hide what they look for.
+    const texts = read ? [joinedText(stripped), joinedText(m)] : [joinedText(m)];
+    let person: CheckResult = { ok: true };
+    for (const all of texts) {
+      const check = this.#check(all, group.chatId);
+      person = check.ok ? this.#personCheck(all) : check;
+      if (!person.ok) break;
+    }
     if (!person.ok) {
       const check = person;
       this.#postBlocks++;
@@ -514,13 +616,23 @@ export class TurnOut {
       await this.#answer(() => this.line(`Not posted to ${name}: ${plainReason(check)}`));
       return { ok: false, reason: `blocked ${this.#postBlocks} times; the owner was told it wasn't posted` };
     }
+    return { ok: true, group, message: m };
+  }
+
+  /** A checked post into its group, and fushid's line about it in the session's chat. */
+  async #sendPost(
+    group: PostGroup,
+    m: SessionText,
+    origin: { ownerInstructed?: boolean },
+  ): Promise<ReplyOutcome> {
+    const name = group.name ? `"${group.name}"` : group.chatId;
     const chat = this.#o.chat();
     if (!chat) return { ok: false, reason: "no chat adapter is connected" };
     const r = await chat.send(group.chatId, m, {
       sessionId: this.info.sessionId,
       episodeId: this.info.episodeId,
       origin: "session",
-      ...this.#origin(),
+      ...origin,
     });
     if (!r.ok) {
       await this.#answer(() => this.line(`Not posted to ${name}: ${r.reason}.`));
@@ -529,9 +641,10 @@ export class TurnOut {
     if (m.form === "text")
       await this.#answer(() => this.line(`Posted to ${name}: "${oneLine(m.text, 300)}"`));
     else await this.#answer(() => this.#echo(`Posted to ${name}:`, m));
+    // The session's answer names the group by its ID (owner decision 2026-12-15); the owner's line, its name.
     return {
       ok: true,
-      note: `posted to ${name}; the owner was shown what was posted`,
+      note: `posted to the group ${group.chatId}; the owner was shown what was posted`,
       messageId: r.messageId,
     };
   }
@@ -633,7 +746,9 @@ export class TurnOut {
 
   /** fushid's line for the turn's end when an outflow was refused, or undefined. */
   get outflowLine(): string | undefined {
-    return this.#outflowRefused ? outflowLine(this.info.outsideSource?.()) : undefined;
+    return this.#outflowRefused
+      ? outflowLine(this.info.outsideSource?.(), this.info.postsOnCard === true)
+      : undefined;
   }
 
   /** Whether the turn may still show something in its chat (the progress card asks before it opens). */

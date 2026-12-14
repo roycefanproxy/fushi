@@ -20,7 +20,9 @@ import { renderBrief } from "./brief.ts";
 import { actionHash, type MemoryWriteAction } from "./hash.ts";
 
 export const APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
-const DETAIL_MAX = 8000;
+/** An approval's action shows at most this many characters (a card that must show it whole checks first). */
+export const APPROVAL_DETAIL_MAX = 8000;
+const DETAIL_MAX = APPROVAL_DETAIL_MAX;
 
 /** A risky tool call exactly as the session proposed it: the hash covers the tool and its whole input. */
 export interface ToolCallAction {
@@ -35,6 +37,12 @@ export interface ToolCallAction {
 }
 
 /** A publish card's text: its title, what is published, and the Approve button's word. */
+/**
+ * The kind of a group post's card (owner decision 2026-12-14, src/core/sessions/group-post.ts): a post of a DM
+ * session under the owner's `sessions.ownerDm.whenMarked: keep`, the group and the exact text.
+ */
+export const GROUP_POST_KIND = "group_post";
+
 export interface PublishShown {
   /** The approval's kind where it is listed (default `publish`), e.g. `skills_request` for a skills change. */
   kind?: string;

@@ -21,6 +21,7 @@ import * as workspace from "./workspace.ts";
 export const CHAT_TOOLS: readonly ChatTool[] = [
   replies.reply,
   replies.postToGroup,
+  replies.groupsList,
   memory.remember,
   people.personInfo,
   people.whoIs,

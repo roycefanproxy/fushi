@@ -424,6 +424,7 @@
       "tools": [
         "acme_stats",
         "forget",
+        "groups_list",
         "misrouted",
         "post_to_group",
         "recall",
@@ -512,9 +513,9 @@
     "preset": "claude_code",
     "snapshot": true,
     "append": {
-      "sha256": "e1e76e4019d21c59",
-      "chars": 7298,
-      "lines": 23
+      "sha256": "338bcd13ad89b90a",
+      "chars": 7959,
+      "lines": 24
     }
   },
   "env": {

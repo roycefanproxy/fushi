@@ -203,6 +203,9 @@ function sessionsWorld(o: { full: boolean; grants?: boolean; ownerDm?: OwnerDm }
             ask: async () => ({ ok: false, reason: "a golden researches nothing" }),
             from: () => "person",
           },
+          // Owner decision 2026-12-14: the groups FUSHI knows, as fushid wires them: owner sessions get
+          // `groups_list`.
+          groupList: () => [],
           // Safeguards §2.8: an adapter with the `images` facet and an image tool, as fushid has on macOS
           // with Lark: owner sessions get `send_image`.
           imageSend: {
