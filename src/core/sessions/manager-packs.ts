@@ -14,9 +14,13 @@
 // `config_request change`'s: never in a job run, only on the owner's own message in the DM, only from a
 // session that read no outside content; its card shows the edit to the source's files and the install's
 // changes, and its tap writes the edit into the source folder (fushid, never the session) and installs it.
+// `schema` and `help` (owner decision 2026-12-14) need no card either, from any owner session: the tool
+// format in FUSHI's words, and a possible `like` tool's program's own help, run with no network or
+// credentials; a `change`'s problems in the session's own values come back to it before any card.
 import { packOpsPaths } from "../packs/change.ts";
 import { asPackRequest, packRequestKey } from "../packs/install.ts";
 import type { SessionRow } from "../registry/index.ts";
+import type { RanTool } from "../risk/outside.ts";
 import type { PublishHold } from "./guard.ts";
 import { ownerTurn, requestFailed } from "./manager-tools.ts";
 import type { Live, SessionManagerOptions } from "./manager-types.ts";
@@ -42,8 +46,10 @@ export function packRefusal(
   if (!o.packRequests) return "packs can't be read or installed here";
   const r = asPackRequest(input);
   if ("refused" in r) return `not asked: ${r.refused}`;
-  // `diagnose` (2026-12-10): fushid's own look at a tool, its words only; an owner session's, no card.
-  if (r.action === "show" || r.action === "diagnose") return undefined;
+  // `diagnose` (2026-12-10): fushid's own look at a tool, its words only; an owner session's, no card. `schema`
+  // and `help` (2026-12-14): the tool format, and a program's own help run with no network or credentials.
+  if (r.action === "show" || r.action === "diagnose" || r.action === "schema" || r.action === "help")
+    return undefined;
   if (!ownerTurn(live, row).ownerInDm)
     return "only on the owner's own message in this turn, in the DM: ask the owner to say it themselves";
   // Owner decision 2026-12-13: a marked conversation under `sessions.ownerDm.whenMarked: keep` may ask; its
@@ -63,7 +69,8 @@ export async function packPinned(
 ): Promise<PublishHold | undefined> {
   const r = asPackRequest(input);
   if ("refused" in r) return { refused: `not asked: ${r.refused}` };
-  if (r.action === "show" || r.action === "diagnose") return undefined;
+  if (r.action === "show" || r.action === "diagnose" || r.action === "schema" || r.action === "help")
+    return undefined;
   if (!o.packRequests) return { refused: "packs can't be installed here" };
   const p = await o.packRequests.plan(r);
   if (!p.ok) return { refused: `not asked: ${p.reason}` };
@@ -79,7 +86,7 @@ export async function packRequest(
   o: PackOptions,
   live: Live,
   args: Record<string, unknown>,
-): Promise<{ ok: true; text: string } | { ok: false; reason: string }> {
+): Promise<{ ok: true; text: string; read?: RanTool } | { ok: false; reason: string }> {
   try {
     return await request(o, live, args);
   } catch (err) {
@@ -91,7 +98,7 @@ async function request(
   o: PackOptions,
   live: Live,
   args: Record<string, unknown>,
-): Promise<{ ok: true; text: string } | { ok: false; reason: string }> {
+): Promise<{ ok: true; text: string; read?: RanTool } | { ok: false; reason: string }> {
   const requests = o.packRequests;
   if (!requests) return { ok: false, reason: "packs can't be read or installed here" };
   const input = asPackRequest(args);
@@ -99,6 +106,27 @@ async function request(
   if (input.action === "show") {
     const r = requests.show();
     return r.ok ? { ok: true, text: r.text } : { ok: false, reason: r.text };
+  }
+  if (input.action === "schema") return { ok: true, text: requests.schema().text };
+  if (input.action === "help") {
+    // Owner decision 2026-12-14: the program of a tool that can be a `like`, with plain subcommand words and
+    // `--help`, run as fushid's own probes run (no network, no Keychain, no credential file, no writes but its
+    // own temp folder), so a session reads a program's options instead of asking the owner for a command. What
+    // ran (`read`) marks the session as that tool's own result would (owner review 2026-12-14): the caller.
+    const r = await requests.help(
+      input.tool ?? "",
+      input.words ?? [],
+      live.turn?.tools.signal ?? AbortSignal.abort(),
+    );
+    o.audit.write({
+      actor: live.sessionId,
+      kind: "pack.request",
+      decision: r.ok ? "helped" : "not_helped",
+      refs: { action: "help", tool: input.tool ?? null, words: input.words ?? [] },
+    });
+    return r.ok
+      ? { ok: true, text: r.text, ...(r.read ? { read: r.read } : {}) }
+      : { ok: false, reason: r.text };
   }
   if (input.action === "diagnose") {
     // Also from a conversation that read outside content (owner decision 2026-12-10): FUSHI re-runs only the

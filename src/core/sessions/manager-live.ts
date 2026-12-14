@@ -372,7 +372,21 @@ export function fushiToolsFor(
       : {}),
     // 2026-12-03: its packs, from registered sources; an install held for the owner's tap.
     ...(o.packRequests && !job && has("pack_request")
-      ? { packRequest: async (a: Record<string, unknown>) => packRequest(o, live(), a) }
+      ? {
+          packRequest: async (a: Record<string, unknown>) => {
+            const r = await packRequest(o, live(), a);
+            // `help` (owner review 2026-12-14): a program's help isn't always its vendor's fixed text, so it
+            // marks as that tool's own result would, by the spec that ran and the owner's override for this
+            // profile, before the model reads it, as a follow-up's check does.
+            if (r.ok && r.read) {
+              const name = mcpName(r.read.tool);
+              const rule = ranRule(r.read, taintTools, profile);
+              markRead(o, live(), { kind: "tool", tool: name }, { manifestTools: new Map([[name, rule]]) });
+              return { ok: true as const, text: r.text };
+            }
+            return r;
+          },
+        }
       : {}),
     // 2026-12-03: its own config, read; a change held for the owner's tap.
     ...(o.configRequests && !job && has("config_request")

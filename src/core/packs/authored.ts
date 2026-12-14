@@ -20,7 +20,9 @@
 // new argument, or argument whose type, pattern or values changed, passes them; a changed description is
 // checked as a new one. A harmless edit (a lower `maxLen`, an argument's description) stays allowed; a raised
 // `maxLen` is the card's warning line. Every reason is fushid's own words; it names the session's own values
-// for a new tool, tool and argument names (identifiers), and never an existing tool's command text. Pure.
+// for a new tool, tool and argument names (identifiers), and never an existing tool's command text. The
+// rules that need no `like` tool also run on a session's draft before the source is read, all at once
+// (`draftToolProblems`, owner decision 2026-12-14). Pure.
 import { dirname } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isGitProgram } from "../manifests/git.ts";
@@ -437,8 +439,66 @@ export function commandProblem(t: ToolSpec, who: string, echo: boolean, model: M
   return undefined;
 }
 
+/**
+ * Every rule a session's own draft of a new tool breaks that its `like` tool as the source says it doesn't
+ * decide (owner decision 2026-12-14), as a list: each argv item (`itemProblem`, named `argv[i]` with its
+ * text, the session's own), each argument (`argProblem`), all `maxLen`, the time limit and cap, the name
+ * (`taken`: the pack another tool of that name is in; `others`, the tools it is held apart from) and the
+ * descriptions. Checked on the draft before the source is read (./draft.ts), so the session hears every one
+ * at once. The `like` tool is known here only as loaded now (`like`, its command, when it is loaded): an item
+ * with a placeholder is held to its items, and a literal one waits for the plan, which holds every item to
+ * the `like` tool as the source says it (`addedToolProblem`), as it does the program and the identity.
+ */
+export function draftToolProblems(
+  t: ToolSpec,
+  others: readonly string[],
+  o: { taken?: string; like?: readonly string[] } = {},
+): string[] {
+  const out: string[] = [];
+  const args = t.args as unknown as ArgSpecs;
+  const like = o.like ?? [];
+  const model: Model = {
+    // A literal, guarded or not, waits for the plan (an identity flag behind a guard gets its own reason there).
+    items: new Set([
+      ...like.slice(1),
+      ...t.command.slice(1).filter((x) => !x.replace(/^(?:\{if:[^}]*\})+/, "").includes("{")),
+    ]),
+    identity: identityNames(like),
+    has: "its `like` tool has",
+  };
+  for (const [i, element] of t.command.entries()) {
+    if (i === 0) continue;
+    const why = itemProblem(element, args, `argv[${i - 1}] (\`${element.replace(/`/g, "'")}\`)`, model);
+    if (why) out.push(why);
+  }
+  let total = 0;
+  for (const [name, spec] of Object.entries(t.args)) {
+    const why = argProblem(name, spec as unknown as Readonly<Record<string, unknown>>, "the new tool");
+    if (why) out.push(why);
+    if (spec.type === "string" || spec.type === "pattern") total += spec.maxLen;
+    if (spec.type === "expression") total += spec.maxLength;
+  }
+  if (total > ADDED_ARGS_MAX_TOTAL)
+    out.push(
+      `the new tool's arguments' maxLen add up to ${total}: at most ${ADDED_ARGS_MAX_TOTAL}, so each call's card can show them whole`,
+    );
+  if (t.timeoutMs > ADDED_TIMEOUT_MAX_MS)
+    out.push(`timeoutMs: at most ${ADDED_TIMEOUT_MAX_MS} for a session-written tool`);
+  if (t.cap.bytes > ADDED_CAP_BYTES_MAX)
+    out.push(`cap.bytes: at most ${ADDED_CAP_BYTES_MAX} for a session-written tool`);
+  const rest = others.filter((n) => n !== t.name);
+  if (o.taken !== undefined) out.push(`the name ${t.name} is taken: pack ${o.taken} has a tool of that name`);
+  else {
+    const name = nameProblem(t.name, rest);
+    if (name) out.push(name);
+  }
+  const d = descriptionsProblem(t.description, args, "the new tool", rest);
+  if (d) out.push(d);
+  return out;
+}
+
 /** The edit distance between two names (Levenshtein). */
-function distance(a: string, b: string): number {
+export function distance(a: string, b: string): number {
   let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
   for (let i = 1; i <= a.length; i++) {
     const cur = [i];

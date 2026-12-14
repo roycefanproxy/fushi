@@ -335,7 +335,7 @@ export interface SessionManagerOptions {
    * install or update from a registered source on the owner's own message and tap). Without it the tool
    * isn't offered.
    */
-  packRequests?: Pick<PackRequests, "show" | "plan" | "run" | "diagnose">;
+  packRequests?: Pick<PackRequests, "show" | "plan" | "run" | "diagnose" | "schema" | "help">;
   /** Homebrew's absolute path for the install action (tests); found in its usual places by default. */
   brew?: () => string | undefined;
   /** npm's or pnpm's absolute path for the install action (tests); found on the owner's PATH by default. */

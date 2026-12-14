@@ -58,6 +58,13 @@
 // never through the session. The owner's own `/fushi fix` (2026-12-11, ../commands/fix.ts) plans and taps a
 // `change` too, with no session (`ForOwner`): its answer goes to the owner alone, so a detail goes with it.
 //
+// A session's own draft (owner decision 2026-12-14, walkthrough §3.6 "Drafting a tool"): a `change`'s
+// operations' own values are checked before the source is read (./draft.ts), and every problem goes back to
+// the session by its key, never to the owner. When the loader still refuses a change, the source as it is is
+// loaded too: if that loads, the problem is the change's and only the session hears it; if not, the owner's
+// notice quotes the source as it is (`asIs`). `schema` gives the tool format (./tool-format.ts), and `help`
+// runs a possible `like` tool's program's own help as fushid's probes run (`helpRunner`).
+//
 // A session adds a tool (owner decision 2026-12-11, walkthrough §3.6): `change`'s `add_tool`, a new tool
 // `like` an existing tool of the pack (./change.ts writes it), planned as any change and then held to the
 // rules for a session-written tool (./authored.ts) on the tool as loaded, before any card; a `change` that
@@ -97,10 +104,24 @@ import {
 } from "../config/trial.ts";
 import { unchangedSince, writeBackupBeside, writeFileAtomic } from "../config/write.ts";
 import { manifestHash, taintHash } from "../manifests/hash.ts";
-import { isPackVersion, PACK_VERSION_MAX, TOOL_NAME, type ToolSpec } from "../manifests/schema.ts";
+import { type ProbeOptions, runProbe } from "../manifests/run.ts";
+import {
+  isPackVersion,
+  PACK_VERSION_MAX,
+  programBase,
+  TOOL_NAME,
+  type ToolSpec,
+} from "../manifests/schema.ts";
+import type { RanTool } from "../risk/outside.ts";
 import { tilde as tildeOf } from "../util/paths.ts";
 import { fileStamp } from "../util/time.ts";
-import { addedToolProblem, changedToolProblem, likeProblem, type ToolEntries } from "./authored.ts";
+import {
+  addedToolProblem,
+  changedToolProblem,
+  identitiesOf,
+  likeProblem,
+  type ToolEntries,
+} from "./authored.ts";
 import {
   argLoosening,
   changedLines,
@@ -137,12 +158,14 @@ import {
   type PackGit,
   repoName,
 } from "./commit.ts";
+import { draftProblems, draftRefusal } from "./draft.ts";
 import type { ToolHealth } from "./health.ts";
 import {
   BUNDLED_PACKS,
   filesHash,
   type LoadedPack,
   PACK_FAULTS,
+  type PackFault,
   type PackLoad,
   packDirHash,
   packFaultOf,
@@ -163,6 +186,8 @@ import {
   sourceWhere,
 } from "./source-dir.ts";
 import type { SnapshotInfo } from "./sources.ts";
+import { ranTool } from "./taint.ts";
+import { toolFormatText } from "./tool-format.ts";
 
 export { PACK_LINE_MAX, toolLines } from "./card.ts";
 export type { PackSource } from "./source-dir.ts";
@@ -271,10 +296,12 @@ export function readInstalledFrom(packDir: string, key: Buffer): InstalledFrom |
 }
 
 export interface PackRequestInput {
-  action: "show" | "install" | "change" | "diagnose";
+  action: "show" | "install" | "change" | "diagnose" | "schema" | "help";
   pack?: string;
-  /** For `diagnose`: the loaded tool to look at. */
+  /** For `diagnose`: the loaded tool to look at; for `help`, the tool whose program's help to read. */
   tool?: string;
+  /** For `help` (owner decision 2026-12-14): the subcommand words before `--help`, plain words only. */
+  words?: string[];
   /** For `change` (owner decision 2026-12-11): the operations on the pack's files (./change.ts). */
   ops?: PackOp[];
   /**
@@ -284,29 +311,48 @@ export interface PackRequestInput {
   pinned?: { candidate: string; installed: string; source?: string };
 }
 
+/** A word `help` puts before `--help`: a subcommand's plain word, never an option, a path or a file. */
+export const HELP_WORD = /^[A-Za-z0-9+][A-Za-z0-9_.:+-]{0,39}$/;
+/** `help`'s words, at most. */
+export const HELP_WORDS_MAX = 6;
+
 /** A request as fushid reads it, or why it isn't one. */
 export function asPackRequest(input: Record<string, unknown>): PackRequestInput | { refused: string } {
   if (
     Object.keys(input).some(
-      (k) => k !== "action" && k !== "pack" && k !== "pinned" && k !== "tool" && k !== "ops",
+      (k) => k !== "action" && k !== "pack" && k !== "pinned" && k !== "tool" && k !== "ops" && k !== "words",
     )
   )
-    return { refused: "only `action`, `pack`, `ops`, `tool` and `pinned`" };
-  if (input.action === "show") {
+    return { refused: "only `action`, `pack`, `ops`, `tool`, `words` and `pinned`" };
+  if (input.words !== undefined && input.action !== "help") return { refused: "`words` is for `help`" };
+  if (input.action === "show" || input.action === "schema") {
     if (input.pack !== undefined || input.tool !== undefined || input.ops !== undefined)
-      return { refused: "`show` takes nothing else" };
-    return { action: "show" };
+      return { refused: `\`${input.action}\` takes nothing else` };
+    return { action: input.action };
   }
-  if (input.action === "diagnose") {
+  if (input.action === "diagnose" || input.action === "help") {
     if (input.pack !== undefined || input.pinned !== undefined || input.ops !== undefined)
-      return { refused: "`diagnose` takes only `tool`" };
+      return {
+        refused:
+          input.action === "help" ? "`help` takes only `tool` and `words`" : "`diagnose` takes only `tool`",
+      };
     if (typeof input.tool !== "string" || !TOOL_NAME.test(input.tool))
       return { refused: "`tool` is a loaded tool's name, lower_snake_case" };
-    return { action: "diagnose", tool: input.tool };
+    if (input.action === "diagnose") return { action: "diagnose", tool: input.tool };
+    const words = input.words ?? [];
+    if (
+      !Array.isArray(words) ||
+      words.length > HELP_WORDS_MAX ||
+      !words.every((w) => typeof w === "string" && HELP_WORD.test(w) && !w.includes(".."))
+    )
+      return {
+        refused: `\`words\` is a list of at most ${HELP_WORDS_MAX} subcommand words (letters, digits and + _ . : -, not starting with -), such as ["docs", "+create"]`,
+      };
+    return { action: "help", tool: input.tool, words: [...(words as string[])] };
   }
-  if (input.tool !== undefined) return { refused: "`tool` is for `diagnose`" };
+  if (input.tool !== undefined) return { refused: "`tool` is for `diagnose` and `help`" };
   if (input.action !== "install" && input.action !== "change")
-    return { refused: "`action` is show, install, change or diagnose" };
+    return { refused: "`action` is show, schema, help, install, change or diagnose" };
   if (typeof input.pack !== "string" || !PACK_NAME.test(input.pack))
     return { refused: "`pack` is a pack name: lowercase letters, digits and dashes" };
   const p = input.pinned;
@@ -418,14 +464,83 @@ export interface PackRequestsOptions {
    * uncommitted changes. Without it the card can't say; the commit itself runs after the trial (compose.ts).
    */
   git?: PackGit;
+  /**
+   * Runs a program's help for `help` (owner decision 2026-12-14): `argv` (the tool's program, plain words,
+   * `--help`) as fushid runs its own probes (src/core/manifests/run.ts `runProbe`): no network, no Keychain,
+   * no credential file, writes only in a temp folder of its own; the basic environment only, with `set`, its
+   * pack's fixed variables (never a secret's name or value). Never the tool's own `env` names: those may name
+   * a credential on purpose, and a help that prints its defaults would hand its value to the session.
+   * Without it, `help` is refused.
+   */
+  runHelp?: HelpRunner;
+}
+
+/** How `help` runs a program's help (compose.ts wires `helpRunner`). */
+export type HelpRunner = (
+  argv: readonly string[],
+  o: { set?: Readonly<Record<string, string>>; signal: AbortSignal },
+) => Promise<HelpRun>;
+
+/** A help run: its output, or why it didn't run. */
+export type HelpRun =
+  | { refused: string }
+  | {
+      exitCode: number | null;
+      timedOut: boolean;
+      /** Why it didn't start (the spawn's own words), if it didn't. */
+      error?: string;
+      stdout: string;
+      stderr: string;
+      truncated: boolean;
+    };
+
+/** A help run's time limit and capture. */
+export const HELP_TIMEOUT_MS = 15_000;
+export const HELP_CAPTURE = { bytes: 16_384, lines: 400 } as const;
+
+/** What `helpRunner` needs from fushid: the homes, PATHs and secrets every probe runs with. */
+export type HelpRunnerOptions = Omit<
+  ProbeOptions,
+  "timeoutMs" | "env" | "set" | "capture" | "signal" | "credentials"
+>;
+
+/**
+ * `help`'s runner as fushid wires it: `runProbe` (no network, no Keychain, no credential file, writes only
+ * in its own temp folder), with the basic environment only (no variable passed by name) and its pack's fixed
+ * ones, a larger capture and a time limit of its own.
+ */
+export function helpRunner(o: HelpRunnerOptions): HelpRunner {
+  return async (argv, h) => {
+    const r = await runProbe(argv, {
+      ...o,
+      timeoutMs: HELP_TIMEOUT_MS,
+      env: [],
+      ...(h.set ? { set: h.set } : {}),
+      capture: HELP_CAPTURE,
+      signal: h.signal,
+    });
+    if ("refused" in r) return r;
+    const ran = r.ran;
+    const fromStdout = ran.stdout.text.trim() !== "";
+    return {
+      exitCode: ran.exitCode,
+      timedOut: ran.timedOut,
+      ...(ran.error !== undefined ? { error: ran.error } : {}),
+      stdout: ran.stdout.text,
+      stderr: ran.stderr.text,
+      truncated: fromStdout ? ran.stdout.truncated : ran.stderr.truncated,
+    };
+  };
 }
 
 /**
  * A refusal: `reason`, the session's words (fixed text, the pack's name, versions and counts, FUSHI's own
  * folders); `detail`, when there is more, what exactly is wrong, quoting the source: the owner's only.
  * `kind` `fushi`: the failure is on FUSHI's side (its packs folder, its temp folder), not the source's.
+ * `asIs`: a `change` refused because the source doesn't load as it is, before the change (owner decision
+ * 2026-12-14): the owner's notice says the problem is the source's, not the conversation's draft.
  */
-type Refusal = { ok: false; reason: string; detail?: string; kind?: "fushi" };
+type Refusal = { ok: false; reason: string; detail?: string; kind?: "fushi"; asIs?: true };
 
 /**
  * `owner`: the owner's own command asked (`/fushi fix`, src/core/commands/fix.ts), not a session: a refusal's
@@ -449,6 +564,15 @@ export const TELL_WAIT_MS = 10_000;
 /** The same when the notice was still on its way after `TELL_WAIT_MS` (it may yet arrive). */
 export const DETAIL_SENDING =
   "FUSHI is sending the owner the details itself, in a notice in their DM, but it may not have reached them yet; fushid's log has them too, for the owner to read at the terminal. Ask them to look there and fix it, then ask again. Don't read or quote that notice, the log, or the source yourself: what you read there counts as outside content, and then this conversation can't install packs or change config";
+
+/**
+ * What a session hears when its change, not the source, makes the load fail (owner decision 2026-12-14): the
+ * source loads without it, so it is a value the draft check couldn't judge alone (./draft.ts: a key inside one
+ * argument, whose type only the source knows) or how the values fit the rest of the pack. Nothing goes to the
+ * owner.
+ */
+export const FROM_THE_CHANGE =
+  "The source loads without your change, so this comes from your operations: a value the tool format doesn't take where it went (such as an argument's maxLen over its type's limit), or how they fit the rest of the pack (an argument the command doesn't use, a placeholder no argument declares, a tool name another pack has). Nothing was asked, written or sent to the owner: fix it and send the change again (`schema` has the tool format)";
 
 /** The same when the owner wasn't told (the send failed, the hour's notices are used up, the DM isn't known). */
 export const DETAIL_NOT_SENT =
@@ -637,7 +761,9 @@ export class PackRequests {
         ...health,
       );
     // What a `change` can name (owner decision 2026-12-11): each tool of a pack whose source is a folder, with
-    // the fields it declares as installed. Field names only, never a value: a pack's text stays out.
+    // the fields it declares as installed. Field names only, never a value: a pack's text stays out, but for
+    // the program's name, the plain words its command starts with and its identity flags (2026-12-14,
+    // `runsLine`), what a session needs to read the program's help and write a tool like it.
     const changeable = live.packs
       .filter(
         (x) => !x.bundled && c.packSources[x.name] !== undefined && "dir" in (c.packSources[x.name] ?? {}),
@@ -645,13 +771,13 @@ export class PackRequests {
       .flatMap((x) =>
         x.tools.map(
           (t) =>
-            `- ${code(t.name)} (pack ${x.name}): ${declaredFields(t).join(", ")}${this.#likeOk(t, x) ? "; can be a `like` for `add_tool`" : ""}`,
+            `- ${code(t.name)} (pack ${x.name}): ${runsLine(t)}; fields ${declaredFields(t).join(", ")}${this.#likeOk(t, x) ? "; can be a `like` for `add_tool`" : ""}`,
         ),
       );
     if (changeable.length > 0)
       out.push(
         "",
-        "Tools `change` can edit (each in a pack whose source is a folder; the fields it declares as installed, no values). To fix a pack (a tool's declaration such as `keychain`, its policy.yaml or pack.yaml), propose `change` with typed operations, naming a tool by its name: fushid edits the source folder only on the owner's tap of its card, bumps the version and installs it. To add a tool the owner asked for, `add_tool` names one marked as a possible `like`, in the same pack (`remove_tool` takes one away). Never edit a pack's files or tell the owner to edit them by hand:",
+        "Tools `change` can edit (each in a pack whose source is a folder; its program and the fixed words its command starts with, the identity it acts as, and the fields it declares as installed, no values). To fix a pack (a tool's declaration such as `keychain`, its policy.yaml or pack.yaml), propose `change` with typed operations, naming a tool by its name: fushid edits the source folder only on the owner's tap of its card, bumps the version and installs it. To add a tool the owner asked for, `add_tool` names one marked as a possible `like`, in the same pack (`remove_tool` takes one away): read the tool format first (`schema`), and the program's own help (`help` with the `like` tool and its subcommand words), never asking the owner for a command. Never edit a pack's files or tell the owner to edit them by hand:",
         ...changeable.slice(0, SHOW_MAX_TOOLS),
         ...(changeable.length > SHOW_MAX_TOOLS
           ? [`- … and ${changeable.length - SHOW_MAX_TOOLS} more, not listed.`]
@@ -712,6 +838,90 @@ export class PackRequests {
   ): Promise<{ ok: boolean; text: string }> {
     if (!this.#o.health) return { ok: false, text: "tool health isn't kept here" };
     return this.#o.health.diagnose(tool, signal, sessionId);
+  }
+
+  /**
+   * `schema` (owner decision 2026-12-14): the tool format in FUSHI's words, generated from the schema it loads
+   * tools with (./tool-format.ts): each field `add_tool`'s value takes, each argument type and its keys, the
+   * argv forms, the rules for a session-written tool and one generic worked example. No pack's text.
+   */
+  schema(): { ok: true; text: string } {
+    return { ok: true, text: toolFormatText() };
+  }
+
+  /**
+   * `help` (owner decision 2026-12-14): a loaded tool's program run with plain subcommand words and `--help`,
+   * so a session proposing a tool `like` it reads the program's own options instead of asking the owner. Only
+   * for a tool that can be a `like` (its program one a session-written tool may run, which FUSHI tracks), as
+   * fushid runs its own probes: no network, no Keychain, no credential file, writes only in a temp folder of
+   * its own, the basic environment and its pack's fixed variables only. Its output, capped, is shown fenced,
+   * every invisible character written out. It isn't always the vendor's fixed text (a program may run the
+   * owner's extensions, aliases or plugins, or print local config), so `read` says what ran: the session
+   * marks as that tool's own result would (its data class, the owner's taint setting).
+   */
+  async help(
+    tool: string,
+    words: readonly string[],
+    signal: AbortSignal,
+  ): Promise<{ ok: boolean; text: string; read?: RanTool }> {
+    const run = this.#o.runHelp;
+    if (!run) return { ok: false, text: "FUSHI can't run a program's help here" };
+    const live = this.#o.live();
+    const pack = live.packs.find((x) => x.tools.some((t) => t.name === tool));
+    const t = pack?.tools.find((x) => x.name === tool);
+    if (!pack || !t)
+      return { ok: false, text: `no loaded tool \`${tool}\`: \`show\` lists the loaded tools` };
+    if (pack.bundled || !this.#likeOk(t, pack))
+      return {
+        ok: false,
+        text: `\`help\` runs only the program of a tool \`show\` marks as a possible \`like\`, and \`${tool}\` isn't one`,
+      };
+    if (words.length > HELP_WORDS_MAX || words.some((w) => !HELP_WORD.test(w) || w.includes("..")))
+      return { ok: false, text: `\`words\` are plain subcommand words, at most ${HELP_WORDS_MAX}` };
+    const program = t.command[0] as string;
+    const shown = [programBase(program), ...words, "--help"].join(" ");
+    let r: HelpRun;
+    try {
+      // The basic environment and the pack's fixed variables only: never the tool's `env` names, which may
+      // name a credential the program would print as a default.
+      r = await run([program, ...words, "--help"], {
+        ...(t.programEnv ? { set: t.programEnv } : {}),
+        signal,
+      });
+    } catch {
+      return { ok: false, text: `\`${shown}\` couldn't be run` };
+    }
+    if ("refused" in r) return { ok: false, text: `\`${shown}\` couldn't be run in FUSHI's sandbox` };
+    if (r.error !== undefined) return { ok: false, text: `\`${shown}\` didn't start` };
+    // What the session reads is judged as that tool's own result (owner review 2026-12-14).
+    const read = ranTool(t, pack.name);
+    const out = r.stdout.trim() !== "" ? r.stdout : r.stderr;
+    const how = r.timedOut
+      ? `it timed out after ${HELP_TIMEOUT_MS / 1000} s`
+      : r.exitCode === 0
+        ? "exit 0"
+        : `exit ${r.exitCode ?? "by a signal"}: a program may exit non-zero after its help`;
+    const head = `\`${shown}\`, run by FUSHI with no network, no credentials, no Keychain and no writes (${how}):`;
+    if (out.trim() === "") return { ok: !r.timedOut, text: `${head} it printed nothing.`, read };
+    const body = visible(out)
+      .replace(/\r(?!\n)/g, "\\u{D}")
+      .replace(/```/g, "'''")
+      .replace(/\n+$/, "");
+    return {
+      ok: true,
+      read,
+      text: [
+        head,
+        "```",
+        body,
+        "```",
+        ...(r.truncated
+          ? [
+              `(cut at ${HELP_CAPTURE.bytes} bytes or ${HELP_CAPTURE.lines} lines: add subcommand words for a narrower help)`,
+            ]
+          : []),
+      ].join("\n"),
+    };
   }
 
   /**
@@ -813,8 +1023,15 @@ export class PackRequests {
       return { ok: false, reason: "`show` asks nothing" };
     const blocked = this.#o.blocked?.();
     if (blocked) return { ok: false, reason: blocked };
+    // The session's own draft first (owner decision 2026-12-14): every problem in its operations' own values
+    // goes back to it, precisely, before the source is read; none of it is the source's, so none goes to the
+    // owner (./draft.ts).
+    if (i.action === "change") {
+      const draft = this.#draft(i.pack, i.ops ?? []);
+      if (draft.length > 0) return { ok: false, reason: draftRefusal(draft) };
+    }
     const p = this.#read(i.pack, i.action === "change" ? (i.ops ?? []) : undefined);
-    if (!p.ok) return this.#refuse(i.pack, p, o);
+    if (!p.ok) return this.#refuse(i.pack, p, o, i.action);
     let c: { ok: true; plan: PackPlan } | Refusal;
     try {
       // A source in a git checkout: which of the files FUSHI will commit hold uncommitted changes now.
@@ -825,14 +1042,45 @@ export class PackRequests {
     } finally {
       p.cleanup();
     }
-    return c.ok ? c : this.#refuse(i.pack, c, o);
+    return c.ok ? c : this.#refuse(i.pack, c, o, i.action);
+  }
+
+  /**
+   * The problems in a `change`'s own values (./draft.ts), checked against the loaded tools: a new tool's name
+   * and descriptions are held apart from every loaded tool's but those the same request removes, and a name
+   * another pack's tool has is named with that pack.
+   */
+  #draft(pack: string, ops: readonly PackOp[]): string[] {
+    try {
+      return this.#draftOf(pack, ops);
+    } catch {
+      // A check that fails on its own leaves the draft to the plan, as before it existed.
+      return [];
+    }
+  }
+
+  #draftOf(pack: string, ops: readonly PackOp[]): string[] {
+    const live = this.#o.live();
+    const removed = new Set(ops.flatMap((x) => (x.op === "remove_tool" ? [x.tool] : [])));
+    const tools = live.packs.flatMap((x) => x.tools.map((t) => ({ name: t.name, pack: x.name })));
+    return draftProblems(ops, {
+      others: tools.filter((t) => !removed.has(t.name)).map((t) => t.name),
+      takenBy: (name) => tools.find((t) => t.name === name && t.pack !== pack)?.pack,
+      commandOf: (name) =>
+        live.packs.find((x) => x.name === pack)?.tools.find((t) => t.name === name)?.command,
+    });
   }
 
   /**
    * A refusal as the session gets it: a detail (it quotes the source) goes to the owner from fushid, and the
    * session hears only whether the owner has it (`DETAIL_TO_OWNER`, `DETAIL_NOT_SENT`).
    */
-  async #refuse(pack: string, r: Refusal, o: ForOwner = {}): Promise<Refusal> {
+  async #refuse(
+    pack: string,
+    r: Refusal,
+    o: ForOwner = {},
+    action: "install" | "change" = "install",
+  ): Promise<Refusal> {
     if (r.detail === undefined) return r;
     // The owner's own command (`/fushi fix`): its answer goes to the owner alone, so the detail goes with it.
     if (o.owner) return { ...r, reason: `${r.reason} (details: ${r.detail})` };
@@ -851,7 +1099,9 @@ export class PackRequests {
           pack,
           ...(source ? { where: sourceWhere(source) } : {}),
           detail: r.detail,
+          action,
           ...(r.kind ? { kind: r.kind } : {}),
+          ...(r.asIs ? { asIs: true } : {}),
         }),
       ).then(
         (x) => x === true,
@@ -918,7 +1168,7 @@ export class PackRequests {
     const blocked = this.#o.blocked?.();
     if (blocked) return no(blocked);
     const r = this.#read(i.pack, i.ops);
-    if (!r.ok) return no((await this.#refuse(i.pack, r, o)).reason);
+    if (!r.ok) return no((await this.#refuse(i.pack, r, o, "change")).reason);
     const p = r.planned;
     r.cleanup();
     if (p.change?.source !== i.pinned.source)
@@ -986,6 +1236,7 @@ export class PackRequests {
               kind: "fushi",
             },
             o,
+            p.change ? "change" : "install",
           )
         ).reason,
       );
@@ -1002,7 +1253,10 @@ export class PackRequests {
       const b = backupSource(p.from, p.change.edits, now, sourceKeep);
       if (!b.ok) {
         rmSync(staging, { recursive: true, force: true });
-        return no((await this.#refuse(p.name, sourceRefusal(b.error, p.from), o)).reason);
+        return no(
+          (await this.#refuse(p.name, sourceRefusal(b.error, p.from), o, p.change ? "change" : "install"))
+            .reason,
+        );
       }
       source = b;
     }
@@ -1054,7 +1308,9 @@ export class PackRequests {
         dropBackups();
         rmSync(staging, { recursive: true, force: true });
         clearChangeRecord(recordFile);
-        return no((await this.#refuse(p.name, sourceRefusal(why, p.from), o)).reason);
+        return no(
+          (await this.#refuse(p.name, sourceRefusal(why, p.from), o, p.change ? "change" : "install")).reason,
+        );
       }
     }
     // From here to the restart, the live reload is held: the new version runs only on its trial.
@@ -1189,6 +1445,8 @@ export class PackRequests {
     }
     // A change: the operations made in memory, the version bumped; the source as read is what it pins.
     let change: PlannedChange | undefined;
+    /** The source's files as read, before a change's operations. */
+    const original = files;
     if (ops) {
       const e = editPack(files, ops);
       if (!e.ok) return { ok: false, reason: e.reason, ...(e.detail ? { detail: e.detail } : {}) };
@@ -1245,6 +1503,8 @@ export class PackRequests {
         // The loader's reason quotes the source: the session hears its kind only (`packFaultText`).
         const why = nextLoad.refused.find((x) => x.name === name);
         cleanup();
+        // A change: whose problem it is, the source's as it is or the change's (owner decision 2026-12-14).
+        if (change) return this.#changeRefused(name, original, seen, why?.fault);
         return {
           ok: false,
           reason: `the source doesn't load as pack ${name}: ${packFaultText(why?.fault)}`,
@@ -1264,7 +1524,15 @@ export class PackRequests {
       const broken = nextLoad.refused.find((x) => x.name !== name && !before.has(x.name));
       if (broken) {
         cleanup();
+        // A change the source doesn't make on its own: the change's (a tool name another pack has).
+        const asIs = change ? this.#asIsBreaks(name, original, seen, broken.name) : undefined;
+        if (asIs === false)
+          return {
+            ok: false,
+            reason: `your change would make pack ${broken.name} refuse: ${packFaultText(broken.fault)}. ${FROM_THE_CHANGE}`,
+          };
         return {
+          ...(asIs ? { asIs: true as const } : {}),
           ok: false,
           reason: `installing it would make pack ${broken.name} refuse: ${packFaultText(broken.fault)}`,
           detail: scrub(`installing it would make pack ${broken.name} refuse: ${broken.reason}`),
@@ -1309,6 +1577,85 @@ export class PackRequests {
         ),
         kind: "fushi",
       };
+    }
+  }
+
+  /**
+   * The source as read, before a change's operations, loaded in the live load from a scratch copy of its own:
+   * what decides whose problem a change's refusal is. `scrub` hides the scratch folder's random name.
+   */
+  #loadAsIs<T>(
+    name: string,
+    files: ReadonlyMap<string, Buffer>,
+    seen: ReadonlyMap<string, number>,
+    then: (load: PackLoad, scrub: (text: string) => string) => T,
+  ): T {
+    const tmp = this.#o.tmpDir ?? tmpdir();
+    const scratch = mkdtempSync(join(tmp, "fushi-pack-"));
+    try {
+      const modes = new Map<string, number>();
+      for (const rel of files.keys()) modes.set(rel, (seen.get(rel) ?? 0o644) & 0o755);
+      writeTree(join(scratch, name), new Map(files), modes);
+      return then(
+        this.#o.load(name, join(scratch, name)),
+        scratchScrub(scratch, join(tmp, "fushi-pack-<random>")),
+      );
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  }
+
+  /**
+   * A change whose result the loader refuses (owner decision 2026-12-14): when the source loads without it,
+   * the problem is the change's, the session's own draft with the rest of the pack: the session hears so,
+   * with the kind of problem, and the owner gets no notice. When the source doesn't load as it is either,
+   * the problem is the source's: the owner's notice quotes the loader's reason for the source as it is
+   * (never the edited one, which would show the session's draft as if it were theirs), and says so.
+   */
+  #changeRefused(
+    name: string,
+    original: ReadonlyMap<string, Buffer>,
+    seen: ReadonlyMap<string, number>,
+    fault: PackFault | undefined,
+  ): Refusal {
+    try {
+      return this.#loadAsIs(name, original, seen, (load, scrub): Refusal => {
+        if (load.packs.some((x) => x.name === name))
+          return {
+            ok: false,
+            reason: `your change doesn't load as pack ${name}: ${packFaultText(fault)}. ${FROM_THE_CHANGE}`,
+          };
+        const why = load.refused.find((x) => x.name === name);
+        return {
+          ok: false,
+          reason: `the source doesn't load as pack ${name} even without this change: ${packFaultText(why?.fault)}`,
+          detail: scrub(
+            `the loader refuses the source as it is now, before the change: ${why?.reason ?? "it didn't load"}`,
+          ),
+          asIs: true,
+        };
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        reason: "the source couldn't be checked: loading it failed",
+        detail: `the source couldn't be checked: loading a scratch copy of it failed: ${errorText(err)}`,
+        kind: "fushi",
+      };
+    }
+  }
+
+  /** Whether the source as it is, before a change, makes pack `other` refuse too; undefined: can't tell. */
+  #asIsBreaks(
+    name: string,
+    original: ReadonlyMap<string, Buffer>,
+    seen: ReadonlyMap<string, number>,
+    other: string,
+  ): boolean | undefined {
+    try {
+      return this.#loadAsIs(name, original, seen, (load) => load.refused.some((x) => x.name === other));
+    } catch {
+      return undefined;
     }
   }
 
@@ -2251,6 +2598,32 @@ function registerChange(name: string, source: PackSource | { dir: string }): str
     file: "config",
     ops: [{ op: "set", path: ["packSources", name], value: source }],
   });
+}
+
+/** A program's name as `show` gives it: its base name, when that is a plain one. */
+const PLAIN_PROGRAM = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
+/** A fixed word `show` gives of a tool's command: what `help`'s words take. */
+const PLAIN_WORDS_MAX = 6;
+/** An identity flag `show` gives: `--as=bot`, `--profile work`, plain characters only. */
+const PLAIN_IDENTITY = /^--?[A-Za-z][A-Za-z0-9_.-]{0,30}(?:[= ][A-Za-z0-9_.:@+-]{1,40})?$/;
+
+/**
+ * What a tool runs, for `show` (owner decision 2026-12-14): its program's base name and the plain words its
+ * command starts with (its subcommand, before any option or placeholder), and the identity flags it acts
+ * as: what a session needs to read the program's help (`help`) and write a tool `like` it. The loaded
+ * tool's own, as installed on the owner's card and as trusted as its description, which sessions read
+ * already; and only plain words (`HELP_WORD`), so no free text of a pack reaches a session this way.
+ */
+function runsLine(t: ToolSpec): string {
+  const base = programBase(t.command[0] ?? "");
+  if (!PLAIN_PROGRAM.test(base)) return "runs a program whose name FUSHI doesn't show";
+  const words: string[] = [];
+  for (const w of t.command.slice(1)) {
+    if (words.length === PLAIN_WORDS_MAX || !HELP_WORD.test(w) || w.includes("..")) break;
+    words.push(w);
+  }
+  const ids = identitiesOf(t.command).filter((x) => PLAIN_IDENTITY.test(x));
+  return `runs ${code([base, ...words].join(" "))}${ids.length > 0 ? `, acting as ${ids.map(code).join(" ")}` : ""}`;
 }
 
 /** A value from a pack inline on the card, as code: no backtick of its own can end it. */

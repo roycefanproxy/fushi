@@ -8,6 +8,11 @@
 // `fushiLineMark`), and a history read at start never brings FUSHI's own messages in as messages. Its last
 // line asks the owner not to paste or quote it to FUSHI: pasted, its text would count as the owner's own.
 //
+// A change (owner decision 2026-12-14) says "didn't change it". A change the loader refuses reaches here only
+// when the source doesn't load as it is, before the change (`asIs`): the detail is then the source's own, and
+// the notice says the problem is in the source's files, not in what the conversation proposed. A problem in a
+// session's own draft never reaches here (./draft.ts).
+//
 // Bounded: the source's words are written out (invisible characters and lone CRs as `\u{…}`), fenced,
 // each line wrapped and the whole cut. The same detail for the same pack is told once an
 // hour (a guard deciding a call again, a retry, the tap's own check), and at most NOTICES_PER_HOUR are sent
@@ -34,13 +39,18 @@ export interface RefusalNoticesOptions {
 
 /**
  * One refusal's detail: the pack, the source as config.yaml registers it, and what exactly is wrong.
- * `kind` `fushi`: a failure on FUSHI's side (its packs folder, its temp folder), not the source's.
+ * `kind` `fushi`: a failure on FUSHI's side (its packs folder, its temp folder), not the source's. `action`:
+ * what the conversation asked, an install (the default) or a change. `asIs` (owner decision 2026-12-14): a
+ * change refused because the source doesn't load as it is, before the change: the detail is the source's
+ * own, and the notice says the conversation's draft isn't the problem.
  */
 export interface RefusalDetail {
   pack: string;
   where?: string;
   detail: string;
   kind?: "source" | "fushi";
+  action?: "install" | "change";
+  asIs?: boolean;
 }
 
 interface Told {
@@ -76,11 +86,11 @@ export class RefusalNotices {
     const prior = this.#told.get(key);
     if (prior) {
       this.#o.log(
-        `packs: install of ${r.pack} refused again, as at ${new Date(prior.at).toISOString()} (told once an hour)`,
+        `packs: ${r.action === "change" ? "change" : "install"} of ${r.pack} refused again, as at ${new Date(prior.at).toISOString()} (told once an hour)`,
       );
       return prior.told;
     }
-    const line = `packs: install of ${r.pack} refused: ${cutAt(oneLine(r.detail), NOTICE_DETAIL_MAX)}`;
+    const line = `packs: ${r.action === "change" ? "change" : "install"} of ${r.pack} refused: ${cutAt(oneLine(r.detail), NOTICE_DETAIL_MAX)}`;
     if (this.#sent.length >= NOTICES_PER_HOUR) {
       this.#o.log(`${line} (not sent to the owner: ${NOTICES_PER_HOUR} notices this hour already)`);
       return Promise.resolve(false);
@@ -119,14 +129,19 @@ export const NOTICE_NOT_TO_FUSHI =
 export function refusalNotice(r: RefusalDetail): string {
   const from = r.where ? ` from ${r.where}` : "";
   const fushi = r.kind === "fushi";
+  const change = r.action === "change";
+  const did = change ? `change it${r.where ? ` (its source is ${r.where})` : ""}` : `install it${from}`;
+  const nothing = change ? "Nothing was changed or installed." : "Nothing was installed.";
   return [
     fushi
-      ? `Pack ${r.pack}: FUSHI didn't install it${from}, which a conversation asked for: something failed on FUSHI's side (its own folders), not in the source. The conversation was told only that; the error, which can name the pack's files:`
-      : `Pack ${r.pack}: FUSHI didn't install it${from}, which a conversation asked for. The conversation was told only the kind of problem; what exactly is wrong, quoting the source:`,
+      ? `Pack ${r.pack}: FUSHI didn't ${did}, which a conversation asked for: something failed on FUSHI's side (its own folders), not in the source. The conversation was told only that; the error, which can name the pack's files:`
+      : r.asIs
+        ? `Pack ${r.pack}: FUSHI didn't ${did}, which a conversation asked for, because the source doesn't load as it is now, before that change: this is in the source's own files, not in what the conversation proposed. The conversation was told only the kind of problem; what exactly is wrong, quoting the source:`
+        : `Pack ${r.pack}: FUSHI didn't ${did}, which a conversation asked for. The conversation was told only the kind of problem; what exactly is wrong, quoting the source:`,
     ...fenced(r.detail),
     fushi
-      ? "Fix it at the terminal, then ask again. Nothing was installed."
-      : "Fix the source, then ask again. Nothing was installed.",
+      ? `Fix it at the terminal, then ask again. ${nothing}`
+      : `Fix the source, then ask again. ${nothing}`,
     NOTICE_NOT_TO_FUSHI,
   ].join("\n");
 }

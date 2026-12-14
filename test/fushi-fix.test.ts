@@ -840,12 +840,13 @@ describe("/fushi fix: refused with a plain reason, no card", () => {
     );
     assert.equal(JSON.parse(w.rows("owner.command").at(-1)?.refs ?? "{}").reason, "plan");
     // A refusal with a detail (the loader's words, which quote the source): the owner's answer carries it.
+    // The source doesn't load as it is, before the fix (2026-12-14): the detail is the source's own.
     const broken = world({ source: acme(TOOLS.replace("dataClass: aggregate", "dataClass: bogus")) });
     await keychainDiagnosis(broken);
     const b = await broken.owner("/fushi fix doc_read");
     assert.match(
       b.said[0] ?? "",
-      /^Not asked: the source doesn't load as pack acme: .*\(details: the loader refuses it: .*dataClass/,
+      /^Not asked: the source doesn't load as pack acme even without this change: .*\(details: the loader refuses the source as it is now, before the change: .*dataClass/,
     );
     assert.doesNotMatch(b.said[0] ?? "", /Don't read or quote that notice/);
   });

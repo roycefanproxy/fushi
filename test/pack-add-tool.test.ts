@@ -619,7 +619,8 @@ describe("add_tool: the rules for a session-written tool (the attacks)", () => {
     });
     assert.match(
       await refused(w, [addOp(freeSub)]),
-      /the new tool's command item 2 \(`\{sub\}`\): a placeholder goes alone only for an enum, an int or a commit/,
+      // The session's own draft, checked before the source (2026-12-14): its argv item by its place.
+      /argv\[0\] \(`\{sub\}`\): a placeholder goes alone only for an enum, an int or a commit/,
     );
     const optName = valueWith({
       args: {
@@ -628,10 +629,7 @@ describe("add_tool: the rules for a session-written tool (the attacks)", () => {
       },
       argv: [...DOC_UPDATE_VALUE.argv, "--{flag}"],
     });
-    assert.match(
-      await refused(w, [addOp(optName)]),
-      /command item 12 \(`--\{flag\}`\): a placeholder goes alone/,
-    );
+    assert.match(await refused(w, [addOp(optName)]), /argv\[10\] \(`--\{flag\}`\): a placeholder goes alone/);
     // A bare enum is fine; its values are plain words.
     const badEnum = valueWith({
       args: {
@@ -664,7 +662,7 @@ describe("add_tool: the rules for a session-written tool (the attacks)", () => {
     ]) {
       assert.match(
         await refused(w, [addOp(argvWith(lit))]),
-        /the new tool's command item 12 \(`.*`\): a literal holds a path or a file reference/,
+        /argv\[10\] \(`.*`\): a literal holds a path or a file reference/,
         lit,
       );
     }

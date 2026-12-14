@@ -110,7 +110,7 @@ import {
   taintReport,
   unversionedPackLine,
 } from "../core/packs/index.ts";
-import { PackRequests, packRecordKey } from "../core/packs/install.ts";
+import { type HelpRunner, helpRunner, PackRequests, packRecordKey } from "../core/packs/install.ts";
 import { RefusalNotices } from "../core/packs/refusal-notice.ts";
 import { sourceLimits } from "../core/packs/source-dir.ts";
 import { PeopleAccess, PeopleNotes } from "../core/people/index.ts";
@@ -1423,6 +1423,11 @@ export interface RequestsParts {
    * fingerprints.ts); undefined when it has none. A session-written tool runs only such a program.
    */
   programPath?: (program: string) => string | undefined;
+  /**
+   * Runs a program's help for `pack_request help` (owner decision 2026-12-14): as fushid's own probes run,
+   * no network, no Keychain, no credential file. Without it, `help` is refused.
+   */
+  runHelp?: HelpRunner;
   reposNotes: (raw: RepoRegistry) => string[];
   hooks: ConfigHooks;
   /** git in a pack source's checkout: the card's look at which files hold uncommitted changes (2026-12-12). */
@@ -1501,6 +1506,7 @@ export function packAndConfigRequests(p: RequestsParts): {
     // Each loaded tool's health in `show`, and `diagnose` (2026-12-10).
     ...(p.packs.health ? { health: p.packs.health } : {}),
     ...(p.programPath ? { programPath: p.programPath } : {}),
+    ...(p.runHelp ? { runHelp: p.runHelp } : {}),
     ...(p.packGit ? { git: p.packGit } : {}),
     ...(p.now ? { now: p.now } : {}),
   });
@@ -1688,6 +1694,15 @@ function sessionsAndRouting(
     registryKey: () => fingerprintKey(db),
     // A session-written tool's program (owner decision 2026-12-11): one fushid has fingerprinted.
     programPath: (program) => fingerprint(db, program)?.path,
+    // A program's help for a session proposing a tool (owner decision 2026-12-14): a probe's sandbox, the
+    // live secrets and PATH read at each run.
+    runHelp: (argv, h) =>
+      helpRunner({
+        homes: { home: homedir(), fushiHome: paths.home },
+        ownerPath: ownerPathOf(b.shell),
+        secrets: lifecycle.secrets,
+        log,
+      })(argv, h),
     reposNotes: (raw) => {
       const r = checkRegistry(raw, paths, homedir(), (id) => cloneBook.get(id));
       return [...r.refused.map((x) => `${x.repo}: ${x.reason}.`), ...r.notes];

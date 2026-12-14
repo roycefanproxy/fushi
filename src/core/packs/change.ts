@@ -116,7 +116,7 @@ export function isFieldOp(o: PackOp): o is FieldOp {
 }
 
 /** Defaults for an added tool's required fields the session left out. */
-const ADDED_DEFAULTS = { timeoutMs: 60_000, cap: { bytes: 16_384, lines: 400 } } as const;
+export const ADDED_DEFAULTS = { timeoutMs: 60_000, cap: { bytes: 16_384, lines: 400 } } as const;
 
 /** An added tool's entry, field by field, in this order: fushid's fields after the session's, copies last. */
 const ADDED_ORDER = [

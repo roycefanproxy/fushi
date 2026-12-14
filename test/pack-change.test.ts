@@ -465,22 +465,33 @@ describe("pack change: refused before any card", () => {
     assert.equal(tw.reason, "the pack's source declares tool `acme_stats` more than once");
   });
 
-  it("a result the loader or the install planner refuses: its kind to the session, the detail to the owner", async () => {
+  it("a result the loader or the install planner refuses: the session's own values back to it, the source's detail to the owner", async () => {
     const w = world();
+    // The session's own value against the format (owner decision 2026-12-14): precisely, and no notice.
     const bad = await w.requests.plan(
       change([{ op: "set", tool: "acme_stats", path: ["dataClass"], value: "bogus" }]),
     );
     assert.ok(!bad.ok);
-    assert.equal(
+    assert.match(
       bad.reason,
-      `the source doesn't load as pack acme: a tools.yaml (the pack's or a skill's) doesn't follow the tool format (a key it doesn't take, or a value missing or of the wrong kind). ${DETAIL_TO_OWNER}`,
+      /^your draft has a problem in its own values .*\n- operation 1 \(`set tools\[acme_stats\]\.dataClass`\): dataClass: one of "aggregate", "user-level", "code", "docs"\n/,
     );
-    assert.match(w.told.at(-1)?.detail ?? "", /dataClass/);
     const unknown = await w.requests.plan(
       change([{ op: "set", tool: "acme_stats", path: ["sudo"], value: true }]),
     );
     assert.ok(!unknown.ok);
-    assert.match(unknown.reason, /doesn't follow the tool format/);
+    assert.match(unknown.reason, /: sudo: unknown key "sudo" \(it takes name, description, args, command/);
+    // A value the loader refuses only with the rest of the tool: the source loads without it, so it's the
+    // change's, and the owner hears nothing.
+    const deep = await w.requests.plan(
+      change([{ op: "set", tool: "acme_stats", path: ["args", "service", "maxLen"], value: 99999 }]),
+    );
+    assert.ok(!deep.ok);
+    assert.match(
+      deep.reason,
+      /^your change doesn't load as pack acme: a tools\.yaml .*The source loads without your change/,
+    );
+    assert.equal(w.told.length, 0, "nothing of the session's own goes to the owner");
     const shape = await w.requests.plan(
       change([{ op: "add", tool: "acme_stats", path: ["timeoutMs"], value: 1 }]),
     );
@@ -648,11 +659,13 @@ describe("pack change: show names what a change can edit", () => {
     const r = w.requests.show();
     assert.match(
       r.text,
-      /^- `acme_stats` \(pack acme\): args, cap, command, dataClass, description, profiles, timeoutMs$/m,
+      /^- `acme_stats` \(pack acme\): runs `metrics-cli query`; fields args, cap, command, dataClass, description, profiles, timeoutMs$/m,
     );
     assert.match(r.text, /propose `change` with typed operations, naming a tool by its name/);
     assert.match(r.text, /Never edit a pack's files or tell the owner to edit them by hand/);
-    assert.doesNotMatch(r.text, /metrics-cli|Error rate for one service|65536/);
+    // The program and the plain words its command starts with (owner decision 2026-12-14), no other value: no
+    // option, placeholder, description or limit.
+    assert.doesNotMatch(r.text, /--service|Error rate for one service|65536/);
     // A pack from a skills source isn't listed: `change` edits only a folder.
     const root = mkdtempSync(join(tmpdir(), "fushi-snap-"));
     writePack(join(root, "tree", "packs"), "acme", acmeFiles());

@@ -823,6 +823,13 @@ export interface ProbeOptions extends Homes {
   env?: readonly string[];
   /** Credential files it may read, as a tool's `credentials` (each checked as theirs, at each probe). */
   credentials?: readonly string[];
+  /**
+   * Fixed variables, as a tool's pack's `programs.<program>.env` (a program's help, owner decision
+   * 2026-12-14): the runner's own (TMPDIR, the sandbox's) win, and a secret's name or value is dropped.
+   */
+  set?: Readonly<Record<string, string>>;
+  /** How much of stdout and of stderr is kept (default 4096 bytes, 20 lines each). */
+  capture?: { bytes: number; lines: number };
   sandbox?: RunnerSandbox;
   baseEnv?: NodeJS.ProcessEnv;
   killGraceMs?: number;
@@ -866,14 +873,14 @@ export async function runProbe(
     try {
       const ran = await spawnProcess(prepared.argv, {
         env: { kind: "allowlist", extra: [...(o.env ?? [])] },
-        set: { ...prepared.env, TMPDIR: s.tmp },
+        set: { ...(o.set ?? {}), ...prepared.env, TMPDIR: s.tmp },
         secrets: o.secrets,
         ...(o.baseEnv ? { baseEnv: o.baseEnv } : {}),
         cwd: s.tmp,
         timeoutMs: o.timeoutMs,
         ...(o.killGraceMs === undefined ? {} : { killGraceMs: o.killGraceMs }),
-        capture: { bytes: 4096, lines: 20 },
-        stderrCapture: { bytes: 4096, lines: 20 },
+        capture: o.capture ?? { bytes: 4096, lines: 20 },
+        stderrCapture: o.capture ?? { bytes: 4096, lines: 20 },
         ...(o.signal ? { signal: o.signal } : {}),
       });
       return { ran };
