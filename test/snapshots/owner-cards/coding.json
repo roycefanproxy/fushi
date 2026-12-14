@@ -743,7 +743,8 @@
         "private_read": null,
         "cli_groups": null,
         "outside_kinds": null,
-        "outside_trusted": null
+        "outside_trusted": null,
+        "fushi_version": null
       },
       {
         "session_id": "s-w2",
@@ -782,7 +783,8 @@
         "private_read": null,
         "cli_groups": null,
         "outside_kinds": null,
-        "outside_trusted": null
+        "outside_trusted": null,
+        "fushi_version": null
       },
       {
         "session_id": "s-w3",
@@ -821,7 +823,8 @@
         "private_read": null,
         "cli_groups": null,
         "outside_kinds": null,
-        "outside_trusted": null
+        "outside_trusted": null,
+        "fushi_version": null
       },
       {
         "session_id": "s-w4",
@@ -860,7 +863,8 @@
         "private_read": null,
         "cli_groups": null,
         "outside_kinds": null,
-        "outside_trusted": null
+        "outside_trusted": null,
+        "fushi_version": null
       },
       {
         "session_id": "s-w5",
@@ -899,7 +903,8 @@
         "private_read": null,
         "cli_groups": null,
         "outside_kinds": null,
-        "outside_trusted": null
+        "outside_trusted": null,
+        "fushi_version": null
       },
       {
         "session_id": "s-w6",
@@ -938,7 +943,8 @@
         "private_read": null,
         "cli_groups": null,
         "outside_kinds": null,
-        "outside_trusted": null
+        "outside_trusted": null,
+        "fushi_version": null
       }
     ]
   },
