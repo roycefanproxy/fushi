@@ -36,6 +36,7 @@ import {
 } from "../src/core/upgrade/releases.ts";
 import { FakeGitHub, makeTar, type TarEntry } from "./support/fake-github.ts";
 import { git, TempRepo } from "./support/gitrepo.ts";
+import { auditCount } from "./support/registry.ts";
 
 const LIVE_SCHEMA = 19;
 const MSG = (schema: number, floor: number) =>
@@ -299,14 +300,7 @@ describe("upgrade: the scan of GitHub and which tags can be installed", () => {
         a && !a.ok ? a.text : "",
         /moved on GitHub \(was \w{7}, now \w{7}\).*release a new version \(v0\.3\.1\)/,
       );
-      assert.equal(
-        (
-          w.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'release.tag_moved'").get() as {
-            n: number;
-          }
-        ).n,
-        1,
-      );
+      assert.equal(auditCount(w.db, "release.tag_moved"), 1);
       // Moved back: still refused, the ledger remembers.
       await git(["tag", "-f", "-a", "-m", "v0.3.0", "-m", MSG(20, 19), "v0.3.0", first], o.repo.dir);
       await w.releases.fetch();

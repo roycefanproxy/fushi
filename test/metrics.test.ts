@@ -36,6 +36,7 @@ import { Scheduler, TICK_MS } from "../src/core/scheduler/index.ts";
 import { cli, world } from "./support/cli-world.ts";
 import { ManualClock, settle } from "./support/clock.ts";
 import { LARK_ADAPTERS } from "./support/modules.ts";
+import { audits } from "./support/registry.ts";
 
 const TZ = "Asia/Singapore";
 const HOUR = 3600_000;
@@ -692,12 +693,7 @@ describe("T19 weekly job: offered once, created by the owner's tap, run in code"
       status: string;
     };
     assert.equal(row.status, "pending");
-    assert.equal(
-      w.db
-        .prepare("SELECT count(*) AS n FROM audit WHERE kind = 'metrics.offer' AND decision = 'created'")
-        .get()?.n,
-      0,
-    );
+    assert.equal(audits(w.db, "metrics.offer", "decision").filter((r) => r.decision === "created").length, 0);
   });
 
   it("Create when the job exists already makes no second one, and says so", async () => {

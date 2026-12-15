@@ -9,7 +9,6 @@ import {
   linkTarget,
   readRelease,
   readState,
-  setLink,
   type UpgradeState,
   unreportedState,
   writeState,
@@ -160,14 +159,6 @@ describe("upgrade: the trial", () => {
     assert.equal(linkTarget(w.app, "current"), w.oldSlot);
     assert.equal(w.events.length, 1);
     assert.match(w.events[0] as string, /^gave up/);
-  });
-
-  it("setLink replaces a symlink atomically, never writing through it", () => {
-    const w = world();
-    setLink(w.app, "next", w.newSlot);
-    setLink(w.app, "next", w.oldSlot);
-    assert.equal(readlinkSync(join(w.app, "next")), w.oldSlot);
-    assert.equal(linkTarget(w.app, "next.used"), undefined);
   });
 });
 

@@ -511,15 +511,20 @@ describe("schema compat: opening a registry", () => {
     const db = openRegistry(file, { migrations: [...MIGRATIONS, expand, contract] });
     assert.equal(schemaFloor(db), n + 1);
     db.close();
-    // Release N+1 knows n+1 = the floor: it runs. Release N (this code) doesn't: refused.
+    // Release N+1 knows n+1 = the floor: it runs. Release N (this code) doesn't: refused, the terminal
+    // restore named (never a fresh registry), and nothing changed.
     openRegistry(file, { migrations: [...MIGRATIONS, expand] }).close();
     assert.throws(
       () => openRegistry(file),
       (err: unknown) =>
         err instanceof RegistryError &&
         err.message.includes(`schema floor ${n + 1}`) &&
-        err.message.includes("--restore"),
+        err.message.includes("tools/deploy-live.sh --restore") &&
+        !/fresh one/.test(err.message),
     );
+    const after = new DatabaseSync(file);
+    assert.equal(schemaVersion(after), n + 2);
+    after.close();
     // A migration that would lower the floor fails and changes nothing.
     const file2 = join(dir, "r2.sqlite");
     const lower: Migration = { version: n + 1, sql: "SELECT 1;", kind: "contract", name: "x", floor: 3 };

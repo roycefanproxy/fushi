@@ -12,7 +12,6 @@ import { DaemonStatus, ProgramCheck } from "../protocol/v1.ts";
 import { programChecks, programRows } from "../src/cli/doctor.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
 import { auditNotices } from "../src/core/audit/once.ts";
-import type { RunnerSandbox } from "../src/core/manifests/sandbox.ts";
 import { parseToolsYaml, type ToolSpec } from "../src/core/manifests/schema.ts";
 import { parseRange, satisfies, versionOf } from "../src/core/manifests/versions.ts";
 import { type ProgramSetting, type ProgramSource, ToolFingerprints } from "../src/core/packs/index.ts";
@@ -22,13 +21,12 @@ import { FUSHI_TOOLS } from "../src/core/sessions/profiles.ts";
 import { daemonStatus, programCheck } from "../src/daemon/status.ts";
 import { HOMES } from "./support/homes.ts";
 import { acmeFiles, BUNDLED, IDENTIFIERS, tempPacks, writePack } from "./support/packs.ts";
+import { audits } from "./support/registry.ts";
+import { passSandbox } from "./support/runner-sandbox.ts";
 import { NO_LOOPBACK, NO_REAL_SANDBOX } from "./support/sandbox.ts";
 
 /** Runs the probe as it is: these tests are about the records, not the OS sandbox (one [mac] test is). */
-const passThrough: RunnerSandbox = {
-  kind: "test",
-  prepare: async (argv) => ({ argv: [...argv], env: {}, finish: async () => ({ denied: [] }) }),
-};
+const passThrough = passSandbox();
 
 const tool = (name: string, command: string[]) => `  - name: ${name}
     description: A test tool.
@@ -72,14 +70,10 @@ function world() {
   const setVersion = (name: string, version: string) =>
     writeFileSync(join(root, `${name}.version`), `${version}\n`);
   const rows = () =>
-    (
-      db
-        .prepare("SELECT decision, refs FROM audit WHERE kind = 'tools.fingerprint' ORDER BY audit_id")
-        .all() as Array<{
-        decision: string;
-        refs: string;
-      }>
-    ).map((r) => ({ decision: r.decision, refs: JSON.parse(r.refs) as Record<string, unknown> }));
+    audits(db, "tools.fingerprint", "decision", "refs").map((r) => ({
+      decision: r.decision,
+      refs: JSON.parse(r.refs) as Record<string, unknown>,
+    }));
   return { root, bin, db, notes, clock, fingerprints, cli, setVersion, rows };
 }
 
@@ -118,18 +112,15 @@ describe("CLI version drift: records, notices and doctor", () => {
     const fushiHome = join(w.root, "runtime-home");
     mkdirSync(fushiHome);
     const asked: Array<{ reads?: string[]; writes?: string[]; scope?: readonly string[] }> = [];
-    const recording: RunnerSandbox = {
-      kind: "test",
+    const recording = passSandbox({
       writeScopes: true,
-      prepare: async (argv, _hosts, o) => {
+      seen: (_argv, _hosts, o) =>
         asked.push({
           reads: [...(o?.denyReads?.dirs ?? [])],
           writes: [...(o?.denyWrites?.dirs ?? [])],
           ...(o?.writes ? { scope: o.writes } : {}),
-        });
-        return { argv: [...argv], env: {}, finish: async () => ({ denied: [] }) };
-      },
-    };
+        }),
+    });
     const fp = new ToolFingerprints({
       db: w.db,
       homes: { home: w.root, fushiHome },
@@ -157,15 +148,13 @@ describe("CLI version drift: records, notices and doctor", () => {
     mkdirSync(fushiHome);
     const asked: Array<readonly string[] | undefined> = [];
     const scopes: Array<readonly string[] | undefined> = [];
-    const recording: RunnerSandbox = {
-      kind: "test",
+    const recording = passSandbox({
       writeScopes: true,
-      prepare: async (argv, _hosts, o) => {
+      seen: (_argv, _hosts, o) => {
         asked.push(o?.denyReads?.files);
         scopes.push(o?.writes);
-        return { argv: [...argv], env: {}, finish: async () => ({ denied: [] }) };
       },
-    };
+    });
     const fp = new ToolFingerprints({
       db: w.db,
       homes: { home: w.root, fushiHome },

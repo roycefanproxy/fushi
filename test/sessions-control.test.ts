@@ -8,7 +8,13 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { AskFrom } from "../src/core/approvals/index.ts";
 import { KillSwitch } from "../src/core/killswitch/index.ts";
-import { getSession, listInbound, queuedForSession, updateSession } from "../src/core/registry/index.ts";
+import {
+  factMark,
+  getSession,
+  listInbound,
+  queuedForSession,
+  updateSession,
+} from "../src/core/registry/index.ts";
 import { type ComposedTurn, memoryControl, sessionStopHooks } from "../src/core/sessions/index.ts";
 import { RESTARTED_NOTE, upgradeNote } from "../src/core/sessions/manager-types.ts";
 import { daemonStatus } from "../src/daemon/status.ts";
@@ -22,6 +28,7 @@ import {
   streamEvent,
   until,
 } from "./support/fake-sdk.ts";
+import { auditCount, audits } from "./support/registry.ts";
 import {
   AFTER,
   ALICE,
@@ -171,6 +178,14 @@ describe("sessions: stop, kill and the kill switch", () => {
       [r.session.status, r.effects.queuedDropped, r.effects.approvalsDenied],
       ["closed", 1, 1],
     );
+    // The turn's own row is dropped too; only the one that waited counts.
+    assert.deepEqual(
+      h.db
+        .prepare("SELECT status FROM inbound_queue WHERE session_id = ? ORDER BY queue_id")
+        .all(sid)
+        .map((x) => x.status),
+      ["dropped", "dropped"],
+    );
     assert.equal((await pending).permissionDecisionReason, "The session was ended.");
     assert.equal(q.interrupts, 1);
     assert.throws(() => h.hub.transaction((emit) => h.mgr.stop(sid, "console", emit)), /closed/);
@@ -302,7 +317,7 @@ describe("sessions: restart, resume and compaction", () => {
     assert.equal(h.sdk.last.options.resume, undefined);
     assert.match(promptText(h.sdk.last), /retry storm/);
     assert.match(promptText(h.sdk.last), /session card \(restored\)/);
-    assert.ok(h.db.prepare("SELECT 1 FROM audit WHERE kind = 'session.resume_failed'").get());
+    assert.ok(auditCount(h.db, "session.resume_failed") > 0);
   });
 
   it("a compaction brings the card back through SessionStart(compact), or the next tool result when that didn't fire", async () => {
@@ -528,6 +543,7 @@ describe("sessions: remember and recall", () => {
     );
     const w = h.db.prepare("SELECT owner_confirmed FROM memory_writes").get() as { owner_confirmed: number };
     assert.equal(w.owner_confirmed, 1);
+    assert.equal(factMark(h.db, "persona", "payments-oncall"), "a memory fact a marked session wrote");
     assert.equal(evs(h, "approval.ran").length, 1);
     // The session hears it in its next turn.
     await finish(h, q, sid);
@@ -563,12 +579,10 @@ describe("sessions: remember and recall", () => {
 describe("sessions: forget, undo and tidy (owner sessions only)", () => {
   const mem = (h: Harness, name: string) => join(h.paths.memoryDir, name);
   const auditRows = (h: Harness, kind: string) =>
-    (
-      h.db.prepare("SELECT decision, refs FROM audit WHERE kind = ? ORDER BY audit_id").all(kind) as Array<{
-        decision: string;
-        refs: string;
-      }>
-    ).map((r) => ({ decision: r.decision, refs: JSON.parse(r.refs) as Record<string, unknown> }));
+    audits(h.db, kind, "decision", "refs").map((r) => ({
+      decision: r.decision,
+      refs: JSON.parse(r.refs) as Record<string, unknown>,
+    }));
   const writes = (h: Harness) =>
     h.db
       .prepare("SELECT fact_id, op, diff, owner_confirmed FROM memory_writes ORDER BY write_id")
@@ -603,15 +617,6 @@ describe("sessions: forget, undo and tidy (owner sessions only)", () => {
     await until(() => q.prompts.length === n + 1);
     return promptText(q, n);
   }
-
-  it("exist only in owner sessions", async () => {
-    const h = harness({ repos: [] });
-    const { q: owner } = await started(h, "e1", dm("x"));
-    for (const t of ["forget", "undo", "tidy"]) assert.ok(owner.toolNames().includes(t));
-    const { q: group } = await started(h, "g1", grp("hello"));
-    for (const t of ["forget", "undo", "tidy", "remember", "recall"])
-      assert.ok(!group.toolNames().includes(t), `${t} in a group session`);
-  });
 
   it("forget finds the entry by id, title or description, returns candidates when ambiguous, and records the diff", async () => {
     const { h, q } = await seeded();

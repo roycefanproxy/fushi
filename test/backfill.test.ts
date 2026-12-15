@@ -18,7 +18,6 @@ import {
   openHistoryGaps,
   startBackfill,
 } from "../src/core/adapter/backfill.ts";
-import type { AdapterEvent } from "../src/core/adapter/contract.ts";
 import { Intake, type OwnerCommands, type RoutedMessage } from "../src/core/adapter/intake.ts";
 import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
@@ -35,6 +34,8 @@ import {
   setStopped,
 } from "../src/core/registry/index.ts";
 import { daemonStatus } from "../src/daemon/status.ts";
+import { drain, queuedChat } from "./support/intake.ts";
+import { audits } from "./support/registry.ts";
 
 const NOW = new Date("2026-11-12T10:00:00.000Z");
 const HOUR = 3_600_000;
@@ -58,12 +59,7 @@ function setup(config = { lookBackMs: 24 * HOUR, maxPerChat: 200 }, start: Start
     join(mkdtempSync(join(tmpdir(), "fushi-backfill-")), "registry", "fushi.sqlite"),
   );
   let now = NOW;
-  const events: AdapterEvent[] = [];
-  const adapter = new FakeAdapter({
-    store: new RegistryAdapterStore(db),
-    sink: (e) => events.push(e),
-    now: () => now,
-  });
+  const { adapter, events } = queuedChat(db, { now: () => now });
   adapter.addGroup("team", { members: { owner: HOME, bob: HOME } });
   adapter.addGroup("oncall", { members: { owner: HOME, bob: HOME }, otherBots: 1 });
   adapter.addGroup("unlisted", { members: { bob: HOME } });
@@ -95,11 +91,7 @@ function setup(config = { lookBackMs: 24 * HOUR, maxPerChat: 200 }, start: Start
       now: () => now,
     });
   let intake = newIntake(start);
-  const live = async () => {
-    const out = [];
-    for (const e of events.splice(0)) out.push(await intake.handle(e));
-    return out;
-  };
+  const live = () => drain(events, intake);
   const run = () =>
     backfill({ db, acl: () => acl, adapter, intake, config, until: now, audit, now: () => now });
   const down = (m: Partial<FakeMessage> & { id: string; sentAt: Date }) =>
@@ -608,36 +600,6 @@ describe("catching up after a restart", () => {
   });
 });
 
-describe("intake: bot menu", () => {
-  const menu = (actorId: string, key: string, n: number): AdapterEvent => ({
-    type: "bot_menu",
-    dedupId: f(`menu-${n}`),
-    receivedAt: NOW.toISOString(),
-    actorId,
-    tenantId: f(HOME),
-    key,
-  });
-
-  it("never starts or stops FUSHI: every click, the owner's too, is audited and ignored", async () => {
-    const s = setup();
-    assert.equal(await s.intake.handle(menu(f("bob"), "fushi_start", 1)), "ignored");
-    assert.equal(await s.intake.handle(menu(OWNER, "fushi_start", 2)), "ignored");
-    assert.equal(await s.intake.handle(menu(OWNER, "fushi_stop", 3)), "ignored");
-    assert.deepEqual(s.calls, []);
-    const rows = s.db
-      .prepare("SELECT actor, decision, reason FROM audit WHERE kind = 'chat.bot_menu' ORDER BY audit_id")
-      .all() as Array<{ actor: string; decision: string; reason: string | null }>;
-    assert.deepEqual(
-      rows.map((r) => [r.actor, r.decision, r.reason]),
-      [
-        [f("bob"), "ignored", "no-menu"],
-        [OWNER, "ignored", "no-menu"],
-        [OWNER, "ignored", "no-menu"],
-      ],
-    );
-  });
-});
-
 describe("missed messages by their own age", () => {
   const MIN = 60_000;
   const at = (ms: number) => new Date(NOW.getTime() + ms);
@@ -682,13 +644,7 @@ describe("missed messages by their own age", () => {
     return { s, trigger: t, setNow };
   }
 
-  const backfillAudit = (s: ReturnType<typeof setup>) =>
-    s.db
-      .prepare("SELECT decision, refs FROM audit WHERE kind = 'inbound.backfill' ORDER BY audit_id")
-      .all() as Array<{
-      decision: string;
-      refs: string;
-    }>;
+  const backfillAudit = (s: ReturnType<typeof setup>) => audits(s.db, "inbound.backfill", "decision", "refs");
 
   it("at start: missed messages younger than the live window are answered, older ones wait on the away list", async () => {
     const s = setup(undefined, { startedAt: NOW });
@@ -900,12 +856,7 @@ describe("a catch-up read that fails (owner decision 2026-12-01)", () => {
       deliver(on: boolean) {
         delivers = on;
       },
-      gapRows: () =>
-        (
-          s.db
-            .prepare("SELECT decision FROM audit WHERE kind = ? ORDER BY audit_id")
-            .all(HISTORY_GAP_KIND) as Array<{ decision: string }>
-        ).map((r) => r.decision),
+      gapRows: () => audits(s.db, HISTORY_GAP_KIND, "decision").map((r) => r.decision),
       teamReads: () => s.adapter.historyReads.filter((r) => r.chat === "team"),
     };
     return w;

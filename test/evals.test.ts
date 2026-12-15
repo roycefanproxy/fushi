@@ -20,14 +20,12 @@ import { describe, it } from "node:test";
 import { FakeAdapter, fakeId as f } from "../src/adapters/fake/index.ts";
 import { parseCardValue } from "../src/adapters/lark/normalise.ts";
 import type { AdapterEvent, CardToken, OutboundMessage } from "../src/core/adapter/contract.ts";
-import { Intake, unwiredHandlers } from "../src/core/adapter/intake.ts";
 import { ChatOut } from "../src/core/adapter/membership.ts";
 import { OwnerDm } from "../src/core/adapter/owner.ts";
 import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
-import { Approvals } from "../src/core/approvals/index.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
 import { resolvePaths } from "../src/core/config/load.ts";
-import { aclSchema, PersonaConfig } from "../src/core/config/schema.ts";
+import { aclSchema } from "../src/core/config/schema.ts";
 import {
   CaseFile,
   EvalCards,
@@ -45,14 +43,12 @@ import {
   buildCall,
   parseToolsYaml,
   RECORD_RAW_LIMIT_BYTES,
-  type RunnerSandbox,
   type RunOptions,
   type RunRecord,
   runTool,
   serveRecorded,
   ToolSpec,
 } from "../src/core/manifests/index.ts";
-import { EventHub } from "../src/core/protocol/hub.ts";
 import {
   type Db,
   evalCardOfEpisode,
@@ -64,14 +60,16 @@ import {
   upsertGroup,
 } from "../src/core/registry/index.ts";
 import { fileScopeViolation } from "../src/core/sessions/fspaths.ts";
-import { PersonaMemory, SessionManager } from "../src/core/sessions/index.ts";
 import { sandboxFilesystem } from "../src/core/sessions/profiles.ts";
-import { claudeRuntime } from "../src/runtimes/claude/index.ts";
 import { cli, world } from "./support/cli-world.ts";
-import { ManualClock, settle } from "./support/clock.ts";
-import { FakeSdk, init, until } from "./support/fake-sdk.ts";
+import { settle } from "./support/clock.ts";
+import { init, until } from "./support/fake-sdk.ts";
 import { HOMES } from "./support/homes.ts";
-import { LARK_ADAPTERS, LARK_SESSIONS } from "./support/modules.ts";
+import { testIntake } from "./support/intake.ts";
+import { LARK_ADAPTERS } from "./support/modules.ts";
+import { audits } from "./support/registry.ts";
+import { passSandbox } from "./support/runner-sandbox.ts";
+import { harness } from "./support/sessions-world.ts";
 
 const MIN = 60_000;
 const DAY = 24 * 60 * MIN;
@@ -80,10 +78,7 @@ const T0 = new Date("2026-11-18T06:02:00.000Z");
 const later = (ms: number) => new Date(T0.getTime() + ms);
 
 /** A pass-through runner sandbox: these tests run only `node` and `printf`, with no network. */
-const OPEN: RunnerSandbox = {
-  kind: "test",
-  prepare: async (argv) => ({ argv: [...argv], env: {}, finish: async () => ({ denied: [] }) }),
-};
+const OPEN = passSandbox();
 
 const TOOLS = `tools:
   - name: acme_stats
@@ -555,12 +550,7 @@ describe("T17 Recorder: size limits and the 14 days (§2.1)", () => {
     rec.tap(spec("acme_stats"), ctx({ episodeId: "e9" }))?.({ ...one, at: now });
     await rec.flush();
     assert.equal(told.length, 2, "a day later the owner hears again");
-    const rows = db
-      .prepare("SELECT decision, refs FROM audit WHERE kind = 'eval.recordings_pruned'")
-      .all() as Array<{
-      decision: string;
-      refs: string;
-    }>;
+    const rows = audits(db, "eval.recordings_pruned", "decision", "refs");
     assert.ok(rows.length >= 2);
     assert.ok(rows.every((r) => r.decision === "size"));
   });
@@ -582,14 +572,9 @@ describe("T17 Recorder: size limits and the 14 days (§2.1)", () => {
       store.recordings().map((x) => x.episode),
       ["new"],
     );
-    const row = db
-      .prepare("SELECT decision, refs FROM audit WHERE kind = 'eval.recordings_pruned'")
-      .get() as {
-      decision: string;
-      refs: string;
-    };
-    assert.equal(row.decision, "expired");
-    assert.deepEqual(JSON.parse(row.refs), { folders: 1, files: 1 });
+    const row = audits(db, "eval.recordings_pruned", "decision", "refs")[0];
+    assert.equal(row?.decision, "expired");
+    assert.deepEqual(JSON.parse(row?.refs ?? "{}"), { folders: 1, files: 1 });
   });
 });
 
@@ -949,12 +934,11 @@ function cardWorld(o: { record?: boolean } = {}) {
       return () => `ec${++n}`;
     })(),
   });
-  const intake = new Intake({
+  const intake = testIntake({
     db,
     audit,
     acl: () => acl,
     adapter: () => adapter,
-    ...unwiredHandlers(() => {}),
     evals: { click: (i) => void cards.click(i), rated: (r) => cards.rated(r) },
     ownerReplies: { take: (m) => cards.ownerReply(m) },
     now: clock,
@@ -1211,12 +1195,14 @@ describe("T17 save card: an incident, recorded and saved (§1b)", () => {
       w.lastEdit() ?? "",
       /^✓ Saved as C41\. What was the real cause\? Quote-reply this card with one line\.$/,
     );
-    const row = w.db.prepare("SELECT actor, refs FROM audit WHERE kind = 'eval.case_saved'").get() as {
-      actor: string;
-      refs: string;
-    };
-    assert.equal(row.actor, OWNER);
-    assert.deepEqual(JSON.parse(row.refs), { cardId: "ec1", caseId: "C41", messages: 3, recordings: 1 });
+    const row = audits(w.db, "eval.case_saved", "actor", "refs")[0];
+    assert.equal(row?.actor, OWNER);
+    assert.deepEqual(JSON.parse(row?.refs ?? "{}"), {
+      cardId: "ec1",
+      caseId: "C41",
+      messages: 3,
+      recordings: 1,
+    });
     // A second tap on the used token does nothing.
     assert.equal(await w.click(card, "save"), "rejected");
     assert.equal(existsSync(join(w.store.casesDir, "C42")), false);
@@ -1239,9 +1225,7 @@ describe("T17 save card: an incident, recorded and saved (§1b)", () => {
     const r = await control.cause("C41", "a cache node ran out of memory", {} as never);
     assert.equal(r.case.truth, "a cache node ran out of memory");
     assert.equal(w.lastEdit(), "✓ C41 · cause: a cache node ran out of memory");
-    const truths = w.db
-      .prepare("SELECT actor, decision FROM audit WHERE kind = 'eval.case_truth' ORDER BY audit_id")
-      .all() as Array<{ actor: string; decision: string }>;
+    const truths = audits(w.db, "eval.case_truth", "actor", "decision");
     assert.deepEqual(
       truths.map((t) => [t.actor, t.decision]),
       [
@@ -1437,50 +1421,26 @@ describe("T17 session manager: the runTool option (G1) and the Recorder from #ru
   it("a session's typed-tool call goes through the given runner with the Recorder's tap; none without one", async () => {
     const home = join(tempDir("fushi-evalsess-"), "home");
     const paths = resolvePaths(join(home, "fushi"));
-    mkdirSync(paths.personaDir, { recursive: true });
     const db = openRegistry(paths.registryFile);
-    const hub = new EventHub(db);
-    const audit = new AuditLog(db);
-    const clock = new ManualClock();
-    const timers = { setTimer: clock.setTimer, clearTimer: clock.clearTimer };
-    const approvals = new Approvals({ db, hub, audit, ...timers });
-    const memory = new PersonaMemory({
-      adapters: LARK_ADAPTERS,
-      db,
-      dir: paths.memoryDir,
-      approvals,
-      secrets: () => new Map(),
-      repos: () => [],
-      audit,
-    });
     const store = new EvalStore(paths.evalsDir);
-    const recorder = new Recorder({ store, enabled: () => true, audit });
+    const recorder = new Recorder({ store, enabled: () => true, audit: new AuditLog(db) });
     const ran: Array<{ tool: string; record: boolean; fushiHome: string | undefined }> = [];
-    const sdk = new FakeSdk();
-    const mgr = new SessionManager({
-      ...LARK_SESSIONS,
+    const { mgr, sdk } = harness({
       db,
-      hub,
-      audit,
-      approvals,
-      memory,
-      paths,
-      persona: PersonaConfig.parse({}),
-      repos: () => [],
-      secrets: () => new Map(),
-      manifest: () => tools,
-      runtime: claudeRuntime({ sdk }),
       home,
-      newId: () => "s_dm_1",
-      recorder,
-      runTool: async (tool, args, o) => {
-        // The runner is given fushid's own runtime home, which no call reads, runs from or writes in.
-        ran.push({ tool: tool.name, record: o.record !== undefined, fushiHome: o.homes?.fushiHome });
-        const r = record(tool.name, { args: args as Record<string, string | number> });
-        o.record?.(r);
-        return r.result;
+      chat: null,
+      tools,
+      extra: {
+        newId: () => "s_dm_1",
+        recorder,
+        runTool: async (tool, args, o) => {
+          // The runner is given fushid's own runtime home, which no call reads, runs from or writes in.
+          ran.push({ tool: tool.name, record: o.record !== undefined, fushiHome: o.homes?.fushiHome });
+          const r = record(tool.name, { args: args as Record<string, string | number> });
+          o.record?.(r);
+          return r.result;
+        },
       },
-      ...timers,
     });
     mgr.deliver("e_dm_1", {
       dedupId: "d1",

@@ -13,13 +13,7 @@ import { describe, it } from "node:test";
 import { DaemonStatus, ToolHostCheck } from "../protocol/v1.ts";
 import { toolHostChecks, toolHostRows } from "../src/cli/doctor.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
-import {
-  type RunnerSandbox,
-  type RunOptions,
-  type RunRecord,
-  runTool,
-  ToolSpec,
-} from "../src/core/manifests/index.ts";
+import { type RunOptions, type RunRecord, runTool, ToolSpec } from "../src/core/manifests/index.ts";
 import {
   checkableHosts,
   HostReachability,
@@ -33,6 +27,7 @@ import { mcpName } from "../src/core/sessions/profiles.ts";
 import { daemonStatus, toolHostCheck } from "../src/daemon/status.ts";
 import { HOMES } from "./support/homes.ts";
 import { migratedRegistry } from "./support/registry.ts";
+import { passSandbox } from "./support/runner-sandbox.ts";
 import { dm, finish, harness, started } from "./support/sessions-world.ts";
 
 /** The line, written out: what a session reads after `[fushid] `. */
@@ -40,10 +35,7 @@ const LINE_ONE_TWO =
   "None of this tool's hosts (api.one.test, api.two.test) is reachable from this machine right now: the network or a VPN may be down. Say so rather than retrying or guessing.";
 
 /** A pass-through runner sandbox: what's under test is the runner's, on every platform. */
-const OPEN: RunnerSandbox = {
-  kind: "test",
-  prepare: async (argv) => ({ argv: [...argv], env: {}, finish: async () => ({ denied: [] }) }),
-};
+const OPEN = passSandbox();
 
 /** A port on 127.0.0.1 that accepts connections, and its close. */
 async function listening(): Promise<{ port: number; close: () => Promise<void> }> {

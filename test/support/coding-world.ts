@@ -28,7 +28,6 @@ import { resolvePaths } from "../../src/core/config/load.ts";
 import { aclSchema, PersonaConfig } from "../../src/core/config/schema.ts";
 import type { ToolSpec } from "../../src/core/manifests/schema.ts";
 import { loadPacks } from "../../src/core/packs/index.ts";
-import { spawnProcess } from "../../src/core/process/spawn.ts";
 import { EventHub } from "../../src/core/protocol/hub.ts";
 import {
   getSession,
@@ -58,13 +57,13 @@ import {
   Workspace,
 } from "../../src/core/workspace/index.ts";
 import { claudeRuntime } from "../../src/runtimes/claude/index.ts";
-import { ManualClock } from "./clock.ts";
+import { ManualClock, waitUntil } from "./clock.ts";
 import { type FakeQuery, FakeSdk } from "./fake-sdk.ts";
-import { CODE_HOST_ENV, codeHostGitconfig, codeHostRemote } from "./gitrepo.ts";
+import { codeHostGitconfig, codeHostRemote, git } from "./gitrepo.ts";
 import { LARK_ADAPTERS, LARK_SESSIONS } from "./modules.ts";
 import { BUNDLED, IDENTIFIERS, writePack } from "./packs.ts";
 import { migratedRegistry } from "./registry.ts";
-import { dm } from "./sessions-world.ts";
+import { CAPS, dm, OwnerDmLog } from "./sessions-world.ts";
 
 export const T0 = Date.parse("2026-11-14T09:00:00.000Z");
 export const OWNER = "lark:owner";
@@ -72,39 +71,8 @@ export const DM = "lark:oc_dm";
 export const MIN = 60_000;
 export const DAY = 24 * 60 * MIN;
 
-/**
- * Waits on the wall clock (real git runs here), up to `ms`: a guard against a state that never comes, not a
- * time limit. On a Mac whose endpoint scanner checks each new process, during the whole suite, git's
- * processes start seconds late.
- */
-export async function until(fn: () => boolean, ms = 60_000): Promise<void> {
-  const end = Date.now() + ms;
-  while (!fn()) {
-    if (Date.now() > end) throw new Error("condition never held");
-    await new Promise((r) => setTimeout(r, 5));
-  }
-}
-
 /** Test-side git (setup and what a coding session would run): never fushid's own commands. */
-export async function git(args: string[], cwd?: string): Promise<string> {
-  const r = await spawnProcess(["git", ...args], {
-    env: { kind: "allowlist" },
-    set: {
-      GIT_CONFIG_GLOBAL: "/dev/null",
-      GIT_CONFIG_NOSYSTEM: "1",
-      ...CODE_HOST_ENV,
-      GIT_AUTHOR_NAME: "t",
-      GIT_AUTHOR_EMAIL: "t@example.com",
-      GIT_COMMITTER_NAME: "t",
-      GIT_COMMITTER_EMAIL: "t@example.com",
-    },
-    secrets: new Map(),
-    ...(cwd ? { cwd } : {}),
-    timeoutMs: 30_000,
-  });
-  if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.text}`);
-  return r.stdout.text.trim();
-}
+export { git };
 
 /** The code-host pack: two role tools, placeholder commands (the scripted runner answers them). */
 export const CODEHOST_TOOLS = `tools:
@@ -144,43 +112,6 @@ export const CODEHOST_TOOLS = `tools:
     profiles: [owner, coding]
 `;
 
-class FakeOwner {
-  readonly sent: Array<{ message: OutboundMessage; replyTo?: string; messageId: string }> = [];
-  readonly edits: OutboundMessage[] = [];
-  #n = 0;
-  chatId(): string {
-    return DM;
-  }
-  async send(message: OutboundMessage) {
-    return this.line(message, undefined);
-  }
-  /** A card goes where the desk asks: into its coding thread (owner decision 2026-12-13), or the chat. */
-  async sendCard(
-    build: (chatId: string) => OutboundMessage,
-    _options?: undefined,
-    replyTo?: string,
-    inThread?: boolean,
-  ) {
-    return this.line(build(DM), inThread ? replyTo : undefined);
-  }
-  async line(message: OutboundMessage | string, replyTo: string | undefined) {
-    const m: OutboundMessage = typeof message === "string" ? { form: "text", text: message } : message;
-    const messageId = `lark:om_f${++this.#n}`;
-    this.sent.push({ message: m, messageId, ...(replyTo ? { replyTo } : {}) });
-    return { ok: true as const, sent: { chatId: DM, messageId } };
-  }
-  async edit(_c: string, id: string, m: OutboundMessage) {
-    this.edits.push(m);
-    return { ok: true as const, sent: { chatId: DM, messageId: id } };
-  }
-  texts(): string[] {
-    return this.sent.flatMap((s) => (s.message.form === "text" ? [s.message.text] : []));
-  }
-  cards(): Array<Extract<OutboundMessage, { form: "approval" }>> {
-    return this.sent.flatMap((s) => (s.message.form === "approval" ? [s.message] : []));
-  }
-}
-
 class Chat implements ChatPort {
   readonly sent: Array<{ chatId: string; message: OutboundMessage }> = [];
   /** Progress-card calls (`progress` worlds only), in order. */
@@ -208,25 +139,7 @@ class Chat implements ChatPort {
       : undefined;
   }
   capabilities(): Capabilities {
-    return {
-      threads: true,
-      quoteReply: true,
-      mentions: true,
-      cards: true,
-      cardButtons: true,
-      editInPlace: { minIntervalMs: 0, maxEdits: 20 },
-      reactions: true,
-      stickers: true,
-      askerOnly: false,
-      membershipLookup: true,
-      botMenu: false,
-      topNotice: false,
-      pins: true,
-      historyRead: true,
-      dmByPersonId: true,
-      progressCards: this.#progress ? { minIntervalMs: 0 } : false,
-      attachmentRead: false,
-    };
+    return { ...CAPS, progressCards: this.#progress ? { minIntervalMs: 0 } : false };
   }
   async send(chatId: string, message: OutboundMessage) {
     this.sent.push({ chatId, message });
@@ -410,7 +323,7 @@ export async function world(o: WorldOptions = {}) {
   const free = { bytes: 100 * GIB };
   const persona = PersonaConfig.parse(o.persona ?? {});
   const disk = new DiskGuard({ free: () => free.bytes, limits: () => persona.coding });
-  const owner = new FakeOwner();
+  const owner = new OwnerDmLog();
   const recorded: GitExec = async (args, r) => {
     calls.push({ args, ...(r.cwd ? { cwd: r.cwd } : {}), ...(r.env ? { env: r.env } : {}) });
     return realGit(args, r);
@@ -690,7 +603,7 @@ export async function session(w: World, i = -1) {
   const rows = worktreesIn(w.db, ["active", "paused"]);
   const row = rows.at(i);
   assert.ok(row?.sessionId, "an active coding session");
-  await until(() => w.sdk.queries.some((q) => q.options.cwd === row.path));
+  await waitUntil(() => w.sdk.queries.some((q) => q.options.cwd === row.path));
   const q = w.sdk.queries.filter((x) => x.options.cwd === row.path).at(-1) as FakeQuery;
   return { row, q, sid: row.sessionId };
 }
@@ -731,7 +644,7 @@ export async function checkoutSession(w: World): Promise<{ q: FakeQuery; sid: st
     coding: { briefId: "b-legacy", repoId: "mono", worktree: tree, branch: "fushi/legacy" },
   });
   updateWorktree(w.db, row.worktreeId, { sessionId: sid });
-  await until(() => w.sdk.queries.some((q) => q.options.cwd === tree && q.prompts.length > 0));
+  await waitUntil(() => w.sdk.queries.some((q) => q.options.cwd === tree && q.prompts.length > 0));
   const q = w.sdk.queries.filter((x) => x.options.cwd === tree).at(-1) as FakeQuery;
   return { q, sid, tree };
 }

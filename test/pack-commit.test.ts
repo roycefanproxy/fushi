@@ -8,18 +8,15 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { AuditEntry } from "../src/core/audit/index.ts";
-import { PersonaConfig } from "../src/core/config/schema.ts";
 import {
   type ConfigChangeRecord,
   ConfigTrial,
@@ -27,29 +24,13 @@ import {
   readChangeRecord,
 } from "../src/core/config/trial.ts";
 import { commitHeldPack, commitMessage, type PackGit, realPackGit } from "../src/core/packs/commit.ts";
-import {
-  asPackRequest,
-  type PackRequestInput,
-  PackRequests,
-  packRecordKey,
-} from "../src/core/packs/install.ts";
-import { loadPacks, packDirHash } from "../src/core/packs/load.ts";
+import { packDirHash } from "../src/core/packs/load.ts";
 import { resolvedProgram } from "../src/core/process/programs.ts";
-import { FUSHI_TOOLS } from "../src/core/sessions/profiles.ts";
 import { git as tgit } from "./support/gitrepo.ts";
-import { acmeFiles, BUNDLED, IDENTIFIERS, writePack } from "./support/packs.ts";
+import { acmeFiles, change, failedTrial, KEYCHAIN, packRequestsWorld, STATS } from "./support/packs.ts";
 
-const KEY = packRecordKey(Buffer.alloc(32, 7));
-const reserved = new Set(Object.values(FUSHI_TOOLS).flat());
-const STATS = "skills/metrics/tools.yaml";
+/** The tap's approval: the commit's trailer names it. */
 const WHO = { approvalId: "apr-1", sessionId: "s1" };
-const KEYCHAIN = [{ op: "set", tool: "acme_stats", path: ["keychain"], value: true }];
-
-const change = (ops: unknown[]): PackRequestInput => {
-  const r = asPackRequest({ action: "change", pack: "acme", ops });
-  assert.ok(!("refused" in r), JSON.stringify(r));
-  return r;
-};
 
 /** The docs CLI's group reader: a `like` an added tool can be modelled on. */
 const DOCS_TOOLS = [
@@ -76,20 +57,28 @@ async function world(
     identity?: boolean;
   } = {},
 ) {
-  const home = mkdtempSync(join(tmpdir(), "fushi-pcm-"));
-  const packsDir = join(home, "packs");
-  const personaDir = join(home, "personas", "fushi");
-  const backupsDir = join(home, "backups", "packs");
-  mkdirSync(packsDir, { recursive: true });
-  mkdirSync(personaDir, { recursive: true });
+  let packGit!: PackGit;
+  const pw = packRequestsWorld({
+    prefix: "fushi-pcm-",
+    source: o.source,
+    options: ({ home }) => {
+      // fushid's git reads this home: no global config, so only the repo's own identity counts.
+      packGit = realPackGit({
+        secrets: () => new Map(),
+        baseEnv: { ...process.env, HOME: join(home, "githome") },
+      });
+      return {
+        programPath: (p) => (p === "docs-cli" ? "/opt/example/bin/docs-cli" : undefined),
+        git: packGit,
+        now: () => new Date("2026-12-12T10:00:00Z"),
+      };
+    },
+  });
+  const { home, sourceDir, packsDir, personaDir, backupsDir, requests } = pw;
   // The owner's repo: the pack in `acme/` beside an unrelated file.
-  const repo = join(home, "src");
-  mkdirSync(repo, { recursive: true });
-  // fushid's git reads this home: no global config, so only the repo's own identity counts.
+  const repo = pw.srcRoot;
   const gitHome = join(home, "githome");
   mkdirSync(gitHome, { recursive: true });
-  const source = o.source ?? acmeFiles();
-  const sourceDir = writePack(repo, "acme", source);
   writeFileSync(join(repo, "README.md"), "# packs\n");
   if (o.git !== false) {
     await tgit(["init", "--quiet", "-b", "main"], repo);
@@ -100,42 +89,6 @@ async function world(
     await tgit(["add", "-A"], repo);
     await tgit(["commit", "--quiet", "-m", "packs"], repo);
   }
-  writePack(packsDir, "acme", source);
-  const config = PersonaConfig.parse({
-    packs: ["git", "knowledge", "acme"],
-    packSources: { acme: { dir: sourceDir } },
-  });
-  const load = (stageAt?: { name: string; dir: string }) =>
-    loadPacks({
-      names: config.packs,
-      bundledDir: BUNDLED,
-      homeDir: packsDir,
-      ...(stageAt ? { stageAt } : {}),
-      reservedTools: reserved,
-      handles: new Set(),
-      secrets: [],
-      identifiers: IDENTIFIERS,
-    });
-  const packGit: PackGit = realPackGit({
-    secrets: () => new Map(),
-    baseEnv: { ...process.env, HOME: gitHome },
-  });
-  const requests = new PackRequests({
-    homeDir: packsDir,
-    backupsDir,
-    personaDir,
-    config: () => config,
-    snapshot: () => undefined,
-    load: (name, dir) => load({ name, dir }),
-    live: () => load(),
-    sourceLimits: () => ({ home: join(home, "home"), inside: [packsDir, join(home, "backups")] }),
-    recordKey: () => KEY,
-    restart: () => {},
-    tellOwner: () => true,
-    programPath: (p) => (p === "docs-cli" ? "/opt/example/bin/docs-cli" : undefined),
-    git: packGit,
-    now: () => new Date("2026-12-12T10:00:00Z"),
-  });
   const audits: AuditEntry[] = [];
   const logs: string[] = [];
   /**
@@ -259,6 +212,8 @@ describe("pack commit: a change in a git checkout", () => {
     );
     assert.deepEqual(rec?.commit?.files.map((f) => f.path).sort(), Object.keys(acmeFiles()).sort());
     assert.equal(rec?.commit?.installed, join(w.packsDir, "acme"));
+    assert.equal(rec?.commit?.repo.endsWith("/src"), true);
+    assert.equal(rec?.commit?.what, "set tools[acme_stats].keychain");
     assert.equal(await w.commits(), before, "nothing is committed at the tap");
 
     const { line } = await w.hold();
@@ -418,24 +373,7 @@ describe("pack commit: a change in a git checkout", () => {
     assert.ok(p.ok);
     assert.equal((await w.requests.run(p.plan.input, WHO)).ok, true);
     const before = await w.commits();
-    let t = Date.now();
-    const gaveUp: ConfigChangeRecord[] = [];
-    const confirmed: ConfigChangeRecord[] = [];
-    const trial = new ConfigTrial({
-      recordFile: changeRecordFile(w.personaDir),
-      now: () => new Date(t),
-      setInterval: () => 1,
-      clearInterval: () => {},
-      confirmed: (r) => confirmed.push(r),
-      gaveUp: (r) => gaveUp.push(r),
-      ended: () => {},
-    });
-    assert.ok(trial.start());
-    for (let i = 0; i < 180; i++) {
-      t += 1000;
-      trial.tick();
-    }
-    assert.equal(confirmed.length, 0);
+    const gaveUp = failedTrial(w.personaDir);
     assert.equal(gaveUp[0]?.state, "rolled_back");
     assert.equal(read(w.sourceDir, STATS), was, "the edit is undone");
     assert.match(
@@ -497,22 +435,7 @@ describe("pack commit: a change in a git checkout", () => {
     assert.match(await w.sh(["show", "HEAD:acme/pack.yaml"]), /^version: 2\.3\.1$/m);
     assert.match(read(w.sourceDir, STATS), /timeoutMs: 20000/, "B's edit is in the source, uncommitted");
     // B's trial fails: it is rolled back, and nothing of B is ever committed.
-    let t = Date.now();
-    const gaveUp: ConfigChangeRecord[] = [];
-    const trial = new ConfigTrial({
-      recordFile: changeRecordFile(w.personaDir),
-      now: () => new Date(t),
-      setInterval: () => 1,
-      clearInterval: () => {},
-      confirmed: () => assert.fail("B held"),
-      gaveUp: (r) => gaveUp.push(r),
-      ended: () => {},
-    });
-    assert.ok(trial.start());
-    for (let i = 0; i < 180; i++) {
-      t += 1000;
-      trial.tick();
-    }
+    const gaveUp = failedTrial(w.personaDir);
     assert.equal(gaveUp[0]?.state, "rolled_back");
     assert.equal(await w.commits(), before + 1);
     assert.equal(
@@ -679,6 +602,7 @@ describe("pack commit: add_tool, remove_tool and install", () => {
     );
     assert.ok(p.ok, !p.ok ? p.reason : "");
     assert.match(p.plan.shown.detail, /FUSHI will commit this in `src` once the trial holds/);
+    assert.doesNotMatch(p.plan.shown.detail, /uncommitted|never commits/, "a clean checkout");
     assert.equal((await w.requests.run(p.plan.input, WHO)).ok, true);
     const added = await w.hold();
     assert.match(added.line ?? "", /^Committed in `src` as `[0-9a-f]{12}` \(2 files; not pushed\)\.$/);

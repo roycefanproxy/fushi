@@ -17,7 +17,8 @@ import {
 } from "../src/core/manifests/index.ts";
 import { openRegistry } from "../src/core/registry/index.ts";
 import { setupEnv, setupProfile } from "../src/core/workspace/setup.ts";
-import { approve, until, world } from "./support/coding-world.ts";
+import { waitUntil } from "./support/clock.ts";
+import { approve, world } from "./support/coding-world.ts";
 import { assertGolden, Normaliser, sbplGolden, tempUnderTmp } from "./support/golden.ts";
 
 tempUnderTmp();
@@ -151,7 +152,7 @@ describe("goldens: a setup step's Seatbelt profile (a registered repo's tree)", 
 `,
     });
     await approve(w);
-    await until(() => w.runner.calls.length === 2, 30_000);
+    await waitUntil(() => w.runner.calls.length === 2, 30_000);
     const places = w.runner.calls[0]?.places;
     if (!places) throw new Error("no setup places");
     const n = new Normaliser()

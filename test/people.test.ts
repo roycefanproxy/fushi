@@ -14,6 +14,7 @@ import { type Db, insertEpisode, insertSession, openRegistry } from "../src/core
 import type { OwnerTurn } from "../src/core/sessions/memory.ts";
 import { FUSHI_TOOLS } from "../src/core/sessions/profiles.ts";
 import { buildFushiServer } from "../src/core/sessions/tools.ts";
+import { audits } from "./support/registry.ts";
 
 const HOME = "home";
 const NOW = new Date("2026-11-12T10:00:00.000Z");
@@ -79,11 +80,8 @@ describe("people notes: the store", () => {
     }>;
     assert.equal(rows.length, 2);
     assert.match(rows[0]?.diff ?? "", /\+role: QA lead/);
-    const audits = s.db
-      .prepare("SELECT decision FROM audit WHERE kind = 'people.write' ORDER BY audit_id")
-      .all() as Array<{ decision: string }>;
     assert.deepEqual(
-      audits.map((a) => a.decision),
+      audits(s.db, "people.write", "decision").map((a) => a.decision),
       ["created", "updated"],
     );
     // An unchanged value writes nothing.

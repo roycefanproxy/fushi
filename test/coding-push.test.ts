@@ -12,18 +12,19 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { waitUntil } from "./support/clock.ts";
 import {
   approve,
   assertCheckoutUntouched,
   git,
   MIN,
   session,
-  until,
   type World,
   world,
 } from "./support/coding-world.ts";
 import { assistant, init, success } from "./support/fake-sdk.ts";
 import { published } from "./support/publish.ts";
+import { audits as auditRows } from "./support/registry.ts";
 
 describe("coding: fushid pushes the session's own branch (push_branch, owner decision 2026-11-17)", () => {
   /** What the session does in its tree before it asks: a change and a commit, no push. */
@@ -32,14 +33,7 @@ describe("coding: fushid pushes the session's own branch (push_branch, owner dec
     await git(["-C", path, "commit", "-qam", `fix: ${text}`]);
     return git(["-C", path, "rev-parse", "HEAD"]);
   };
-  const audits = (w: World) =>
-    w.db
-      .prepare("SELECT decision, reason, refs FROM audit WHERE kind = 'branch.push' ORDER BY audit_id")
-      .all() as Array<{
-      decision: string;
-      reason: string | null;
-      refs: string;
-    }>;
+  const audits = (w: World) => auditRows(w.db, "branch.push", "decision", "reason", "refs");
 
   it("the turn's end closes its progress card with fushid's own summary: its time, the commits made, the push", async () => {
     const w = await world({ progress: true, persona: { replies: { progressAfterMs: 0 } } });
@@ -49,13 +43,13 @@ describe("coding: fushid pushes the session's own branch (push_branch, owner dec
     q.emit(
       assistant([{ type: "tool_use", id: "b1", name: "Bash", input: { command: "go test ./pay/..." } }]),
     );
-    await until(() => w.chat.cards.some((c) => c.op === "open"));
+    await waitUntil(() => w.chat.cards.some((c) => c.op === "open"));
     await commit(row.path, "retry once");
     await commit(row.path, "and log it");
     assert.equal((await q.tool("push_branch", {})).isError, false);
     w.clock.now += 12 * MIN;
     q.emit(success(""));
-    await until(() => w.chat.cards.some((c) => c.op === "close"));
+    await waitUntil(() => w.chat.cards.some((c) => c.op === "close"));
     const summary = w.chat.cards.find((c) => c.op === "close")?.summary;
     assert.match(summary?.line ?? "", /^✓ Done · /);
     assert.match(
@@ -285,7 +279,7 @@ describe("coding: fushid pushes the session's own branch (push_branch, owner dec
     q.emit(init("sdk-p6"));
     await commit(row.path, "shown");
     const held = q.pre("mcp__fushi__push_branch", {}, "pb1");
-    await until(() => w.approvals.pending().length === 1);
+    await waitUntil(() => w.approvals.pending().length === 1);
     const [a] = w.approvals.pending();
     await commit(row.path, "added after the card");
     w.approvals.decide(a?.approvalId as string, a?.actionHash as string, "approve", "chat", "owner");

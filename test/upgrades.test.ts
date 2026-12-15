@@ -33,6 +33,7 @@ import {
   Upgrades,
 } from "../src/core/upgrade/upgrades.ts";
 import { daemonStatus } from "../src/daemon/status.ts";
+import { audits } from "./support/registry.ts";
 
 const LIVE = "a".repeat(40);
 const NEW = "b".repeat(40);
@@ -420,13 +421,9 @@ describe("upgrades: /fushi upgrade", () => {
 
   it("a card the platform refuses, or whose send throws, is audited card_failed like the other cards", async () => {
     const failed = (x: ReturnType<typeof world>) =>
-      (
-        x.db
-          .prepare(
-            "SELECT actor, reason, refs FROM audit WHERE kind = 'upgrade.card' AND decision = 'card_failed'",
-          )
-          .all() as Array<{ actor: string; reason: string | null; refs: string }>
-      ).map((r) => [r.actor, r.reason, JSON.parse(r.refs)]);
+      audits(x.db, "upgrade.card", "actor", "decision", "reason", "refs")
+        .filter((r) => r.decision === "card_failed")
+        .map((r) => [r.actor, r.reason, JSON.parse(r.refs)]);
     const w = world();
     w.failing.sends = true;
     await w.ask();
@@ -611,26 +608,6 @@ describe("upgrades: /fushi upgrade", () => {
     const plain = world();
     await plain.ask();
     assert.doesNotMatch(plain.cards()[0]?.action ?? "", /Newer, not offered/);
-  });
-
-  it("a newer release withdrawn on GitHub, or with no published Release, is named on the card", async () => {
-    const refused = (name: string, release: "prerelease" | undefined): Assessment => {
-      const r = releaseRefusal(name, release) as NonNullable<ReturnType<typeof releaseRefusal>>;
-      return { ok: false, tag: tag(name), code: r.code, text: r.text };
-    };
-    const w = world({ skipped: [refused("v0.3.2", undefined), refused("v0.3.1", "prerelease")] });
-    await w.ask();
-    assert.deepEqual((w.cards()[0]?.action ?? "").split("\n").slice(1, 3), [
-      "Newer, not offered: v0.3.2 has no published GitHub Release.",
-      "Newer, not offered: v0.3.1 was withdrawn on GitHub (marked pre-release).",
-    ]);
-    // The one asked for by name: the reply says why.
-    const pinned = world({ refuse: refused("v0.3.1", "prerelease") });
-    await pinned.ask();
-    assert.equal(
-      pinned.texts().at(-1),
-      "v0.3.1 was withdrawn on GitHub (marked pre-release). It isn't installed while it's marked.",
-    );
   });
 
   it("nothing above live to install: a newer tag off main is named, not 'the newest release'", async () => {

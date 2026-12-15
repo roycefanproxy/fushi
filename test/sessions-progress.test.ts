@@ -4,12 +4,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import fc from "fast-check";
-import { Intake } from "../src/core/adapter/intake.ts";
 import { aclSchema } from "../src/core/config/schema.ts";
 import { getSession } from "../src/core/registry/index.ts";
 import { CARD_WAIT_MS, progressStopClicks, type SessionManager } from "../src/core/sessions/index.ts";
 import { settle } from "./support/clock.ts";
 import { assistant, failure, streamEvent, success, toolResult, until } from "./support/fake-sdk.ts";
+import { ownerCommands, testIntake } from "./support/intake.ts";
+import { audits } from "./support/registry.ts";
 import {
   AFTER,
   ALICE,
@@ -573,23 +574,11 @@ describe("sessions: the progress card is split at each reply", () => {
     assert.deepEqual([stop.purpose, stop.refId], ["stop", sid]);
     const acl = aclSchema(["lark"]).parse({ owner: { id: OWNER, tenantId: "lark:home" }, chats: [] });
     const clicks: unknown[] = [];
-    const intake = new Intake({
+    const intake = testIntake({
       db: h.db,
       audit: h.audit,
       acl: () => acl,
-      adapter: () => undefined,
-      router: { route: () => {} },
-      commands: {
-        command: () => {},
-        stopAll: () => {},
-        startAll: () => {},
-        nonOwnerClicks: () => {},
-        cardClick: progressStopClicks(h.mgr, h.hub, (i) => clicks.push(i)),
-        groupAdded: () => {},
-        outsideMemberJoined: () => {},
-        arrivedWhileAway: () => {},
-      },
-      approvals: { decide: () => {} },
+      commands: ownerCommands({ cardClick: progressStopClicks(h.mgr, h.hub, (i) => clicks.push(i)) }),
     });
     const click = (actorId: string, tenantId: string) => ({
       type: "card_action" as const,
@@ -602,10 +591,7 @@ describe("sessions: the progress card is split at each reply", () => {
       value: { ...stop, choice: "stop" },
     });
     assert.equal(await intake.handle(click(ALICE, "lark:home")), "ignored");
-    const ignored = h.db
-      .prepare("SELECT actor, decision, reason FROM audit WHERE kind = 'chat.card_click'")
-      .all()
-      .map((r) => ({ ...r }));
+    const ignored = audits(h.db, "chat.card_click", "actor", "decision", "reason");
     assert.deepEqual(ignored, [{ actor: ALICE, decision: "ignored", reason: "not-owner" }], "audited");
     assert.equal(getSession(h.db, sid)?.status, "active", "a non-owner's click changes nothing");
     assert.deepEqual(h.chat.log, ["open"]);

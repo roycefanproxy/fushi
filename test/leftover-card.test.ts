@@ -12,7 +12,6 @@ import { describe, it } from "node:test";
 import { parseCardValue } from "../src/adapters/lark/normalise.ts";
 import { redeemCardAction } from "../src/core/adapter/cards.ts";
 import type { CardActionEvent, OutboundMessage } from "../src/core/adapter/contract.ts";
-import { Intake } from "../src/core/adapter/intake.ts";
 import { redactor } from "../src/core/approvals/redact.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
 import { aclSchema } from "../src/core/config/schema.ts";
@@ -27,8 +26,10 @@ import {
   sameMembers,
   shortCommand,
 } from "../src/core/sessions/leftovers.ts";
-import { ManualClock, settle } from "./support/clock.ts";
-import { migratedRegistry } from "./support/registry.ts";
+import { ManualClock, settle, waitUntil } from "./support/clock.ts";
+import { testIntake } from "./support/intake.ts";
+import { alive } from "./support/real-cli.ts";
+import { audits as auditRows, migratedRegistry } from "./support/registry.ts";
 
 const OWNER = "lark:owner";
 const DM = "lark:oc_dm";
@@ -121,16 +122,7 @@ function world(o: { probe?: LeftoverProbe; connected?: boolean } = {}) {
     await cardsMod.click({ cardId: r.token.refId, choice: b.choice, by: OWNER, chatId: DM, messageId });
   };
   const audits = (decision?: string) =>
-    (
-      db
-        .prepare("SELECT actor, decision, reason, refs FROM audit WHERE kind = ? ORDER BY audit_id")
-        .all(LEFTOVER_AUDIT) as Array<{
-        actor: string;
-        decision: string;
-        reason: string | null;
-        refs: string;
-      }>
-    )
+    auditRows(db, LEFTOVER_AUDIT, "actor", "decision", "reason", "refs")
       .map((r) => ({ ...r, refs: JSON.parse(r.refs) as Record<string, unknown> }))
       .filter((r) => decision === undefined || r.decision === decision);
   return {
@@ -456,14 +448,10 @@ describe("the leftover card: the owner's answers", () => {
     await w.cardsMod.offer([group(41234)]);
     const { messageId, message } = w.shown();
     const clicks: Array<{ cardId: string; choice: string; messageId: string }> = [];
-    const intake = new Intake({
+    const intake = testIntake({
       db: w.db,
       audit: new AuditLog(w.db),
       acl: () => aclSchema(["lark"]).parse({ owner: { id: OWNER, tenantId: "lark:t" }, chats: [] }),
-      adapter: () => undefined,
-      router: { route: () => {} },
-      commands: {} as never,
-      approvals: { decide: () => {} },
       leftovers: { click: (i) => void clicks.push(i) },
       // The card's clock: its token expires 24 h after it was issued, at T0, whatever today's date is.
       now: () => new Date(w.clock.now),
@@ -507,23 +495,6 @@ describe("the leftover card: the owner's answers", () => {
   });
 });
 
-const alive = (pid: number): boolean => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
-async function until(fn: () => boolean, ms = 10_000): Promise<void> {
-  for (const end = Date.now() + ms; Date.now() < end; ) {
-    if (fn()) return;
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  throw new Error("condition never held");
-}
-
 describe("[mac] the leftover card with real processes", {
   skip: process.platform !== "darwin" && "the [mac] job runs it",
 }, () => {
@@ -534,7 +505,11 @@ describe("[mac] the leftover card with real processes", {
       secrets: new Map(),
     });
     const pgid = sh.pid as number;
-    await until(() => !alive(pgid) && (memberTable() ?? []).filter((r) => r.pgid === pgid).length === 2);
+    await waitUntil(
+      () => !alive(pgid) && (memberTable() ?? []).filter((r) => r.pgid === pgid).length === 2,
+      10_000,
+      50,
+    );
     return { pgid, pids: (memberTable() ?? []).filter((r) => r.pgid === pgid).map((r) => r.pid) };
   }
 
@@ -561,13 +536,13 @@ describe("[mac] the leftover card with real processes", {
         assert.match(card.action, new RegExp(`^ {2}${pid} {2}sleep 300$`, "m"));
       // One of b's processes ends (a relay's turn): b is no longer what the card showed.
       process.kill(b.pids[0] as number, "SIGKILL");
-      await until(() => !alive(b.pids[0] as number));
+      await waitUntil(() => !alive(b.pids[0] as number), 10_000);
       await w.tap(`End ${b.pgid}`);
       await settle();
       assert.ok(alive(b.pids[1] as number), "nothing in the changed group was killed");
       assert.match(w.lines[0] as string, new RegExp(`^Group ${b.pgid} changed`));
       await w.tap(`End ${a.pgid}`);
-      await until(() => a.pids.every((p) => !alive(p)));
+      await waitUntil(() => a.pids.every((p) => !alive(p)), 10_000);
       assert.ok(alive(b.pids[1] as number), "only the group tapped");
     } finally {
       for (const g of [a.pgid, b.pgid])

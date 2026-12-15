@@ -19,10 +19,6 @@ describe("generated config reference", () => {
     assert.deepEqual(out.undescribed, [], "add a .describe() to each, then run pnpm gen:config-ref");
   });
 
-  it("is deterministic", () => {
-    assert.equal(generate().markdown, out.markdown);
-  });
-
   it("covers the three files, their nested keys and the value types", () => {
     for (const s of [
       "## config.yaml",

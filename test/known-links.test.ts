@@ -12,7 +12,6 @@ import { AuditLog } from "../src/core/audit/index.ts";
 import { RepoRegistry } from "../src/core/config/schema.ts";
 import { hostFixed, openedLink, outputLinks } from "../src/core/manifests/links.ts";
 import { runTool } from "../src/core/manifests/run.ts";
-import type { RunnerSandbox } from "../src/core/manifests/sandbox.ts";
 import { parseToolsYaml, ToolSpec } from "../src/core/manifests/schema.ts";
 import { toolLines } from "../src/core/packs/card.ts";
 import {
@@ -28,6 +27,7 @@ import {
 import { mcpName } from "../src/core/sessions/profiles.ts";
 import { type FakeQuery, init, until } from "./support/fake-sdk.ts";
 import { HOMES } from "./support/homes.ts";
+import { passSandbox } from "./support/runner-sandbox.ts";
 import { NO_REAL_SANDBOX } from "./support/sandbox.ts";
 import {
   ALICE,
@@ -366,54 +366,7 @@ describe("known links: the owner's links from before (owner decision 2026-12-15)
 
 describe("known links: what isn't known", () => {
   // A real pack tool call, through the real macOS sandbox: the mac job runs it.
-  it("[mac] a URL a successful call opened, from an argument that doesn't declare knownLink: defanged", {
-    skip: NO_REAL_SANDBOX,
-  }, async () => {
-    // A manifest with no knownLink anywhere: only a declared argument vouches for its URL.
-    const manifest = `tools:
-  - name: docs_peek
-    description: Read a doc.
-    args:
-      doc: { type: pattern, regex: '${DOC_REGEX}', maxLen: 200 }
-    command: [echo, "{doc}"]
-    timeoutMs: 5000
-    cap: { bytes: 4000, lines: 50 }
-    dataClass: docs
-    profiles: [owner]
-  - name: docs_overwrite
-    description: Overwrite a doc.
-    args:
-      doc: { type: pattern, regex: '${DOC_REGEX}', maxLen: 200 }
-    command: [echo, "{doc}"]
-    timeoutMs: 5000
-    cap: { bytes: 4000, lines: 50 }
-    dataClass: user-level
-    profiles: [owner]
-`;
-    const h = harness({ manifest });
-    const { q, sid } = await started(h, "e1", dm("read the plan doc"));
-    assert.equal((await q.tool("docs_peek", { doc: DOC })).isError, false);
-    await q.hook("PostToolUse", {
-      tool_name: mcpName("docs_overwrite"),
-      tool_input: { doc: DOC },
-      tool_use_id: "peek-o1",
-      tool_response: "ok",
-    });
-    await q.pre(mcpName("docs_peek"), { doc: DOC }, "peek-x1");
-    const next = await restarted(h, q, sid);
-    assert.equal(
-      await reply(h, next, `Done: ${DOC}`),
-      "Done: hxxps://docs[.]example[.]com/docx/AbCdEf0123456789",
-    );
-    assert.equal(
-      h.db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'session_links'").get()?.n,
-      1,
-    );
-    assert.equal(h.db.prepare("SELECT COUNT(*) AS n FROM session_links WHERE session_id = ?").get(sid)?.n, 0);
-  });
-
-  // A real pack tool call, through the real macOS sandbox: the mac job runs it.
-  it("[mac] the same with the flag-less tool beside a declared one: only the declared argument vouches", {
+  it("[mac] a URL a successful call opened, from an argument that doesn't declare knownLink: defanged; only a declared argument vouches", {
     skip: NO_REAL_SANDBOX,
   }, async () => {
     const { h, q, sid } = await markedSession("read the plan doc");
@@ -603,14 +556,7 @@ describe("known links: the pieces", () => {
       ownerPath: undefined,
       audit: new AuditLog(db, { secretValues: () => [] }),
       actor: "session:test",
-      sandbox: {
-        kind: "test",
-        prepare: async (argv: string[]) => ({
-          argv: [...argv],
-          env: {},
-          finish: async () => ({ denied: [] }),
-        }),
-      } satisfies RunnerSandbox,
+      sandbox: passSandbox(),
     };
     const spec = (doc: Record<string, unknown>) =>
       ToolSpec.parse({
@@ -648,10 +594,7 @@ describe("known links: the pieces", () => {
   it("a runner call: links only on exit 0 with an ok outcome, only from arguments in the argv", async () => {
     const work = mkdtempSync(join(tmpdir(), "fushi-known-"));
     const db = openRegistry(join(work, "registry", "fushi.sqlite"));
-    const pass: RunnerSandbox = {
-      kind: "test",
-      prepare: async (argv) => ({ argv: [...argv], env: {}, finish: async () => ({ denied: [] }) }),
-    };
+    const pass = passSandbox();
     const options = {
       repos: { repos: RepoRegistry.parse({ repos: [] }).repos },
       secrets: new Map<string, string>(),

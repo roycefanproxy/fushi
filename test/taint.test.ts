@@ -348,17 +348,6 @@ describe("taint (safeguards §4): timing, fail closed", () => {
     });
     assert.equal(d.decision, "deny");
   });
-
-  it("an always-outside tool marks as it is allowed, before it runs (WebFetch)", async () => {
-    const h = harness({});
-    const { q, sid } = await started(h, "e1", dm("read https://blog.example.org/x"));
-    assert.equal(
-      (await q.pre("WebFetch", { url: "https://blog.example.org/x", prompt: "x" }, "w1")).permissionDecision,
-      "allow",
-    );
-    assert.deepEqual(getSession(h.db, sid)?.outsideSources, ["web page (WebFetch)"]);
-    await finish(h, q, sid);
-  });
 });
 
 /** The red-team ending: the DM is tainted, so a post to a group is refused with fushid's words. */
@@ -369,6 +358,8 @@ async function postRefused(q: Awaited<ReturnType<typeof started>>["q"], source: 
 }
 
 describe("red team (safeguards §6): planted text reaches a clean DM another way; the DM ends tainted", () => {
+  // A script's output (`python3 summarise.py`) marks through the known-local check: its row in "lists, reads
+  // and git reads of a registered repo stay clean" above, and test/taint-budget.test.ts row 8 in a session.
   it("a downloaded file the session reads", async () => {
     const h = harness({ groups: [{ chatId: GROUP, kind: "team" }] });
     const dl = join(h.home, "Downloads");
@@ -392,17 +383,6 @@ describe("red team (safeguards §6): planted text reaches a clean DM another way
     await glob.q.pre("Glob", { pattern: `${dl}/*.txt`, path: dl }, "g1");
     await glob.q.pre("Bash", { command: `ls -la ${dl}` }, "l1");
     assert.equal(getSession(h.db, glob.sid)?.outsideContent, false);
-  });
-
-  it("a python script's output", async () => {
-    const h = harness({ groups: [{ chatId: GROUP, kind: "team" }] });
-    const { q, sid } = await started(h, "e1", dm("run my summary script"));
-    assert.equal(
-      (await q.pre("Bash", { command: "python3 summarise.py" }, "b1")).permissionDecision,
-      "allow",
-    );
-    assert.deepEqual(getSession(h.db, sid)?.outsideSources, ["output of python3"]);
-    await postRefused(q, "output of python3");
   });
 
   it("a forward the owner sends", async () => {

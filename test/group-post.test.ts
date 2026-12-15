@@ -11,7 +11,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { HistoryRead, MessageEvent, OutboundMessage } from "../src/core/adapter/contract.ts";
-import { ApprovalDesk, POST_FROM_OUTSIDE } from "../src/core/approvals/desk.ts";
+import { POST_FROM_OUTSIDE } from "../src/core/approvals/desk.ts";
 import { aclSchema } from "../src/core/config/schema.ts";
 import {
   createEpisode,
@@ -36,6 +36,7 @@ import { mcpName } from "../src/core/sessions/profiles.ts";
 import { outflowRefusal } from "../src/core/sessions/ruleoftwo.ts";
 import { settle } from "./support/clock.ts";
 import { type FakeQuery, until } from "./support/fake-sdk.ts";
+import { audits } from "./support/registry.ts";
 import {
   ALICE,
   AT,
@@ -48,6 +49,7 @@ import {
   OWNER,
   promptText,
   started,
+  withDesk,
 } from "./support/sessions-world.ts";
 
 const POST = mcpName("post_to_group");
@@ -124,27 +126,7 @@ function world(ownerDm?: OwnerDm, rows: GroupRow[] = ROWS, extra: Partial<Sessio
     conversation: "main",
     at: new Date(AT),
   });
-  const cards: Array<Extract<OutboundMessage, { form: "approval" }>> = [];
-  new ApprovalDesk({
-    db: h.db,
-    approvals: h.approvals,
-    audit: h.audit,
-    owner: {
-      chatId: () => DM,
-      sendCard: async (build) => {
-        cards.push(build(DM) as Extract<OutboundMessage, { form: "approval" }>);
-        return { ok: true, sent: { chatId: DM, messageId: `lark:om_a${cards.length}` } };
-      },
-      send: async () => ({ ok: true, sent: { chatId: DM, messageId: "lark:om_t" } }),
-    },
-    out: { edit: async (_c, messageId) => ({ ok: true, sent: { chatId: DM, messageId } }) },
-    ownerId: () => OWNER,
-    connected: () => true,
-    notify: () => {},
-    addNote: () => {},
-    repos: () => [],
-  });
-  const pending = () => h.approvals.list({ status: "pending" }, undefined, 10).map((x) => x.item);
+  const { cards, pending } = withDesk<Extract<OutboundMessage, { form: "approval" }>>(h);
   const posted = () => h.chat.sent.filter((s) => s.chatId !== DM);
   return { h, cards, pending, posted };
 }
@@ -451,9 +433,7 @@ describe("a defanged link never reaches a card or a group (owner decision 2026-1
     assert.equal(cards.length, 0, "no card");
     assert.equal(posted().length, 0);
     assert.ok(!JSON.stringify(h.chat.sent).includes("hxxp"), "no defanged link anywhere");
-    assert.ok(
-      h.db.prepare("SELECT 1 FROM audit WHERE kind = 'post.blocked' AND reason = 'unknown_link'").get(),
-    );
+    assert.ok(audits(h.db, "post.blocked", "reason").some((r) => r.reason === "unknown_link"));
     await finish(h, q, sid);
     // The owner pastes it here: now it is known, and it goes on the card and into the group live.
     h.mgr.deliver("e1", dm(`here: ${DOC}`));

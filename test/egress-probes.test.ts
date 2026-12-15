@@ -47,27 +47,22 @@ const LOCAL_URLS = [
 ];
 
 describe("WebFetch never reaches this machine, in any profile (safeguards §3)", () => {
-  it("owner: localhost, 127.0.0.0/8, 0.0.0.0 and ::1, however spelled, are denied with no tap, even listed as internal hosts; an internal host still runs", async () => {
+  it("owner and coding: localhost, 127.0.0.0/8, 0.0.0.0 and ::1, however spelled, are denied with no tap (the owner's even listed as internal hosts; coding's though local hosts pass its no-open-web rule); the owner's internal host still runs", async () => {
     const h = harness({ persona: { sessions: { internalHosts: ["corp.example", "127.0.0.1"] } } });
-    const { q } = await started(h, "e1", dm("hi"));
-    let n = 0;
-    for (const url of LOCAL_URLS) {
-      const d = await q.pre("WebFetch", { url, prompt: "x" }, `w${++n}`);
-      assert.equal(d.permissionDecision, "deny", url);
-      assert.match(d.permissionDecisionReason ?? "", /is this machine/, url);
+    const owner = (await started(h, "e1", dm("hi"))).q;
+    for (const [profile, q] of [
+      ["owner", owner],
+      ["coding", (await codingStarted()).q],
+    ] as const) {
+      let n = 0;
+      for (const url of LOCAL_URLS) {
+        const d = await q.pre("WebFetch", { url, prompt: "x" }, `w${++n}`);
+        assert.equal(d.permissionDecision, "deny", `${profile}: ${url}`);
+        assert.match(d.permissionDecisionReason ?? "", /is this machine/, `${profile}: ${url}`);
+      }
     }
-    const ok = await q.pre("WebFetch", { url: "https://wiki.corp.example/page", prompt: "x" }, "w0");
+    const ok = await owner.pre("WebFetch", { url: "https://wiki.corp.example/page", prompt: "x" }, "w0");
     assert.equal(ok.permissionDecision, "allow");
-  });
-
-  it("coding: denied too, though local hosts pass its no-open-web rule", async () => {
-    const { q } = await codingStarted();
-    let n = 0;
-    for (const url of LOCAL_URLS) {
-      const d = await q.pre("WebFetch", { url, prompt: "x" }, `w${++n}`);
-      assert.equal(d.permissionDecision, "deny", url);
-      assert.match(d.permissionDecisionReason ?? "", /is this machine/, url);
-    }
   });
 
   it("group: denied (no WebFetch at all)", async () => {

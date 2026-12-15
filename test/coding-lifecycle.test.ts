@@ -26,6 +26,7 @@ import {
   worktreesIn,
 } from "../src/core/registry/index.ts";
 import { subjectOf, worktreeFolder } from "../src/core/workspace/index.ts";
+import { waitUntil } from "./support/clock.ts";
 import {
   approve,
   assertCheckoutUntouched,
@@ -37,7 +38,6 @@ import {
   nextBriefNumber,
   session,
   T0,
-  until,
   world,
 } from "./support/coding-world.ts";
 import { BUNDLED, IDENTIFIERS, writePack } from "./support/packs.ts";
@@ -64,7 +64,7 @@ describe("coding (h): the kill switch, restarts and the wake", () => {
     await w.coding.tick();
     await w.coding.idle();
     assert.equal(checks(), before + 1, "one check at once");
-    await until(() => worktreesIn(w.db, ["active"]).length === 2, 2000);
+    await waitUntil(() => worktreesIn(w.db, ["active"]).length === 2, 2000);
     // A wake after the machine slept 20 minutes: every MR once.
     w.clock.now += 20 * MIN;
     await w.coding.tick();
@@ -127,7 +127,7 @@ describe("coding (h): the kill switch, restarts and the wake", () => {
     assert.deepEqual(rows, { w1: "active", w2: "failed" });
     assert.ok(!existsSync(path2), "the half-made tree is deleted");
     assert.ok(existsSync(path1));
-    await until(() => w.sdk.queries.some((q) => q.options.cwd === path1));
+    await waitUntil(() => w.sdk.queries.some((q) => q.options.cwd === path1));
     assertCheckoutUntouched(w);
   });
 });

@@ -31,6 +31,7 @@ import {
 } from "../src/daemon/shutdown.ts";
 import { protocolState, supervisorOf } from "../src/daemon/status.ts";
 import { LARK_ADAPTERS } from "./support/modules.ts";
+import { audits } from "./support/registry.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const ACL = "owner: { id: 'lark:owner', tenantId: 'lark:t1' }\nchats: []\n";
@@ -181,11 +182,9 @@ describe("fushid's shutdown (compose)", () => {
     assert.deepEqual(exits, [0]);
     // The registry is closed; reopen it: the audit row and the stop flag are there.
     const again = openRegistry(paths.registryFile);
-    const row = again
-      .prepare("SELECT actor, decision, refs FROM audit WHERE kind = 'daemon.shutdown'")
-      .get() as { actor: string; decision: string; refs: string };
-    assert.equal(row.decision, "done");
-    assert.match(row.refs, /"by":"owner"/);
+    const row = audits(again, "daemon.shutdown", "actor", "decision", "refs")[0];
+    assert.equal(row?.decision, "done");
+    assert.match(row?.refs ?? "", /"by":"owner"/);
     assert.equal(isStopped(again), true);
     again.close();
   });
@@ -335,8 +334,8 @@ describe("fushid as a process (exit codes launchd acts on)", () => {
     process.kill(child.pid as number, "SIGTERM");
     assert.equal(await exited, EXIT.clean);
     const db = openRegistry(paths.registryFile);
-    const row = db.prepare("SELECT refs FROM audit WHERE kind = 'daemon.shutdown'").get() as { refs: string };
-    assert.match(row.refs, /"by":"signal"/);
+    const row = audits(db, "daemon.shutdown", "refs")[0];
+    assert.match(row?.refs ?? "", /"by":"signal"/);
     db.close();
   });
 });

@@ -30,6 +30,7 @@ import type { DescribeReply } from "../src/core/stickers/describe.ts";
 import { COLLEAGUE_PHOTO, StickerLibrary } from "../src/core/stickers/library.ts";
 import { StickerUpdates } from "../src/core/stickers/update.ts";
 import { png } from "./support/images.ts";
+import { audits as auditRows } from "./support/registry.ts";
 
 const HOME = "home";
 const NOW = new Date("2026-11-14T10:00:00.000Z");
@@ -150,15 +151,10 @@ function setup() {
       undoes: number | null;
     }>;
   const audits = () =>
-    (
-      db
-        .prepare("SELECT actor, decision, refs FROM audit WHERE kind = 'sticker.write' ORDER BY audit_id")
-        .all() as Array<{
-        actor: string;
-        decision: string;
-        refs: string;
-      }>
-    ).map((r) => ({ ...r, refs: JSON.parse(r.refs) as Record<string, unknown> }));
+    auditRows(db, "sticker.write", "actor", "decision", "refs").map((r) => ({
+      ...r,
+      refs: JSON.parse(r.refs) as Record<string, unknown>,
+    }));
   return { db, adapter, lib, model, updates, sticker, turn, writes, audits };
 }
 

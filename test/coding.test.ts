@@ -21,6 +21,7 @@ import { CODING_RULES } from "../src/core/sessions/prompt.ts";
 import { insertTopic, readEntries } from "../src/core/topics/store.ts";
 import { briefTurn } from "../src/core/workspace/index.ts";
 import { claudeRuntime } from "../src/runtimes/claude/index.ts";
+import { waitUntil } from "./support/clock.ts";
 import {
   approve,
   assertCheckoutUntouched,
@@ -34,7 +35,6 @@ import {
   session,
   T0,
   ticks,
-  until,
   world,
 } from "./support/coding-world.ts";
 import { init, success } from "./support/fake-sdk.ts";
@@ -166,7 +166,7 @@ describe("coding (b): an approved brief becomes a coding session and a draft MR;
     assert.equal(ep?.origin, "coding");
     assert.equal(ep?.rootMessageId, header.messageId);
     // The first turn is exactly fushid's line and the rendered brief; the coding rules are in the prompt.
-    await until(() => q.prompts.length === 1);
+    await waitUntil(() => q.prompts.length === 1);
     assert.match(promptText(q), new RegExp(briefTurn(row, b).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
     assert.ok(!/<<<data/.test(promptText(q)), "fushid's own text, not outside content");
     const sp = q.options.systemPrompt as { append: string };
@@ -249,7 +249,7 @@ describe("coding (b): an approved brief becomes a coding session and a draft MR;
     w.answers.change_status = () => JSON.stringify({ state: "merged", draft: false, sha: tip });
     await ticks(w, 10);
     await w.coding.idle();
-    await until(() => worktreesIn(w.db, ["removed"]).length === 1);
+    await waitUntil(() => worktreesIn(w.db, ["removed"]).length === 1);
     await w.coding.idle();
     assert.equal(getSession(w.db, sid)?.status, "closed");
     assert.equal(closeReasonOf(w.db, sid), "merged");
@@ -277,7 +277,7 @@ describe("coding (b): an approved brief becomes a coding session and a draft MR;
     const b = brief();
     await approve(w, b);
     const { row, q, sid } = await session(w);
-    await until(() => q.prompts.length === 1);
+    await waitUntil(() => q.prompts.length === 1);
     q.emit(init("sdk-c1"));
     const taken = () =>
       w.db
@@ -297,7 +297,7 @@ describe("coding (b): an approved brief becomes a coding session and a draft MR;
     w.mgr.reconcileAtStart();
     const before = w.sdk.queries.length;
     w.mgr.deliverQueued();
-    await until(() => w.sdk.queries.length > before && (w.sdk.queries.at(-1)?.prompts.length ?? 0) === 1);
+    await waitUntil(() => w.sdk.queries.length > before && (w.sdk.queries.at(-1)?.prompts.length ?? 0) === 1);
     const q2 = w.sdk.queries.at(-1) as typeof q;
     assert.equal(q2.options.cwd, row.path);
     assert.match(promptText(q2), /Your last turn was interrupted .*; this turn continues it\./);
@@ -402,7 +402,7 @@ describe("coding (c): a brief from the owner's DM gets the same card (G1, D1)", 
       text: "ok, fix it against master",
       receivedAt: new Date(T0).toISOString(),
     });
-    await until(() => w.sdk.queries.length === 1);
+    await waitUntil(() => w.sdk.queries.length === 1);
     const q = w.sdk.last;
     assert.ok(q.toolNames().includes("brief"), "owner sessions draft briefs (G1)");
     assert.ok(!q.toolNames().some((t) => /coding|start/.test(t)), "no tool starts a coding session");
@@ -436,7 +436,7 @@ describe("coding (c): a brief from the owner's DM gets the same card (G1, D1)", 
     await w.coding.idle();
     assert.equal(worktreesIn(w.db, ["active"]).length, 1);
     await desk.idle();
-    await until(
+    await waitUntil(
       () => w.owner.texts().some((t) => /^Brief .* approved \(a\d+\)\. Coding session started/.test(t)),
       2000,
     );

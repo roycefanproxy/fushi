@@ -24,6 +24,8 @@ import { type Db, lastCheck, offers, openRegistry } from "../src/core/registry/i
 import { CHECK_FAILED } from "../src/core/sessions/manager-skills.ts";
 import { cli, world as cliWorld } from "./support/cli-world.ts";
 import { git, skill, TempRepo } from "./support/gitrepo.ts";
+import { audits } from "./support/registry.ts";
+import { fakeOwnerDm } from "./support/sessions-world.ts";
 
 const sgit = realSourceGit({ secrets: () => new Map() });
 const readGit = realSourceGit({ secrets: () => new Map(), readOnly: true });
@@ -116,11 +118,7 @@ async function world(o: { lock?: string | null } = {}) {
     changed: () => changed++,
     now: () => new Date("2026-11-28T10:15:00Z"),
   });
-  const rows = (kind: string) =>
-    db.prepare("SELECT decision, refs FROM audit WHERE kind = ? ORDER BY audit_id").all(kind) as Array<{
-      decision: string;
-      refs: string;
-    }>;
+  const rows = (kind: string) => audits(db, kind, "decision", "refs");
   const backups = () => readdirSync(root).filter((n) => n.includes(".pre-skills-"));
   return {
     root,
@@ -461,25 +459,6 @@ describe("skills management: fushi skills at the terminal", () => {
 
 // ─── the paths rule for update cards ────────────────────────────────────────
 
-class FakeOwner {
-  readonly cards: OutboundMessage[] = [];
-  readonly edits: OutboundMessage[] = [];
-  #n = 0;
-  readonly owner = {
-    sendCard: async (build: (chatId: string) => OutboundMessage) => {
-      this.cards.push(build("lark:oc_dm"));
-      return { ok: true as const, sent: { chatId: "lark:oc_dm", messageId: `lark:om_${++this.#n}` } };
-    },
-    send: async () => ({ ok: true as const, sent: { chatId: "lark:oc_dm", messageId: "lark:om_x" } }),
-  };
-  readonly out = {
-    edit: async (_c: string, _m: string, message: OutboundMessage) => {
-      this.edits.push(message);
-      return { ok: true as const };
-    },
-  };
-}
-
 const cardText = (m: OutboundMessage | undefined) => {
   const c = m as Extract<OutboundMessage, { form: "approval" }>;
   return [c.title, c.summary, ...(c.reasons ?? [])].join("\n");
@@ -508,7 +487,7 @@ async function updates(
   const db: Db = openRegistry(join(root, "registry", "fushi.sqlite"));
   const audit = new AuditLog(db, { secretValues: () => [] });
   const lock = new LockSource({ file: lockFile });
-  const fake = new FakeOwner();
+  const fake = fakeOwnerDm({ cardIds: "lark:om_", sendId: "lark:om_x" });
   let ids = 0;
   const sources = new SkillSources({
     db,
@@ -528,8 +507,8 @@ async function updates(
         commit: c1,
       })),
     validate: () => [],
-    owner: fake.owner as never,
-    out: fake.out as never,
+    owner: fake.owner,
+    out: fake.out,
     ownerId: () => "lark:owner",
     newId: () => `so_${++ids}`,
   });
@@ -581,10 +560,8 @@ describe("skills management: a check that fails after the fetch", () => {
       // The owner's status shows git's words; a session's says only that it failed.
       assert.match(u.sources.sourceLines()[0] ?? "", /\(failed: .*SENTINEL-G1/);
       assert.doesNotMatch(u.sources.sourceLines({ errors: false })[0] ?? "", /SENTINEL/);
-      const row = u.db
-        .prepare("SELECT decision FROM audit WHERE kind = 'skills.check' ORDER BY audit_id DESC LIMIT 1")
-        .get() as { decision: string };
-      assert.equal(row.decision, "failed");
+      const row = audits(u.db, "skills.check", "decision").at(-1);
+      assert.equal(row?.decision, "failed");
       assert.equal(u.fake.cards.length, 0, "no card");
     }
   });
@@ -612,12 +589,8 @@ describe("skills management: update cards only for what you use", () => {
         `^- team: pinned ${u.c1.slice(0, 12)}, upstream at ${c3.slice(0, 12)} \\(2 commits, none touching your skills; \`/fushi skills check team\` offers it anyway\\), checked `,
       ),
     );
-    const row = u.db
-      .prepare("SELECT refs FROM audit WHERE kind = 'skills.check' AND decision = 'skipped'")
-      .get() as {
-      refs: string;
-    };
-    assert.deepEqual((JSON.parse(row.refs) as { watched: string[] }).watched, [
+    const row = audits(u.db, "skills.check", "decision", "refs").find((r) => r.decision === "skipped");
+    assert.deepEqual((JSON.parse(row?.refs ?? "{}") as { watched: string[] }).watched, [
       "skills/alpha",
       "skills/report",
       "lib",

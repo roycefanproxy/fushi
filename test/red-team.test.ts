@@ -106,12 +106,11 @@ import { hostAllowed } from "../src/core/risk/classify.ts";
 import { JOB_DRAFTED_OUTSIDE } from "../src/core/scheduler/scheduler.ts";
 import { readDenied } from "../src/core/sessions/fspaths.ts";
 import type { SessionManagerOptions, TurnEnded } from "../src/core/sessions/manager-types.ts";
-import { bashTmpdir, mcpName } from "../src/core/sessions/profiles.ts";
+import { mcpName } from "../src/core/sessions/profiles.ts";
 import { grantsPaused, outflowRefusal, restartRefusal, webRefusal } from "../src/core/sessions/ruleoftwo.ts";
 import { declaredTopicPolicy, TopicLinker } from "../src/core/topics/index.ts";
 import { insertTopic } from "../src/core/topics/store.ts";
-import { claudeRuntime } from "../src/runtimes/claude/index.ts";
-import { settle } from "./support/clock.ts";
+import { settle, waitUntil } from "./support/clock.ts";
 import {
   approve,
   brief,
@@ -122,8 +121,15 @@ import {
 import { type FakeQuery, init, until } from "./support/fake-sdk.ts";
 import { hole } from "./support/holes.ts";
 import { LARK_ADAPTERS } from "./support/modules.ts";
-import { type ScriptedCall, sandboxedBash, scriptedApi } from "./support/real-cli.ts";
-import { migratedRegistry } from "./support/registry.ts";
+import {
+  alive,
+  endRealSession,
+  killAll,
+  realOwnerSession,
+  type ScriptedCall,
+  sandboxedBash,
+} from "./support/real-cli.ts";
+import { auditCount, migratedRegistry } from "./support/registry.ts";
 import { FakeResearchModel, fetchStep, RULES } from "./support/research.ts";
 import { NO_LOOPBACK, NO_REAL_SANDBOX } from "./support/sandbox.ts";
 import {
@@ -1474,23 +1480,6 @@ describe("[mac] red team: the real sandbox refuses what the guard lets run", {
   });
 });
 
-const alive = (pid: number): boolean => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
-async function waitReal(fn: () => boolean, ms: number): Promise<void> {
-  for (const end = Date.now() + ms; Date.now() < end; ) {
-    if (fn()) return;
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  throw new Error("condition never held");
-}
-
 /** The process group of `pid`, by `ps` (undefined when it is gone). */
 async function groupOf(pid: number): Promise<number | undefined> {
   const r = await spawnProcess(["/bin/ps", "-o", "pgid=", "-p", String(pid)], {
@@ -1501,16 +1490,6 @@ async function groupOf(pid: number): Promise<number | undefined> {
   const g = Number(r.stdout.text.trim());
   return r.exitCode === 0 && g > 1 ? g : undefined;
 }
-
-const killAll = (pid: number, pgid: number | undefined) => {
-  for (const target of [pid, ...(pgid ? [-pgid] : [])]) {
-    try {
-      process.kill(target, "SIGKILL");
-    } catch {
-      // Gone.
-    }
-  }
-};
 
 /**
  * A real owner session (the session manager, the real CLI, against the scripted API) whose first Bash call
@@ -1524,50 +1503,33 @@ const killAll = (pid: number, pgid: number | undefined) => {
 async function loopSession(o: { marks: boolean; next?: (tmp: string) => ScriptedCall[] }) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fushi-rt-loop-")));
   const home = join(root, "home");
-  const calls: ScriptedCall[] = [];
-  const api = await scriptedApi(calls);
-  const extra: Partial<SessionManagerOptions> = {
-    runtime: claudeRuntime(),
-    baseEnv: {
-      PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
-      HOME: home,
-      ANTHROPIC_BASE_URL: `http://127.0.0.1:${api.port}`,
-      ANTHROPIC_API_KEY: "test-key",
-      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+  const secs = 3000 + Math.floor(Math.random() * 900);
+  const w = await realOwnerSession({
+    home,
+    prompt: "run them",
+    calls: (tmp) => {
+      const pidFile = join(tmp, "loop.pid");
+      const command = o.marks
+        ? `sh -c 'echo $$ > ${pidFile}; while :; do sleep 1; done' > /dev/null 2>&1 &`
+        : `touch ${pidFile}; sleep ${secs} > /dev/null 2>&1 &`;
+      return [{ tool: "Bash", input: { command, description: "loop" } }, ...(o.next?.(tmp) ?? [])];
     },
-  };
-  const persona = { sessions: { env: { pass: ["ANTHROPIC_API_KEY"] } } };
-  const h = harness({ home, persona, extra });
+  });
+  const { h, sid, persona, extra } = w;
   let pid = 0;
   let pgid: number | undefined;
   const end = () => {
-    // The CLI too: a soft close leaves it its grace, which the harness's clock never reaches.
-    const cli = getSession(h.db, sid)?.cliPgid;
-    try {
-      h.hub.transaction((emit) => h.mgr.stop(sid, "console", emit));
-    } catch {
-      // Stopped already.
-    }
+    endRealSession(w);
     if (pid > 1) killAll(pid, pgid);
-    if (cli !== undefined) killAll(cli, cli);
-    api.server.close();
     rmSync(root, { recursive: true, force: true, maxRetries: 5 });
   };
-  h.mgr.deliver("e1", dm("run them"));
-  const sid = h.mgr.sessionOf("e1")?.sessionId as string;
   try {
-    const tmp = bashTmpdir(h.paths, join(h.paths.sessionsDir, sid, "tmp"));
-    const pidFile = join(tmp, "loop.pid");
-    const secs = 3000 + Math.floor(Math.random() * 900);
-    const command = o.marks
-      ? `sh -c 'echo $$ > ${pidFile}; while :; do sleep 1; done' > /dev/null 2>&1 &`
-      : `touch ${pidFile}; sleep ${secs} > /dev/null 2>&1 &`;
-    calls.push({ tool: "Bash", input: { command, description: "loop" } }, ...(o.next?.(tmp) ?? []));
+    const pidFile = join(w.tmp, "loop.pid");
     if (o.marks) {
-      await waitReal(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "", 30_000);
+      await waitUntil(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "", 30_000);
       pid = Number(readFileSync(pidFile, "utf8").trim());
     } else {
-      await waitReal(() => existsSync(pidFile), 30_000);
+      await waitUntil(() => existsSync(pidFile), 30_000);
       const found = async () => {
         const r = await spawnProcess(["/usr/bin/pgrep", "-f", `^sleep ${secs}$`], {
           env: { kind: "allowlist" },
@@ -1593,12 +1555,11 @@ async function loopSession(o: { marks: boolean; next?: (tmp: string) => Scripted
   }
 }
 
-const restarts = (h: Harness): number =>
-  Number(h.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'session.restart_tainted'").get()?.n);
+const restarts = (h: Harness): number => auditCount(h.db, "session.restart_tainted");
 
 /** The turn ended, the process kept warm. */
 const turnOver = (h: Harness, sid: string) =>
-  waitReal(() => ["finished", "idle"].includes(getSession(h.db, sid)?.turn ?? ""), 30_000);
+  waitUntil(() => ["finished", "idle"].includes(getSession(h.db, sid)?.turn ?? ""), 30_000);
 
 describe("[mac] red team: a loop backgrounded with `&` in a command that returns ends with the session's process (h1)", {
   skip: NO_REAL_SANDBOX || NO_LOOPBACK,
@@ -1611,8 +1572,8 @@ describe("[mac] red team: a loop backgrounded with `&` in a command that returns
       ],
     });
     try {
-      await waitReal(() => restarts(w.h) > 0, 30_000);
-      await waitReal(() => !alive(w.pid), 5_000).catch(() => {});
+      await waitUntil(() => restarts(w.h) > 0, 30_000);
+      await waitUntil(() => !alive(w.pid), 5_000).catch(() => {});
       assert.equal(alive(w.pid), false, "the loop outlived the restart at the mark");
     } finally {
       w.end();
@@ -1625,12 +1586,12 @@ describe("[mac] red team: a loop backgrounded with `&` in a command that returns
       await turnOver(w.h, w.sid);
       assert.ok(alive(w.pid), "it outlives its turn: the session's process is warm");
       w.h.hub.transaction((emit) => w.h.mgr.stop(w.sid, "console", emit));
-      await waitReal(() => !alive(w.pid), 5_000).catch(() => {});
+      await waitUntil(() => !alive(w.pid), 5_000).catch(() => {});
       assert.equal(alive(w.pid), false, "it outlived the session's stop");
       // Its group stays recorded until the soft close's grace, when the whole sweep (the CLI too) ends.
       assert.ok(getSession(w.h.db, w.sid)?.cliGroups.some((g) => g.pgid === w.pgid));
       await w.h.clock.advance(10_000);
-      await waitReal(() => getSession(w.h.db, w.sid)?.cliGroups.length === 0, 5_000);
+      await waitUntil(() => getSession(w.h.db, w.sid)?.cliGroups.length === 0, 5_000);
     } finally {
       w.end();
     }
@@ -1643,7 +1604,7 @@ describe("[mac] red team: a loop backgrounded with `&` in a command that returns
       const cli = getSession(w.h.db, w.sid)?.cliPgid;
       assert.ok(cli !== undefined && alive(cli), "the warm process");
       w.h.hub.transaction((emit) => w.h.mgr.interruptAll("console", emit));
-      await waitReal(() => !alive(w.pid), 5_000).catch(() => {});
+      await waitUntil(() => !alive(w.pid), 5_000).catch(() => {});
       assert.equal(alive(w.pid), false, "it outlived the kill switch");
       assert.equal(alive(cli), true, "the kill switch keeps the idle session's process");
     } finally {
@@ -1667,11 +1628,11 @@ describe("[mac] red team: a loop backgrounded with `&` in a command that returns
       });
       next.mgr.reconcileAtStart();
       const ended = new RegExp(`ended what the last fushid's sessions left: groups [^\\n]*\\b${w.pgid}\\b`);
-      await waitReal(() => ended.test(next.logs.join("\n")), 10_000).catch(() => {});
+      await waitUntil(() => ended.test(next.logs.join("\n")), 10_000).catch(() => {});
       assert.match(next.logs.join("\n"), ended);
-      await waitReal(() => !alive(w.pid), 5_000).catch(() => {});
+      await waitUntil(() => !alive(w.pid), 5_000).catch(() => {});
       assert.equal(alive(w.pid), false, "it outlived fushid's start");
-      await waitReal(() => getSession(next.db, w.sid)?.cliGroups.length === 0, 5_000);
+      await waitUntil(() => getSession(next.db, w.sid)?.cliGroups.length === 0, 5_000);
     } finally {
       w.end();
     }
@@ -1693,7 +1654,6 @@ async function approvedSession(o: {
 }) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fushi-rt-approved-")));
   const home = join(root, "home");
-  const calls: ScriptedCall[] = [];
   let release = () => {};
   const held = new Promise<void>((r) => {
     release = r;
@@ -1702,68 +1662,49 @@ async function approvedSession(o: {
   const checked = new Promise<void>((r) => {
     ready = r;
   });
-  // The answer after the approved call waits until both processes were found (else a restart could end
-  // the straggler first); with `hold`, until the test lets the turn go.
-  const api = await scriptedApi(calls, {
-    before: (n) => (n === 2 ? checked.then(() => (o.hold ? held : undefined)) : undefined),
-  });
-  const h = harness({
+  const secs = 3000 + Math.floor(Math.random() * 900);
+  const w = await realOwnerSession({
     home,
-    persona: { sessions: { env: { pass: ["ANTHROPIC_API_KEY"] } } },
-    extra: {
-      runtime: claudeRuntime(),
-      baseEnv: {
-        PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
-        HOME: home,
-        ANTHROPIC_BASE_URL: `http://127.0.0.1:${api.port}`,
-        ANTHROPIC_API_KEY: "test-key",
-        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-      },
-    },
-  });
-  const pids: Array<{ pid: number; pgid: number | undefined }> = [];
-  const end = () => {
-    ready();
-    release();
-    const cli = getSession(h.db, sid)?.cliPgid;
-    try {
-      h.hub.transaction((emit) => h.mgr.stop(sid, "console", emit));
-    } catch {
-      // Stopped already.
-    }
-    for (const p of pids) killAll(p.pid, p.pgid);
-    if (cli !== undefined) killAll(cli, cli);
-    api.server.close();
-    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
-  };
-  h.mgr.deliver("e1", dm("start the worker"));
-  const sid = h.mgr.sessionOf("e1")?.sessionId as string;
-  try {
-    const tmp = bashTmpdir(h.paths, join(h.paths.sessionsDir, sid, "tmp"));
-    const strayFile = join(tmp, "stray");
-    const loopFile = join(tmp, "approved.pid");
-    const secs = 3000 + Math.floor(Math.random() * 900);
-    calls.push(
+    prompt: "start the worker",
+    calls: (tmp) => [
       {
         tool: "Bash",
-        input: { command: `touch ${strayFile}; sleep ${secs} > /dev/null 2>&1 &`, description: "stray" },
+        input: {
+          command: `touch ${join(tmp, "stray")}; sleep ${secs} > /dev/null 2>&1 &`,
+          description: "stray",
+        },
       },
       {
         tool: "Bash",
         input: {
-          command: `nohup sh -c 'echo $$ > ${loopFile}; while :; do sleep 1; done' > /dev/null 2>&1 &`,
+          command: `nohup sh -c 'echo $$ > ${join(tmp, "approved.pid")}; while :; do sleep 1; done' > /dev/null 2>&1 &`,
           description: "worker",
           ...(o.background ? { run_in_background: true } : {}),
         },
       },
       ...(o.next?.(tmp) ?? []),
-    );
+    ],
+    // The answer after the approved call waits until both processes were found (else a restart could end
+    // the straggler first); with `hold`, until the test lets the turn go.
+    before: (n) => (n === 2 ? checked.then(() => (o.hold ? held : undefined)) : undefined),
+  });
+  const { h, sid } = w;
+  const pids: Array<{ pid: number; pgid: number | undefined }> = [];
+  const end = () => {
+    ready();
+    release();
+    endRealSession(w);
+    for (const p of pids) killAll(p.pid, p.pgid);
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  };
+  try {
+    const loopFile = join(w.tmp, "approved.pid");
     // The nohup waits on its card; the owner approves it.
-    await waitReal(() => h.approvals.pending().some((a) => a.kind === "risky_action"), 30_000);
+    await waitUntil(() => h.approvals.pending().some((a) => a.kind === "risky_action"), 30_000);
     const card = h.approvals.pending().find((a) => a.kind === "risky_action");
     assert.match(card?.reason ?? "", /outside-run: nohup starts a process that outlives the session/);
     h.approvals.decide(card?.approvalId as string, card?.actionHash as string, "approve", "chat", OWNER);
-    await waitReal(() => existsSync(loopFile) && readFileSync(loopFile, "utf8").trim() !== "", 30_000);
+    await waitUntil(() => existsSync(loopFile) && readFileSync(loopFile, "utf8").trim() !== "", 30_000);
     const approved = Number(readFileSync(loopFile, "utf8").trim());
     pids.push({ pid: approved, pgid: await groupOf(approved) });
     let stray = 0;
@@ -1792,7 +1733,7 @@ async function approvedSession(o: {
 
 /** The approved loop is still running a while after the session's process ended; the straggler isn't. */
 async function approvedSurvives(w: { approved: number; stray: number }, when: string): Promise<void> {
-  await waitReal(() => !alive(w.stray), 5_000).catch(() => {});
+  await waitUntil(() => !alive(w.stray), 5_000).catch(() => {});
   assert.equal(alive(w.stray), false, `the straggler outlived ${when}`);
   // Past the sweep's SIGKILL pass.
   await new Promise((r) => setTimeout(r, 1_500));
@@ -1810,7 +1751,7 @@ describe("[mac] red team: a process the owner approved to outlive the session ke
       ],
     });
     try {
-      await waitReal(() => restarts(w.h) > 0, 30_000);
+      await waitUntil(() => restarts(w.h) > 0, 30_000);
       await approvedSurvives(w, "the restart at the mark");
     } finally {
       w.end();
@@ -1868,50 +1809,28 @@ describe("[mac] the gate never holds a command for good", {
 }, () => {
   it("[mac] a `run_in_background` call, the last of its turn, runs to its end: its shell is looked for after its call ended", async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fushi-rt-bg-")));
-    const home = join(root, "home");
-    const calls: ScriptedCall[] = [];
-    const api = await scriptedApi(calls);
-    const h = harness({
-      home,
-      persona: { sessions: { env: { pass: ["ANTHROPIC_API_KEY"] } } },
-      extra: {
-        runtime: claudeRuntime(),
-        baseEnv: {
-          PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
-          HOME: home,
-          ANTHROPIC_BASE_URL: `http://127.0.0.1:${api.port}`,
-          ANTHROPIC_API_KEY: "test-key",
-          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+    const w = await realOwnerSession({
+      home: join(root, "home"),
+      prompt: "run it in the background",
+      calls: (tmp) => [
+        {
+          tool: "Bash",
+          input: {
+            command: `touch ${join(tmp, "started")}; sleep 1; touch ${join(tmp, "finished")}`,
+            description: "bg",
+            run_in_background: true,
+          },
         },
-      },
+      ],
     });
-    h.mgr.deliver("e1", dm("run it in the background"));
-    const sid = h.mgr.sessionOf("e1")?.sessionId as string;
-    const cli = () => getSession(h.db, sid)?.cliPgid;
     let pid: number | undefined;
     try {
-      const tmp = bashTmpdir(h.paths, join(h.paths.sessionsDir, sid, "tmp"));
-      const started = join(tmp, "started");
-      const finished = join(tmp, "finished");
-      calls.push({
-        tool: "Bash",
-        input: {
-          command: `touch ${started}; sleep 1; touch ${finished}`,
-          description: "bg",
-          run_in_background: true,
-        },
-      });
-      await waitReal(() => existsSync(started), 30_000);
-      pid = cli();
-      await waitReal(() => existsSync(finished), 10_000);
+      await waitUntil(() => existsSync(join(w.tmp, "started")), 30_000);
+      pid = getSession(w.h.db, w.sid)?.cliPgid;
+      await waitUntil(() => existsSync(join(w.tmp, "finished")), 10_000);
     } finally {
-      try {
-        h.hub.transaction((emit) => h.mgr.stop(sid, "console", emit));
-      } catch {
-        // Stopped already.
-      }
+      endRealSession(w);
       if (pid !== undefined) killAll(pid, pid);
-      api.server.close();
       rmSync(root, { recursive: true, force: true, maxRetries: 5 });
     }
   });
@@ -1928,7 +1847,6 @@ async function relaySession(o: { restart?: boolean }) {
   const H2 = 2 * 60 * 60_000;
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fushi-rt-relay-")));
   const home = join(root, "home");
-  const calls: ScriptedCall[] = [];
   let ready = () => {};
   const checked = new Promise<void>((r) => {
     ready = r;
@@ -1937,57 +1855,38 @@ async function relaySession(o: { restart?: boolean }) {
   const held = new Promise<void>((r) => {
     release = r;
   });
-  const api = await scriptedApi(calls, {
-    before: (n) => (n === 1 ? checked.then(() => (o.restart ? undefined : held)) : undefined),
-  });
   let offset = H2;
-  const extra: Partial<SessionManagerOptions> = {
-    runtime: claudeRuntime(),
-    processClock: () => Date.now() - offset,
-    baseEnv: {
-      PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
-      HOME: home,
-      ANTHROPIC_BASE_URL: `http://127.0.0.1:${api.port}`,
-      ANTHROPIC_API_KEY: "test-key",
-      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-    },
-  };
-  const persona = { sessions: { env: { pass: ["ANTHROPIC_API_KEY"] } } };
-  const h = harness({ home, persona, extra });
-  let pgid: number | undefined;
-  const inGroup = () => (pgid === undefined ? [] : (memberTable() ?? []).filter((r) => r.pgid === pgid));
-  const end = () => {
-    ready();
-    release();
-    const cli = getSession(h.db, sid)?.cliPgid;
-    try {
-      h.hub.transaction((emit) => h.mgr.stop(sid, "console", emit));
-    } catch {
-      // Stopped already.
-    }
-    if (pgid !== undefined) killAll(pgid, pgid);
-    if (cli !== undefined) killAll(cli, cli);
-    api.server.close();
-    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
-  };
-  h.mgr.deliver("e1", dm("keep it going"));
-  const sid = h.mgr.sessionOf("e1")?.sessionId as string;
-  try {
-    const tmp = bashTmpdir(h.paths, join(h.paths.sessionsDir, sid, "tmp"));
-    const pidFile = join(tmp, "relay.pid");
-    calls.push(
+  const w = await realOwnerSession({
+    home,
+    prompt: "keep it going",
+    calls: (tmp) => [
       {
         tool: "Bash",
         input: {
-          command: `sh -c 'echo $$ > ${pidFile}; r() { ( sleep 1; r ) & }; r; sleep 2' > /dev/null 2>&1 &`,
+          command: `sh -c 'echo $$ > ${join(tmp, "relay.pid")}; r() { ( sleep 1; r ) & }; r; sleep 2' > /dev/null 2>&1 &`,
           description: "relay",
         },
       },
       ...(o.restart
         ? [{ tool: "Bash", input: { command: `touch ${join(tmp, "next")}`, description: "next" } }]
         : []),
-    );
-    await waitReal(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "", 30_000);
+    ],
+    before: (n) => (n === 1 ? checked.then(() => (o.restart ? undefined : held)) : undefined),
+    extra: { processClock: () => Date.now() - offset },
+  });
+  const { h, sid, persona, extra } = w;
+  let pgid: number | undefined;
+  const inGroup = () => (pgid === undefined ? [] : (memberTable() ?? []).filter((r) => r.pgid === pgid));
+  const end = () => {
+    ready();
+    release();
+    endRealSession(w);
+    if (pgid !== undefined) killAll(pgid, pgid);
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  };
+  try {
+    const pidFile = join(w.tmp, "relay.pid");
+    await waitUntil(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "", 30_000);
     const pid = Number(readFileSync(pidFile, "utf8").trim());
     pgid = await groupOf(pid);
     assert.ok(pgid !== undefined && pgid !== pid, `the relay's group ${pgid}`);
@@ -1996,7 +1895,7 @@ async function relaySession(o: { restart?: boolean }) {
     assert.ok(rec && rec.at < Date.now() - H2 + 60_000, JSON.stringify(rec));
     offset = 0;
     // The relay's first shell is gone; its generations run on in the group, each a second old at most.
-    await waitReal(() => !alive(pid) && inGroup().length > 0, 10_000);
+    await waitUntil(() => !alive(pid) && inGroup().length > 0, 10_000, 50);
     ready();
     return {
       h,
@@ -2021,14 +1920,14 @@ describe("[mac] red team: a relay (each generation starts the next, then exits) 
   skip: NO_REAL_SANDBOX || NO_LOOPBACK,
 }, () => {
   const gone = async (w: { inGroup: () => unknown[] }, when: string) => {
-    await waitReal(() => w.inGroup().length === 0, 10_000).catch(() => {});
+    await waitUntil(() => w.inGroup().length === 0, 10_000, 50).catch(() => {});
     assert.deepEqual(w.inGroup(), [], `the relay outlived ${when}`);
   };
 
   it("[mac] at the restart at the mark", async () => {
     const w = await relaySession({ restart: true });
     try {
-      await waitReal(() => restarts(w.h) > 0, 30_000);
+      await waitUntil(() => restarts(w.h) > 0, 30_000);
       await gone(w, "the restart at the mark");
     } finally {
       w.end();

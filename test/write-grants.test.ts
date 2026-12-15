@@ -19,7 +19,6 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, describe, it } from "node:test";
 import type { OutboundMessage } from "../src/core/adapter/contract.ts";
-import { ApprovalDesk } from "../src/core/approvals/index.ts";
 import { resolvePaths } from "../src/core/config/load.ts";
 import { WriteGrants } from "../src/core/grants/index.ts";
 import { getSession, liveGrants } from "../src/core/registry/index.ts";
@@ -28,11 +27,21 @@ import { expandPaths } from "../src/core/sessions/fspaths.ts";
 import { parseInstall, projectRefusal } from "../src/core/sessions/install.ts";
 import { bashTmpdir, cliTmpRootOf, sandboxFilesystem } from "../src/core/sessions/profiles.ts";
 import { grantRefusal, neverWritable } from "../src/core/sessions/writescope.ts";
-import { sessionOptions } from "../src/runtimes/claude/options.ts";
+import { type ClaudeProfileInput, sessionOptions } from "../src/runtimes/claude/options.ts";
 import { type FakeQuery, success, until } from "./support/fake-sdk.ts";
 import { sandboxedBash } from "./support/real-cli.ts";
+import { audits } from "./support/registry.ts";
 import { NO_REAL_SANDBOX } from "./support/sandbox.ts";
-import { DM, dm, type Harness, harness, OWNER, restarted, started } from "./support/sessions-world.ts";
+import {
+  dm,
+  fakeOwnerDm,
+  type Harness,
+  harness,
+  OWNER,
+  restarted,
+  started,
+  withDesk,
+} from "./support/sessions-world.ts";
 
 type Card = Extract<OutboundMessage, { form: "approval" }>;
 type Fs = { allowWrite: string[]; denyWrite: string[] };
@@ -54,8 +63,8 @@ function testHome(): string {
 /** A sessions world with the real write grants wired as fushid wires them. */
 function world(o: { brew?: string } = {}) {
   const ref: { g?: WriteGrants } = {};
-  const cards: Card[] = [];
-  const edits: Card[] = [];
+  const ownerDm = fakeOwnerDm<Card>({ cardIds: "lark:om_grant" });
+  const { cards, edits } = ownerDm;
   const g = () => ref.g as WriteGrants;
   const h: Harness = harness({
     home: testHome(),
@@ -69,23 +78,12 @@ function world(o: { brew?: string } = {}) {
       ...(o.brew ? { brew: () => o.brew } : {}),
     },
   });
-  let n = 0;
   const make = () =>
     new WriteGrants({
       db: h.db,
       audit: h.audit,
-      owner: {
-        sendCard: async (build) => {
-          cards.push(build(DM) as Card);
-          return { ok: true, sent: { chatId: DM, messageId: `lark:om_grant${++n}` } };
-        },
-      },
-      out: {
-        edit: async (_chat, messageId, message) => {
-          edits.push(message as Card);
-          return { ok: true, sent: { chatId: DM, messageId } };
-        },
-      },
+      owner: ownerDm.owner,
+      out: ownerDm.out,
       ownerId: () => OWNER,
       home: h.home,
       fushiHome: h.paths.home,
@@ -708,27 +706,8 @@ describe("workspace_request install: an allowlisted brew command, outside the sa
     writeFileSync(brew, `#!/bin/sh\nprintf '%s\\n' "$@" > '${log}'\necho "==> Installing $3"\necho done\n`);
     chmodSync(brew, 0o755);
     const w = world({ brew });
-    const cards: Card[] = [];
     // The approval desk, so the install card is the one the owner sees.
-    new ApprovalDesk({
-      db: w.h.db,
-      approvals: w.h.approvals,
-      audit: w.h.audit,
-      owner: {
-        chatId: () => DM,
-        sendCard: async (build) => {
-          cards.push(build(DM) as Card);
-          return { ok: true, sent: { chatId: DM, messageId: `lark:om_a${cards.length}` } };
-        },
-        send: async () => ({ ok: true, sent: { chatId: DM, messageId: "lark:om_t" } }),
-      },
-      out: { edit: async (_c, messageId) => ({ ok: true, sent: { chatId: DM, messageId } }) },
-      ownerId: () => OWNER,
-      connected: () => true,
-      notify: () => {},
-      addNote: () => {},
-      repos: () => [],
-    });
+    const { cards } = withDesk<Card>(w.h);
     const tool = "mcp__fushi__workspace_request";
     // An alert's turn is not the owner's own words: refused, no approval, no card.
     const { q, sid } = await started(w.h, "e1", dm("disk alert", { alert: true }));
@@ -767,11 +746,8 @@ describe("workspace_request install: an allowlisted brew command, outside the sa
     assert.match(ran.text, /`brew install --formula jq` ran outside the sandbox: exit 0/);
     assert.match(ran.text, /==> Installing jq/);
     assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["install", "--formula", "jq"]);
-    const audit = w.h.db
-      .prepare("SELECT decision FROM audit WHERE kind = 'workspace.install' ORDER BY rowid")
-      .all() as Array<{ decision: string }>;
     assert.deepEqual(
-      audit.map((r) => r.decision),
+      audits(w.h.db, "workspace.install", "decision").map((r) => r.decision),
       ["started", "succeeded"],
     );
     // One tap, one run.
@@ -952,6 +928,33 @@ describe("workspace_request install: npm and pnpm (owner decision 4: the floor t
   });
 });
 
+/** An owner session's options input as fushid builds it, for the real CLI's sandbox: `over` on top. */
+const ownerInput = (
+  paths: ReturnType<typeof resolvePaths>,
+  scratch: string,
+  emptyCwd: string,
+  over: Partial<ClaudeProfileInput> = {},
+): ClaudeProfileInput => ({
+  profile: "owner",
+  outside: false,
+  paths,
+  scratch,
+  emptyCwd,
+  fushiTools: [],
+  codeTools: [],
+  mcpServer: { type: "stdio", command: "true" },
+  hooks: {},
+  canUseTool: async () => ({ behavior: "deny", message: "x" }),
+  systemPrompt: { type: "preset", preset: "claude_code", append: "", snapshot: true },
+  env: {},
+  spawn: () => {
+    throw new Error("not used");
+  },
+  abortController: new AbortController(),
+  internalHosts: [],
+  ...over,
+});
+
 describe("write grants: the real sandbox [mac]", () => {
   it("[mac] the CLI's sandbox takes a grant and its revoke from flag settings while the session runs", {
     skip: NO_REAL_SANDBOX,
@@ -965,29 +968,7 @@ describe("write grants: the real sandbox [mac]", () => {
     const notes = join(home, "notes");
     // The owner session's sandbox exactly as fushid builds it, without and with the grant.
     const build = (grants: string[]) =>
-      sessionOptions(
-        {
-          profile: "owner",
-          outside: false,
-          paths,
-          scratch,
-          emptyCwd: join(root, "cwd"),
-          grants,
-          fushiTools: [],
-          codeTools: [],
-          mcpServer: { type: "stdio", command: "true" },
-          hooks: {},
-          canUseTool: async () => ({ behavior: "deny", message: "x" }),
-          systemPrompt: { type: "preset", preset: "claude_code", append: "", snapshot: true },
-          env: {},
-          spawn: () => {
-            throw new Error("not used");
-          },
-          abortController: new AbortController(),
-          internalHosts: [],
-        },
-        home,
-      ).sandbox;
+      sessionOptions(ownerInput(paths, scratch, join(root, "cwd"), { grants }), home).sandbox;
     const out = await sandboxedBash({
       sandbox: build([]),
       cwd: scratch,
@@ -1019,26 +1000,7 @@ describe("write grants: the real sandbox [mac]", () => {
     mkdirSync(scratch, { recursive: true });
     const own = bashTmpdir(paths, scratch);
     mkdirSync(own, { recursive: true, mode: 0o700 });
-    const input = {
-      profile: "owner" as const,
-      outside: false,
-      paths,
-      scratch,
-      emptyCwd: join(home, "cwd"),
-      fushiTools: [],
-      codeTools: [],
-      mcpServer: { type: "stdio" as const, command: "true" },
-      hooks: {},
-      canUseTool: async () => ({ behavior: "deny" as const, message: "x" }),
-      systemPrompt: { type: "preset" as const, preset: "claude_code" as const, append: "", snapshot: true },
-      env: {},
-      spawn: () => {
-        throw new Error("not used");
-      },
-      abortController: new AbortController(),
-      internalHosts: [],
-      tmpdir: tmpdir(),
-    };
+    const input = ownerInput(paths, scratch, join(home, "cwd"), { tmpdir: tmpdir() });
     const root = cliTmpRootOf(input, home);
     assert.equal(root, own, "the session's own shell $TMPDIR, not its long scratch");
     const uid = process.getuid?.() ?? 0;
@@ -1065,26 +1027,7 @@ describe("write grants: the real sandbox [mac]", () => {
     const own = bashTmpdir(paths, scratch);
     mkdirSync(own, { recursive: true, mode: 0o700 });
     const sandbox = sessionOptions(
-      {
-        profile: "owner",
-        outside: false,
-        paths,
-        scratch,
-        emptyCwd: join(home, "cwd"),
-        fushiTools: [],
-        codeTools: [],
-        mcpServer: { type: "stdio", command: "true" },
-        hooks: {},
-        canUseTool: async () => ({ behavior: "deny", message: "x" }),
-        systemPrompt: { type: "preset", preset: "claude_code", append: "", snapshot: true },
-        env: {},
-        spawn: () => {
-          throw new Error("not used");
-        },
-        abortController: new AbortController(),
-        internalHosts: [],
-        tmpdir: tmpdir(),
-      },
+      ownerInput(paths, scratch, join(home, "cwd"), { tmpdir: tmpdir() }),
       home,
     ).sandbox;
     const tag = `fushi-tmp-${process.pid}`;

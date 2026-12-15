@@ -18,22 +18,21 @@ import { parse as parseYaml } from "yaml";
 import { canonicalJson } from "../src/core/canonical.ts";
 import { resolvePaths } from "../src/core/config/load.ts";
 import { PersonaConfig } from "../src/core/config/schema.ts";
-import { asPackRequest, PackRequests, packRecordKey } from "../src/core/packs/install.ts";
+import { asPackRequest, packRecordKey } from "../src/core/packs/install.ts";
 import { loadPacks, packDirHash } from "../src/core/packs/load.ts";
 import type { SnapshotInfo } from "../src/core/packs/sources.ts";
 import { getSession, type SessionRow } from "../src/core/registry/index.ts";
 import { packRefusal } from "../src/core/sessions/manager-packs.ts";
 import type { Live } from "../src/core/sessions/manager-types.ts";
-import { FUSHI_TOOLS, JOB_RUN_EXCLUDED } from "../src/core/sessions/profiles.ts";
+import { JOB_RUN_EXCLUDED } from "../src/core/sessions/profiles.ts";
 import { OWNER_RULES, OWNER_RULES_KEPT } from "../src/core/sessions/prompt.ts";
 import { packAndConfigRequests } from "../src/daemon/compose.ts";
 import { success, until } from "./support/fake-sdk.ts";
-import { acmeFiles, BUNDLED, IDENTIFIERS, writePack } from "./support/packs.ts";
+import { acmeFiles, BUNDLED, IDENTIFIERS, packRequestsWorld, RESERVED, writePack } from "./support/packs.ts";
+import { audits } from "./support/registry.ts";
 import { dm, grp, harness, started } from "./support/sessions-world.ts";
 
 const TOOL = "mcp__fushi__pack_request";
-const KEY = packRecordKey(Buffer.alloc(32, 7));
-const reserved = new Set(Object.values(FUSHI_TOOLS).flat());
 /** One of FUSHI's loaded secrets (the bot's, say), as the secrets file holds it. */
 const SECRET = "s3cr3t-Value-42";
 /** A string that looks like a credential (a JWT's shape), though FUSHI doesn't hold it. */
@@ -172,46 +171,20 @@ function world(
     secrets?: string[];
   } = {},
 ) {
-  const home = mkdtempSync(join(tmpdir(), "fushi-td-"));
-  const packsDir = join(home, "packs");
-  const personaDir = join(home, "personas", "fushi");
-  mkdirSync(packsDir, { recursive: true });
-  mkdirSync(personaDir, { recursive: true });
-  mkdirSync(join(home, "src"), { recursive: true });
-  const sourceDir = writePack(join(home, "src"), "acme", o.source ?? files());
-  if (o.installed !== null) writePack(packsDir, "acme", o.installed ?? o.source ?? files());
-  const config = PersonaConfig.parse({
-    packs: ["git", "knowledge", "acme"],
-    packSources: o.sources?.(sourceDir) ?? { acme: { dir: sourceDir } },
-    ...(o.skills ? { skills: { sources: o.skills } } : {}),
+  return packRequestsWorld({
+    prefix: "fushi-td-",
+    source: o.source ?? files(),
+    installed: o.installed,
+    config: (sourceDir) => ({
+      ...(o.sources ? { packSources: o.sources(sourceDir) } : {}),
+      ...(o.skills ? { skills: { sources: o.skills } } : {}),
+    }),
+    options: {
+      ...(o.snapshot ? { snapshot: o.snapshot } : {}),
+      secrets: () => o.secrets ?? [SECRET],
+      now: () => new Date("2026-12-14T10:00:00Z"),
+    },
   });
-  const load = (stageAt?: { name: string; dir: string }) =>
-    loadPacks({
-      names: config.packs,
-      bundledDir: BUNDLED,
-      homeDir: packsDir,
-      ...(stageAt ? { stageAt } : {}),
-      reservedTools: reserved,
-      handles: new Set(),
-      secrets: [],
-      identifiers: IDENTIFIERS,
-    });
-  const requests = new PackRequests({
-    homeDir: packsDir,
-    backupsDir: join(home, "backups", "packs"),
-    personaDir,
-    config: () => config,
-    snapshot: o.snapshot ?? (() => undefined),
-    load: (name, dir) => load({ name, dir }),
-    live: () => load(),
-    sourceLimits: () => ({ home: join(home, "home"), inside: [packsDir, join(home, "backups")] }),
-    recordKey: () => KEY,
-    restart: () => {},
-    tellOwner: () => true,
-    secrets: () => o.secrets ?? [SECRET],
-    now: () => new Date("2026-12-14T10:00:00Z"),
-  });
-  return { home, packsDir, sourceDir, requests, load };
 }
 
 /** The definition's YAML: the first fenced block. */
@@ -698,9 +671,7 @@ describe("pack_request show with a tool in an owner DM session", () => {
     const refused = await q.tool("pack_request", { action: "show", pack: "acme", tool: "acme_nope" });
     assert.equal(refused.isError, true);
     assert.match(refused.text, /has no loaded tool `acme_nope`/);
-    const rows = h.db
-      .prepare("SELECT actor, decision, refs FROM audit WHERE kind = 'pack.request' ORDER BY audit_id")
-      .all() as Array<{ actor: string; decision: string; refs: string }>;
+    const rows = audits(h.db, "pack.request", "actor", "decision", "refs");
     assert.deepEqual(
       rows.map((x) => [x.actor, x.decision, JSON.parse(x.refs)]),
       [
@@ -761,7 +732,7 @@ describe("compose's wiring: the definition hides FUSHI's secrets as loaded at ea
         names: config.packs,
         bundledDir: BUNDLED,
         homeDir: packsDir,
-        reservedTools: reserved,
+        reservedTools: RESERVED,
         handles: new Set(),
         secrets: [],
         identifiers: IDENTIFIERS,

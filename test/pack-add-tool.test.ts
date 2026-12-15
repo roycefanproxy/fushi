@@ -6,13 +6,11 @@
 // first. Every attack the design names has a test here: (a) laundering, (b) arbitrary code, (c) widening,
 // (d) shadowing, (e) scripts, (f) marked, job and group sessions. Against temp packs and the real loader.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import fc from "fast-check";
 import { parse } from "yaml";
-import { PersonaConfig } from "../src/core/config/schema.ts";
 import { changeRecordFile, readChangeRecord, rollbackAtStart } from "../src/core/config/trial.ts";
 import { buildCall } from "../src/core/manifests/build.ts";
 import { ToolSpec } from "../src/core/manifests/schema.ts";
@@ -20,24 +18,13 @@ import { addedToolProblem } from "../src/core/packs/authored.ts";
 import { riskyCallCard } from "../src/core/packs/call-card.ts";
 import { argLoosening, editScript } from "../src/core/packs/card.ts";
 import { editPack, readPackOps } from "../src/core/packs/change.ts";
-import {
-  asPackRequest,
-  type PackRequestInput,
-  PackRequests,
-  packRecordKey,
-  packRequestKey,
-} from "../src/core/packs/install.ts";
-import { loadPacks, packDirHash } from "../src/core/packs/load.ts";
+import { asPackRequest, packRequestKey } from "../src/core/packs/install.ts";
+import { packDirHash } from "../src/core/packs/load.ts";
 import type { SessionRow } from "../src/core/registry/index.ts";
 import { packRefusal } from "../src/core/sessions/manager-packs.ts";
 import type { Live } from "../src/core/sessions/manager-types.ts";
-import { FUSHI_TOOLS } from "../src/core/sessions/profiles.ts";
 import { OWNER_RULES } from "../src/core/sessions/prompt.ts";
-import { acmeFiles, BUNDLED, IDENTIFIERS, writePack } from "./support/packs.ts";
-
-const KEY = packRecordKey(Buffer.alloc(32, 7));
-const reserved = new Set(Object.values(FUSHI_TOOLS).flat());
-const WHO = { approvalId: "a1", sessionId: "s1" };
+import { acmeFiles, change, KEYCHAIN, packRequestsWorld, WHO } from "./support/packs.ts";
 
 /** The docs CLI's readers at the pack's root, beside acme's own skill tools. */
 const DOCS = [
@@ -170,12 +157,6 @@ const addOp = (value: Value = DOC_UPDATE_VALUE, o: Record<string, unknown> = {})
 const valueWith = (over: Value): Value => ({ ...DOC_UPDATE_VALUE, ...over });
 const argvWith = (...items: string[]): Value => valueWith({ argv: [...DOC_UPDATE_VALUE.argv, ...items] });
 
-const change = (ops: unknown[], pack = "acme"): PackRequestInput => {
-  const r = asPackRequest({ action: "change", pack, ops });
-  assert.ok(!("refused" in r), JSON.stringify(r));
-  return r;
-};
-
 /** Where each program resolves, as fushid's fingerprints record it. */
 const PROGRAMS: Record<string, string> = {
   "docs-cli": "/opt/example/bin/docs-cli",
@@ -186,52 +167,21 @@ const PROGRAMS: Record<string, string> = {
 function world(
   o: { source?: Record<string, string>; programs?: (home: string) => Record<string, string> } = {},
 ) {
-  const home = mkdtempSync(join(tmpdir(), "fushi-pat-"));
-  const packsDir = join(home, "packs");
-  const personaDir = join(home, "personas", "fushi");
-  const backupsDir = join(home, "backups", "packs");
-  mkdirSync(packsDir, { recursive: true });
-  mkdirSync(personaDir, { recursive: true });
-  const srcRoot = join(home, "src");
-  mkdirSync(srcRoot, { recursive: true });
-  const sourceDir = writePack(srcRoot, "acme", o.source ?? files());
-  writePack(packsDir, "acme", o.source ?? files());
-  const config = PersonaConfig.parse({
-    packs: ["git", "knowledge", "acme"],
-    packSources: { acme: { dir: sourceDir } },
-    sessions: { taint: { tools: { "acme/log_lines": "mark" } } },
+  return packRequestsWorld({
+    prefix: "fushi-pat-",
+    source: o.source ?? files(),
+    config: () => ({ sessions: { taint: { tools: { "acme/log_lines": "mark" } } } }),
+    options: ({ home, packsDir }) => {
+      const programs = o.programs?.(home) ?? PROGRAMS;
+      return {
+        sourceLimits: () => ({
+          home: join(home, "home"),
+          inside: [packsDir, join(home, "backups"), join(home, "w")],
+        }),
+        programPath: (p) => programs[p],
+      };
+    },
   });
-  const load = (stageAt?: { name: string; dir: string }) =>
-    loadPacks({
-      names: config.packs,
-      bundledDir: BUNDLED,
-      homeDir: packsDir,
-      ...(stageAt ? { stageAt } : {}),
-      reservedTools: reserved,
-      handles: new Set(),
-      secrets: [],
-      identifiers: IDENTIFIERS,
-    });
-  const programs = o.programs?.(home) ?? PROGRAMS;
-  const requests = new PackRequests({
-    homeDir: packsDir,
-    backupsDir,
-    personaDir,
-    config: () => config,
-    snapshot: () => undefined,
-    load: (name, dir) => load({ name, dir }),
-    live: () => load(),
-    sourceLimits: () => ({
-      home: join(home, "home"),
-      inside: [packsDir, join(home, "backups"), join(home, "w")],
-    }),
-    recordKey: () => KEY,
-    restart: () => {},
-    tellOwner: () => true,
-    programPath: (p) => programs[p],
-    now: () => new Date("2026-12-11T10:00:00Z"),
-  });
-  return { home, sourceDir, packsDir, personaDir, requests, load };
 }
 
 const read = (dir: string, rel: string) => readFileSync(join(dir, rel), "utf8");
@@ -647,23 +597,33 @@ describe("add_tool: the rules for a session-written tool (the attacks)", () => {
     assert.match(await refused(w, [addOp(atEnum)]), /argument `op`: enum values are plain words/);
   });
 
-  it("(b) literals: never a path, a file reference or stdin; printable ASCII, at most 200 characters", async () => {
+  it("(b) literals: never a path, a file reference, a file URL or stdin, anywhere in one; printable ASCII, at most 200 characters", async () => {
     const w = world();
-    for (const lit of [
-      "/tmp/x",
-      "~/x",
-      "./x",
-      "../x",
-      "@x",
-      "-",
-      "--config=/tmp/evil.toml",
-      "--content=@notes.md",
-      "--rc=~/.evilrc",
+    // Each row's items go after the worked example's argv; its last item is the one refused.
+    for (const items of [
+      ["/tmp/x"],
+      ["~/x"],
+      ["./x"],
+      ["../x"],
+      ["@x"],
+      ["-"],
+      ["--config=/tmp/evil.toml"],
+      ["--content=@notes.md"],
+      ["--rc=~/.evilrc"],
+      // The review round: a path or a file reference anywhere in a literal.
+      ["-d@/etc/passwd"],
+      ["-F", "file=@/Users/o/.ssh/id_rsa"],
+      ["--src=file:///etc/passwd"],
+      ["--files=a,/etc/hosts"],
+      ["--note=see~/notes"],
+      ["--files=..,x"],
+      ["--src=FILE:x"],
     ]) {
+      const at = DOC_UPDATE_VALUE.argv.length + items.length - 1;
       assert.match(
-        await refused(w, [addOp(argvWith(lit))]),
-        /argv\[10\] \(`.*`\): a literal holds a path or a file reference/,
-        lit,
+        await refused(w, [addOp(argvWith(...items))]),
+        new RegExp(`argv\\[${at}\\] \\(\`.*\`\\): a literal holds a path or a file reference`),
+        items.join(" "),
       );
     }
     assert.match(
@@ -1014,23 +974,7 @@ describe("add_tool: review round (each finding has a test)", () => {
     assert.ok(!twoItems.ok, "`--as bot` isn't the like tool's `--as=bot`");
   });
 
-  it("2. a literal holding a path, a file reference or a file URL anywhere is refused", async () => {
-    const w = world();
-    for (const items of [
-      ["-d@/etc/passwd"],
-      ["-F", "file=@/Users/o/.ssh/id_rsa"],
-      ["--src=file:///etc/passwd"],
-      ["--files=a,/etc/hosts"],
-      ["--note=see~/notes"],
-      ["--files=..,x"],
-      ["--src=FILE:x"],
-    ]) {
-      const why = await refused(w, [addOp(argvWith(...items))]);
-      assert.match(why, /a literal holds a path or a file reference/, items.join(" "));
-    }
-  });
-
-  it("2. free text in an option named like a path or a config, or a one-letter option, is refused", async () => {
+  it("2. free text in an option named like a path, a config or a URL, or a one-letter option, is refused", async () => {
     const w = world();
     const withArg = (item: string, spec: Record<string, unknown>) =>
       valueWith({
@@ -1046,6 +990,20 @@ describe("add_tool: review round (each finding has a test)", () => {
       "--path={x}",
       "-f={x}",
       "-o={x}",
+      // The re-check round: a one-word path option, a two-dash one-letter option, a URL.
+      "--outfile={x}",
+      "--infile={x}",
+      "--kubeconfig={x}",
+      "--configfile={x}",
+      "--workdir={x}",
+      "--cwd={x}",
+      "--chdir={x}",
+      "--o={x}",
+      "--url={x}",
+      "--uri={x}",
+      "--src-file={x}",
+      "--dest={x}",
+      "--target={x}",
     ])
       assert.match(
         await refused(w, [addOp(withArg(item, free))]),
@@ -1069,7 +1027,7 @@ describe("add_tool: review round (each finding has a test)", () => {
       ]),
       /an option named like a path or a config/,
     );
-    // A pattern of letters, digits, _ and - is fine there.
+    // A pattern of letters, digits, _ and - is fine there; free text in another option too.
     const ok = await w.requests.plan(
       change([
         addOp(
@@ -1078,6 +1036,8 @@ describe("add_tool: review round (each finding has a test)", () => {
       ]),
     );
     assert.ok(ok.ok, !ok.ok ? ok.reason : "");
+    const title = await w.requests.plan(change([addOp(withArg("--title={x}", free))]));
+    assert.ok(title.ok, !title.ok ? title.reason : "");
   });
 
   it("3. a session's change keeps a tool's program, and its identity, as an add does", async () => {
@@ -1129,14 +1089,46 @@ describe("add_tool: review round (each finding has a test)", () => {
     );
   });
 
-  it("4. an option that abbreviates an identity option is refused (--a=, --prof=, a one-letter -u)", async () => {
+  it("4. an option that abbreviates an identity option, is attached to a short one, or is named like one, is refused unless the like tool has that item", async () => {
     const w = world();
-    for (const item of ["--a=user", "--prof=work", "--acc=me", "-u=me", "-p", "--log=x"])
+    for (const item of [
+      "--a=user",
+      "--prof=work",
+      "--acc=me",
+      "-u=me",
+      "-p",
+      "--log=x",
+      // The re-check round: an attached short identity option, or one named like an identity.
+      "-uadmin",
+      "-pwork",
+      "-a",
+      "--impersonate=admin",
+      "--token=abc",
+      "--run-as-user=me",
+      "--app=other",
+      "--secret-name=x",
+      "--credential=x",
+      "--auth-header=x",
+    ])
       assert.match(
         await refused(w, [addOp(argvWith(item))]),
-        /could be an abbreviated identity option/,
+        /could be an abbreviated identity option or pick an identity/,
         item,
       );
+    const withArg = (item: string) =>
+      valueWith({
+        args: { ...DOC_UPDATE_VALUE.args, x: { type: "string", maxLen: 50, noFileRef: true } },
+        argv: [...DOC_UPDATE_VALUE.argv, item],
+      });
+    for (const item of ["--token={x}", "--api-key={x}", "--auth={x}", "--impersonate={x}"])
+      assert.match(
+        await refused(w, [addOp(withArg(item))]),
+        /could be an abbreviated identity option or pick an identity/,
+        item,
+      );
+    // The like tool's own identity item, exactly, is fine (the worked example's `--as=bot`).
+    assert.ok((await w.requests.plan(change([addOp()]))).ok);
+    // In a change of a tool acting as `--as=user`: an abbreviated option, and an attached `-ubot`.
     assert.match(
       await refused(w, [
         {
@@ -1147,6 +1139,17 @@ describe("add_tool: review round (each finding has a test)", () => {
         },
       ]),
       /could be an abbreviated identity option/,
+    );
+    assert.match(
+      await refused(w, [
+        {
+          op: "set",
+          tool: "doc_read",
+          path: ["command"],
+          value: ["docs-cli", "docs", "+fetch", "--as=user", "-ubot", "--doc={doc}"],
+        },
+      ]),
+      /tool `doc_read`'s command item 5: `-ubot` could be an abbreviated identity option or pick an identity/,
     );
   });
 
@@ -1290,168 +1293,23 @@ describe("add_tool: review round (each finding has a test)", () => {
   });
 });
 
-describe("add_tool: re-check round", () => {
-  const ctx = { repos: new Map(), now: new Date("2026-12-11T10:00:00Z") } as never;
-  const withArg = (
-    item: string,
-    spec: Record<string, unknown> = { type: "string", maxLen: 50, noFileRef: true },
-  ) => valueWith({ args: { ...DOC_UPDATE_VALUE.args, x: spec }, argv: [...DOC_UPDATE_VALUE.argv, item] });
-
-  it("1a. noFileRef refuses a value that starts like a path or a file URL, at run time; markdown still goes", () => {
-    const spec = ToolSpec.parse({
-      name: "doc_update",
-      description: "x",
-      args: {
-        content: { type: "string", maxLen: 200, noNewlines: false, noFileRef: true },
-        url: {
-          type: "pattern",
-          regex: "[A-Za-z0-9:/.~_-]{1,60}",
-          maxLen: 60,
-          noFileRef: true,
-          optional: true,
-        },
-      },
-      command: ["docs-cli", "--content={content}", "--url={url}"],
-      timeoutMs: 1000,
-      cap: { bytes: 10, lines: 1 },
-      dataClass: "user-level",
-      profiles: ["owner"],
-    });
-    for (const v of [
-      "/etc/passwd",
-      "~/notes.md",
-      "~",
-      "file:///etc/passwd",
-      "FILE:x",
-      "..",
-      "../x",
-      "@x",
-      "-",
-    ]) {
-      const r = buildCall(spec, { content: v }, ctx);
-      assert.equal(r.ok, false, v);
-      const u = buildCall(spec, { content: "ok", url: v.replace(/^-$/, "--") }, ctx);
-      if (v !== "-") assert.equal(u.ok, false, `url ${v}`);
-    }
-    for (const v of [
-      "# Notes\n\n- see /etc/hosts and ~/x",
-      "a/b",
-      "x~y",
-      ". a dot",
-      "https://example.com/a",
-    ]) {
-      const r = buildCall(spec, { content: v }, ctx);
-      assert.ok(r.ok, `${v}: ${!r.ok ? r.reason : ""}`);
-    }
-  });
-
-  it("1a. noFileRef refuses a relative path that climbs out (./…, …/../…, …/..), not a / mid-text", () => {
-    const spec = ToolSpec.parse({
-      name: "doc_update",
-      description: "x",
-      args: { content: { type: "string", maxLen: 200, noNewlines: false, noFileRef: true } },
-      command: ["docs-cli", "--content={content}"],
-      timeoutMs: 1000,
-      cap: { bytes: 10, lines: 1 },
-      dataClass: "user-level",
-      profiles: ["owner"],
-    });
-    for (const v of [
-      "./../../../etc/passwd",
-      "./notes.md",
-      "a/../../etc/passwd",
-      "docs/..",
-      "..",
-      "a/b/../c",
-    ]) {
-      const r = buildCall(spec, { content: v }, ctx);
-      assert.equal(r.ok, false, v);
-      assert.match(!r.ok ? r.reason : "", /must not start with @, \/, ~, \.\. or file:/, v);
-    }
-    for (const v of [
-      "See docs/setup and a/b for more.",
-      "a/b",
-      "1/2 done",
-      "# Notes\n\n- the a/b split\n- ./ is mid-line here",
-    ]) {
-      const r = buildCall(spec, { content: v }, ctx);
-      assert.ok(r.ok, `${v}: ${!r.ok ? r.reason : ""}`);
-    }
-  });
-
-  it("1b. free text never fills a one-word path option, a two-dash one-letter option, or a URL", async () => {
-    const w = world();
-    for (const item of [
-      "--outfile={x}",
-      "--infile={x}",
-      "--kubeconfig={x}",
-      "--configfile={x}",
-      "--workdir={x}",
-      "--cwd={x}",
-      "--chdir={x}",
-      "--o={x}",
-      "--url={x}",
-      "--uri={x}",
-      "--src-file={x}",
-      "--dest={x}",
-      "--target={x}",
-    ])
-      assert.match(await refused(w, [addOp(withArg(item))]), /an option named like a path or a config/, item);
-    const ok = await w.requests.plan(change([addOp(withArg("--title={x}"))]));
-    assert.ok(ok.ok, !ok.ok ? ok.reason : "");
-  });
-
-  it("2. an attached short identity option, or one named like an identity, is refused unless the model has that item", async () => {
-    const w = world();
-    for (const item of [
-      "-uadmin",
-      "-pwork",
-      "-a",
-      "--impersonate=admin",
-      "--token=abc",
-      "--run-as-user=me",
-      "--app=other",
-      "--secret-name=x",
-      "--credential=x",
-      "--auth-header=x",
-    ])
-      assert.match(
-        await refused(w, [addOp(argvWith(item))]),
-        /could be an abbreviated identity option or pick an identity/,
-        item,
-      );
-    for (const item of ["--token={x}", "--api-key={x}", "--auth={x}", "--impersonate={x}"])
-      assert.match(
-        await refused(w, [addOp(withArg(item))]),
-        /could be an abbreviated identity option or pick an identity/,
-        item,
-      );
-    // The like tool's own identity item, exactly, is fine (the worked example's `--as=bot`).
-    assert.ok((await w.requests.plan(change([addOp()]))).ok);
-    // In a change: an attached `-ubot` on a tool acting as `--as=user`.
-    assert.match(
-      await refused(w, [
-        {
-          op: "set",
-          tool: "doc_read",
-          path: ["command"],
-          value: ["docs-cli", "docs", "+fetch", "--as=user", "-ubot", "--doc={doc}"],
-        },
-      ]),
-      /tool `doc_read`'s command item 5: `-ubot` could be an abbreviated identity option or pick an identity/,
-    );
-  });
-});
-
-describe("noFileRef: free text that can't start with @ or be -", () => {
+describe("noFileRef: free text that can't start like a path or a file reference, or be -", () => {
+  /** Free text, a pattern that can hold a path, and one that can start with @ or be -, each with noFileRef. */
   const spec = ToolSpec.parse({
     name: "doc_update",
     description: "x",
     args: {
-      content: { type: "string", maxLen: 100, noNewlines: false, noFileRef: true },
-      doc: { type: "pattern", regex: "[@A-Za-z0-9-]{1,32}", maxLen: 32, noFileRef: true },
+      content: { type: "string", maxLen: 200, noNewlines: false, noFileRef: true },
+      url: {
+        type: "pattern",
+        regex: "[A-Za-z0-9:/.~_-]{1,60}",
+        maxLen: 60,
+        noFileRef: true,
+        optional: true,
+      },
+      doc: { type: "pattern", regex: "[@A-Za-z0-9-]{1,32}", maxLen: 32, noFileRef: true, optional: true },
     },
-    command: ["docs-cli", "--content={content}", "--doc={doc}"],
+    command: ["docs-cli", "--content={content}", "--doc={doc}", "--url={url}"],
     timeoutMs: 1000,
     cap: { bytes: 10, lines: 1 },
     dataClass: "user-level",
@@ -1459,16 +1317,41 @@ describe("noFileRef: free text that can't start with @ or be -", () => {
   });
   const ctx = { repos: new Map(), now: new Date("2026-12-11T10:00:00Z") } as never;
 
-  it("refuses a value that starts with @ or is -, at run time; anything else goes", () => {
-    for (const [content, doc] of [
-      ["@/Users/o/notes.md", "AbC"],
-      ["-", "AbC"],
-      ["fine", "@AbC"],
-      ["fine", "-"],
+  it("refuses a value that starts with @, /, ~, .. or file:, climbs out of a folder, or is -, at run time; markdown and a / mid-text go", () => {
+    /** Starts like a path or a file URL (the re-check round), in free text and in a pattern that can hold one. */
+    const pathLike = ["/etc/passwd", "~/notes.md", "~", "file:///etc/passwd", "FILE:x", "..", "../x", "@x"];
+    for (const input of [
+      ...[...pathLike, "-"].map((content) => ({ content })),
+      // A relative path that climbs out (the re-check round).
+      ...["./../../../etc/passwd", "./notes.md", "a/../../etc/passwd", "docs/..", "..", "a/b/../c"].map(
+        (content) => ({ content }),
+      ),
+      { content: "@/Users/o/notes.md", doc: "AbC" },
+      { content: "-", doc: "AbC" },
+      { content: "fine", doc: "@AbC" },
+      { content: "fine", doc: "-" },
     ]) {
-      const r = buildCall(spec, { content, doc }, ctx);
-      assert.equal(r.ok, false, `${content} ${doc}`);
-      assert.match(!r.ok ? r.reason : "", /must not start with @, \/, ~, \.\. or file:, or be -/);
+      const r = buildCall(spec, input, ctx);
+      assert.equal(r.ok, false, JSON.stringify(input));
+      assert.match(
+        !r.ok ? r.reason : "",
+        /must not start with @, \/, ~, \.\. or file:, or be -/,
+        JSON.stringify(input),
+      );
+    }
+    for (const url of pathLike) assert.equal(buildCall(spec, { content: "ok", url }, ctx).ok, false, url);
+    for (const content of [
+      "# Notes\n\n- see /etc/hosts and ~/x",
+      "a/b",
+      "x~y",
+      ". a dot",
+      "https://example.com/a",
+      "See docs/setup and a/b for more.",
+      "1/2 done",
+      "# Notes\n\n- the a/b split\n- ./ is mid-line here",
+    ]) {
+      const r = buildCall(spec, { content }, ctx);
+      assert.ok(r.ok, `${content}: ${!r.ok ? r.reason : ""}`);
     }
     const r = buildCall(spec, { content: "a @mention\n- a list item", doc: "Ab-C" }, ctx);
     assert.ok(r.ok, !r.ok ? r.reason : "");
@@ -1582,7 +1465,12 @@ describe("a risky tool's per-call card (every risky manifest tool)", () => {
 });
 
 describe("add_tool: who may ask (f)", () => {
-  const ask = { action: "change", pack: "acme", ops: [addOp()] };
+  /** One gate (`packRefusal`) decides an install, a change and an add_tool alike. */
+  const asks = {
+    install: { action: "install", pack: "acme" },
+    change: { action: "change", pack: "acme", ops: KEYCHAIN },
+    add_tool: { action: "change", pack: "acme", ops: [addOp()] },
+  };
   const row = { sessionId: "s1", chatId: "dm" } as unknown as SessionRow;
   const live = (o: { outside?: boolean; owner?: boolean; job?: boolean }) =>
     ({
@@ -1594,16 +1482,27 @@ describe("add_tool: who may ask (f)", () => {
       },
     }) as unknown as Live;
 
-  it("refused in a job run, from a conversation that read outside content, and off the owner's own message", () => {
+  it("an install, a change, an add_tool: each refused in a job run, from a conversation that read outside content, and off the owner's own message", () => {
     const w = world();
     const o = { audit: { write: () => {} }, packRequests: w.requests } as never;
-    assert.equal(packRefusal(o, live({ job: true }), row, ask), "job runs don't install or change packs");
-    assert.match(
-      packRefusal(o, live({ outside: true }), row, ask) ?? "",
-      /read outside content.*`\/fushi new`/,
-    );
-    assert.match(packRefusal(o, live({ owner: false }), row, ask) ?? "", /only on the owner's own message/);
-    assert.equal(packRefusal(o, live({}), row, ask), undefined);
+    for (const [name, ask] of Object.entries(asks)) {
+      assert.equal(
+        packRefusal(o, live({ job: true }), row, ask),
+        "job runs don't install or change packs",
+        name,
+      );
+      assert.match(
+        packRefusal(o, live({ outside: true }), row, ask) ?? "",
+        /read outside content.*installed or changed only from a clean one.*`\/fushi new`/,
+        name,
+      );
+      assert.match(
+        packRefusal(o, live({ owner: false }), row, ask) ?? "",
+        /only on the owner's own message/,
+        name,
+      );
+      assert.equal(packRefusal(o, live({}), row, ask), undefined, name);
+    }
   });
 
   it("the owner sessions are told how to propose one, and never to edit a pack by hand", () => {

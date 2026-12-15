@@ -22,7 +22,6 @@ import {
   GIT_REFUSED_GLOBALS,
   GIT_REFUSED_OPTIONS,
   parseToolsYaml,
-  type RunnerSandbox,
   type RunOptions,
   type RunRecord,
   runTool,
@@ -35,6 +34,7 @@ import { git } from "./support/gitrepo.ts";
 import { HOMES } from "./support/homes.ts";
 import { BUNDLED, IDENTIFIERS, tempPacks, writePack } from "./support/packs.ts";
 import { migratedRegistry } from "./support/registry.ts";
+import { passSandbox } from "./support/runner-sandbox.ts";
 
 const root = resolve(dirname(new URL(import.meta.url).pathname), "..");
 const pack = parseToolsYaml(readFileSync(join(root, "packs/git/tools.yaml"), "utf8"));
@@ -45,10 +45,7 @@ const tool = (name: string): ToolSpec => {
 };
 
 /** A pass-through runner sandbox: the hardening under test is the runner's, on every platform. */
-const OPEN: RunnerSandbox = {
-  kind: "test",
-  prepare: async (argv) => ({ argv: [...argv], env: {}, finish: async () => ({ denied: [] }) }),
-};
+const OPEN = passSandbox();
 
 /** A temp dir, an empty HOME (no global git config), and a script that writes `marker` when run. */
 function place() {

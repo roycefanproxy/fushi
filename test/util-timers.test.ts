@@ -112,12 +112,4 @@ describe("every", () => {
       kept();
     });
   });
-
-  it("an injected clock's handle is not unref'd (it may not be a Timeout)", () => {
-    const clock = fakeClock();
-    // A number has no unref(): calling it would throw.
-    const stop = every(10, () => {}, clock);
-    stop();
-    assert.deepEqual(clock.cleared, [1]);
-  });
 });

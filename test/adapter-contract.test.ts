@@ -1,12 +1,8 @@
 // The same contract tests against the fake adapter and the Lark adapter (with a mocked Lark SDK), and the
-// genericity §4.1.1 ones (`fits`, an exact `readHistory`, detectors that only add, the mention stand-ins)
-// against a minimal fake too: every optional capability off, no extra detectors.
+// genericity §4.1.1 ones (`fits`, an exact `readHistory`, the mention stand-ins) against a minimal fake too:
+// every optional capability off, no extra detectors. Detectors that only add: adapter-fits's union rule.
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, it } from "node:test";
-import fc from "fast-check";
 import { FAKE_CAPABILITIES, FakeAdapter } from "../src/adapters/fake/index.ts";
 import { LarkAdapter } from "../src/adapters/lark/adapter.ts";
 import {
@@ -18,16 +14,15 @@ import {
   type OutboundMessage,
   SendRefused,
 } from "../src/core/adapter/contract.ts";
-import { Intake, type RoutedMessage } from "../src/core/adapter/intake.ts";
+import type { RoutedMessage } from "../src/core/adapter/intake.ts";
 import { ChatOut } from "../src/core/adapter/membership.ts";
 import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
-import { AuditLog } from "../src/core/audit/index.ts";
 import { hasMention } from "../src/core/commands/parse.ts";
 import { aclSchema } from "../src/core/config/schema.ts";
-import { type Db, openRegistry, stickerKnown, stickerSightings } from "../src/core/registry/index.ts";
-import { codeLine, fencedCodeLine } from "../src/core/replychecks/checks.ts";
-import { heldLinks, stripLinkQueries } from "../src/core/replychecks/links.ts";
+import { type Db, stickerKnown, stickerSightings } from "../src/core/registry/index.ts";
+import { testIntake } from "./support/intake.ts";
 import { FakeLarkPlatform } from "./support/lark-platform.ts";
+import { audits, tempRegistry } from "./support/registry.ts";
 
 const HOME = "tenant_home";
 
@@ -59,10 +54,6 @@ interface Harness {
   posts(): number;
   /** Someone posted `text` at `at` (ms) while nobody listened: in the chat's history only. */
   history(m: { id: string; chat: string; sender: string; at: number; text: string }): void;
-}
-
-function tempDb(): Db {
-  return openRegistry(join(mkdtempSync(join(tmpdir(), "fushi-contract-")), "registry", "fushi.sqlite"));
 }
 
 /**
@@ -97,7 +88,7 @@ const MINIMAL: Capabilities = {
 };
 
 async function fakeHarness(capabilities?: Capabilities): Promise<Harness> {
-  const db = tempDb();
+  const db = tempRegistry("fushi-contract-");
   const events: AdapterEvent[] = [];
   const adapter = new FakeAdapter({
     store: new RegistryAdapterStore(db),
@@ -175,7 +166,7 @@ async function minimalHarness(): Promise<Harness> {
 }
 
 async function larkHarness(): Promise<Harness> {
-  const db = tempDb();
+  const db = tempRegistry("fushi-contract-");
   const events: AdapterEvent[] = [];
   const platform = new FakeLarkPlatform();
   const adapter = new LarkAdapter({
@@ -250,25 +241,12 @@ function aclFor(prefix: string) {
 
 function wire(h: Harness) {
   const acl = aclFor(h.prefix);
-  const audit = new AuditLog(h.db);
   const routed: RoutedMessage[] = [];
-  const intake = new Intake({
+  const intake = testIntake({
     db: h.db,
-    audit,
     acl: () => acl,
     adapter: () => h.adapter,
     router: { route: (m) => routed.push(m) },
-    commands: {
-      command: () => {},
-      stopAll: () => {},
-      startAll: () => {},
-      cardClick: () => {},
-      groupAdded: () => {},
-      outsideMemberJoined: () => {},
-      arrivedWhileAway: () => {},
-      nonOwnerClicks: () => {},
-    },
-    approvals: { decide: () => {} },
   });
   const out = new ChatOut({ adapter: () => h.adapter, acl: () => acl });
   const last = () => h.events.at(-1) as AdapterEvent;
@@ -405,12 +383,9 @@ for (const [name, make] of [
       const e = last();
       assert.equal(e.type, "rating");
       assert.equal(await intake.handle(e), "rated");
-      const row = h.db.prepare("SELECT actor, refs FROM audit WHERE kind = 'chat.rating'").get() as {
-        actor: string;
-        refs: string;
-      };
-      assert.equal(row.actor, id("on_owner"));
-      assert.deepEqual(JSON.parse(row.refs), {
+      const row = audits(h.db, "chat.rating", "actor", "refs")[0];
+      assert.equal(row?.actor, id("on_owner"));
+      assert.deepEqual(JSON.parse(row?.refs ?? "{}"), {
         chatId: id("oc_team"),
         messageId: r.sent.messageId,
         action: "added",
@@ -459,25 +434,6 @@ const HUGE: OutboundMessage = {
   summary: "S",
   sections: Array.from({ length: 10 }, (_, i) => ({ title: `s${i}`, body: "x".repeat(11_000) })),
 };
-
-/** Reply texts the detectors run over: fences, indented code, nested lists, links with queries, prose. */
-const PIECES = [
-  "plain prose",
-  "```",
-  "~~~js",
-  "    indented code",
-  "\tx = 1",
-  "- a list item",
-  "    - a nested one",
-  "> ```",
-  "https://a.example/p?q=1#f",
-  "see www.b.example/x?y=2 there",
-  "c.example?z=3",
-  "[t](https://d.example/a?b=1)",
-  "inline `code` is fine",
-  "",
-];
-const replyText = fc.array(fc.constantFrom(...PIECES), { maxLength: 8 }).map((ls) => ls.join("\n"));
 
 for (const [name, make] of [
   ["fake", () => fakeHarness()],
@@ -568,24 +524,6 @@ for (const [name, make] of [
       );
       assert.equal(oldest.more, true);
       for (const m of [...newest.messages, ...oldest.messages]) assert.ok(m.sentAt);
-    });
-
-    it("an adapter's detectors only add to the core's: a code line or a link the core finds stays found", async () => {
-      const h = await make();
-      const a = h.adapter;
-      const lines = a.extraCodeLines ? (t: string) => a.extraCodeLines?.(t) ?? [] : undefined;
-      const links = a.extraLinks ? (t: string) => a.extraLinks?.(t) ?? [] : undefined;
-      fc.assert(
-        fc.property(replyText, (t) => {
-          const core = fencedCodeLine(t);
-          const both = codeLine(t, lines);
-          if (core !== undefined) assert.ok(both !== undefined && both.line <= core, t);
-          const stripped = stripLinkQueries(t, links);
-          assert.ok(stripped.stripped >= stripLinkQueries(t).stripped, t);
-          assert.equal(stripLinkQueries(stripped.text).stripped, 0, t);
-          assert.ok(heldLinks(t, new Set(), links).changed >= heldLinks(t, new Set()).changed, t);
-        }),
-      );
     });
   });
 }

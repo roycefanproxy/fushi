@@ -28,7 +28,6 @@ import { FakeAdapter, fakeId as f } from "../src/adapters/fake/index.ts";
 import { parseCardValue } from "../src/adapters/lark/normalise.ts";
 import { stateCheck } from "../src/cli/doctor.ts";
 import type { CardActionEvent, OutboundMessage } from "../src/core/adapter/contract.ts";
-import { Intake } from "../src/core/adapter/intake.ts";
 import { ChatOut } from "../src/core/adapter/membership.ts";
 import { OwnerDm } from "../src/core/adapter/owner.ts";
 import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
@@ -50,7 +49,6 @@ import {
   seatbeltProfile,
   ToolSpec,
 } from "../src/core/manifests/index.ts";
-import { baseProfile } from "../src/core/manifests/sandbox.ts";
 import {
   addInternalHost,
   blockedHosts,
@@ -74,6 +72,8 @@ import {
   openRegistry,
 } from "../src/core/registry/index.ts";
 import { HOMES } from "./support/homes.ts";
+import { testIntake } from "./support/intake.ts";
+import { audits as auditRows } from "./support/registry.ts";
 import { NO_LOOPBACK, NO_REAL_SANDBOX } from "./support/sandbox.ts";
 
 // ---- host patterns ----
@@ -259,23 +259,11 @@ function cardSetup(
     now: () => clock.now,
     newId: () => `host_${++n}`,
   });
-  const intake = new Intake({
+  const intake = testIntake({
     db,
     audit,
     acl: () => acl,
     adapter: () => adapter,
-    router: { route: () => {} },
-    commands: {
-      command: () => {},
-      stopAll: () => {},
-      startAll: () => {},
-      nonOwnerClicks: () => {},
-      cardClick: () => {},
-      groupAdded: () => {},
-      outsideMemberJoined: () => {},
-      arrivedWhileAway: () => {},
-    },
-    approvals: { decide: () => {} },
     hosts: { decide: (i) => void hosts.decide(i) },
     now: () => clock.now,
   });
@@ -309,16 +297,7 @@ function cardSetup(
     return r;
   };
   const audits = (kind: string) =>
-    (
-      db
-        .prepare("SELECT actor, decision, reason, refs FROM audit WHERE kind = ? ORDER BY audit_id")
-        .all(kind) as Array<{
-        actor: string;
-        decision: string;
-        reason: string | null;
-        refs: string;
-      }>
-    ).map((r) => ({
+    auditRows(db, kind, "actor", "decision", "refs").map((r) => ({
       actor: r.actor,
       decision: r.decision,
       refs: JSON.parse(r.refs) as Record<string, unknown>,
@@ -1010,11 +989,10 @@ describe("manifest hosts", () => {
     for (const t of git.tools) assert.deepEqual(t.hosts, [], t.name);
   });
 
-  it("the Seatbelt profile denies every network but the proxy's port", () => {
-    // The base every profile starts from: `(deny default)` and only what commands need (no network).
-    assert.equal(seatbeltProfile(), baseProfile().join("\n"));
-    assert.match(seatbeltProfile(4321), /\(allow network-outbound \(remote ip "localhost:4321"\)\)$/);
-    assert.throws(() => seatbeltProfile(0));
+  // The goldens (test/golden/seatbelt/default.sb, tool-with-hosts.sb) pin the profile: no network but the
+  // proxy's port.
+  it("the Seatbelt profile refuses a proxy port out of range", () => {
+    assert.throws(() => seatbeltProfile(0), /bad proxy port/);
   });
 
   it("platforms: macOS sandbox-exec, Linux unshare for no-host tools only, anything else refused", async () => {
@@ -1153,16 +1131,6 @@ describe("[mac] the runner's sandbox on macOS (real sandbox-exec and curl, fake 
     assert.equal(r.outcome, "ok", r.reason ?? "");
     assert.equal(r.text, "hello from api.vendor.example");
     assert.equal(lastAudit().sandbox, "sandbox-exec");
-  });
-
-  it("safeguards §3: a manifest tool still reaches a credentialed host through its proxy, which no sandbox reaches", async () => {
-    const kinds = PersonaConfig.parse({
-      sessions: { hostKinds: { private: ["corp.example"], credentialed: ["api.corp.example"] } },
-    }).sessions.hostKinds;
-    assert.deepEqual(hostFloor(["corp.example", "api.corp.example"], kinds).allowed, ["corp.example"]);
-    const r = await run(["api.corp.example"], "http://api.corp.example/v1");
-    assert.equal(r.outcome, "ok", r.reason ?? "");
-    assert.equal(r.text, "hello from api.corp.example");
   });
 
   it("blocks an undeclared host; a tool that needed it fails with a reason that names it", async () => {

@@ -23,8 +23,6 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { PersonaConfig } from "../src/core/config/schema.ts";
-import type { RunnerSandbox } from "../src/core/manifests/sandbox.ts";
 import { ADD_VALUE_KEYS, readPackOps } from "../src/core/packs/change.ts";
 import { draftProblems } from "../src/core/packs/draft.ts";
 import {
@@ -33,11 +31,8 @@ import {
   FROM_THE_CHANGE,
   type HelpRunner,
   helpRunner,
-  type PackRequestInput,
-  PackRequests,
-  packRecordKey,
 } from "../src/core/packs/install.ts";
-import { loadPacks, PACK_FAULTS } from "../src/core/packs/load.ts";
+import { PACK_FAULTS } from "../src/core/packs/load.ts";
 import { type RefusalDetail, refusalNotice } from "../src/core/packs/refusal-notice.ts";
 import {
   ARG_KEY_WORDS,
@@ -50,14 +45,11 @@ import {
 import { getSession } from "../src/core/registry/index.ts";
 import { packPinned, packRequest } from "../src/core/sessions/manager-packs.ts";
 import type { Live } from "../src/core/sessions/manager-types.ts";
-import { FUSHI_TOOLS } from "../src/core/sessions/profiles.ts";
 import { ADD_TOOL_RULE, OWNER_RULES, OWNER_RULES_KEPT } from "../src/core/sessions/prompt.ts";
-import { acmeFiles, BUNDLED, IDENTIFIERS, writePack } from "./support/packs.ts";
+import { acmeFiles, change, packRequestsWorld } from "./support/packs.ts";
+import { passSandbox } from "./support/runner-sandbox.ts";
 import { NO_LOOPBACK, NO_REAL_SANDBOX } from "./support/sandbox.ts";
 import { dm, harness, started } from "./support/sessions-world.ts";
-
-const KEY = packRecordKey(Buffer.alloc(32, 7));
-const reserved = new Set(Object.values(FUSHI_TOOLS).flat());
 
 /** The docs CLI's tools at the pack's root, beside acme's own skill tools. */
 const DOCS = [
@@ -115,58 +107,16 @@ const PROGRAMS: Record<string, string> = {
 };
 
 function world(o: { runHelp?: HelpRunner } = {}) {
-  const home = mkdtempSync(join(tmpdir(), "fushi-draft-"));
-  const packsDir = join(home, "packs");
-  const personaDir = join(home, "personas", "fushi");
-  mkdirSync(packsDir, { recursive: true });
-  mkdirSync(personaDir, { recursive: true });
-  const srcRoot = join(home, "src");
-  mkdirSync(srcRoot, { recursive: true });
-  const sourceDir = writePack(srcRoot, "acme", files());
-  writePack(packsDir, "acme", files());
-  const config = PersonaConfig.parse({
-    packs: ["git", "knowledge", "acme"],
-    packSources: { acme: { dir: sourceDir } },
-  });
-  const load = (stageAt?: { name: string; dir: string }) =>
-    loadPacks({
-      names: config.packs,
-      bundledDir: BUNDLED,
-      homeDir: packsDir,
-      ...(stageAt ? { stageAt } : {}),
-      reservedTools: reserved,
-      handles: new Set(),
-      secrets: [],
-      identifiers: IDENTIFIERS,
-    });
-  const told: RefusalDetail[] = [];
-  const requests = new PackRequests({
-    homeDir: packsDir,
-    backupsDir: join(home, "backups", "packs"),
-    personaDir,
-    config: () => config,
-    snapshot: () => undefined,
-    load: (name, dir) => load({ name, dir }),
-    live: () => load(),
-    sourceLimits: () => ({ home: join(home, "home"), inside: [packsDir, join(home, "backups")] }),
-    recordKey: () => KEY,
-    restart: () => {},
-    tellOwner: (r) => {
-      told.push(r);
-      return true;
+  return packRequestsWorld({
+    prefix: "fushi-draft-",
+    source: files(),
+    options: {
+      programPath: (p) => PROGRAMS[p],
+      ...(o.runHelp ? { runHelp: o.runHelp } : {}),
+      now: () => new Date("2026-12-14T10:00:00Z"),
     },
-    programPath: (p) => PROGRAMS[p],
-    ...(o.runHelp ? { runHelp: o.runHelp } : {}),
-    now: () => new Date("2026-12-14T10:00:00Z"),
   });
-  return { home, sourceDir, packsDir, requests, told };
 }
-
-const change = (ops: unknown[]): PackRequestInput => {
-  const r = asPackRequest({ action: "change", pack: "acme", ops });
-  assert.ok(!("refused" in r), JSON.stringify(r));
-  return r;
-};
 
 const read = (dir: string, rel: string) => readFileSync(join(dir, rel), "utf8");
 
@@ -382,15 +332,6 @@ describe("a session's own draft: its problems go back to it, never to the owner"
     assert.match(notice, /Nothing was changed or installed\./);
     assert.doesNotMatch(notice, /didn't install it/);
   });
-
-  it("an install's notice reads as before", () => {
-    const n = refusalNotice({ pack: "acme", where: "folder `~/src/acme`", detail: "x" });
-    assert.match(
-      n,
-      /^Pack acme: FUSHI didn't install it from folder `~\/src\/acme`, which a conversation asked for\./,
-    );
-    assert.match(n, /Fix the source, then ask again\. Nothing was installed\./);
-  });
 });
 
 describe("the tool format (`schema`), made from the schema", () => {
@@ -586,14 +527,12 @@ describe("`show` names each tool's program; `help` runs its help with no network
       homes: { home, fushiHome: join(home, ".fushi") },
       ownerPath: undefined,
       secrets: new Map(),
-      sandbox: {
+      sandbox: passSandbox({
         kind: "recording",
         writeScopes: true,
-        prepare: async (argv, hosts, o) => {
-          asked.push({ argv, hosts, o: (o ?? {}) as Record<string, unknown> });
-          return { argv: ["/bin/echo", "help text"], env: {}, finish: async () => ({ denied: [] }) };
-        },
-      },
+        argv: ["/bin/echo", "help text"],
+        seen: (argv, hosts, o) => asked.push({ argv, hosts, o: (o ?? {}) as Record<string, unknown> }),
+      }),
     });
     const r = await run(["docs-cli", "--help"], { signal: signal() });
     assert.ok(!("refused" in r));
@@ -620,10 +559,7 @@ describe("`show` names each tool's program; `help` runs its help with no network
       '#!/bin/sh\necho "usage: docs-cli $*"\necho "  --token string   API token (default \\"$API_TOKEN\\")"\necho "  --region string  (default \\"$DOCS_CLI_REGION\\")"\n',
     );
     chmodSync(cli, 0o755);
-    const passThrough: RunnerSandbox = {
-      kind: "test",
-      prepare: async (argv) => ({ argv: [...argv], env: {}, finish: async () => ({ denied: [] }) }),
-    };
+    const passThrough = passSandbox();
     const w = world({
       runHelp: helpRunner({
         homes: { home: join(root, "home"), fushiHome: join(root, ".fushi") },

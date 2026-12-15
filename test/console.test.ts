@@ -27,7 +27,7 @@ import { loadSecrets } from "../src/core/secrets/file.ts";
 import { reportLifecycle, wireConsole } from "../src/daemon/console.ts";
 import { type AdapterLink, type AdapterSpec, Daemon } from "../src/daemon/lifecycle.ts";
 import { daemonStatus, protocolState } from "../src/daemon/status.ts";
-import { migratedRegistry } from "./support/registry.ts";
+import { auditCount, migratedRegistry } from "./support/registry.ts";
 
 const AT = "2026-11-11T10:00:00.000Z";
 type Msg = Record<string, unknown>;
@@ -713,8 +713,7 @@ describe("kill switch and daemon state", () => {
     assert.deepEqual(seen, [true]);
     await c.send(req("daemon.stop"));
     assert.deepEqual(c.sent.filter((m) => m.event === "daemon.status").length, 1);
-    const audits = s.db.prepare("SELECT decision FROM audit WHERE kind = 'killswitch'").all();
-    assert.equal(audits.length, 1);
+    assert.equal(auditCount(s.db, "killswitch"), 1);
   });
 
   it("daemon.start: arrived counts per chat; inbound.list shows the numbered list", async () => {

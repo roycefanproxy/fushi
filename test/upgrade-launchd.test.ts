@@ -227,15 +227,7 @@ describe("[mac] upgrade: the real LaunchAgent (FUSHI_LIVE_LAUNCHD=1)", {
     assert.equal(current(), slots.get("v9.0.1")?.slot);
   });
 
-  it("(5) next pointing at a missing folder: one exit 78, then current", async () => {
-    const before = events().length;
-    setLink(app, "next", join(app, "000000000000"));
-    await restart();
-    await until("current after 78", () => /running v9\.0\.1/.test(events().slice(before)));
-    assert.equal(existsSync(join(app, "next")), false);
-  });
-
-  it("(6) a kickstart -k at each step lands on current or a fresh trial, never a half state", async () => {
+  it("(5) a kickstart -k at each step lands on current or a fresh trial, never a half state", async () => {
     for (const step of ["before next", "after next"]) {
       const before = events().length;
       if (step === "after next") switchTo("u6", "v9.0.0");

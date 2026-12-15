@@ -1,4 +1,6 @@
-// tools/deploy-live.sh against GitHub: the lock, the repo it names, the download's refusals, no git, offline.
+// tools/deploy-live.sh against GitHub: the lock, the repo it names, the tag's GitHub Release, no git,
+// offline. The download's own refusals (a path escaping the slot, a redirect, the size cap) are
+// test/upgrade-github.test.ts's: the script's download is the same code, through tools/github-release.ts.
 // The world is test/support/deploy-world.ts.
 import assert from "node:assert/strict";
 import {
@@ -21,9 +23,7 @@ import {
   SQLITE,
   sh,
   sha12,
-  slots,
 } from "./support/deploy-world.ts";
-import { makeTar } from "./support/fake-github.ts";
 
 describe("tools/deploy-live.sh: the lock, the repo, the download and offline", {
   skip: !existsSync(SQLITE) && "needs sqlite3",
@@ -72,62 +72,7 @@ describe("tools/deploy-live.sh: the lock, the repo, the download and offline", {
     );
   });
 
-  it("the download: a path escaping the slot, a redirect to another host, an oversized download each refuse", {
-    timeout: DEPLOY_TEST_MS,
-  }, async (t) => {
-    const origin = await makeOrigin(t);
-    const w = await makeWorld(origin);
-    const gh = origin.gh;
-    const nothing = () => {
-      assert.deepEqual(slots(w), [], "no slot was put in place");
-      assert.ok(!existsSync(join(w.home, "releases", `${origin.c.v900}.tar.gz`)), "nothing kept");
-    };
-    try {
-      gh.archive = makeTar([
-        { name: "owner-fushi-0000000/", type: "dir" },
-        { name: "owner-fushi-0000000/package.json", content: "{}" },
-        { name: "owner-fushi-0000000/evil", type: "symlink", link: "../../../.ssh" },
-      ]);
-      let r = await w.prepareJson("v9.0.0");
-      assert.equal(r.code, 1);
-      assert.equal(r.j.step, "download");
-      assert.equal(
-        String(r.j.reason),
-        "the release archive is refused: the link evil points outside the slot",
-      );
-      assert.deepEqual(w.log("pnpm.log"), [], "no install ran");
-      nothing();
-      gh.archive = undefined;
-
-      gh.redirectTo = "http://127.0.0.1:1/elsewhere.tar.gz";
-      r = await w.prepareJson("v9.0.0");
-      assert.equal(r.j.step, "download");
-      assert.match(
-        String(r.j.reason),
-        /^couldn't download v9\.0\.0: GitHub redirected to 127\.0\.0\.1:1, which isn't 127\.0\.0\.1:\d+ or 127\.0\.0\.1:\d+: refused$/,
-      );
-      nothing();
-      gh.redirectTo = undefined;
-
-      gh.huge = { bytes: 60 * 1024 * 1024 };
-      r = await w.prepareJson("v9.0.0");
-      assert.equal(r.j.step, "download");
-      assert.match(
-        String(r.j.reason),
-        /^couldn't download v9\.0\.0: the release download is 60 MB, over the 50 MB cap$/,
-      );
-      nothing();
-    } finally {
-      gh.archive = undefined;
-      gh.redirectTo = undefined;
-      gh.huge = undefined;
-    }
-    const ok = await w.prepareJson("v9.0.0");
-    assert.equal(ok.code, 0, ok.err);
-    assert.match(ok.err, /v9\.0\.0: downloaded from GitHub \(\d+ bytes, sha256 [0-9a-f]{12}\)/);
-  });
-
-  it("the tag's GitHub Release: withdrawn or none refuses resolve, get and prepare; --allow-prerelease lets that one tag's pre-release through", {
+  it("the tag's GitHub Release: withdrawn or none refuses resolve and get; --allow-prerelease lets that one tag's pre-release through", {
     timeout: DEPLOY_TEST_MS,
   }, async (t) => {
     const origin = await makeOrigin(t);
@@ -143,9 +88,6 @@ describe("tools/deploy-live.sh: the lock, the repo, the download and offline", {
     assert.deepEqual(json(r), { ok: false, step: "tag", reason: withdrawn });
     r = await w.tool(["resolve", "v9.0.0"]);
     assert.deepEqual(json(r), { ok: false, step: "tag", reason: none });
-    const p = await w.prepareJson("v9.0.1");
-    assert.deepEqual([p.code, p.j.step, p.j.reason], [1, "tag", withdrawn]);
-    assert.deepEqual(slots(w), [], "nothing prepared");
     // The release check's exception: that tag's pre-release only, never a tag with no Release.
     const dir = join(w.t, "check");
     r = await w.tool(["get", "v9.0.1", dir, "--allow-prerelease", "v9.0.1"]);
@@ -161,21 +103,9 @@ describe("tools/deploy-live.sh: the lock, the repo, the download and offline", {
     assert.match(r.err, /usage: .*--allow-prerelease <tag>/);
     r = await w.tool(["get", "v9.0.1", join(w.t, "c4"), "--only", "v9.0.0"]);
     assert.equal(r.code, 2, "--only names the tag got too");
-    // --only: a fresh home scans that one tag (no other tag object, no other compare), then the checks.
+    // --only on a fresh home scans that one tag (the release check's requests are test/release.test.ts's);
+    // without --allow-prerelease it still refuses it.
     const fresh = join(w.t, "fresh-home");
-    origin.gh.requests.length = 0;
-    r = await w.tool(["get", "v9.0.1", join(w.t, "c5"), "--only", "v9.0.1", "--allow-prerelease", "v9.0.1"], {
-      FUSHI_HOME: fresh,
-    });
-    assert.equal(r.code, 0, r.err + r.out);
-    assert.deepEqual(
-      [
-        origin.gh.count("git/matching-refs/tags/v9.0.1"),
-        origin.gh.count("git/tags/"),
-        origin.gh.count("compare/"),
-      ],
-      [1, 1, 1],
-    );
     r = await w.tool(["get", "v9.0.1", join(w.t, "c6"), "--only", "v9.0.1"], { FUSHI_HOME: fresh });
     assert.deepEqual(json(r), { ok: false, step: "tag", reason: withdrawn }, "--only alone still refuses it");
     // Published again (the flag cleared): installable once a scan sees it.
@@ -203,6 +133,7 @@ describe("tools/deploy-live.sh: the lock, the repo, the download and offline", {
     assert.ok(exists(join(bin, "tar")), "the system tar is there");
     const r = await w.prepareJson("v9.0.0", env);
     assert.equal(r.code, 0, r.err);
+    assert.match(r.err, /v9\.0\.0: downloaded from GitHub \(\d+ bytes, sha256 [0-9a-f]{12}\)/);
     const slot = join(w.app, sha12(origin.c.v900 as string));
     assert.equal(r.j.slot, slot);
     for (const f of Object.keys(BASE))

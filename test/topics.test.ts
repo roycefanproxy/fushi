@@ -4,9 +4,6 @@
 // older topic), and the walkthrough's added ones as properties: no sequence of messages in one chat ever
 // creates a topic, and the model alone never creates, links, merges or relates one. Nothing connects anywhere.
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, it } from "node:test";
 import fc from "fast-check";
 import type { SessionSummary } from "../protocol/v1.ts";
@@ -42,7 +39,8 @@ import {
   topicRequest,
   topicStore,
 } from "../src/core/topics/index.ts";
-import { migratedRegistry } from "./support/registry.ts";
+import { audits, tempRegistry } from "./support/registry.ts";
+import { OwnerDmLog } from "./support/sessions-world.ts";
 
 const T0 = new Date("2026-11-13T09:58:00.000Z");
 const OWNER = "lark:owner";
@@ -178,42 +176,10 @@ class FakeModel implements RouteModel {
   }
 }
 
-class FakeOwner {
-  readonly sent: OutboundMessage[] = [];
-  readonly edits: OutboundMessage[] = [];
-  #n = 0;
-  async send(m: OutboundMessage) {
-    this.sent.push(m);
-    return { ok: true as const, sent: { chatId: DM, messageId: `lark:om_dm${++this.#n}` } };
-  }
-  async sendCard(build: (chatId: string) => OutboundMessage) {
-    return this.send(build(DM));
-  }
-  async edit(_chat: string, _id: string, m: OutboundMessage) {
-    this.edits.push(m);
-    return { ok: true as const, sent: { chatId: DM, messageId: _id } };
-  }
-  texts(): string[] {
-    return this.sent.flatMap((m) => (m.form === "text" ? [m.text] : []));
-  }
-  cards(): Array<Extract<OutboundMessage, { form: "approval" }>> {
-    return this.sent.flatMap((m) => (m.form === "approval" ? [m] : []));
-  }
-  lastMessageId(): string {
-    return `lark:om_dm${this.#n}`;
-  }
-}
-
-const registryFile = () => join(mkdtempSync(join(tmpdir(), "fushi-topics-")), "registry", "fushi.sqlite");
-/** A fresh registry of its own (test/support/registry.ts: a copy of one migrated once per process). */
-function tempDb(): Db {
-  return migratedRegistry(registryFile());
-}
-
 let n = 0;
 
 function harness(persona: Record<string, unknown> = {}, o: { incidentRooms?: string[] } = {}) {
-  const db = tempDb();
+  const db = tempRegistry("fushi-topics-");
   const clock = {
     now: T0,
     advance(min: number) {
@@ -222,7 +188,7 @@ function harness(persona: Record<string, unknown> = {}, o: { incidentRooms?: str
   };
   const sessions = new FakeSessions(db);
   const model = new FakeModel();
-  const owner = new FakeOwner();
+  const owner = new OwnerDmLog("lark:om_dm");
   const groupSent: Array<{ chatId: string; message: OutboundMessage }> = [];
   const cfg = PersonaConfig.parse(persona);
   const audit = new AuditLog(db, { now: () => clock.now });
@@ -1168,9 +1134,7 @@ describe("topics (k): archive, nudge, reopen, delete; never deleted automaticall
     await h.linker.idle();
     assert.equal(topicStore.getTopic(h.db, "T1"), undefined);
     assert.equal((h.db.prepare("SELECT count(*) AS n FROM topic_log").get() as { n: number }).n, 0);
-    const rows = h.db.prepare("SELECT refs FROM audit WHERE kind = 'topic.deleted'").all() as Array<{
-      refs: string;
-    }>;
+    const rows = audits(h.db, "topic.deleted", "refs");
     assert.equal(rows.length, 1);
     assert.match(rows[0]?.refs ?? "", /"topicId":"T1"/);
   });
@@ -1220,9 +1184,7 @@ describe("topics (k): archive, nudge, reopen, delete; never deleted automaticall
     await h.linker.idle();
     assert.equal(topicStore.getCard(h.db, card.token.refId)?.status, "pending");
     assert.equal(h.owner.edits.length, edits, "the card isn't edited");
-    const rows = h.db
-      .prepare("SELECT actor, decision, reason, refs FROM audit WHERE kind = 'topic.card' ORDER BY audit_id")
-      .all() as Array<{ actor: string; decision: string; reason: string | null; refs: string }>;
+    const rows = audits(h.db, "topic.card", "actor", "decision", "reason", "refs");
     assert.deepEqual(
       rows.map((r) => [r.actor, r.decision, r.reason, JSON.parse(r.refs)]),
       [[OWNER, "ignored", "unknown choice", { cardId: card.token.refId, choice: "merge" }]],

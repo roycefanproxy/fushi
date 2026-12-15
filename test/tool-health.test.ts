@@ -32,8 +32,8 @@ import type { SessionManager } from "../src/core/sessions/manager.ts";
 import { packRequest } from "../src/core/sessions/manager-packs.ts";
 import type { Live } from "../src/core/sessions/manager-types.ts";
 import { mcpName } from "../src/core/sessions/profiles.ts";
-import { migratedRegistry } from "./support/registry.ts";
-import { dm, finish, harness, restarted, started } from "./support/sessions-world.ts";
+import { audits, migratedRegistry } from "./support/registry.ts";
+import { dm, finish, harness, LOG_LINES, markedOwner, started } from "./support/sessions-world.ts";
 
 const HOME = "/nonexistent-home/owner";
 const FUSHI = `${HOME}/.fushi`;
@@ -216,14 +216,7 @@ function world(
         nonce,
         l.map((x) => ({ nonce, ...x })),
       ),
-    rows: (kind: string) =>
-      db
-        .prepare("SELECT decision, reason, refs FROM audit WHERE kind = ? ORDER BY audit_id")
-        .all(kind) as Array<{
-        decision: string;
-        reason: string | null;
-        refs: string;
-      }>,
+    rows: (kind: string) => audits(db, kind, "decision", "reason", "refs"),
   };
 }
 
@@ -888,17 +881,7 @@ describe("tool health: a session's call", () => {
   it("a conversation that read outside content: its failed call still gets FUSHI's own diagnosis and words", async () => {
     const w = world({ runs: [{ outcome: "failed", lines: [KEYCHAIN_LINE] }] });
     const h = harness({
-      manifest: `tools:
-  - name: log_lines
-    description: Recent log lines for a service.
-    args:
-      service: { type: string, maxLen: 100 }
-    command: [echo, "{service}"]
-    timeoutMs: 1000
-    cap: { bytes: 1000, lines: 10 }
-    dataClass: user-level
-    profiles: [owner]
-  - name: doc_read
+      manifest: `${LOG_LINES}  - name: doc_read
     description: Read a doc.
     args:
       doc: { type: string, maxLen: 100 }
@@ -919,16 +902,7 @@ describe("tool health: a session's call", () => {
       },
     });
     const { q, sid } = await started(h, "e1", dm("check the logs, then read the design doc"));
-    await q.hook("PostToolUse", {
-      tool_name: mcpName("log_lines"),
-      tool_input: { service: "checkout" },
-      tool_use_id: "l1",
-      tool_response: "",
-    });
-    assert.equal(getSession(h.db, sid)?.outsideContent, true);
-    // Its next call restarts it as the tainted owner.
-    await q.pre("Read", { file_path: "/etc/hosts" }, "r0");
-    const next = await restarted(h, q, sid);
+    const next = await markedOwner(h, q, sid);
     const input = { doc: "d1" };
     assert.equal((await next.pre(mcpName("doc_read"), input, "t1")).permissionDecision, "allow");
     const res = await next.tool("doc_read", input);

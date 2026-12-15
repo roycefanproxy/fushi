@@ -73,6 +73,7 @@ import { IMAGE_REFUSALS_PER_TURN } from "../src/core/replychecks/path.ts";
 import { FUSHI_TOOLS } from "../src/core/sessions/profiles.ts";
 import { pngChunk, realPng, structuralJpeg } from "./support/images.ts";
 import { FakeLarkPlatform } from "./support/lark-platform.ts";
+import { audits as auditRows } from "./support/registry.ts";
 import { ALICE, DM, dm, finish, GROUP, grp, harness, started } from "./support/sessions-world.ts";
 
 /** One command, as the tests' only child processes go: through the spawn helper. */
@@ -245,13 +246,10 @@ function senderWorld(
       },
     });
   const audits = () =>
-    (
-      db
-        .prepare(
-          "SELECT decision, reason, refs FROM audit WHERE kind = 'session.image_send' ORDER BY audit_id",
-        )
-        .all() as Array<{ decision: string; reason: string | null; refs: string }>
-    ).map((r) => ({ ...r, refs: JSON.parse(r.refs) as Record<string, unknown> }));
+    auditRows(db, "session.image_send", "decision", "reason", "refs").map((r) => ({
+      ...r,
+      refs: JSON.parse(r.refs) as Record<string, unknown>,
+    }));
   return { root, db, adapter, scratch, tmpDir, sender, send, delivered, facts, audits };
 }
 

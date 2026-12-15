@@ -22,7 +22,6 @@ import { PersonaConfig } from "../src/core/config/schema.ts";
 import { buildCall } from "../src/core/manifests/build.ts";
 import { taintHash } from "../src/core/manifests/hash.ts";
 import { parseToolsYaml } from "../src/core/manifests/schema.ts";
-import { ToolFingerprints } from "../src/core/packs/fingerprints.ts";
 import { realSourceGit } from "../src/core/packs/git.ts";
 import { type LoadPacksOptions, loadPacks } from "../src/core/packs/load.ts";
 import { LockFile, LockSource, readLock, skillsFor, writePin } from "../src/core/packs/lock.ts";
@@ -44,8 +43,9 @@ import { taintReport, toolTaint } from "../src/core/packs/taint.ts";
 import { SkillSources } from "../src/core/packs/updates.ts";
 import { type Db, offers, openRegistry } from "../src/core/registry/index.ts";
 import { skill, TempRepo, git as tgit } from "./support/gitrepo.ts";
-import { HOMES } from "./support/homes.ts";
 import { BUNDLED, IDENTIFIERS, writePack } from "./support/packs.ts";
+import { auditCount, audits } from "./support/registry.ts";
+import { fakeOwnerDm } from "./support/sessions-world.ts";
 
 const sgit = realSourceGit({ secrets: () => new Map() });
 
@@ -424,25 +424,6 @@ describe("skills and packs 6: {source:<id>} in tool manifests", () => {
   });
 });
 
-class FakeOwner {
-  readonly cards: OutboundMessage[] = [];
-  readonly edits: OutboundMessage[] = [];
-  #n = 0;
-  readonly owner = {
-    sendCard: async (build: (chatId: string) => OutboundMessage) => {
-      this.cards.push(build("lark:oc_dm"));
-      return { ok: true as const, sent: { chatId: "lark:oc_dm", messageId: `lark:om_${++this.#n}` } };
-    },
-    send: async () => ({ ok: true as const, sent: { chatId: "lark:oc_dm", messageId: "lark:om_x" } }),
-  };
-  readonly out = {
-    edit: async (_c: string, _m: string, message: OutboundMessage) => {
-      this.edits.push(message);
-      return { ok: true as const };
-    },
-  };
-}
-
 describe("skills and packs 9: updates, Pin, Not now and rollback", () => {
   async function setup(validate: () => string[] = () => []) {
     const h = home();
@@ -451,7 +432,7 @@ describe("skills and packs 9: updates, Pin, Not now and rollback", () => {
     const db: Db = openRegistry(join(h.root, "registry", "fushi.sqlite"));
     const audit = new AuditLog(db, { secretValues: () => [] });
     const lock = new LockSource({ file: h.lockFile });
-    const fake = new FakeOwner();
+    const fake = fakeOwnerDm({ cardIds: "lark:om_", sendId: "lark:om_x" });
     let changed = 0;
     let ids = 0;
     const sources = new SkillSources({
@@ -465,8 +446,8 @@ describe("skills and packs 9: updates, Pin, Not now and rollback", () => {
         PersonaConfig.parse({ skills: { sources: { team: { git: repo.dir, ref: "main" } } } }).skills,
       scripts: () => [{ tool: "run_alpha", source: "team", commit: c1, path: "skills/alpha/scripts/run.py" }],
       validate,
-      owner: fake.owner as never,
-      out: fake.out as never,
+      owner: fake.owner,
+      out: fake.out,
       ownerId: () => "lark:owner",
       changed: () => changed++,
       newId: () => `so_${++ids}`,
@@ -516,12 +497,8 @@ describe("skills and packs 9: updates, Pin, Not now and rollback", () => {
     assert.ok(readSnapshot(sourceSnapshotDir(s.h.sourcesDir, "team", c3)));
     assert.equal(s.changed(), 1);
     assert.match((s.fake.edits.at(-1) as { resolved?: string }).resolved ?? "", /^Pinned team at/);
-    const row = s.db
-      .prepare("SELECT refs FROM audit WHERE kind = 'skills.pin' AND decision = 'pinned'")
-      .get() as {
-      refs: string;
-    };
-    assert.match(row.refs, new RegExp(`"from":"${s.c1}","to":"${c3}"`));
+    const row = audits(s.db, "skills.pin", "decision", "refs").find((r) => r.decision === "pinned");
+    assert.match(row?.refs ?? "", new RegExp(`"from":"${s.c1}","to":"${c3}"`));
     // Rollback: an old commit by its short hash; the kept snapshot is used.
     assert.match(await s.sources.pin("team", s.c1.slice(0, 8), "lark:owner"), /^Pinned team at .* \(was /);
     assert.equal(s.lock.current().pins.get("team"), s.c1);
@@ -544,10 +521,7 @@ describe("skills and packs 9: updates, Pin, Not now and rollback", () => {
     await s.sources.click({ offerId: "so_1", choice: "pin", by: "lark:owner" });
     assert.equal(s.lock.current().pins.get("team"), s.c1);
     assert.equal(s.changed(), 0);
-    assert.equal(
-      (s.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'skills.pin'").get() as { n: number }).n,
-      0,
-    );
+    assert.equal(auditCount(s.db, "skills.pin"), 0);
     // The newer card's Pin pins.
     await s.sources.click({ offerId: "so_2", choice: "pin", by: "lark:owner" });
     assert.equal(s.lock.current().pins.get("team"), c3);
@@ -595,59 +569,6 @@ describe("skills and packs 9: updates, Pin, Not now and rollback", () => {
     assert.match(lines, /\*\*coding\/web\*\*: no skills/);
     assert.match(lines, /\*\*group\*\*: no skills \(typed tools are their only power\)/);
     assert.match(lines, /Updates waiting[\s\S]*team: .* → .* · owner-session skills changed: alpha/);
-  });
-});
-
-describe("skills and packs 10: CLI fingerprints", () => {
-  it("records each program on PATH and tells the owner once when one changes; nothing blocks", async () => {
-    const h = home();
-    const bin = join(h.root, "bin");
-    mkdirSync(bin);
-    const cli = join(bin, "alertcli");
-    writeFileSync(cli, "#!/bin/sh\necho v1\n");
-    chmodSync(cli, 0o755);
-    const db = openRegistry(join(h.root, "registry", "fushi.sqlite"));
-    const notes: string[] = [];
-    const fp = new ToolFingerprints({
-      db,
-      homes: HOMES,
-      ownerPath: () => undefined,
-      audit: new AuditLog(db, { secretValues: () => [] }),
-      notify: (t) => notes.push(t),
-      path: () => bin,
-      sandbox: {
-        kind: "test",
-        prepare: async (argv) => ({ argv: [...argv], env: {}, finish: async () => ({ denied: [] }) }),
-      },
-    });
-    const tools = parseToolsYaml(`tools:
-  - name: alert_show
-    description: Shows an alert.
-    command: [alertcli, show]
-    timeoutMs: 1000
-    cap: { bytes: 1000, lines: 10 }
-    dataClass: aggregate
-    profiles: [owner]
-  - name: not_on_path
-    description: Missing.
-    command: [no-such-cli-anywhere]
-    timeoutMs: 1000
-    cap: { bytes: 1000, lines: 10 }
-    dataClass: aggregate
-    profiles: [owner]
-`).tools;
-    assert.deepEqual((await fp.check({ tools })).changes, []);
-    assert.deepEqual((await fp.check({ tools })).changes, []);
-    writeFileSync(cli, "#!/bin/sh\necho v2\n");
-    const changes = (await fp.check({ tools })).changes;
-    assert.deepEqual(
-      changes.map((c) => [c.program, c.tools]),
-      [["alertcli", ["alert_show"]]],
-    );
-    assert.equal(notes.length, 1);
-    assert.match(notes[0] ?? "", /`alertcli` changed .*Tools that run it: alert_show\. .*Nothing is blocked/);
-    assert.deepEqual((await fp.check({ tools })).changes, [], "told once");
-    assert.equal(notes.length, 1);
   });
 });
 

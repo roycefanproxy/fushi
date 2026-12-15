@@ -23,6 +23,7 @@ const base = {
   LARK_APP_SECRET: "s3cret-value-123",
   FUSHI_SECRET_X: "x",
   COPY_OF_TOKEN: "prefix-tok-456",
+  COPY: "tok-456",
   NOT_ALLOWED: "nope",
   WANTED: "yes",
 };

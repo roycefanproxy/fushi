@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { OutboundMessage } from "../src/core/adapter/contract.ts";
-import { ApprovalDesk, CHANGE_FROM_OUTSIDE } from "../src/core/approvals/desk.ts";
+import { CHANGE_FROM_OUTSIDE } from "../src/core/approvals/desk.ts";
 import type { AuditLog } from "../src/core/audit/index.ts";
 import { GitError, realSourceGit } from "../src/core/packs/git.ts";
 import { LockSource } from "../src/core/packs/lock.ts";
@@ -34,16 +34,18 @@ import { JOB_RUN_EXCLUDED } from "../src/core/sessions/profiles.ts";
 import { TOOL_FAILED } from "../src/core/sessions/tools.ts";
 import { success, until } from "./support/fake-sdk.ts";
 import { git, TempRepo } from "./support/gitrepo.ts";
+import { audits } from "./support/registry.ts";
 import {
   ALICE,
-  DM,
   dm,
   grp,
   type Harness,
   harness,
+  LOG_LINES,
+  markedOwner,
   OWNER,
-  restarted,
   started,
+  withDesk,
 } from "./support/sessions-world.ts";
 
 const sgit = realSourceGit({ secrets: () => new Map() });
@@ -358,19 +360,6 @@ describe("skills requests: the plan, before any card", () => {
 });
 
 /** An owner DM session world with the skills requests wired, and the approval desk making the cards. */
-/** A user-level pack tool whose result marks an owner session (its logs). */
-const LOG_LINES = `tools:
-  - name: log_lines
-    description: Recent log lines for a service.
-    args:
-      service: { type: string, maxLen: 100 }
-    command: [echo, "{service}"]
-    timeoutMs: 1000
-    cap: { bytes: 1000, lines: 10 }
-    dataClass: user-level
-    profiles: [owner]
-`;
-
 async function sessionWorld(o: { manifest?: string; persona?: Record<string, unknown> } = {}) {
   const w = await source();
   let requests: SkillRequests | undefined;
@@ -387,35 +376,8 @@ async function sessionWorld(o: { manifest?: string; persona?: Record<string, unk
   });
   const r = requestsOver(w, h.audit);
   requests = r.requests;
-  const cards: OutboundMessage[] = [];
-  new ApprovalDesk({
-    db: h.db,
-    approvals: h.approvals,
-    audit: h.audit,
-    owner: {
-      chatId: () => DM,
-      sendCard: async (build) => {
-        cards.push(build(DM));
-        return { ok: true, sent: { chatId: DM, messageId: `lark:om_a${cards.length}` } };
-      },
-      send: async () => ({ ok: true, sent: { chatId: DM, messageId: "lark:om_t" } }),
-    },
-    out: { edit: async (_c, messageId) => ({ ok: true, sent: { chatId: DM, messageId } }) },
-    ownerId: () => OWNER,
-    connected: () => true,
-    notify: () => {},
-    addNote: () => {},
-    repos: () => [],
-  });
-  const pending = () => h.approvals.list({ status: "pending" }, undefined, 10).map((x) => x.item);
-  const rows = (kind: string) =>
-    h.db
-      .prepare("SELECT actor, decision, refs FROM audit WHERE kind = ? ORDER BY audit_id")
-      .all(kind) as Array<{
-      actor: string;
-      decision: string;
-      refs: string;
-    }>;
+  const { cards, pending } = withDesk(h);
+  const rows = (kind: string) => audits(h.db, kind, "actor", "decision", "refs");
   return { w, h, r, cards, pending, rows };
 }
 
@@ -574,28 +536,9 @@ describe("skills_request in an owner DM session: the guard, the card, the tap", 
   });
 
   it("a session that read outside content is refused, whoever asks; a job run is refused and offered neither", async () => {
-    const manifest = `tools:
-  - name: log_lines
-    description: Recent log lines for a service.
-    args:
-      service: { type: string, maxLen: 100 }
-    command: [echo, "{service}"]
-    timeoutMs: 1000
-    cap: { bytes: 1000, lines: 10 }
-    dataClass: user-level
-    profiles: [owner]
-`;
-    const { h, pending } = await sessionWorld({ manifest });
+    const { h, pending } = await sessionWorld({ manifest: LOG_LINES });
     const { q, sid } = await started(h, "e1", dm("check the logs, then turn on beta"));
-    await q.hook("PostToolUse", {
-      tool_name: "mcp__fushi__log_lines",
-      tool_input: { service: "checkout" },
-      tool_use_id: "l1",
-      tool_response: "",
-    });
-    assert.equal(getSession(h.db, sid)?.outsideContent, true);
-    await q.pre("Read", { file_path: "/etc/hosts" }, "r0");
-    const next = await restarted(h, q, sid);
+    const next = await markedOwner(h, q, sid);
     const r = await next.pre(TOOL, { action: "enable", kind: "owner", skills: ["team:beta"] }, "t1");
     assert.equal(r.permissionDecision, "deny");
     assert.match(String(r.permissionDecisionReason), /read outside content.*`\/fushi new`/);
@@ -616,15 +559,7 @@ describe("skills_request in an owner DM session: the guard, the card, the tap", 
       persona: { sessions: { ownerDm: { whenMarked: "keep" } } },
     });
     const { q, sid } = await started(h, "e1", dm("check the logs, then turn on beta"));
-    await q.hook("PostToolUse", {
-      tool_name: "mcp__fushi__log_lines",
-      tool_input: { service: "checkout" },
-      tool_use_id: "l1",
-      tool_response: "",
-    });
-    assert.equal(getSession(h.db, sid)?.outsideContent, true);
-    await q.pre("Read", { file_path: "/etc/hosts" }, "r0");
-    const next = await restarted(h, q, sid);
+    const next = await markedOwner(h, q, sid);
     const d = next.pre(TOOL, { action: "enable", kind: "owner", skills: ["beta"] }, "t1");
     await until(() => pending().length === 1 && cards.length === 1);
     const card = cards[0] as Extract<OutboundMessage, { form: "approval" }>;
@@ -669,10 +604,8 @@ describe("skills_request and skills_list: nothing raw from git reaches a clean s
       h.logs.some((l) => /^skills\.request: failed \(.*SENTINEL-G2/.test(l)),
       h.logs.join("\n"),
     );
-    const row = h.db
-      .prepare("SELECT decision FROM audit WHERE kind = 'skills.request' ORDER BY audit_id DESC LIMIT 1")
-      .get() as { decision: string };
-    assert.equal(row.decision, "error");
+    const row = audits(h.db, "skills.request", "decision").at(-1);
+    assert.equal(row?.decision, "error");
   });
 
   it("a check that failed after the fetch reads like a failed fetch: git's words, and the session marked", async () => {
@@ -708,10 +641,8 @@ describe("skills_request and skills_list: nothing raw from git reaches a clean s
       ),
       h.logs.join("\n"),
     );
-    const row = h.db
-      .prepare("SELECT decision, refs FROM audit WHERE kind = 'tool.error' ORDER BY audit_id DESC LIMIT 1")
-      .get() as { decision: string; refs: string };
-    assert.equal(row.decision, "error");
-    assert.deepEqual(JSON.parse(row.refs), { tool: "skills_list" });
+    const row = audits(h.db, "tool.error", "decision", "refs").at(-1);
+    assert.equal(row?.decision, "error");
+    assert.deepEqual(JSON.parse(row?.refs ?? "{}"), { tool: "skills_list" });
   });
 });

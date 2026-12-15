@@ -9,7 +9,6 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { EventMessage } from "../protocol/v1.ts";
 import type { Capabilities, OutboundMessage } from "../src/core/adapter/contract.ts";
-import { Intake, type OwnerCommands } from "../src/core/adapter/intake.ts";
 import { ApprovalDesk, Approvals } from "../src/core/approvals/index.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
 import { resolvePaths } from "../src/core/config/load.ts";
@@ -53,8 +52,10 @@ import { daemonStatus } from "../src/daemon/status.ts";
 import { claudeRuntime } from "../src/runtimes/claude/index.ts";
 import { ManualClock, settle } from "./support/clock.ts";
 import { type FakeQuery, FakeSdk, failure, init, success, until } from "./support/fake-sdk.ts";
+import { testIntake } from "./support/intake.ts";
 import { LARK_ADAPTERS, LARK_SESSIONS } from "./support/modules.ts";
-import { migratedRegistry } from "./support/registry.ts";
+import { auditCount, audits, migratedRegistry } from "./support/registry.ts";
+import { CAPS as SESSIONS_CAPS } from "./support/sessions-world.ts";
 
 /** Monday 2026-11-16 09:29 in Singapore. */
 const T0 = Date.parse("2026-11-16T01:29:00.000Z");
@@ -86,25 +87,8 @@ const acl = aclSchema(LARK_ADAPTERS).parse({
   ],
 });
 
-const CAPS: Capabilities = {
-  threads: true,
-  quoteReply: true,
-  mentions: true,
-  cards: true,
-  cardButtons: true,
-  editInPlace: { minIntervalMs: 0, maxEdits: 20 },
-  reactions: true,
-  stickers: true,
-  askerOnly: false,
-  membershipLookup: true,
-  botMenu: false,
-  topNotice: false,
-  pins: true,
-  historyRead: true,
-  dmByPersonId: true,
-  progressCards: false,
-  attachmentRead: false,
-};
+/** The sessions world's chat, without progress cards. */
+const CAPS: Capabilities = { ...SESSIONS_CAPS, progressCards: false };
 
 const CI_TOOL = `tools:
   - name: ci_status
@@ -355,27 +339,7 @@ function world(
     });
   const ks = new KillSwitch({ db, hub, status, hooks: sessionStopHooks(mgr, sched), now });
   ks.onChange((st) => sched.killSwitchChanged(st));
-  const noop = () => {};
-  const commands: OwnerCommands = {
-    command: noop,
-    stopAll: noop,
-    startAll: noop,
-    cardClick: noop,
-    groupAdded: noop,
-    outsideMemberJoined: noop,
-    arrivedWhileAway: noop,
-    nonOwnerClicks: noop,
-  };
-  const intake = new Intake({
-    db,
-    audit,
-    acl: () => acl,
-    adapter: () => undefined,
-    router: { route: noop },
-    commands,
-    approvals: { decide: (i) => desk.click(i) },
-    now,
-  });
+  const intake = testIntake({ db, audit, acl: () => acl, approvals: { decide: (i) => desk.click(i) }, now });
   let k = 0;
   return {
     db,
@@ -602,10 +566,8 @@ describe("scheduler: a. the owner sets up a daily oncall handover", () => {
     assert.equal(await w.click(card, "approve", ALICE), "ignored");
     await w.desk.idle();
     assert.equal(w.approvals.pending().length, 1);
-    const rows = w.db
-      .prepare("SELECT decision, reason FROM audit WHERE kind = 'chat.card_click'")
-      .all() as Array<{ decision: string; reason: string }>;
-    assert.deepEqual({ ...rows.at(-1) }, { decision: "ignored", reason: "not-owner" });
+    const rows = audits(w.db, "chat.card_click", "decision", "reason");
+    assert.deepEqual(rows.at(-1), { decision: "ignored", reason: "not-owner" });
     assert.equal(w.db.prepare("SELECT count(*) AS n FROM jobs").get()?.n, 0);
   });
 
@@ -823,7 +785,7 @@ describe("scheduler: b. a run, posted, silent or not at all", () => {
       runsOf(w2.db, j2).map((r) => r.outcome),
       ["posted", "silent", "posted"],
     );
-    assert.ok(w2.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'job.no_state'").get()?.n);
+    assert.ok(auditCount(w2.db, "job.no_state"));
     assert.equal(jobId.length > 0, true);
   });
 
@@ -1202,12 +1164,7 @@ describe("scheduler: the owner's taint overrides (sessions.taint) hold for a con
     return { outside: s?.outsideContent, sources: s?.outsideSources, privateRead: s?.privateRead };
   };
   const trusted = (w: World) =>
-    (
-      w.db.prepare("SELECT actor, refs FROM audit WHERE kind = 'taint.override'").all() as Array<{
-        actor: string;
-        refs: string;
-      }>
-    ).map(
+    audits(w.db, "taint.override", "actor", "refs").map(
       (r) =>
         ({ actor: r.actor, ...(JSON.parse(r.refs) as Record<string, unknown>) }) as Record<string, unknown>,
     );
@@ -1364,7 +1321,7 @@ describe("scheduler: a pack reload under a warm session: a condition's output is
       });
       assert.match(r.text, /It already holds/);
       assert.deepEqual(marked(w, sid), [sc.source]);
-      assert.equal(w.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'taint.override'").get()?.n, 0);
+      assert.equal(auditCount(w.db, "taint.override"), 0);
     });
 
     it(`a check that holds later (\`takeIn\`): ${sc.what} marks`, async () => {
@@ -1401,7 +1358,7 @@ describe("scheduler: a pack reload under a warm session: a condition's output is
       await until(() => w.sdk.queries.length > queries && w.sdk.last.prompts.length > 0);
       assert.equal(q.prompts.length, prompts, "the clean variant never read it");
       assert.deepEqual(marked(w, sid), [sc.source]);
-      assert.equal(w.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'taint.override'").get()?.n, 0);
+      assert.equal(auditCount(w.db, "taint.override"), 0);
     });
   }
 
@@ -1434,7 +1391,7 @@ describe("scheduler: a pack reload under a warm session: a condition's output is
       scheduled: { kind: "followup", jobId: "q", ownerSetUp: true, output: ran },
     });
     await until(() => getSession(w.db, sid)?.outsideContent === true);
-    assert.equal(w.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'taint.override'").get()?.n, 0);
+    assert.equal(auditCount(w.db, "taint.override"), 0);
   });
 });
 
@@ -1532,10 +1489,7 @@ describe("scheduler: e. sleep and restarts", () => {
     const before = w.sdk.queries.length;
     await w.sched.tick();
     await until(() => w.sdk.queries.length > before && w.sdk.last.prompts.length > 0);
-    assert.ok(
-      w.db.prepare("SELECT 1 FROM audit WHERE kind = 'scheduler.wake'").get(),
-      "the late tick is a wake",
-    );
+    assert.ok(auditCount(w.db, "scheduler.wake") > 0, "the late tick is a wake");
     const runs = runsOf(w.db, id).reverse();
     assert.deepEqual(
       runs.map((r) => [r.slot.slice(11, 16), r.outcome ?? "running", r.reason ?? ""]),
@@ -1774,7 +1728,7 @@ describe("scheduler: g. stopping a run, and a session with follow-ups", () => {
 });
 
 describe("scheduler: h. managing jobs", () => {
-  it("the console's jobs.* and T18's commands: list, pause, resume, run now, delete", async () => {
+  it("the console's jobs.*: list, pause, resume, run now, delete (T18's commands: test/commands.test.ts)", async () => {
     const w = world();
     const { jobId } = await handover(w);
     const { q, sid } = await talk(w, "E4", dmMsg("remind me at 5"));
@@ -1817,15 +1771,7 @@ describe("scheduler: h. managing jobs", () => {
     await h["jobs.run"]?.({ jobId }, ctx);
     assert.equal(w.sdk.queries.length, before + 1, "run now starts a run");
     await assert.rejects(Promise.resolve(h["jobs.run"]?.({ jobId }, ctx)), /still going/);
-    const cmd = w.sched.commands();
-    assert.equal(cmd.list().length, 2);
-    const f = cmd.list().find((j) => j.kind === "followup")?.jobId as string;
-    assert.equal(cmd.pause(f, OWNER).text, "Follow-ups can't be paused: `/fushi jobs delete` cancels one.");
-    assert.match(cmd.delete(f, OWNER).text, /^Cancelled the follow-up: check the canary\./);
-    assert.match(cmd.delete(jobId, OWNER).text, /^Deleted: Oncall handover \(j\d+\)\. Its 1 past runs stay/);
-    assert.equal(cmd.list().length, 0);
-    assert.match(cmd.pause("nope", OWNER).text, /^No job nope: nothing changed\./);
-    assert.match(cmd.editHelp(jobId), /Tell me in words/);
+    assert.deepEqual(await h["jobs.delete"]?.({ jobId }, ctx), { jobId, deleted: true });
     await assert.rejects(Promise.resolve(h["jobs.pause"]?.({ jobId }, ctx)), /no job/);
     assert.equal(schemaVersion(w.db), MIGRATIONS.length);
   });

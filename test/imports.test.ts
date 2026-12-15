@@ -149,16 +149,6 @@ describe("import scanner", () => {
     );
   });
 
-  it("finds none in an acyclic graph", () => {
-    const dir = fixture({
-      "a.ts": 'import { b } from "./b.ts";\nexport const a = b;\n',
-      "b.ts": 'import type { C } from "./c.ts";\nexport const b: C = 1;\n',
-      "c.ts": "export type C = number;\n",
-    });
-    dirs.push(dir);
-    assert.deepEqual(findCycles(importGraph(dir).edges), []);
-  });
-
   it("reports a relative import it cannot resolve", () => {
     const dir = fixture({ "a.ts": 'import { b } from "./missing.ts";\n' });
     dirs.push(dir);

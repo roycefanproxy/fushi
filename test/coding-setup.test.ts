@@ -13,18 +13,10 @@ import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { getWorktree, setStopped } from "../src/core/registry/index.ts";
-import {
-  approve,
-  git,
-  OWNER,
-  promptText,
-  session,
-  T0,
-  until,
-  type World,
-  world,
-} from "./support/coding-world.ts";
+import { waitUntil } from "./support/clock.ts";
+import { approve, git, OWNER, promptText, session, T0, type World, world } from "./support/coding-world.ts";
 import { init } from "./support/fake-sdk.ts";
+import { audits } from "./support/registry.ts";
 
 describe("coding: fushid runs the repo's setup before the session starts (coordinator §2.9)", {
   concurrency: 8,
@@ -60,32 +52,24 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
   const tap = async (w: World, kind: string, choice: string, desk = w.coding): Promise<string> => {
     const before = w.owner.edits.length;
     desk.click({ cardId: cardRef(w, kind), choice, by: OWNER });
-    await until(() => w.owner.edits.length > before);
+    await waitUntil(() => w.owner.edits.length > before);
     const e = w.owner.edits.at(-1) as { resolved?: string };
     return e.resolved ?? "";
   };
   /** Taps a card that no longer waits (answered already): ignored and audited, not edited. Its reason. */
   const tapIgnored = async (w: World, kind: string, choice: string): Promise<string> => {
     const ignored = () =>
-      w.db
-        .prepare(
-          "SELECT reason FROM audit WHERE kind = 'coding.card' AND decision = 'ignored' ORDER BY audit_id",
-        )
-        .all() as Array<{ reason: string }>;
+      audits(w.db, "coding.card", "decision", "reason").filter((r) => r.decision === "ignored");
     const [edits, before] = [w.owner.edits.length, ignored().length];
     w.coding.click({ cardId: cardRef(w, kind), choice, by: OWNER });
-    await until(() => ignored().length > before);
+    await waitUntil(() => ignored().length > before);
     await w.coding.idle();
     assert.equal(w.owner.edits.length, edits, "the card isn't edited again");
     return ignored().at(-1)?.reason ?? "";
   };
   const header = (w: World) => w.owner.texts().find((t) => t.startsWith("**Coding:")) ?? "";
   const setupAudits = (w: World) =>
-    (
-      w.db
-        .prepare("SELECT decision, refs FROM audit WHERE kind = 'worktree.setup' ORDER BY audit_id")
-        .all() as Array<{ decision: string; refs: string }>
-    ).map(
+    audits(w.db, "worktree.setup", "decision", "refs").map(
       (a): Record<string, unknown> => ({
         ...(JSON.parse(a.refs) as Record<string, unknown>),
         decision: a.decision,
@@ -99,7 +83,7 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
       line,
       /^Preparing its tree first: setup \(install, gen\)\. The session starts when it's done\.$/,
     );
-    await until(() => latest(w).state === "active");
+    await waitUntil(() => latest(w).state === "active");
     const row = latest(w);
     assert.equal(row.setupStatus, "ok");
     assert.deepEqual(
@@ -116,7 +100,7 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
     assert.equal(places?.checkout, w.mono);
     assert.match(header(w), /\nsetup: install ✓ · gen ✓ \(3 s\)\n/);
     const { q } = await session(w);
-    await until(() => q.prompts.length === 1);
+    await waitUntil(() => q.prompts.length === 1);
     assert.match(promptText(q), /\[coding brief\]/);
     assert.deepEqual(
       setupAudits(w).map((a) => [a.decision, a.step ?? ""]),
@@ -138,7 +122,7 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
     const w = await setupWorld();
     w.runner.script("gen", { ok: false, exitCode: 2, tail: ["compiling", "error: protocol/v1.ts: boom"] });
     await approve(w);
-    await until(() => latest(w).setupStatus === "waiting");
+    await waitUntil(() => latest(w).setupStatus === "waiting");
     assert.equal(latest(w).state, "creating");
     assert.equal(latest(w).sessionId, undefined, "no session yet");
     const [card] = cardsTitled(w, /^Setup failed for "/);
@@ -153,7 +137,7 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
     );
     assert.ok(card.reasons.includes("`error: protocol/v1.ts: boom`"));
     assert.equal(await tap(w, "setup", "retry_setup"), "✓ Running setup again from `gen`.");
-    await until(() => latest(w).state === "active");
+    await waitUntil(() => latest(w).state === "active");
     assert.deepEqual(
       w.runner.calls.map((c) => c.name),
       ["install", "gen", "gen"],
@@ -168,7 +152,7 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
     const w = await setupWorld();
     w.runner.script("install", { ok: false, exitCode: 1, tail: ["ERR_PNPM_OUTDATED_LOCKFILE"] });
     await approve(w);
-    await until(() => latest(w).setupStatus === "waiting");
+    await waitUntil(() => latest(w).setupStatus === "waiting");
     assert.equal(await tap(w, "setup", "start"), "✓ Started without setup.");
     const row = latest(w);
     assert.equal(row.state, "active");
@@ -183,7 +167,7 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
     const d = await setupWorld();
     d.runner.script("install", { ok: false, exitCode: 1 });
     await approve(d);
-    await until(() => latest(d).setupStatus === "waiting");
+    await waitUntil(() => latest(d).setupStatus === "waiting");
     const path = latest(d).path;
     assert.ok(existsSync(path));
     assert.equal(await tap(d, "setup", "discard"), "Discarded.");
@@ -203,7 +187,7 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
       tail: ["│   Ignored build scripts: esbuild, sharp.   │", 'Run "pnpm approve-builds"'],
     });
     await approve(w);
-    await until(() => latest(w).setupStatus === "waiting");
+    await waitUntil(() => latest(w).setupStatus === "waiting");
     const [card] = cardsTitled(w, /^Setup skipped install scripts for "/);
     assert.ok(card);
     assert.deepEqual(
@@ -222,7 +206,7 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
       await tap(w, "scripts", "scripts_once"),
       "✓ Running `install` once with install scripts on.",
     );
-    await until(() => latest(w).state === "active");
+    await waitUntil(() => latest(w).state === "active");
     assert.deepEqual(
       w.runner.calls.map((c) => [c.name, c.scriptsOn]),
       [
@@ -238,9 +222,9 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
     const k = await setupWorld();
     k.runner.script("install", { tail: ["Ignored build scripts: esbuild."] });
     await approve(k);
-    await until(() => latest(k).setupStatus === "waiting");
+    await waitUntil(() => latest(k).setupStatus === "waiting");
     assert.equal(await tap(k, "scripts", "keep_off"), "Kept off; setup goes on.");
-    await until(() => latest(k).state === "active");
+    await waitUntil(() => latest(k).state === "active");
     assert.deepEqual(
       k.runner.calls.map((c) => [c.name, c.scriptsOn]),
       [
@@ -255,7 +239,7 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
     const w = await setupWorld();
     w.runner.script("gen", native);
     await approve(w);
-    await until(() => latest(w).setupStatus === "waiting");
+    await waitUntil(() => latest(w).setupStatus === "waiting");
     const [card] = cardsTitled(w, /^Setup failed for ".*": it may need install scripts$/);
     assert.ok(card);
     assert.ok(card.reasons.includes("`Error: Could not locate the bindings file. Tried:`"));
@@ -263,7 +247,7 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
       await tap(w, "scripts", "scripts_once"),
       "✓ Running `install` once with install scripts on.",
     );
-    await until(() => latest(w).state === "active");
+    await waitUntil(() => latest(w).state === "active");
     assert.deepEqual(
       w.runner.calls.map((c) => [c.name, c.scriptsOn]),
       [
@@ -277,9 +261,9 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
     const k = await setupWorld();
     k.runner.script("gen", native);
     await approve(k);
-    await until(() => latest(k).setupStatus === "waiting");
+    await waitUntil(() => latest(k).setupStatus === "waiting");
     assert.equal(await tap(k, "scripts", "keep_off"), "Kept off.");
-    await until(() => cardsTitled(k, /^Setup failed for "[^"]*"$/).length === 1);
+    await waitUntil(() => cardsTitled(k, /^Setup failed for "[^"]*"$/).length === 1);
     const failed = cardsTitled(k, /^Setup failed for "[^"]*"$/)[0];
     assert.match(failed?.reasons[0] ?? "", /^`gen` .* failed \(exit 1\)/);
     assert.equal(latest(k).state, "creating");
@@ -291,7 +275,7 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
     const w = await setupWorld();
     w.runner.script("install", { ok: false, exitCode: 1, deniedHosts: ["cdn.example.net"] });
     await approve(w);
-    await until(() => latest(w).setupStatus === "waiting");
+    await waitUntil(() => latest(w).setupStatus === "waiting");
     const [card] = cardsTitled(w, /^Setup failed for "/);
     assert.ok(
       card?.reasons.includes(
@@ -306,7 +290,7 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
     const w = await setupWorld();
     w.runner.script("install", "block");
     await approve(w);
-    await until(() => w.runner.calls.length === 1);
+    await waitUntil(() => w.runner.calls.length === 1);
     // fushid restarts: a new desk on the same registry; the old process's step is gone.
     const after = w.newDesk();
     await after.reconcile();
@@ -322,7 +306,7 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
     assert.equal(w.owner.cards().length, cards);
     assert.equal(latest(w).setupStatus, "waiting");
     assert.equal(await tap(w, "setup", "retry_setup", third), "✓ Running setup again from `install`.");
-    await until(() => latest(w).state === "active");
+    await waitUntil(() => latest(w).state === "active");
     assert.deepEqual(
       w.runner.calls.map((c) => c.name),
       ["install", "install", "gen"],
@@ -333,15 +317,15 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
     const w = await setupWorld();
     w.runner.script("install", "block");
     await approve(w);
-    await until(() => w.runner.calls.length === 1);
+    await waitUntil(() => w.runner.calls.length === 1);
     w.coding.killSwitch(true);
-    await until(() => latest(w).setupStatus === "waiting");
+    await waitUntil(() => latest(w).setupStatus === "waiting");
     const [card] = cardsTitled(w, /^Setup failed for "/);
     assert.match(card?.reasons[0] ?? "", /^`install` .* was stopped with FUSHI\./);
     // While FUSHI is stopped, a retry doesn't run anything.
     setStopped(w.db, true, "owner", new Date(T0));
     assert.equal(await tap(w, "setup", "retry_setup"), "✓ Running setup again from `install`.");
-    await until(() => cardsTitled(w, /^Setup failed for "/).length === 2);
+    await waitUntil(() => cardsTitled(w, /^Setup failed for "/).length === 2);
     assert.match(cardsTitled(w, /^Setup failed for "/)[1]?.reasons[0] ?? "", /was refused: FUSHI is stopped/);
     assert.equal(w.runner.calls.length, 1);
   });
@@ -349,7 +333,7 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
   it("request_setup: a [Run setup] card bound to the changed dependency files; a changed file voids the tap", async () => {
     const w = await setupWorld();
     await approve(w);
-    await until(() => latest(w).state === "active");
+    await waitUntil(() => latest(w).state === "active");
     const { row, q, sid } = await session(w);
     q.emit(init("sdk-s1"));
     assert.ok(q.toolNames().includes("request_setup"));
@@ -364,7 +348,9 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
     assert.match(cardRef(w, "rerun"), /^rerun:w\d+:[0-9a-f]{64}$/);
     const calls = w.runner.calls.length;
     assert.equal(await tap(w, "rerun", "run_setup"), "✓ Running setup again.");
-    await until(() => w.deskNotes.some((n) => n.sid === sid && /ran the repo's setup again/.test(n.note)));
+    await waitUntil(() =>
+      w.deskNotes.some((n) => n.sid === sid && /ran the repo's setup again/.test(n.note)),
+    );
     assert.equal(w.runner.calls.length, calls + 2);
     assert.ok(w.owner.texts().some((t) => /^Setup ran again for "/.test(t)));
     assert.equal(latest(w).setupStatus, "ok");
@@ -387,21 +373,21 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
   it("no race: a close during a re-run cancels it, and nothing it reports afterwards counts", async () => {
     const w = await setupWorld();
     await approve(w);
-    await until(() => latest(w).state === "active");
+    await waitUntil(() => latest(w).state === "active");
     const { row, q, sid } = await session(w);
     q.emit(init("sdk-s2"));
     writeFileSync(join(row.path, "go.mod"), "module x\n");
     await q.tool("request_setup", {});
     w.runner.script("install", "block");
     await tap(w, "rerun", "run_setup");
-    await until(() => w.runner.calls.length === 3);
+    await waitUntil(() => w.runner.calls.length === 3);
     assert.equal(latest(w).setupStatus, "running");
     // No new card while it runs; a second [Run setup] tap on the answered one starts nothing.
     assert.match((await q.tool("request_setup", {})).text, /^Setup is running now/);
     assert.equal(await tapIgnored(w, "rerun", "run_setup"), "decided already");
     // The owner closes the session: the cleanup cancels the run (its step is killed).
     assert.match(await w.coding.command(["close", "1"], OWNER), /^Closed/);
-    await until(() => ["removed", "kept"].includes(latest(w).state));
+    await waitUntil(() => ["removed", "kept"].includes(latest(w).state));
     w.runner.release();
     await new Promise((r) => setTimeout(r, 50));
     await w.coding.idle();

@@ -1,4 +1,5 @@
-// A manual clock for tests: timers run only when `advance` passes their due time.
+// A manual clock for tests: timers run only when `advance` passes their due time. And `waitUntil`, a wait on
+// the real clock for tests whose processes, files or sockets are real.
 export class ManualClock {
   now = 0;
   #timers: Array<{ id: number; at: number; fn: () => void }> = [];
@@ -47,4 +48,17 @@ export class ManualClock {
 /** Lets queued promise callbacks run. */
 export async function settle(rounds = 20): Promise<void> {
   for (let i = 0; i < rounds; i++) await new Promise<void>((r) => setImmediate(r));
+}
+
+/**
+ * Waits on the real clock until `fn` holds, checking it every `every` ms, and throws "condition never held"
+ * past `ms`: a guard against a state that never comes, not a time limit (on a busy Mac, real processes start
+ * seconds late). Give a `fn` that runs a program (`ps`) a longer `every`.
+ */
+export async function waitUntil(fn: () => boolean, ms = 60_000, every = 5): Promise<void> {
+  const end = Date.now() + ms;
+  while (!fn()) {
+    if (Date.now() > end) throw new Error("condition never held");
+    await new Promise((r) => setTimeout(r, every));
+  }
 }

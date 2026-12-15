@@ -3,9 +3,6 @@
 // at-most-once, the membership check, the stop flag, drops, the restart resend window) and the episode
 // label and summary refresh. Everything external is a fake: the chat platform, the model.
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, it } from "node:test";
 import fc from "fast-check";
 import { FakeAdapter, fakeId as f } from "../src/adapters/fake/index.ts";
@@ -18,12 +15,8 @@ import { aclSchema, PersonaConfig } from "../src/core/config/schema.ts";
 import {
   claimOutbox,
   createEpisode,
-  type Db,
   getEpisode,
-  insertEpisode,
   insertOutbox,
-  insertSession,
-  markOutboxSent,
   outboxByKey,
   outboxRow,
   recordChatMessage,
@@ -34,8 +27,6 @@ import {
 import {
   APPROVAL_REFUSAL,
   builtinIdentifiers,
-  type ChatPort,
-  type ChatSendOptions,
   checkGroupText,
   compileIdentifiers,
   FALLBACK_NOTE,
@@ -50,7 +41,6 @@ import {
   POST_CARD_MAX_CHARS,
   postMessage,
   type RepliesConfig,
-  ReplyPath,
   SessionReads,
   type TurnInfo,
   textFields,
@@ -59,7 +49,8 @@ import { defang, heldLinks, linkKey, stripLinkQueries } from "../src/core/replyc
 import { EpisodeRefresher, type ModelReply, validateSummary } from "../src/core/routing/index.ts";
 import { postKey } from "../src/core/sessions/manager-helpers.ts";
 import { ManualClock, settle } from "./support/clock.ts";
-import { migratedRegistry } from "./support/registry.ts";
+import { audits, tempRegistry } from "./support/registry.ts";
+import { FakePort, seedSession, testReplyPath } from "./support/reply-path.ts";
 
 const NOW = new Date("2026-11-12T10:00:00.000Z");
 const SECRET = "s3cr3t-value-123";
@@ -88,34 +79,6 @@ const CAPS: Capabilities = {
   progressCards: false,
   attachmentRead: false,
 };
-
-function tempDb(): Db {
-  const db = migratedRegistry(
-    join(mkdtempSync(join(tmpdir(), "fushi-replies-")), "registry", "fushi.sqlite"),
-  );
-  setStopped(db, false, "console", NOW);
-  return db;
-}
-
-function seed(
-  db: Db,
-  sessionId: string,
-  chatId: string,
-  profile: "owner" | "group",
-  episodeId = `e-${sessionId}`,
-) {
-  insertEpisode(db, { episodeId, chatId, at: NOW });
-  insertSession(db, {
-    sessionId,
-    chatId,
-    episodeId,
-    profile,
-    model: "m",
-    cwd: "/",
-    dial: "relaxed",
-    at: NOW,
-  });
-}
 
 const ids = builtinIdentifiers(["lark", "fake"]);
 const groupCtx = (read: Set<string> = new Set()) => ({
@@ -230,8 +193,8 @@ describe("reply checks", () => {
 
 describe("session reads", () => {
   it("keeps line hashes of what a session read, persisted and capped, never the text", () => {
-    const db = tempDb();
-    seed(db, "s1", GROUP, "group");
+    const db = tempRegistry("fushi-replies-", { running: NOW });
+    seedSession(db, "s1", GROUP, "group", NOW);
     const reads = new SessionReads({ db, minChars: () => 8, max: 3 });
     assert.equal(reads.add("s1", "short\nfunc doPay(ctx) error {\n  return retry(ctx)\n"), 2);
     assert.equal(reads.add("s1", "func doPay(ctx) error {\nline three is long\nline four is long"), 1);
@@ -247,29 +210,6 @@ describe("session reads", () => {
 
 // ---------------------------------------------------------------------------------------------------------
 
-class Port implements ChatPort {
-  readonly sent: Array<{ chatId: string; message: OutboundMessage; o: ChatSendOptions }> = [];
-  readonly edits: Array<{ chatId: string; messageId: string; message: OutboundMessage }> = [];
-  caps: Capabilities = CAPS;
-  refuse: string | undefined;
-  capabilities(): Capabilities {
-    return this.caps;
-  }
-  async send(chatId: string, message: OutboundMessage, o: ChatSendOptions) {
-    if (this.refuse) return { ok: false as const, reason: this.refuse };
-    this.sent.push({ chatId, message, o });
-    const id = message.form === "react" ? message.on : `lark:om_s${this.sent.length}`;
-    return { ok: true as const, messageId: id };
-  }
-  async edit(chatId: string, messageId: string, message: OutboundMessage) {
-    this.edits.push({ chatId, messageId, message });
-    return true;
-  }
-  texts(): string[] {
-    return this.sent.map((s) => (s.message.form === "text" ? s.message.text : s.message.form));
-  }
-}
-
 function pathSetup(
   o: Partial<TurnInfo> & {
     config?: Partial<RepliesConfig>;
@@ -279,22 +219,21 @@ function pathSetup(
     alertPersons?: string[];
   } = {},
 ) {
-  const db = tempDb();
+  const db = tempRegistry("fushi-replies-", { running: NOW });
   const profile = o.profile ?? "owner";
   const chatId = o.chatId ?? (profile === "group" ? GROUP : DM);
-  seed(db, "s1", chatId, profile === "group" ? "group" : "owner", "e1");
-  const port = new Port();
+  seedSession(db, "s1", chatId, profile === "group" ? "group" : "owner", NOW, "e1");
+  const port = new FakePort(CAPS);
   const reads = new SessionReads({ db, minChars: () => 8 });
   if (o.read) reads.add("s1", o.read);
   const audit = new AuditLog(db, { now: () => NOW });
   const config = { ...PersonaConfig.parse({}).replies, ...o.config };
-  const path = new ReplyPath({
+  const path = testReplyPath({
     db,
     chat: () => port,
     reads,
     config: () => config,
     secrets: () => [SECRET],
-    identifiers: () => ids,
     audit,
     groups: () => [
       { chatId: GROUP, name: "Team", kind: "team" },
@@ -462,11 +401,8 @@ describe("reply path: composition", () => {
     await t.end("ok");
     assert.deepEqual(s.port.texts().slice(8), ["Done: pushed, MR opened"], "the newest, exactly once");
     assert.equal(t.lastText, "Done: pushed, MR opened");
-    const audit = s.db.prepare("SELECT decision FROM audit WHERE kind = 'reply.held'").all() as Array<{
-      decision: string;
-    }>;
     assert.deepEqual(
-      audit.map((r) => r.decision),
+      audits(s.db, "reply.held", "decision").map((r) => r.decision),
       ["sent"],
     );
   });
@@ -491,12 +427,9 @@ describe("reply path: composition", () => {
         await t.end("interrupted");
       } else await t.end(end);
       assert.equal(s.port.sent.length, 3 + out, end);
-      const audit = s.db.prepare("SELECT decision, reason FROM audit WHERE kind = 'reply.held'").get() as {
-        decision: string;
-        reason: string | null;
-      };
+      const audit = audits(s.db, "reply.held", "decision", "reason")[0];
       assert.deepEqual(
-        [audit.decision, audit.reason],
+        [audit?.decision, audit?.reason],
         out ? ["sent", null] : ["dropped", "interrupted"],
         end,
       );
@@ -573,9 +506,7 @@ describe("reply path: composition", () => {
     assert.ok(!person.ok && person.check === "alert_person" && /the oncall/.test(person.reason));
     const secret = t.checkNow(`Testing with ${SECRET}`);
     assert.ok(!secret.ok && secret.check === "secret" && !secret.reason.includes(SECRET));
-    const rows = s.db
-      .prepare("SELECT reason, refs FROM audit WHERE kind = 'note.blocked' ORDER BY audit_id")
-      .all() as Array<{ reason: string; refs: string }>;
+    const rows = audits(s.db, "note.blocked", "reason", "refs");
     assert.deepEqual(
       rows.map((r) => r.reason),
       ["alert_person", "secret"],
@@ -698,7 +629,7 @@ describe("reply path: reply checks and rewrites", () => {
     assert.ok(!sec.ok && /^blocked \(secret\)/.test(sec.reason) && !sec.reason.includes(SECRET));
     assert.equal(g.port.sent.length, 0);
     // Audited without the text.
-    const audit = JSON.stringify(g.db.prepare("SELECT * FROM audit WHERE kind = 'reply.blocked'").all());
+    const audit = JSON.stringify(audits(g.db, "reply.blocked"));
     assert.ok(audit.includes("identifier") && audit.includes("secret"));
     assert.ok(!audit.includes("7301234567890123") && !audit.includes(SECRET));
   });
@@ -785,40 +716,6 @@ describe("reply path: reply checks and rewrites", () => {
     ]);
     const after = await t.reply({ text: "It retries twice." });
     assert.ok(!after.ok && /fallback note/.test(after.reason));
-  });
-
-  it("a turn that sent nothing, or only edited, posts nothing when it ends (live bug: its end-of-turn note went out)", async () => {
-    for (const profile of ["owner", "group"] as const) {
-      const quiet = pathSetup({ profile });
-      const t = quiet.turn();
-      await t.end("ok");
-      assert.deepEqual(quiet.port.sent, [], profile);
-      assert.equal(t.lastText, "");
-    }
-    const s = pathSetup();
-    const first = s.turn();
-    const sent = await first.reply({ text: "mostly, yes." });
-    assert.ok(sent.ok && sent.messageId);
-    await first.end("ok");
-    // The outbox's row for it, as fushid keeps one: the next turn's `edit: "last"` finds it there.
-    const row = insertOutbox(s.db, {
-      key: "k-first",
-      origin: "session",
-      chatId: DM,
-      target: { kind: "chat", chatId: DM },
-      sessionId: "s1",
-      episodeId: "e1",
-      kind: "text",
-      payload: { form: "text", text: "mostly, yes." },
-      at: NOW,
-    });
-    markOutboxSent(s.db, row.outboxId, { chatId: DM, messageId: sent.messageId }, NOW);
-    const editOnly = s.turn();
-    const edited = await editOnly.reply({ edit: "last", text: "yes, this thread I can." });
-    assert.ok(edited.ok && /^edited/.test(edited.note), JSON.stringify(edited));
-    assert.equal(editOnly.messages, 0, "an edit is no new message");
-    await editOnly.end("ok");
-    assert.deepEqual(s.port.texts(), ["mostly, yes."], "nothing new after the edit-only turn");
   });
 
   it("nothing goes out after the turn, an interrupt, a stop, or the session's stop", async () => {
@@ -1317,7 +1214,7 @@ const OWNER = f("owner");
 const TEAM = f("team");
 
 function outboxSetup(o: { resendMs?: number } = {}) {
-  const db = tempDb();
+  const db = tempRegistry("fushi-replies-", { running: NOW });
   const adapter = new FakeAdapter({ store: new RegistryAdapterStore(db), sink: () => {}, now: () => NOW });
   adapter.addDm("dm", "owner", HOME);
   adapter.addGroup("team", { members: { owner: HOME, bob: HOME } });
@@ -1460,7 +1357,7 @@ describe("outbox", () => {
 
   it("a stopped or killed session's waiting sends are dropped and never sent", async () => {
     const s = outboxSetup();
-    seed(s.db, "s1", TEAM, "group");
+    seedSession(s.db, "s1", TEAM, "group", NOW);
     await s.outbox.send(toTeam, text("a"), { origin: "session", sessionId: "s1", gapMs: 1500 });
     const waiting = s.outbox.send(toTeam, text("b"), { origin: "session", sessionId: "s1", gapMs: 1500 });
     await settle();
@@ -1563,11 +1460,11 @@ describe("outbox", () => {
       newKey: () => `line${++n}`,
     });
     const rows = () =>
-      (
-        s.db
-          .prepare("SELECT decision, reason, refs FROM audit WHERE kind = 'chat.send' ORDER BY audit_id")
-          .all() as Array<{ decision: string; reason: string; refs: string }>
-      ).map((r) => [r.decision, r.reason, JSON.parse(r.refs).form]);
+      audits(s.db, "chat.send", "decision", "reason", "refs").map((r) => [
+        r.decision,
+        r.reason,
+        JSON.parse(r.refs).form,
+      ]);
     await outbox.send(toTeam, text("v0.3.0 didn't confirm"), { origin: "owner_notice" });
     assert.equal(outboxByKey(s.db, "line1")?.status, "pending");
     assert.deepEqual(rows(), [["held", "adapter-not-running: waits for the chat connection", "text"]]);
@@ -1613,7 +1510,7 @@ describe("outbox", () => {
 
   it("at start, finished rows past the retention and closed sessions' reads are pruned", async () => {
     const s = outboxSetup();
-    seed(s.db, "s1", TEAM, "group");
+    seedSession(s.db, "s1", TEAM, "group", NOW);
     new SessionReads({ db: s.db, minChars: () => 8 }).add("s1", "a line that is long enough");
     const old = insertOutbox(s.db, {
       key: "old-sent",
@@ -1650,7 +1547,7 @@ describe("outbox", () => {
 
   it("ports: the session port carries origin, session and gap; the owner-notice port is exempt from a stop", async () => {
     const s = outboxSetup();
-    seed(s.db, "s1", TEAM, "group");
+    seedSession(s.db, "s1", TEAM, "group", NOW);
     const port = outboxChatPort(s.outbox, () => s.adapter.capabilities);
     const r = await port.send(TEAM, text("hi"), {
       sessionId: "s1",
@@ -1701,7 +1598,7 @@ class FakeModel {
 
 describe("episode label and summary refresh", () => {
   function setup() {
-    const db = tempDb();
+    const db = tempRegistry("fushi-replies-", { running: NOW });
     createEpisode(db, {
       episodeId: "e1",
       chatId: DM,

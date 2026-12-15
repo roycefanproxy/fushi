@@ -2,11 +2,7 @@
 // members; a submit's picks arrive as `form_value.people_answer`, an array even for one), the kill switch's
 // confirmation card, the setup card's suggestion, and `listGroups` (`im.v1.chat.list`, paged).
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, it } from "node:test";
-import { LarkAdapter } from "../src/adapters/lark/adapter.ts";
 import {
   answerCard,
   CARD_MAX_BYTES,
@@ -14,11 +10,9 @@ import {
   renderMessage,
   setupListCard,
 } from "../src/adapters/lark/cards.ts";
-import { type AdapterEvent, ANSWER_FIELD, type OutboundMessage } from "../src/core/adapter/contract.ts";
-import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
-import { openRegistry } from "../src/core/registry/index.ts";
-import { ManualClock, settle } from "./support/clock.ts";
-import { FakeLarkPlatform } from "./support/lark-platform.ts";
+import { ANSWER_FIELD, type OutboundMessage } from "../src/core/adapter/contract.ts";
+import { settle } from "./support/clock.ts";
+import { larkWorld } from "./support/lark-platform.ts";
 
 const HASH = "a".repeat(64);
 const NONCE = "b".repeat(32);
@@ -33,21 +27,7 @@ const group = {
 };
 
 async function started() {
-  const platform = new FakeLarkPlatform();
-  const events: AdapterEvent[] = [];
-  const clock = new ManualClock();
-  const db = openRegistry(join(mkdtempSync(join(tmpdir(), "fushi-lark-cmd-")), "registry", "fushi.sqlite"));
-  const adapter = new LarkAdapter({
-    appId: "cli_0123456789abcdef",
-    sdk: platform.sdk(),
-    store: new RegistryAdapterStore(db),
-    sink: (e) => events.push(e),
-    now: () => new Date("2026-11-13T10:00:00.000Z"),
-    watch: false,
-    setTimer: clock.setTimer,
-    clearTimer: clock.clearTimer,
-    firstConnectTimeoutMs: 5_000,
-  });
+  const { platform, events, adapter } = larkWorld({ now: () => new Date("2026-11-13T10:00:00.000Z") });
   await adapter.start();
   return { platform, events, adapter };
 }

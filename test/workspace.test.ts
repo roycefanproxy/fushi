@@ -24,7 +24,8 @@ import type { ComposedTurn } from "../src/core/sessions/index.ts";
 import { checkRegistry, folderInode, RepoSource } from "../src/core/workspace/repos.ts";
 import { validBranchName, writeRepos } from "../src/core/workspace/reposfile.ts";
 import { remoteHost, Workspace } from "../src/core/workspace/workspace.ts";
-import { approve, DM, git, OWNER, session, until, type World, world } from "./support/coding-world.ts";
+import { waitUntil } from "./support/clock.ts";
+import { approve, DM, git, OWNER, session, type World, world } from "./support/coding-world.ts";
 import { init } from "./support/fake-sdk.ts";
 import { migratedRegistry } from "./support/registry.ts";
 
@@ -68,7 +69,7 @@ const dmTurn = (text: string, n: number): ComposedTurn => ({
 async function ownerSession(w: World, text: string) {
   const before = w.sdk.queries.length;
   w.mgr.deliver("ws-e1", dmTurn(text, 1));
-  await until(() => w.sdk.queries.length > before && (w.sdk.last.prompts.length ?? 0) > 0);
+  await waitUntil(() => w.sdk.queries.length > before && (w.sdk.last.prompts.length ?? 0) > 0);
   const q = w.sdk.last;
   q.emit(init("sdk-ws"));
   return q;
@@ -468,7 +469,7 @@ describe("workspace: the live view, scoped", () => {
       senderIsOwner: false,
       sender: "lark:alice",
     });
-    await until(() => w.sdk.queries.length > before && (w.sdk.last.prompts.length ?? 0) > 0);
+    await waitUntil(() => w.sdk.queries.length > before && (w.sdk.last.prompts.length ?? 0) > 0);
     const g = w.sdk.last;
     g.emit(init("sdk-g1"));
     const read = await g.tool("code_head", { repo: "mono", branch: "master" });
@@ -624,7 +625,7 @@ describe("workspace_request: each action's card and result", () => {
     const r = await w.workspace.run(input, OWNER);
     assert.match(r.text, /^Closed "/);
     await w.coding.idle();
-    await until(
+    await waitUntil(
       () => w.db.prepare("SELECT status FROM sessions WHERE session_id = ?").get(s.sid) !== undefined,
     );
   });
@@ -635,7 +636,7 @@ describe("workspace_request: each action's card and result", () => {
     const tool = "mcp__fushi__workspace_request";
     const input = { action: "rename", repo: "mono", name: "Monorepo" };
     const d = q.pre(tool, input, "t1");
-    await until(() => w.approvals.list({ status: "pending" }, undefined, 10).length === 1);
+    await waitUntil(() => w.approvals.list({ status: "pending" }, undefined, 10).length === 1);
     const [a] = w.approvals.list({ status: "pending" }, undefined, 10).map((x) => x.item);
     assert.deepEqual(a?.riskReasons, ["workspace: renames mono to Monorepo"]);
     assert.match((await q.tool("workspace_request", input)).text, /owner's tap/);
@@ -649,7 +650,7 @@ describe("workspace_request: each action's card and result", () => {
     // restarts in the tainted owner (step 4).
     const cut = await q.pre("Read", { file_path: "/etc/hosts" }, "r0");
     assert.match(String(cut.permissionDecisionReason), /FUSHI is restarting it/);
-    await until(() => q.closed && w.sdk.queries.length === 2);
+    await waitUntil(() => q.closed && w.sdk.queries.length === 2);
     // A bad request is refused before any card (asked in the restarted process: the old one's calls are
     // refused once it was replaced).
     const bad = await w.sdk.last.pre(tool, { action: "clone", remote: "https://evil.example/x.git" }, "t2");
@@ -699,7 +700,7 @@ describe("workspace: an eval-like replay of the DM that showed FUSHI guessing", 
     assert.match(fetched.text, new RegExp(`master is now at ${tip}`));
     // 3. "clone it into your workspace": a card for the owner, naming the origin it will clone from.
     const d = q.pre("mcp__fushi__workspace_request", { action: "convert", repo: "acme_app" }, "c1");
-    await until(() => w.approvals.list({ status: "pending" }, undefined, 10).length === 1);
+    await waitUntil(() => w.approvals.list({ status: "pending" }, undefined, 10).length === 1);
     const card = w.workspace.card({ action: "convert", repo: "acme_app" });
     assert.equal(card?.title, "Move `acme_app` to FUSHI's own clone?");
     assert.ok(card?.action.includes(side.origin));

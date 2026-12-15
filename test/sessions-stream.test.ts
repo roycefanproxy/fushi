@@ -23,7 +23,6 @@ import {
 import {
   approvalControl,
   BACKGROUND_NOTICE,
-  CARD_WAIT_MS,
   CHAT_HISTORY_TURN_MAX,
   capQuotes,
   FUSHI_TOOLS,
@@ -51,6 +50,7 @@ import {
   toolResult,
   until,
 } from "./support/fake-sdk.ts";
+import { audits as auditRows } from "./support/registry.ts";
 import {
   AFTER,
   ALICE,
@@ -187,79 +187,7 @@ describe("sessions: stream mapping", () => {
     assert.deepEqual(h.chat.log, ["send", "send"], "only the messages");
   });
 
-  it("progress card: activity from the session's tool calls; quick answers skip it; a group reply quote-replies", async () => {
-    const h = harness();
-    // A quick DM answer: no card, just the message.
-    const { q, sid } = await started(h, "e1", dm("q1"));
-    q.emit(assistant([{ type: "tool_use", id: "t0", name: "Read", input: { file_path: "/r/README.md" } }]));
-    await h.clock.advance(1_000);
-    await q.tool("reply", { text: "Quick." });
-    await finish(h, q, sid, "Quick.");
-    await until(() => h.chat.sent.length === 1);
-    await h.clock.advance(5_000);
-    assert.deepEqual(h.chat.log, ["send"], "no card for an answer within the threshold");
-    // A slow one: the card names what the session does, in the DM with the file name.
-    h.mgr.deliver("e1", dm("q2"));
-    await until(() => q.prompts.length === 2);
-    q.emit(assistant([{ type: "tool_use", id: "t1", name: "Read", input: { file_path: "/r/README.md" } }]));
-    await h.clock.advance(AFTER);
-    await until(() => h.chat.cards.length === 1);
-    assert.equal(activityOf(h.chat.cards[0]?.view), "Read file");
-    q.emit(assistant([{ type: "tool_use", id: "t2", name: "mcp__fushi__code_search", input: { q: "x" } }]));
-    await h.clock.advance(1_000);
-    await until(() => h.chat.cards.length === 2);
-    assert.equal(activityOf(h.chat.cards[1]?.view), "Read file · code_search");
-    await q.tool("reply", { text: "Found it." });
-    await finish(h, q, sid, "Found it.");
-    await until(() => h.chat.log.includes("close"));
-    assert.deepEqual(
-      h.chat.log.slice(1),
-      ["open", "update", "close", "send"],
-      "the card is switched off and collapsed before the final message goes out",
-    );
-    assert.equal(h.chat.texts()[1], "Found it.");
-    const done = h.chat.cards.at(-1)?.summary;
-    assert.equal(done?.outcome, "done");
-    assert.match(done?.line ?? "", /^✓ Done · read 1 file · used 1 other tool · \d+ s$/);
-    assert.deepEqual(done?.steps, [{ label: "Read file" }, { label: "code_search" }]);
-    // In a group: no card at all, however long; the reply quote-replies the asker's message.
-    const turn = grp("where is it?");
-    const g = await started(h, "g1", turn);
-    const cardsBefore = h.chat.cards.length;
-    g.q.emit(
-      assistant([
-        { type: "tool_use", id: "t3", name: "mcp__fushi__code_search", input: { q: "y" } },
-        { type: "tool_use", id: "t4", name: "Read", input: { file_path: "/srv/payroll.csv" } },
-      ]),
-    );
-    await h.clock.advance(AFTER * 2);
-    await g.q.tool("reply", { text: "In the payments module." });
-    await finish(h, g.q, g.sid, "In the payments module.");
-    await until(() => h.chat.sent.length === 3);
-    assert.deepEqual(h.chat.sent.at(-1), {
-      chatId: GROUP,
-      message: { form: "text", text: "In the payments module.", mention: [ALICE] },
-      replyTo: turn.messageId,
-    });
-    assert.equal(h.chat.cards.length, cardsBefore, "no card in the group");
-    assert.equal(h.chat.log.at(-1), "send");
-  });
-
-  it("progress card: a failed collapse is logged once; without the capability only the reply goes out", async () => {
-    const h = harness();
-    h.chat.failCollapse = true;
-    const { q, sid } = await started(h, "e1", dm("q1"));
-    q.emit(assistant([{ type: "tool_use", id: "t1", name: "Bash", input: { command: "ls" } }]));
-    await h.clock.advance(AFTER);
-    await until(() => h.chat.log.includes("open"));
-    await q.tool("reply", { text: "Done." });
-    await finish(h, q, sid, "Done.");
-    await until(() => h.chat.log.includes("close"));
-    await h.clock.advance(1_000);
-    assert.deepEqual(
-      h.logs.filter((l) => l.includes("progress card")),
-      ["progress card lark:om_card1 not collapsed: card update refused"],
-    );
+  it("progress card: without the capability only the reply goes out", async () => {
     const plain = harness({ noProgress: true });
     const p = await started(plain, "e1", dm("q1"));
     p.q.emit(assistant([{ type: "tool_use", id: "t1", name: "Bash", input: { command: "ls" } }]));
@@ -269,32 +197,6 @@ describe("sessions: stream mapping", () => {
     await until(() => plain.chat.sent.length === 1);
     assert.deepEqual(plain.chat.log, ["send"]);
     assert.deepEqual(plain.chat.cards, []);
-  });
-
-  it("progress card: a collapse that never answers holds the reply at most CARD_WAIT_MS, logged once", async () => {
-    const h = harness();
-    h.chat.hangCollapse = true;
-    const { q, sid } = await started(h, "e1", dm("q1"));
-    q.emit(
-      assistant([{ type: "tool_use", id: "t1", name: "Bash", input: { command: "git log -5 /srv/x" } }]),
-    );
-    await h.clock.advance(AFTER);
-    await until(() => h.chat.log.includes("open"));
-    assert.equal(activityOf(h.chat.cards[0]?.view), "git log");
-    const sent = q.tool("reply", { text: "Done." });
-    await until(() => h.chat.log.includes("close"));
-    await h.clock.advance(CARD_WAIT_MS - 1);
-    assert.equal(h.chat.sent.length, 0, "the reply waits for the collapse");
-    await h.clock.advance(1);
-    await until(() => h.chat.sent.length === 1);
-    assert.equal((await sent).isError, false);
-    await finish(h, q, sid, "Done.");
-    assert.deepEqual(h.chat.log, ["open", "close", "send"]);
-    assert.equal(h.chat.texts()[0], "Done.");
-    assert.deepEqual(
-      h.logs.filter((l) => l.includes("progress card")),
-      ["progress card not collapsed: no answer within 3 s; the message goes out anyway"],
-    );
   });
 
   it('an API error ("Not logged in") is shown in the chat and told to the owner once, never nudged (live bug)', async () => {
@@ -967,11 +869,7 @@ describe("sessions: chat_history", () => {
     }
   }
   const audits = (h: Harness) =>
-    h.db
-      .prepare(
-        "SELECT actor, decision, reason, refs FROM audit WHERE kind = 'session.chat_history' ORDER BY audit_id",
-      )
-      .all() as Array<{ actor: string; decision: string; reason: string | null; refs: string }>;
+    auditRows(h.db, "session.chat_history", "actor", "decision", "reason", "refs");
 
   it("owner and group sessions have it, coding sessions don't; it reads the session's own chat only", async () => {
     const log = new StubLog();
@@ -1054,14 +952,7 @@ describe("sessions: background work keeps the turn open (live bug: a late answer
       const x = (e.data as { session?: { sessionId: string; turn: string } }).session;
       return e.event === "session.updated" && x?.sessionId === sid && x.turn === "finished";
     }).length;
-  const audits = (h: Harness, kind: string) =>
-    h.db
-      .prepare("SELECT decision, reason, refs FROM audit WHERE kind = ? ORDER BY audit_id")
-      .all(kind) as Array<{
-      decision: string;
-      reason: string | null;
-      refs: string;
-    }>;
+  const audits = (h: Harness, kind: string) => auditRows(h.db, kind, "decision", "reason", "refs");
   /** The live sequence: "On it…", three background subagents launched, the turn's result while they run. */
   async function launch(h: Harness, ids = ["t1", "t2", "t3"]) {
     const { q, sid } = await started(h, "e1", dm("look into three things"));

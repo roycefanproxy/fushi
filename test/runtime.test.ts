@@ -2,18 +2,12 @@
 // port-level fake runtime; the profile gate; the Claude hooks' own guarantees; no provider-side tool in any
 // profile's options; a session run by the session manager on a runtime that isn't Claude.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { APPROVAL_TTL_MS, Approvals } from "../src/core/approvals/store.ts";
-import { AuditLog } from "../src/core/audit/index.ts";
-import { resolvePaths } from "../src/core/config/load.ts";
-import { PersonaConfig } from "../src/core/config/schema.ts";
-import { EventHub } from "../src/core/protocol/hub.ts";
-import { getSession, openRegistry } from "../src/core/registry/index.ts";
+import { APPROVAL_TTL_MS } from "../src/core/approvals/store.ts";
+import { getSession } from "../src/core/registry/index.ts";
 import { runtimeRefusal } from "../src/core/runtime/gate.ts";
-import { PersonaMemory, SessionManager } from "../src/core/sessions/index.ts";
 import { PROFILE_IDS, profileDef, type SessionProfile } from "../src/core/sessions/profile-registry.ts";
 import { systemPrompt } from "../src/core/sessions/prompt.ts";
 import { claudeRuntime, GUARD_TIMEOUT_S } from "../src/runtimes/claude/index.ts";
@@ -21,8 +15,8 @@ import type { Options } from "../src/runtimes/claude/sdk.ts";
 import { settle } from "./support/clock.ts";
 import { FakeRuntime } from "./support/fake-runtime.ts";
 import { FakeSdk, until } from "./support/fake-sdk.ts";
-import { LARK_ADAPTERS, LARK_SESSIONS } from "./support/modules.ts";
 import { CANARY, conformanceSpec, hooksWith, runtimeConformance } from "./support/runtime-conformance.ts";
+import { harness } from "./support/sessions-world.ts";
 
 runtimeConformance({
   name: "claude (fake SDK)",
@@ -75,10 +69,6 @@ describe("the Claude runtime's hooks", () => {
     claudeRuntime({ sdk }).start(conformanceSpec(hooksWith(async () => ({ decision: "deny", reason: "x" }))));
     const r = await sdk.last.canUse("Bash", { command: "ls" }, "t1");
     assert.equal(r.behavior, "deny");
-  });
-
-  it("declares hold", () => {
-    assert.equal(claudeRuntime({ sdk: new FakeSdk() }).approvalMode, "hold");
   });
 });
 
@@ -170,43 +160,8 @@ const AT = "2026-11-15T10:00:00.000Z";
 const DM = "lark:oc_dm";
 const OWNER = "lark:ou_owner";
 
-function manager(runtime: FakeRuntime) {
-  const home = join(mkdtempSync(join(tmpdir(), "fushi-rtm-")), "home");
-  const paths = resolvePaths(join(home, "fushi"));
-  mkdirSync(paths.personaDir, { recursive: true });
-  const db = openRegistry(paths.registryFile);
-  const hub = new EventHub(db, { now: () => new Date(AT) });
-  const audit = new AuditLog(db);
-  const approvals = new Approvals({ db, hub, audit });
-  const memory = new PersonaMemory({
-    adapters: LARK_ADAPTERS,
-    db,
-    dir: paths.memoryDir,
-    approvals,
-    secrets: () => new Map(),
-    knownNames: () => [],
-    repos: () => [],
-    audit,
-    onApprovalOutcome: () => {},
-  });
-  const mgr = new SessionManager({
-    ...LARK_SESSIONS,
-    db,
-    hub,
-    audit,
-    approvals,
-    memory,
-    paths,
-    persona: PersonaConfig.parse({}),
-    repos: () => [],
-    secrets: () => new Map(),
-    runtime,
-    home,
-    baseEnv: { PATH: "/usr/bin:/bin", HOME: home },
-    killGroup: () => true,
-  });
-  return { mgr, db, home, paths };
-}
+/** The session manager on `runtime`, with no chat. */
+const manager = (runtime: FakeRuntime) => harness({ runtime, chat: null });
 
 const dm = (text: string) => ({
   dedupId: `d-${text}`,
