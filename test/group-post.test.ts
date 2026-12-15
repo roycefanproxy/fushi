@@ -11,7 +11,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { HistoryRead, MessageEvent, OutboundMessage } from "../src/core/adapter/contract.ts";
-import { ApprovalDesk, POST_FROM_OUTSIDE } from "../src/core/approvals/desk.ts";
+import { POST_FROM_OUTSIDE } from "../src/core/approvals/desk.ts";
 import { aclSchema } from "../src/core/config/schema.ts";
 import {
   createEpisode,
@@ -48,6 +48,7 @@ import {
   OWNER,
   promptText,
   started,
+  withDesk,
 } from "./support/sessions-world.ts";
 
 const POST = mcpName("post_to_group");
@@ -124,27 +125,7 @@ function world(ownerDm?: OwnerDm, rows: GroupRow[] = ROWS, extra: Partial<Sessio
     conversation: "main",
     at: new Date(AT),
   });
-  const cards: Array<Extract<OutboundMessage, { form: "approval" }>> = [];
-  new ApprovalDesk({
-    db: h.db,
-    approvals: h.approvals,
-    audit: h.audit,
-    owner: {
-      chatId: () => DM,
-      sendCard: async (build) => {
-        cards.push(build(DM) as Extract<OutboundMessage, { form: "approval" }>);
-        return { ok: true, sent: { chatId: DM, messageId: `lark:om_a${cards.length}` } };
-      },
-      send: async () => ({ ok: true, sent: { chatId: DM, messageId: "lark:om_t" } }),
-    },
-    out: { edit: async (_c, messageId) => ({ ok: true, sent: { chatId: DM, messageId } }) },
-    ownerId: () => OWNER,
-    connected: () => true,
-    notify: () => {},
-    addNote: () => {},
-    repos: () => [],
-  });
-  const pending = () => h.approvals.list({ status: "pending" }, undefined, 10).map((x) => x.item);
+  const { cards, pending } = withDesk<Extract<OutboundMessage, { form: "approval" }>>(h);
   const posted = () => h.chat.sent.filter((s) => s.chatId !== DM);
   return { h, cards, pending, posted };
 }

@@ -5,7 +5,7 @@
 // process starts and nothing connects anywhere.
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -13,12 +13,9 @@ import type { SessionSummary } from "../protocol/v1.ts";
 import type { MessageEvent, OutboundMessage } from "../src/core/adapter/contract.ts";
 import { forwardTranscript } from "../src/core/adapter/forward.ts";
 import type { AllowedDecision, RoutedMessage } from "../src/core/adapter/intake.ts";
-import { Approvals } from "../src/core/approvals/index.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
-import { resolvePaths } from "../src/core/config/load.ts";
 import { aclSchema, PersonaConfig } from "../src/core/config/schema.ts";
 import { Policy, PolicyFile, packTopicPolicy } from "../src/core/packs/index.ts";
-import { EventHub } from "../src/core/protocol/hub.ts";
 import {
   addAnchors,
   appendTranscript,
@@ -70,25 +67,21 @@ import {
   validateChoice,
 } from "../src/core/routing/index.ts";
 import {
-  type ChatPort,
   CORE_RULES,
   type ComposedTurn,
   capQuotes,
   type DeliverResult,
   LANGUAGE_LINE,
   needsLanguageLine,
-  PersonaMemory,
   QUOTE_ENTRY_CHARS,
   QUOTE_FORWARD_CHARS,
   QUOTE_TOTAL_CHARS,
   type QuoteEntry,
   renderTurn,
-  SessionManager,
   type SessionsForRouter,
   type StartSpec,
 } from "../src/core/sessions/index.ts";
 import {
-  claudeRuntime,
   ROUTER_MODEL,
   type RouterSdk,
   routerOptions,
@@ -97,9 +90,10 @@ import {
 } from "../src/runtimes/claude/index.ts";
 import type { Options, Query, SDKMessage, SpareProcess } from "../src/runtimes/claude/sdk.ts";
 import { ManualClock } from "./support/clock.ts";
-import { FakeSdk, init, success, until } from "./support/fake-sdk.ts";
-import { LARK_ADAPTERS, LARK_NEVER, LARK_SESSIONS } from "./support/modules.ts";
+import { init, success, until } from "./support/fake-sdk.ts";
+import { LARK_NEVER } from "./support/modules.ts";
 import { tempRegistry } from "./support/registry.ts";
+import { harness as sessionsHarness } from "./support/sessions-world.ts";
 
 const T0 = new Date("2026-11-12T10:00:00.000Z");
 const OWNER = "lark:owner";
@@ -1868,58 +1862,19 @@ describe("router: lifecycle, alerts, the kill switch and chat boundaries", () =>
 
 // ---- With the real session manager on a fake SDK ----
 
+/** The sessions world on `db`, its chat one with no capabilities, follow-ups off. */
 function realSessions(db: Db) {
-  const home = join(mkdtempSync(join(tmpdir(), "fushi-route-sess-")), "home");
-  const paths = resolvePaths(join(home, "fushi"));
-  mkdirSync(paths.personaDir, { recursive: true });
-  const hub = new EventHub(db, { now: () => T0 });
-  const audit = new AuditLog(db);
-  const clock = new ManualClock();
-  const timers = { setTimer: clock.setTimer, clearTimer: clock.clearTimer };
-  const approvals = new Approvals({ db, hub, audit, ...timers });
-  const sdk = new FakeSdk();
-  const secrets = new Map<string, string>();
-  let mgr: SessionManager;
-  const memory = new PersonaMemory({
-    adapters: LARK_ADAPTERS,
+  let sent = 0;
+  const h = sessionsHarness({
     db,
-    dir: paths.memoryDir,
-    approvals,
-    secrets: () => secrets,
-    repos: () => [],
-    onApprovalOutcome: (sid, note) => mgr.addNote(sid, note),
-  });
-  const sent: string[] = [];
-  const chat: ChatPort = {
-    capabilities: () => undefined,
-    send: async (_c, m) => {
-      sent.push(m.form === "text" ? m.text : m.form);
-      return { ok: true, messageId: `lark:om_s${sent.length}` };
+    persona: { sessions: { followUps: { owner: false, group: false, coding: false } } },
+    chat: {
+      capabilities: () => undefined,
+      send: async () => ({ ok: true, messageId: `lark:om_s${++sent}` }),
+      edit: async () => true,
     },
-    edit: async () => true,
-  };
-  let k = 0;
-  mgr = new SessionManager({
-    ...LARK_SESSIONS,
-    db,
-    hub,
-    audit,
-    approvals,
-    memory,
-    paths,
-    persona: PersonaConfig.parse({ sessions: { followUps: { owner: false, group: false, coding: false } } }),
-    repos: () => [],
-    secrets: () => secrets,
-    manifest: () => [],
-    chat,
-    runtime: claudeRuntime({ sdk }),
-    home,
-    baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home },
-    killGroup: () => true,
-    newId: () => `S${++k}`,
-    ...timers,
   });
-  return { mgr, sdk, hub };
+  return { mgr: h.mgr, sdk: h.sdk, hub: h.hub };
 }
 
 const promptText = (q: { prompts: Array<{ message: { content: unknown } }> }, i: number): string => {

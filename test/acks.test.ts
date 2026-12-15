@@ -3,7 +3,7 @@
 // failed, stopped, killed, the kill switch, a reply blocked after its rewrites; kept while the turn waits on
 // an approval or the message is still queued; a failed removal is logged and audited once, never retried.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -11,11 +11,11 @@ import { FakeAdapter, fakeId as f } from "../src/adapters/fake/index.ts";
 import type { ReactionHandle } from "../src/core/adapter/contract.ts";
 import { ChatOut } from "../src/core/adapter/membership.ts";
 import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
-import { Approvals } from "../src/core/approvals/index.ts";
+import type { Approvals } from "../src/core/approvals/index.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
 import { resolvePaths } from "../src/core/config/load.ts";
-import { aclSchema, PersonaConfig } from "../src/core/config/schema.ts";
-import { EventHub } from "../src/core/protocol/hub.ts";
+import { aclSchema } from "../src/core/config/schema.ts";
+import type { EventHub } from "../src/core/protocol/hub.ts";
 import {
   type Db,
   getSession,
@@ -25,11 +25,10 @@ import {
   setStopped,
 } from "../src/core/registry/index.ts";
 import { Outbox, outboxChatPort } from "../src/core/replychecks/index.ts";
-import { type ComposedTurn, PersonaMemory, SessionManager } from "../src/core/sessions/index.ts";
-import { claudeRuntime } from "../src/runtimes/claude/index.ts";
+import type { ComposedTurn, SessionManager } from "../src/core/sessions/index.ts";
 import { ManualClock, settle } from "./support/clock.ts";
-import { type FakeQuery, FakeSdk, failure, init, success, until } from "./support/fake-sdk.ts";
-import { LARK_ADAPTERS, LARK_SESSIONS } from "./support/modules.ts";
+import { type FakeQuery, type FakeSdk, failure, init, success, until } from "./support/fake-sdk.ts";
+import { harness } from "./support/sessions-world.ts";
 
 const AT = new Date("2026-11-12T10:00:00.000Z");
 const HOME = "home";
@@ -49,15 +48,11 @@ interface Setup {
   logs: string[];
 }
 
-let seq = 0;
-
+/** The sessions world (`harness`) on the outbox over the fake adapter, sharing its clock. */
 function setup(): Setup {
   const home = join(mkdtempSync(join(tmpdir(), "fushi-acks-")), "home");
-  const paths = resolvePaths(join(home, "fushi"));
-  mkdirSync(paths.personaDir, { recursive: true });
-  const db = openRegistry(paths.registryFile);
+  const db = openRegistry(resolvePaths(join(home, "fushi")).registryFile);
   setStopped(db, false, "console", AT);
-  const hub = new EventHub(db, { now: () => AT });
   const adapter = new FakeAdapter({ store: new RegistryAdapterStore(db), sink: () => {}, now: () => AT });
   adapter.addDm("dm", "owner", HOME);
   adapter.addGroup("team", { members: { owner: HOME, bob: HOME } });
@@ -65,56 +60,27 @@ function setup(): Setup {
     owner: { id: OWNER, tenantId: f(HOME) },
     chats: [{ id: TEAM, answer: "everyone", mode: "mention" }],
   });
-  const secrets = new Map<string, string>();
-  const audit = new AuditLog(db, { secretValues: () => secrets.values() });
   const logs: string[] = [];
   const out = new ChatOut({ adapter: () => adapter, acl: () => acl });
   const clock = new ManualClock();
   const outbox = new Outbox({
     db,
     out,
-    audit,
+    audit: new AuditLog(db),
     resendWithinMs: () => 60 * 60_000,
     log: (m) => logs.push(m),
     setTimer: clock.setTimer,
   });
-  const timers = { setTimer: clock.setTimer, clearTimer: clock.clearTimer };
-  const approvals = new Approvals({ db, hub, audit, newId: () => `a${++seq}`, ...timers });
-  const memory = new PersonaMemory({
-    adapters: LARK_ADAPTERS,
+  const h = harness({
     db,
-    dir: paths.memoryDir,
-    approvals,
-    secrets: () => secrets,
-    knownNames: () => [],
-    repos: () => [],
-    onApprovalOutcome: () => {},
-  });
-  const sdk = new FakeSdk();
-  const mgr = new SessionManager({
-    ...LARK_SESSIONS,
-    db,
-    hub,
-    audit,
-    approvals,
-    memory,
-    paths,
-    // Follow-ups off: these are the next-turn paths.
-    persona: PersonaConfig.parse({ sessions: { followUps: { owner: false, group: false, coding: false } } }),
-    repos: () => [],
-    secrets: () => secrets,
-    manifest: () => [],
-    chat: outboxChatPort(outbox, () => adapter.capabilities),
-    clearAcks: (scope, reason, after) => void outbox.clearAcks(scope, reason, after),
-    runtime: claudeRuntime({ sdk }),
     home,
-    baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home },
-    killGroup: () => true,
-    newId: () => `s${++seq}`,
-    interruptGraceMs: 5000,
-    ...timers,
+    clock,
+    // Follow-ups off: these are the next-turn paths.
+    persona: { sessions: { followUps: { owner: false, group: false, coding: false } } },
+    chat: outboxChatPort(outbox, () => adapter.capabilities),
+    extra: { clearAcks: (scope, reason, after) => void outbox.clearAcks(scope, reason, after) },
   });
-  return { db, hub, adapter, outbox, approvals, mgr, sdk, clock, logs };
+  return { db, hub: h.hub, adapter, outbox, approvals: h.approvals, mgr: h.mgr, sdk: h.sdk, clock, logs };
 }
 
 /** Someone posts `id` in `chat`; the router links it to `episodeId` and puts the 👀 ack on it. */

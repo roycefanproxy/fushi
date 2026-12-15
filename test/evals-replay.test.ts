@@ -11,7 +11,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { replayChat } from "../src/adapters/replay/index.ts";
-import { Approvals } from "../src/core/approvals/index.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
 import { resolvePaths } from "../src/core/config/load.ts";
 import { PersonaConfig } from "../src/core/config/schema.ts";
@@ -64,17 +63,16 @@ import {
   type ToolResult,
   type ToolSpec,
 } from "../src/core/manifests/index.ts";
-import { EventHub } from "../src/core/protocol/hub.ts";
 import { openRegistry } from "../src/core/registry/index.ts";
 import type { ModelReply } from "../src/core/routing/model.ts";
-import { PersonaMemory, SessionManager } from "../src/core/sessions/index.ts";
 import { sessionOptions } from "../src/runtimes/claude/options.ts";
 import { cli, world as cliWorld } from "./support/cli-world.ts";
 import { FakeRuntime } from "./support/fake-runtime.ts";
 import { until } from "./support/fake-sdk.ts";
 import { HOMES } from "./support/homes.ts";
-import { LARK_ADAPTERS, LARK_SESSIONS } from "./support/modules.ts";
+import { LARK_SESSIONS } from "./support/modules.ts";
 import { outputText, type Script, ScriptedRuntime, type Step } from "./support/scripted-runtime.ts";
+import { harness } from "./support/sessions-world.ts";
 
 const PY = "/opt/snap/team@1/tree/scripts";
 const TOOLS = `tools:
@@ -1817,38 +1815,14 @@ describe("spot checks, lint and fill", { concurrency: 8 }, () => {
 
 describe("G6 in the session manager: the guard's allowed set follows builtinTools", () => {
   it("a narrowed owner session is offered only those built-ins, and the guard refuses the rest", async () => {
-    const home = tempDir("fushi-g6m-");
-    const paths = resolvePaths(join(home, "fushi"));
-    mkdirSync(paths.personaDir, { recursive: true });
-    const db = openRegistry(paths.registryFile);
-    const hub = new EventHub(db);
-    const audit = new AuditLog(db);
-    const approvals = new Approvals({ db, hub, audit });
-    const memory = new PersonaMemory({
-      adapters: LARK_ADAPTERS,
-      db,
-      dir: paths.memoryDir,
-      approvals,
-      secrets: () => new Map(),
-      audit,
-    });
     const runtime = new FakeRuntime();
-    const mgr = new SessionManager({
-      ...LARK_SESSIONS,
-      db,
-      hub,
-      audit,
-      approvals,
-      memory,
-      paths,
-      persona: PersonaConfig.parse({}),
-      repos: () => [],
-      secrets: () => new Map(),
+    const { mgr, db, home } = harness({
       runtime,
-      home,
-      builtinTools: () => ["Read", "Skill", "Bash-nope"],
-      maxCostUsd: (p) => (p === "owner" ? 1.5 : undefined),
-      killGroup: () => true,
+      chat: null,
+      extra: {
+        builtinTools: () => ["Read", "Skill", "Bash-nope"],
+        maxCostUsd: (p) => (p === "owner" ? 1.5 : undefined),
+      },
     });
     mgr.start({
       episodeId: "e1",

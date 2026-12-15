@@ -11,7 +11,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { OutboundMessage } from "../src/core/adapter/contract.ts";
-import { ApprovalDesk } from "../src/core/approvals/desk.ts";
 import { changeRecordFile, readChangeRecord, rollbackAtStart } from "../src/core/config/trial.ts";
 import { bumpPatch, keepLayout } from "../src/core/packs/change.ts";
 import { asPackRequest, DETAIL_TO_OWNER, packRequestKey } from "../src/core/packs/install.ts";
@@ -31,7 +30,8 @@ import {
   WHO,
   writePack,
 } from "./support/packs.ts";
-import { DM, dm, type Harness, harness, OWNER, started } from "./support/sessions-world.ts";
+import { audits } from "./support/registry.ts";
+import { dm, type Harness, harness, OWNER, started, withDesk } from "./support/sessions-world.ts";
 
 const TOOL = "mcp__fushi__pack_request";
 
@@ -593,31 +593,8 @@ function sessionWorld(o: { manifest?: string; source?: Record<string, string> } 
     ...(o.manifest ? { manifest: o.manifest } : {}),
     extra: { packRequests: w.requests },
   });
-  const cards: OutboundMessage[] = [];
-  new ApprovalDesk({
-    db: h.db,
-    approvals: h.approvals,
-    audit: h.audit,
-    owner: {
-      chatId: () => DM,
-      sendCard: async (build) => {
-        cards.push(build(DM));
-        return { ok: true, sent: { chatId: DM, messageId: `lark:om_a${cards.length}` } };
-      },
-      send: async () => ({ ok: true, sent: { chatId: DM, messageId: "lark:om_t" } }),
-    },
-    out: { edit: async (_c, messageId) => ({ ok: true, sent: { chatId: DM, messageId } }) },
-    ownerId: () => OWNER,
-    connected: () => true,
-    notify: () => {},
-    addNote: () => {},
-    repos: () => [],
-  });
-  const pending = () => h.approvals.list({ status: "pending" }, undefined, 10).map((x) => x.item);
-  const rows = (kind: string) =>
-    h.db
-      .prepare("SELECT actor, decision, reason, refs FROM audit WHERE kind = ? ORDER BY audit_id")
-      .all(kind) as Array<{ actor: string; decision: string; reason: string | null; refs: string }>;
+  const { cards, pending } = withDesk(h);
+  const rows = (kind: string) => audits(h.db, kind, "actor", "decision", "reason", "refs");
   return { w, h, cards, pending, rows };
 }
 

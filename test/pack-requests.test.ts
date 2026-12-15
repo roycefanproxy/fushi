@@ -33,7 +33,7 @@ import { ChatLog } from "../src/core/adapter/chatlog.ts";
 import type { OutboundMessage } from "../src/core/adapter/contract.ts";
 import { OwnerDm } from "../src/core/adapter/owner.ts";
 import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
-import { ApprovalDesk, CHANGE_FROM_OUTSIDE } from "../src/core/approvals/desk.ts";
+import { CHANGE_FROM_OUTSIDE } from "../src/core/approvals/desk.ts";
 import { canonicalJson } from "../src/core/canonical.ts";
 import { resolvePaths } from "../src/core/config/load.ts";
 import { ConfigRequests } from "../src/core/config/requests.ts";
@@ -97,7 +97,7 @@ import {
   STATS,
   writePack,
 } from "./support/packs.ts";
-import { migratedRegistry } from "./support/registry.ts";
+import { audits, migratedRegistry } from "./support/registry.ts";
 import {
   ALICE,
   AT,
@@ -107,10 +107,13 @@ import {
   grp,
   type Harness,
   harness,
+  LOG_LINES,
+  markedOwner,
   OWNER,
   promptText,
   restarted,
   started,
+  withDesk,
 } from "./support/sessions-world.ts";
 
 const TOOL = "mcp__fushi__pack_request";
@@ -2101,19 +2104,6 @@ describe("compose's wiring: config_request checks a pack source as an install ca
 });
 
 /** An owner DM session world with pack requests wired, and the approval desk making the cards. */
-/** A user-level pack tool whose result marks an owner session (its logs). */
-const LOG_LINES = `tools:
-  - name: log_lines
-    description: Recent log lines for a service.
-    args:
-      service: { type: string, maxLen: 100 }
-    command: [echo, "{service}"]
-    timeoutMs: 1000
-    cap: { bytes: 1000, lines: 10 }
-    dataClass: user-level
-    profiles: [owner]
-`;
-
 function sessionWorld(o: { manifest?: string; persona?: Record<string, unknown> } = {}) {
   const w = world();
   const h: Harness = harness({
@@ -2121,36 +2111,8 @@ function sessionWorld(o: { manifest?: string; persona?: Record<string, unknown> 
     ...(o.persona ? { persona: o.persona } : {}),
     extra: { packRequests: w.requests },
   });
-  const cards: OutboundMessage[] = [];
-  new ApprovalDesk({
-    db: h.db,
-    approvals: h.approvals,
-    audit: h.audit,
-    owner: {
-      chatId: () => DM,
-      sendCard: async (build) => {
-        cards.push(build(DM));
-        return { ok: true, sent: { chatId: DM, messageId: `lark:om_a${cards.length}` } };
-      },
-      send: async () => ({ ok: true, sent: { chatId: DM, messageId: "lark:om_t" } }),
-    },
-    out: { edit: async (_c, messageId) => ({ ok: true, sent: { chatId: DM, messageId } }) },
-    ownerId: () => OWNER,
-    connected: () => true,
-    notify: () => {},
-    addNote: () => {},
-    repos: () => [],
-  });
-  const pending = () => h.approvals.list({ status: "pending" }, undefined, 10).map((x) => x.item);
-  const rows = (kind: string) =>
-    h.db
-      .prepare("SELECT actor, decision, reason, refs FROM audit WHERE kind = ? ORDER BY audit_id")
-      .all(kind) as Array<{
-      actor: string;
-      decision: string;
-      reason: string | null;
-      refs: string;
-    }>;
+  const { cards, pending } = withDesk(h);
+  const rows = (kind: string) => audits(h.db, kind, "actor", "decision", "reason", "refs");
   return { w, h, cards, pending, rows };
 }
 
@@ -2219,28 +2181,9 @@ describe("pack_request in an owner DM session: the guard, the card, the tap", ()
   });
 
   it("a tainted session can show but not install; a group isn't offered the tool; a job run is refused", async () => {
-    const manifest = `tools:
-  - name: log_lines
-    description: Recent log lines for a service.
-    args:
-      service: { type: string, maxLen: 100 }
-    command: [echo, "{service}"]
-    timeoutMs: 1000
-    cap: { bytes: 1000, lines: 10 }
-    dataClass: user-level
-    profiles: [owner]
-`;
-    const { w, h, pending } = sessionWorld({ manifest });
+    const { w, h, pending } = sessionWorld({ manifest: LOG_LINES });
     const { q, sid } = await started(h, "e1", dm("check the logs, then update acme"));
-    await q.hook("PostToolUse", {
-      tool_name: "mcp__fushi__log_lines",
-      tool_input: { service: "checkout" },
-      tool_use_id: "l1",
-      tool_response: "",
-    });
-    assert.equal(getSession(h.db, sid)?.outsideContent, true);
-    await q.pre("Read", { file_path: "/etc/hosts" }, "r0");
-    const next = await restarted(h, q, sid);
+    const next = await markedOwner(h, q, sid);
     const r = await next.pre(TOOL, install, "t1");
     assert.equal(r.permissionDecision, "deny");
     assert.match(String(r.permissionDecisionReason), /read outside content.*`\/fushi new`/);
@@ -2266,15 +2209,7 @@ describe("pack_request in an owner DM session: the guard, the card, the tap", ()
       persona: { sessions: { ownerDm: { whenMarked: "keep" } } },
     });
     const { q, sid } = await started(h, "e1", dm("check the logs, then update acme"));
-    await q.hook("PostToolUse", {
-      tool_name: "mcp__fushi__log_lines",
-      tool_input: { service: "checkout" },
-      tool_use_id: "l1",
-      tool_response: "",
-    });
-    assert.equal(getSession(h.db, sid)?.outsideContent, true);
-    await q.pre("Read", { file_path: "/etc/hosts" }, "r0");
-    const next = await restarted(h, q, sid);
+    const next = await markedOwner(h, q, sid);
     const d = next.pre(TOOL, install, "t1");
     await until(() => pending().length === 1 && cards.length === 1);
     const card = cards[0] as Extract<OutboundMessage, { form: "approval" }>;
