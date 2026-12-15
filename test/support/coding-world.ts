@@ -64,7 +64,7 @@ import { CODE_HOST_ENV, codeHostGitconfig, codeHostRemote } from "./gitrepo.ts";
 import { LARK_ADAPTERS, LARK_SESSIONS } from "./modules.ts";
 import { BUNDLED, IDENTIFIERS, writePack } from "./packs.ts";
 import { migratedRegistry } from "./registry.ts";
-import { dm } from "./sessions-world.ts";
+import { CAPS, dm, OwnerDmLog } from "./sessions-world.ts";
 
 export const T0 = Date.parse("2026-11-14T09:00:00.000Z");
 export const OWNER = "lark:owner";
@@ -144,43 +144,6 @@ export const CODEHOST_TOOLS = `tools:
     profiles: [owner, coding]
 `;
 
-class FakeOwner {
-  readonly sent: Array<{ message: OutboundMessage; replyTo?: string; messageId: string }> = [];
-  readonly edits: OutboundMessage[] = [];
-  #n = 0;
-  chatId(): string {
-    return DM;
-  }
-  async send(message: OutboundMessage) {
-    return this.line(message, undefined);
-  }
-  /** A card goes where the desk asks: into its coding thread (owner decision 2026-12-13), or the chat. */
-  async sendCard(
-    build: (chatId: string) => OutboundMessage,
-    _options?: undefined,
-    replyTo?: string,
-    inThread?: boolean,
-  ) {
-    return this.line(build(DM), inThread ? replyTo : undefined);
-  }
-  async line(message: OutboundMessage | string, replyTo: string | undefined) {
-    const m: OutboundMessage = typeof message === "string" ? { form: "text", text: message } : message;
-    const messageId = `lark:om_f${++this.#n}`;
-    this.sent.push({ message: m, messageId, ...(replyTo ? { replyTo } : {}) });
-    return { ok: true as const, sent: { chatId: DM, messageId } };
-  }
-  async edit(_c: string, id: string, m: OutboundMessage) {
-    this.edits.push(m);
-    return { ok: true as const, sent: { chatId: DM, messageId: id } };
-  }
-  texts(): string[] {
-    return this.sent.flatMap((s) => (s.message.form === "text" ? [s.message.text] : []));
-  }
-  cards(): Array<Extract<OutboundMessage, { form: "approval" }>> {
-    return this.sent.flatMap((s) => (s.message.form === "approval" ? [s.message] : []));
-  }
-}
-
 class Chat implements ChatPort {
   readonly sent: Array<{ chatId: string; message: OutboundMessage }> = [];
   /** Progress-card calls (`progress` worlds only), in order. */
@@ -208,25 +171,7 @@ class Chat implements ChatPort {
       : undefined;
   }
   capabilities(): Capabilities {
-    return {
-      threads: true,
-      quoteReply: true,
-      mentions: true,
-      cards: true,
-      cardButtons: true,
-      editInPlace: { minIntervalMs: 0, maxEdits: 20 },
-      reactions: true,
-      stickers: true,
-      askerOnly: false,
-      membershipLookup: true,
-      botMenu: false,
-      topNotice: false,
-      pins: true,
-      historyRead: true,
-      dmByPersonId: true,
-      progressCards: this.#progress ? { minIntervalMs: 0 } : false,
-      attachmentRead: false,
-    };
+    return { ...CAPS, progressCards: this.#progress ? { minIntervalMs: 0 } : false };
   }
   async send(chatId: string, message: OutboundMessage) {
     this.sent.push({ chatId, message });
@@ -410,7 +355,7 @@ export async function world(o: WorldOptions = {}) {
   const free = { bytes: 100 * GIB };
   const persona = PersonaConfig.parse(o.persona ?? {});
   const disk = new DiskGuard({ free: () => free.bytes, limits: () => persona.coding });
-  const owner = new FakeOwner();
+  const owner = new OwnerDmLog();
   const recorded: GitExec = async (args, r) => {
     calls.push({ args, ...(r.cwd ? { cwd: r.cwd } : {}), ...(r.env ? { env: r.env } : {}) });
     return realGit(args, r);

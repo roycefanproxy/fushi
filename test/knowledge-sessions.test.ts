@@ -4,34 +4,37 @@
 // session card's line, inheritance, marks travelling with memory and people notes, the sandbox and guard
 // denying the packs' folders, and alert cards' person fields kept out of every reply.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import type { Capabilities, OutboundMessage } from "../src/core/adapter/contract.ts";
-import { Approvals } from "../src/core/approvals/index.ts";
+import type { Approvals } from "../src/core/approvals/index.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
 import { resolvePaths } from "../src/core/config/load.ts";
-import { aclSchema, PersonaConfig } from "../src/core/config/schema.ts";
+import { aclSchema } from "../src/core/config/schema.ts";
 import { KnowledgeAccess, KnowledgeMarks } from "../src/core/knowledge/index.ts";
 import { AlertPersons, loadPacks } from "../src/core/packs/index.ts";
-import { EventHub } from "../src/core/protocol/hub.ts";
 import { type Db, getSession, openRegistry } from "../src/core/registry/index.ts";
 import { realPathOf } from "../src/core/sessions/fspaths.ts";
 import {
-  type ChatPort,
   type ComposedTurn,
   FUSHI_TOOLS,
-  PersonaMemory,
-  SessionManager,
+  type SessionManager,
   type SessionManagerOptions,
   sessionControl,
 } from "../src/core/sessions/index.ts";
-import { claudeRuntime } from "../src/runtimes/claude/index.ts";
-import { ManualClock } from "./support/clock.ts";
-import { assistant, type FakeQuery, FakeSdk, init, success, toolResult, until } from "./support/fake-sdk.ts";
-import { LARK_ADAPTERS, LARK_SESSIONS } from "./support/modules.ts";
+import {
+  assistant,
+  type FakeQuery,
+  type FakeSdk,
+  init,
+  success,
+  toolResult,
+  until,
+} from "./support/fake-sdk.ts";
+import { LARK_ADAPTERS } from "./support/modules.ts";
 import { acmeFiles, BUNDLED, IDENTIFIERS, writePack } from "./support/packs.ts";
+import { type FakeChat, harness as sessionsHarness } from "./support/sessions-world.ts";
 
 const AT = "2026-11-13T10:00:00.000Z";
 const OWNER = "lark:owner";
@@ -39,40 +42,6 @@ const DM = "lark:oc_dm";
 const TEAM = "lark:oc_team";
 const SEC = "lark:oc_sec";
 const ALICE = "lark:alice";
-
-const CAPS: Capabilities = {
-  threads: true,
-  quoteReply: true,
-  mentions: true,
-  cards: true,
-  cardButtons: true,
-  editInPlace: { minIntervalMs: 0, maxEdits: 20 },
-  reactions: true,
-  stickers: true,
-  askerOnly: false,
-  membershipLookup: true,
-  botMenu: false,
-  topNotice: false,
-  pins: true,
-  historyRead: true,
-  dmByPersonId: true,
-  progressCards: false,
-  attachmentRead: false,
-};
-
-class Chat implements ChatPort {
-  readonly sent: Array<{ chatId: string; message: OutboundMessage }> = [];
-  capabilities() {
-    return CAPS;
-  }
-  async send(chatId: string, message: OutboundMessage) {
-    this.sent.push({ chatId, message });
-    return { ok: true as const, messageId: `lark:om_s${this.sent.length}` };
-  }
-  async edit() {
-    return true;
-  }
-}
 
 const ACL = aclSchema(LARK_ADAPTERS).parse({
   owner: { id: OWNER, tenantId: "lark:t1" },
@@ -85,7 +54,7 @@ const ACL = aclSchema(LARK_ADAPTERS).parse({
 interface H {
   db: Db;
   sdk: FakeSdk;
-  chat: Chat;
+  chat: FakeChat;
   mgr: SessionManager;
   approvals: Approvals;
   access: KnowledgeAccess;
@@ -95,11 +64,10 @@ interface H {
   knowledgeDir: string;
 }
 
-let seq = 0;
+/** The sessions world (no progress cards) with the packs loaded and the knowledge tools wired. */
 function harness(o: { empty?: boolean; services?: SessionManagerOptions["services"] } = {}): H {
   const home = join(mkdtempSync(join(tmpdir(), "fushi-ks-")), "home");
   const paths = resolvePaths(join(home, "fushi"));
-  mkdirSync(paths.personaDir, { recursive: true });
   const packsHome = join(paths.home, "packs");
   writePack(packsHome, "acme", acmeFiles());
   const load = loadPacks({
@@ -113,67 +81,36 @@ function harness(o: { empty?: boolean; services?: SessionManagerOptions["service
     now: () => new Date(AT),
   });
   const db = openRegistry(paths.registryFile);
-  const hub = new EventHub(db, { now: () => new Date(AT) });
-  const audit = new AuditLog(db);
-  const clock = new ManualClock();
-  const timers = { setTimer: clock.setTimer, clearTimer: clock.clearTimer };
-  const approvals = new Approvals({ db, hub, audit, newId: () => `a${++seq}`, ...timers });
-  const sdk = new FakeSdk();
-  const chat = new Chat();
-  let mgr: SessionManager;
-  const memory = new PersonaMemory({
-    adapters: LARK_ADAPTERS,
-    db,
-    dir: paths.memoryDir,
-    approvals,
-    secrets: () => new Map(),
-    knownNames: () => [],
-    repos: () => [],
-    audit,
-    onApprovalOutcome: (sid, note) => mgr.addNote(sid, note),
-  });
   const access = new KnowledgeAccess({
     library: () => load.library,
     marks: new KnowledgeMarks(db),
-    audit,
+    audit: new AuditLog(db),
     acl: () => ACL,
   });
   const persons = new AlertPersons(() => Date.parse(AT));
-  mgr = new SessionManager({
-    ...LARK_SESSIONS,
+  const h = sessionsHarness({
     db,
-    hub,
-    audit,
-    approvals,
-    memory,
-    paths,
-    persona: PersonaConfig.parse({}),
-    repos: () => [],
-    secrets: () => new Map(),
-    manifest: () => load.tools,
-    chat,
-    runtime: claudeRuntime({ sdk }),
     home,
-    baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home },
-    killGroup: () => true,
-    newId: () => `s${++seq}`,
-    groups: () => [
-      { chatId: SEC, name: "Sec Gateway Incident", kind: "oncall" },
-      { chatId: TEAM, name: "Checkout team", kind: "team" },
-    ],
-    knowledge: access,
-    ...(o.services ? { services: o.services } : {}),
-    packDirs: () => ({ bundled: BUNDLED, knowledge: load.knowledgeDirs }),
-    policyIdentifiers: () => load.policy.personPatterns(),
-    alertPersons: () => persons.values(),
-    ...timers,
+    noProgress: true,
+    tools: load.tools,
+    extra: {
+      groups: () => [
+        { chatId: SEC, name: "Sec Gateway Incident", kind: "oncall" },
+        { chatId: TEAM, name: "Checkout team", kind: "team" },
+      ],
+      knowledge: access,
+      ...(o.services ? { services: o.services } : {}),
+      packDirs: () => ({ bundled: BUNDLED, knowledge: load.knowledgeDirs }),
+      policyIdentifiers: () => load.policy.personPatterns(),
+      alertPersons: () => persons.values(),
+    },
   });
   return {
     db,
-    sdk,
-    chat,
-    mgr,
-    approvals,
+    sdk: h.sdk,
+    chat: h.chat,
+    mgr: h.mgr,
+    approvals: h.approvals,
     access,
     persons,
     paths,

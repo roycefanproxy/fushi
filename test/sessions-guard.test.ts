@@ -25,6 +25,7 @@ import {
   grp,
   type Harness,
   harness,
+  markOwner,
   OWNER,
   promptText,
   restarted,
@@ -347,13 +348,7 @@ describe("sessions: profiles", () => {
     assert.match(r.text, /^\[aggregate\]\np99/);
     // User-level data marks the session (aggregate data doesn't: the next test).
     const sid = h.mgr.sessionOf("e1")?.sessionId as string;
-    await owner.hook("PostToolUse", {
-      tool_name: "mcp__fushi__log_lines",
-      tool_input: { service: "checkout" },
-      tool_use_id: "l1",
-      tool_response: "",
-    });
-    assert.equal(getSession(h.db, sid)?.outsideContent, true);
+    await markOwner(h, owner, sid);
     assert.deepEqual(getSession(h.db, sid)?.outsideSources, ["user-level data from mcp__fushi__log_lines"]);
     // Safeguards §4 step 4: the next call is refused while the process restarts in the tainted variant.
     const cut = await owner.pre("mcp__fushi__restart_pod", { pod: "a" }, "rp0");

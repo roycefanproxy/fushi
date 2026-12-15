@@ -43,6 +43,7 @@ import {
   topicStore,
 } from "../src/core/topics/index.ts";
 import { migratedRegistry } from "./support/registry.ts";
+import { OwnerDmLog } from "./support/sessions-world.ts";
 
 const T0 = new Date("2026-11-13T09:58:00.000Z");
 const OWNER = "lark:owner";
@@ -178,32 +179,6 @@ class FakeModel implements RouteModel {
   }
 }
 
-class FakeOwner {
-  readonly sent: OutboundMessage[] = [];
-  readonly edits: OutboundMessage[] = [];
-  #n = 0;
-  async send(m: OutboundMessage) {
-    this.sent.push(m);
-    return { ok: true as const, sent: { chatId: DM, messageId: `lark:om_dm${++this.#n}` } };
-  }
-  async sendCard(build: (chatId: string) => OutboundMessage) {
-    return this.send(build(DM));
-  }
-  async edit(_chat: string, _id: string, m: OutboundMessage) {
-    this.edits.push(m);
-    return { ok: true as const, sent: { chatId: DM, messageId: _id } };
-  }
-  texts(): string[] {
-    return this.sent.flatMap((m) => (m.form === "text" ? [m.text] : []));
-  }
-  cards(): Array<Extract<OutboundMessage, { form: "approval" }>> {
-    return this.sent.flatMap((m) => (m.form === "approval" ? [m] : []));
-  }
-  lastMessageId(): string {
-    return `lark:om_dm${this.#n}`;
-  }
-}
-
 const registryFile = () => join(mkdtempSync(join(tmpdir(), "fushi-topics-")), "registry", "fushi.sqlite");
 /** A fresh registry of its own (test/support/registry.ts: a copy of one migrated once per process). */
 function tempDb(): Db {
@@ -222,7 +197,7 @@ function harness(persona: Record<string, unknown> = {}, o: { incidentRooms?: str
   };
   const sessions = new FakeSessions(db);
   const model = new FakeModel();
-  const owner = new FakeOwner();
+  const owner = new OwnerDmLog("lark:om_dm");
   const groupSent: Array<{ chatId: string; message: OutboundMessage }> = [];
   const cfg = PersonaConfig.parse(persona);
   const audit = new AuditLog(db, { now: () => clock.now });

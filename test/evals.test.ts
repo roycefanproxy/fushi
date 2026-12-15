@@ -24,10 +24,9 @@ import { Intake, unwiredHandlers } from "../src/core/adapter/intake.ts";
 import { ChatOut } from "../src/core/adapter/membership.ts";
 import { OwnerDm } from "../src/core/adapter/owner.ts";
 import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
-import { Approvals } from "../src/core/approvals/index.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
 import { resolvePaths } from "../src/core/config/load.ts";
-import { aclSchema, PersonaConfig } from "../src/core/config/schema.ts";
+import { aclSchema } from "../src/core/config/schema.ts";
 import {
   CaseFile,
   EvalCards,
@@ -52,7 +51,6 @@ import {
   serveRecorded,
   ToolSpec,
 } from "../src/core/manifests/index.ts";
-import { EventHub } from "../src/core/protocol/hub.ts";
 import {
   type Db,
   evalCardOfEpisode,
@@ -64,14 +62,13 @@ import {
   upsertGroup,
 } from "../src/core/registry/index.ts";
 import { fileScopeViolation } from "../src/core/sessions/fspaths.ts";
-import { PersonaMemory, SessionManager } from "../src/core/sessions/index.ts";
 import { sandboxFilesystem } from "../src/core/sessions/profiles.ts";
-import { claudeRuntime } from "../src/runtimes/claude/index.ts";
 import { cli, world } from "./support/cli-world.ts";
-import { ManualClock, settle } from "./support/clock.ts";
-import { FakeSdk, init, until } from "./support/fake-sdk.ts";
+import { settle } from "./support/clock.ts";
+import { init, until } from "./support/fake-sdk.ts";
 import { HOMES } from "./support/homes.ts";
-import { LARK_ADAPTERS, LARK_SESSIONS } from "./support/modules.ts";
+import { LARK_ADAPTERS } from "./support/modules.ts";
+import { harness } from "./support/sessions-world.ts";
 
 const MIN = 60_000;
 const DAY = 24 * 60 * MIN;
@@ -1422,50 +1419,26 @@ describe("T17 session manager: the runTool option (G1) and the Recorder from #ru
   it("a session's typed-tool call goes through the given runner with the Recorder's tap; none without one", async () => {
     const home = join(tempDir("fushi-evalsess-"), "home");
     const paths = resolvePaths(join(home, "fushi"));
-    mkdirSync(paths.personaDir, { recursive: true });
     const db = openRegistry(paths.registryFile);
-    const hub = new EventHub(db);
-    const audit = new AuditLog(db);
-    const clock = new ManualClock();
-    const timers = { setTimer: clock.setTimer, clearTimer: clock.clearTimer };
-    const approvals = new Approvals({ db, hub, audit, ...timers });
-    const memory = new PersonaMemory({
-      adapters: LARK_ADAPTERS,
-      db,
-      dir: paths.memoryDir,
-      approvals,
-      secrets: () => new Map(),
-      repos: () => [],
-      audit,
-    });
     const store = new EvalStore(paths.evalsDir);
-    const recorder = new Recorder({ store, enabled: () => true, audit });
+    const recorder = new Recorder({ store, enabled: () => true, audit: new AuditLog(db) });
     const ran: Array<{ tool: string; record: boolean; fushiHome: string | undefined }> = [];
-    const sdk = new FakeSdk();
-    const mgr = new SessionManager({
-      ...LARK_SESSIONS,
+    const { mgr, sdk } = harness({
       db,
-      hub,
-      audit,
-      approvals,
-      memory,
-      paths,
-      persona: PersonaConfig.parse({}),
-      repos: () => [],
-      secrets: () => new Map(),
-      manifest: () => tools,
-      runtime: claudeRuntime({ sdk }),
       home,
-      newId: () => "s_dm_1",
-      recorder,
-      runTool: async (tool, args, o) => {
-        // The runner is given fushid's own runtime home, which no call reads, runs from or writes in.
-        ran.push({ tool: tool.name, record: o.record !== undefined, fushiHome: o.homes?.fushiHome });
-        const r = record(tool.name, { args: args as Record<string, string | number> });
-        o.record?.(r);
-        return r.result;
+      chat: null,
+      tools,
+      extra: {
+        newId: () => "s_dm_1",
+        recorder,
+        runTool: async (tool, args, o) => {
+          // The runner is given fushid's own runtime home, which no call reads, runs from or writes in.
+          ran.push({ tool: tool.name, record: o.record !== undefined, fushiHome: o.homes?.fushiHome });
+          const r = record(tool.name, { args: args as Record<string, string | number> });
+          o.record?.(r);
+          return r.result;
+        },
       },
-      ...timers,
     });
     mgr.deliver("e_dm_1", {
       dedupId: "d1",

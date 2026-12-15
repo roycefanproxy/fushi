@@ -16,11 +16,11 @@ import type {
   ProgressSummary,
   ProgressView,
 } from "../../src/core/adapter/contract.ts";
-import { Approvals } from "../../src/core/approvals/index.ts";
+import { ApprovalDesk, Approvals } from "../../src/core/approvals/index.ts";
 import { AuditLog } from "../../src/core/audit/index.ts";
 import { resolvePaths } from "../../src/core/config/load.ts";
 import { PersonaConfig, type ResolvedRepo } from "../../src/core/config/schema.ts";
-import { parseToolsYaml } from "../../src/core/manifests/schema.ts";
+import { parseToolsYaml, type ToolSpec } from "../../src/core/manifests/schema.ts";
 import { EventHub } from "../../src/core/protocol/hub.ts";
 import { type Db, getSession } from "../../src/core/registry/index.ts";
 import {
@@ -139,6 +139,7 @@ export interface Harness {
   hub: EventHub;
   events: EventMessage[];
   sdk: FakeSdk;
+  /** The fake chat: the manager's, unless `chat` was given. */
   chat: FakeChat;
   clock: ManualClock;
   approvals: Approvals;
@@ -163,9 +164,17 @@ export function harness(
     persona?: Record<string, unknown>;
     repos?: ResolvedRepo[];
     manifest?: string;
+    /** Tool specs already loaded (a pack load's), instead of `manifest`'s YAML. */
+    tools?: readonly ToolSpec[];
     db?: Db;
     home?: string;
     groups?: Array<{ chatId: string; kind?: string }>;
+    /** The manager's chat instead of `h.chat` (which then sees nothing); `null`: no chat at all. */
+    chat?: ChatPort | null;
+    /** Another agent runtime than Claude's on `h.sdk` (which then sees nothing). */
+    runtime?: SessionManagerOptions["runtime"];
+    /** The timers' clock, when another part of the test's world runs on it too. */
+    clock?: ManualClock;
     turnDone?: (t: TurnDone) => void;
     /** The chat has no progress cards (the fallback: final message only). */
     noProgress?: boolean;
@@ -203,7 +212,7 @@ export function harness(
   hub.add({ deliver: (m) => events.push(m), wants: () => true });
   const secrets = new Map([["LARK_APP_SECRET", SECRET]]);
   const audit = new AuditLog(db, { secretValues: () => secrets.values() });
-  const clock = new ManualClock();
+  const clock = o.clock ?? new ManualClock();
   const timers = { setTimer: clock.setTimer, clearTimer: clock.clearTimer };
   const approvals = new Approvals({ db, hub, audit, newId: () => `a${++seq}`, ...timers });
   const sdk = new FakeSdk();
@@ -224,7 +233,7 @@ export function harness(
     audit,
     onApprovalOutcome: (sid, note) => mgr.addNote(sid, note),
   });
-  const manifest = o.manifest ? parseToolsYaml(o.manifest).tools : [];
+  const manifest = o.tools ?? (o.manifest ? parseToolsYaml(o.manifest).tools : []);
   mgr = new SessionManager({
     ...LARK_SESSIONS,
     db,
@@ -237,8 +246,8 @@ export function harness(
     repos: () => o.repos ?? [],
     secrets: () => secrets,
     manifest: () => manifest,
-    chat,
-    runtime: claudeRuntime({ sdk }),
+    ...(o.chat === null ? {} : { chat: o.chat ?? chat }),
+    runtime: o.runtime ?? claudeRuntime({ sdk }),
     home,
     baseEnv: {
       PATH: process.env.PATH ?? "/usr/bin:/bin",
@@ -439,3 +448,144 @@ export const activityOf = (view: ProgressView | undefined): string | undefined =
 };
 
 // ---------------------------------------------------------------------------------------------------------
+// The owner's DM as the cards' modules see it, the approval desk on it, and a marked owner session.
+
+/**
+ * A fake owner's DM for a module that sends the owner cards (`OwnerDm`'s `chatId`, `sendCard` and `send`, and
+ * the `out` that edits): each card built for the DM lands in `cards`, its ID `${cardIds}<n>`, every other send
+ * gets `sendId`, and each edit lands in `edits`.
+ */
+export function fakeOwnerDm<C extends OutboundMessage = OutboundMessage>(
+  o: { cardIds?: string; sendId?: string } = {},
+) {
+  const cards: C[] = [];
+  const edits: C[] = [];
+  const sent = (messageId: string) => ({ ok: true as const, sent: { chatId: DM, messageId } });
+  return {
+    cards,
+    edits,
+    owner: {
+      chatId: () => DM,
+      sendCard: async (build: (chatId: string) => OutboundMessage) => {
+        cards.push(build(DM) as C);
+        return sent(`${o.cardIds ?? "lark:om_a"}${cards.length}`);
+      },
+      send: async () => sent(o.sendId ?? "lark:om_t"),
+    },
+    out: {
+      edit: async (_chatId: string, messageId: string, message: OutboundMessage) => {
+        edits.push(message as C);
+        return sent(messageId);
+      },
+    },
+  };
+}
+
+/**
+ * The approval desk on the harness's approvals, as fushid wires it for the owner's DM, its cards to a
+ * `fakeOwnerDm`; `pending()` lists the pending approvals.
+ */
+export function withDesk<C extends OutboundMessage = OutboundMessage>(
+  h: Pick<Harness, "db" | "approvals" | "audit">,
+) {
+  const ownerDm = fakeOwnerDm<C>();
+  const desk = new ApprovalDesk({
+    db: h.db,
+    approvals: h.approvals,
+    audit: h.audit,
+    owner: ownerDm.owner,
+    out: ownerDm.out,
+    ownerId: () => OWNER,
+    connected: () => true,
+    notify: () => {},
+    addNote: () => {},
+    repos: () => [],
+  });
+  const pending = () => h.approvals.list({ status: "pending" }, undefined, 10).map((x) => x.item);
+  return { desk, cards: ownerDm.cards, pending };
+}
+
+/**
+ * A fake owner's DM that keeps every message, lines and cards alike, in `sent` in order, their IDs
+ * `${prefix}1`, `${prefix}2`…; a card asked into a thread keeps the message it replies to. It is also the
+ * `out` that edits the cards: each edit lands in `edits`.
+ */
+export class OwnerDmLog {
+  readonly sent: Array<{ message: OutboundMessage; replyTo?: string; messageId: string }> = [];
+  readonly edits: OutboundMessage[] = [];
+  readonly #prefix: string;
+  #n = 0;
+  constructor(prefix = "lark:om_f") {
+    this.#prefix = prefix;
+  }
+  chatId(): string {
+    return DM;
+  }
+  async send(message: OutboundMessage) {
+    return this.line(message, undefined);
+  }
+  /** A card goes where the sender asks: into a thread (owner decision 2026-12-13), or the chat. */
+  async sendCard(
+    build: (chatId: string) => OutboundMessage,
+    _options?: undefined,
+    replyTo?: string,
+    inThread?: boolean,
+  ) {
+    return this.line(build(DM), inThread ? replyTo : undefined);
+  }
+  /** A message, or a text line, into the DM, replying to `replyTo` if given. */
+  async line(message: OutboundMessage | string, replyTo: string | undefined) {
+    const m: OutboundMessage = typeof message === "string" ? { form: "text", text: message } : message;
+    const messageId = `${this.#prefix}${++this.#n}`;
+    this.sent.push({ message: m, messageId, ...(replyTo ? { replyTo } : {}) });
+    return { ok: true as const, sent: { chatId: DM, messageId } };
+  }
+  async edit(_c: string, id: string, m: OutboundMessage) {
+    this.edits.push(m);
+    return { ok: true as const, sent: { chatId: DM, messageId: id } };
+  }
+  texts(): string[] {
+    return this.sent.flatMap((s) => (s.message.form === "text" ? [s.message.text] : []));
+  }
+  cards(): Array<Extract<OutboundMessage, { form: "approval" }>> {
+    return this.sent.flatMap((s) => (s.message.form === "approval" ? [s.message] : []));
+  }
+  /** The ID of the latest message sent. */
+  lastMessageId(): string {
+    return `${this.#prefix}${this.#n}`;
+  }
+}
+
+/** A user-level pack tool whose result marks an owner session (its logs). */
+export const LOG_LINES = `tools:
+  - name: log_lines
+    description: Recent log lines for a service.
+    args:
+      service: { type: string, maxLen: 100 }
+    command: [echo, "{service}"]
+    timeoutMs: 1000
+    cap: { bytes: 1000, lines: 10 }
+    dataClass: user-level
+    profiles: [owner]
+`;
+
+/** Marks owner session `sid` (its query `q`) with a user-level read: a `log_lines` result (`LOG_LINES`). */
+export async function markOwner(h: Harness, q: FakeQuery, sid: string): Promise<void> {
+  await q.hook("PostToolUse", {
+    tool_name: "mcp__fushi__log_lines",
+    tool_input: { service: "checkout" },
+    tool_use_id: "l1",
+    tool_response: "",
+  });
+  assert.equal(getSession(h.db, sid)?.outsideContent, true);
+}
+
+/**
+ * `markOwner`, then the session's next call, which restarts it as the tainted owner (safeguards §4 step 4):
+ * returns the query it restarted into.
+ */
+export async function markedOwner(h: Harness, q: FakeQuery, sid: string): Promise<FakeQuery> {
+  await markOwner(h, q, sid);
+  await q.pre("Read", { file_path: "/etc/hosts" }, "r0");
+  return restarted(h, q, sid);
+}

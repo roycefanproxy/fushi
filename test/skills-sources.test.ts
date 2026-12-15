@@ -46,6 +46,7 @@ import { type Db, offers, openRegistry } from "../src/core/registry/index.ts";
 import { skill, TempRepo, git as tgit } from "./support/gitrepo.ts";
 import { HOMES } from "./support/homes.ts";
 import { BUNDLED, IDENTIFIERS, writePack } from "./support/packs.ts";
+import { fakeOwnerDm } from "./support/sessions-world.ts";
 
 const sgit = realSourceGit({ secrets: () => new Map() });
 
@@ -424,25 +425,6 @@ describe("skills and packs 6: {source:<id>} in tool manifests", () => {
   });
 });
 
-class FakeOwner {
-  readonly cards: OutboundMessage[] = [];
-  readonly edits: OutboundMessage[] = [];
-  #n = 0;
-  readonly owner = {
-    sendCard: async (build: (chatId: string) => OutboundMessage) => {
-      this.cards.push(build("lark:oc_dm"));
-      return { ok: true as const, sent: { chatId: "lark:oc_dm", messageId: `lark:om_${++this.#n}` } };
-    },
-    send: async () => ({ ok: true as const, sent: { chatId: "lark:oc_dm", messageId: "lark:om_x" } }),
-  };
-  readonly out = {
-    edit: async (_c: string, _m: string, message: OutboundMessage) => {
-      this.edits.push(message);
-      return { ok: true as const };
-    },
-  };
-}
-
 describe("skills and packs 9: updates, Pin, Not now and rollback", () => {
   async function setup(validate: () => string[] = () => []) {
     const h = home();
@@ -451,7 +433,7 @@ describe("skills and packs 9: updates, Pin, Not now and rollback", () => {
     const db: Db = openRegistry(join(h.root, "registry", "fushi.sqlite"));
     const audit = new AuditLog(db, { secretValues: () => [] });
     const lock = new LockSource({ file: h.lockFile });
-    const fake = new FakeOwner();
+    const fake = fakeOwnerDm({ cardIds: "lark:om_", sendId: "lark:om_x" });
     let changed = 0;
     let ids = 0;
     const sources = new SkillSources({
@@ -465,8 +447,8 @@ describe("skills and packs 9: updates, Pin, Not now and rollback", () => {
         PersonaConfig.parse({ skills: { sources: { team: { git: repo.dir, ref: "main" } } } }).skills,
       scripts: () => [{ tool: "run_alpha", source: "team", commit: c1, path: "skills/alpha/scripts/run.py" }],
       validate,
-      owner: fake.owner as never,
-      out: fake.out as never,
+      owner: fake.owner,
+      out: fake.out,
       ownerId: () => "lark:owner",
       changed: () => changed++,
       newId: () => `so_${++ids}`,

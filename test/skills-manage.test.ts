@@ -24,6 +24,7 @@ import { type Db, lastCheck, offers, openRegistry } from "../src/core/registry/i
 import { CHECK_FAILED } from "../src/core/sessions/manager-skills.ts";
 import { cli, world as cliWorld } from "./support/cli-world.ts";
 import { git, skill, TempRepo } from "./support/gitrepo.ts";
+import { fakeOwnerDm } from "./support/sessions-world.ts";
 
 const sgit = realSourceGit({ secrets: () => new Map() });
 const readGit = realSourceGit({ secrets: () => new Map(), readOnly: true });
@@ -461,25 +462,6 @@ describe("skills management: fushi skills at the terminal", () => {
 
 // ─── the paths rule for update cards ────────────────────────────────────────
 
-class FakeOwner {
-  readonly cards: OutboundMessage[] = [];
-  readonly edits: OutboundMessage[] = [];
-  #n = 0;
-  readonly owner = {
-    sendCard: async (build: (chatId: string) => OutboundMessage) => {
-      this.cards.push(build("lark:oc_dm"));
-      return { ok: true as const, sent: { chatId: "lark:oc_dm", messageId: `lark:om_${++this.#n}` } };
-    },
-    send: async () => ({ ok: true as const, sent: { chatId: "lark:oc_dm", messageId: "lark:om_x" } }),
-  };
-  readonly out = {
-    edit: async (_c: string, _m: string, message: OutboundMessage) => {
-      this.edits.push(message);
-      return { ok: true as const };
-    },
-  };
-}
-
 const cardText = (m: OutboundMessage | undefined) => {
   const c = m as Extract<OutboundMessage, { form: "approval" }>;
   return [c.title, c.summary, ...(c.reasons ?? [])].join("\n");
@@ -508,7 +490,7 @@ async function updates(
   const db: Db = openRegistry(join(root, "registry", "fushi.sqlite"));
   const audit = new AuditLog(db, { secretValues: () => [] });
   const lock = new LockSource({ file: lockFile });
-  const fake = new FakeOwner();
+  const fake = fakeOwnerDm({ cardIds: "lark:om_", sendId: "lark:om_x" });
   let ids = 0;
   const sources = new SkillSources({
     db,
@@ -528,8 +510,8 @@ async function updates(
         commit: c1,
       })),
     validate: () => [],
-    owner: fake.owner as never,
-    out: fake.out as never,
+    owner: fake.owner,
+    out: fake.out,
     ownerId: () => "lark:owner",
     newId: () => `so_${++ids}`,
   });

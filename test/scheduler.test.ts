@@ -55,6 +55,7 @@ import { ManualClock, settle } from "./support/clock.ts";
 import { type FakeQuery, FakeSdk, failure, init, success, until } from "./support/fake-sdk.ts";
 import { LARK_ADAPTERS, LARK_SESSIONS } from "./support/modules.ts";
 import { migratedRegistry } from "./support/registry.ts";
+import { CAPS as SESSIONS_CAPS } from "./support/sessions-world.ts";
 
 /** Monday 2026-11-16 09:29 in Singapore. */
 const T0 = Date.parse("2026-11-16T01:29:00.000Z");
@@ -86,25 +87,8 @@ const acl = aclSchema(LARK_ADAPTERS).parse({
   ],
 });
 
-const CAPS: Capabilities = {
-  threads: true,
-  quoteReply: true,
-  mentions: true,
-  cards: true,
-  cardButtons: true,
-  editInPlace: { minIntervalMs: 0, maxEdits: 20 },
-  reactions: true,
-  stickers: true,
-  askerOnly: false,
-  membershipLookup: true,
-  botMenu: false,
-  topNotice: false,
-  pins: true,
-  historyRead: true,
-  dmByPersonId: true,
-  progressCards: false,
-  attachmentRead: false,
-};
+/** The sessions world's chat, without progress cards. */
+const CAPS: Capabilities = { ...SESSIONS_CAPS, progressCards: false };
 
 const CI_TOOL = `tools:
   - name: ci_status
