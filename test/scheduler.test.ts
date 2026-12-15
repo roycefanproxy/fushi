@@ -1754,7 +1754,7 @@ describe("scheduler: g. stopping a run, and a session with follow-ups", () => {
 });
 
 describe("scheduler: h. managing jobs", () => {
-  it("the console's jobs.* and T18's commands: list, pause, resume, run now, delete", async () => {
+  it("the console's jobs.*: list, pause, resume, run now, delete (T18's commands: test/commands.test.ts)", async () => {
     const w = world();
     const { jobId } = await handover(w);
     const { q, sid } = await talk(w, "E4", dmMsg("remind me at 5"));
@@ -1797,15 +1797,7 @@ describe("scheduler: h. managing jobs", () => {
     await h["jobs.run"]?.({ jobId }, ctx);
     assert.equal(w.sdk.queries.length, before + 1, "run now starts a run");
     await assert.rejects(Promise.resolve(h["jobs.run"]?.({ jobId }, ctx)), /still going/);
-    const cmd = w.sched.commands();
-    assert.equal(cmd.list().length, 2);
-    const f = cmd.list().find((j) => j.kind === "followup")?.jobId as string;
-    assert.equal(cmd.pause(f, OWNER).text, "Follow-ups can't be paused: `/fushi jobs delete` cancels one.");
-    assert.match(cmd.delete(f, OWNER).text, /^Cancelled the follow-up: check the canary\./);
-    assert.match(cmd.delete(jobId, OWNER).text, /^Deleted: Oncall handover \(j\d+\)\. Its 1 past runs stay/);
-    assert.equal(cmd.list().length, 0);
-    assert.match(cmd.pause("nope", OWNER).text, /^No job nope: nothing changed\./);
-    assert.match(cmd.editHelp(jobId), /Tell me in words/);
+    assert.deepEqual(await h["jobs.delete"]?.({ jobId }, ctx), { jobId, deleted: true });
     await assert.rejects(Promise.resolve(h["jobs.pause"]?.({ jobId }, ctx)), /no job/);
     assert.equal(schemaVersion(w.db), MIGRATIONS.length);
   });

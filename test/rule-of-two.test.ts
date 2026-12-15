@@ -1,14 +1,14 @@
 // The Rule of Two (docs/m0/walkthroughs/safeguards.md §2): no session holds private data, untrusted content
 // and a channel out at once, so outflows go with no card. Here, against the session manager with a fake
-// topic linker: a group's and a clean owner session's outflows take no card; a tainted owner session's are
-// refused by the guard (a post, a group-safe entry, a job for a group, the web) and its turn ends with
-// fushid's line about `/fushi send`; a clean owner session fetches a URL the owner typed with no card, and
-// any other host still asks. The pure helpers (`taintedRefusal`, `typedUrls`, `publishNeedsCard`) too.
+// topic linker: a clean owner session's outflows take no card (a group's: test/tap-budget.test.ts); a
+// tainted owner session's are refused by the guard (a post, a group-safe entry, a job for a group, the web)
+// and its turn ends with fushid's line about `/fushi send`; a clean owner session fetches a URL the owner
+// typed with no card, and any other host still asks. The pure helpers (`taintedRefusal`, `typedUrls`,
+// `publishNeedsCard`) too.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { FORWARD_HEAD } from "../src/core/adapter/forward.ts";
 import { getSession } from "../src/core/registry/index.ts";
-import type { SessionManagerOptions } from "../src/core/sessions/manager-types.ts";
 import { mcpName } from "../src/core/sessions/profiles.ts";
 import { publishKey, publishNeedsCard, publishTool } from "../src/core/sessions/publish.ts";
 import {
@@ -21,58 +21,12 @@ import {
 } from "../src/core/sessions/ruleoftwo.ts";
 import { settle } from "./support/clock.ts";
 import { until } from "./support/fake-sdk.ts";
-import { dm, finish, GROUP, grp, harness, restarted, started } from "./support/sessions-world.ts";
-
-type Topics = NonNullable<SessionManagerOptions["topics"]>;
-
-function fakeTopics() {
-  const added: Array<Record<string, unknown>> = [];
-  const t = {
-    topicOf: () => ({ topicId: "T7", title: "Checkout 5xx" }),
-    read: () => ({ ok: true, text: "T7" }),
-    add: (ctx: { outside?: boolean; outsideRefusal?: string }, a: Record<string, unknown>) => {
-      // The real linker's rule for a marked owner session (src/core/topics/linker.ts); tested there too.
-      if (a.class === "group_safe" && ctx.outside) return { ok: false, reason: ctx.outsideRefusal ?? "" };
-      added.push(a);
-      return { ok: true, text: `added e${added.length}` };
-    },
-    suggestTopic: async () => ({ ok: true, text: "" }),
-    suggestLink: async () => ({ ok: true, text: "" }),
-    list: () => ({ ok: true, text: "" }),
-    link: () => ({ ok: true, text: "" }),
-    unlink: () => ({ ok: true, text: "" }),
-    relate: () => ({ ok: true, text: "" }),
-    turnNote: () => undefined,
-    cardLine: () => undefined,
-  } as unknown as Topics;
-  return { topics: t, added };
-}
+import { dm, finish, GROUP, harness, restarted, started } from "./support/sessions-world.ts";
+import { fakeTopics, readPage } from "./support/taint.ts";
 
 const WEB = "web page (WebFetch)";
 
-/** Marks the session as the CLI's PostToolUse would after a fetched page. */
-async function readPage(q: Awaited<ReturnType<typeof started>>["q"], id = "w0"): Promise<void> {
-  await q.hook("PostToolUse", {
-    tool_name: "WebFetch",
-    tool_input: { url: "https://blog.example.org/post" },
-    tool_use_id: id,
-    tool_response: "a page",
-  });
-}
-
 describe("the Rule of Two: outflows with no card", () => {
-  it("a group's topic entry: no card, added", async () => {
-    const { topics, added } = fakeTopics();
-    const h = harness({ extra: { topics } });
-    const { q } = await started(h, "e1", grp("@FUSHI note that the 5xx began at 09:52"));
-    const entry = { kind: "fact", text: "5xx began 09:52" };
-    const d = await q.pre(mcpName("topic_add"), entry, "t1");
-    assert.equal(d.permissionDecision, "allow");
-    assert.equal((await q.tool("topic_add", entry)).text, "added e1");
-    assert.deepEqual(added, [entry]);
-    assert.equal(h.approvals.pending().length, 0);
-  });
-
   it("a clean owner session's group-safe entry: no card, added, and one DM line reports it", async () => {
     const { topics, added } = fakeTopics();
     const h = harness({ extra: { topics } });

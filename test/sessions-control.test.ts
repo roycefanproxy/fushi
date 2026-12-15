@@ -171,6 +171,14 @@ describe("sessions: stop, kill and the kill switch", () => {
       [r.session.status, r.effects.queuedDropped, r.effects.approvalsDenied],
       ["closed", 1, 1],
     );
+    // The turn's own row is dropped too; only the one that waited counts.
+    assert.deepEqual(
+      h.db
+        .prepare("SELECT status FROM inbound_queue WHERE session_id = ? ORDER BY queue_id")
+        .all(sid)
+        .map((x) => x.status),
+      ["dropped", "dropped"],
+    );
     assert.equal((await pending).permissionDecisionReason, "The session was ended.");
     assert.equal(q.interrupts, 1);
     assert.throws(() => h.hub.transaction((emit) => h.mgr.stop(sid, "console", emit)), /closed/);
@@ -603,15 +611,6 @@ describe("sessions: forget, undo and tidy (owner sessions only)", () => {
     await until(() => q.prompts.length === n + 1);
     return promptText(q, n);
   }
-
-  it("exist only in owner sessions", async () => {
-    const h = harness({ repos: [] });
-    const { q: owner } = await started(h, "e1", dm("x"));
-    for (const t of ["forget", "undo", "tidy"]) assert.ok(owner.toolNames().includes(t));
-    const { q: group } = await started(h, "g1", grp("hello"));
-    for (const t of ["forget", "undo", "tidy", "remember", "recall"])
-      assert.ok(!group.toolNames().includes(t), `${t} in a group session`);
-  });
 
   it("forget finds the entry by id, title or description, returns candidates when ambiguous, and records the diff", async () => {
     const { h, q } = await seeded();

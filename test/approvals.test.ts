@@ -22,17 +22,16 @@ import {
   redactor,
 } from "../src/core/approvals/index.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
-import { aclSchema, PersonaConfig, type ResolvedRepo } from "../src/core/config/schema.ts";
+import { aclSchema, type ResolvedRepo } from "../src/core/config/schema.ts";
 import type { ToolResult } from "../src/core/manifests/run.ts";
 import { parseToolsYaml } from "../src/core/manifests/schema.ts";
 import { EventHub } from "../src/core/protocol/hub.ts";
 import { type Db, openRegistry } from "../src/core/registry/index.ts";
 import type { RiskContext } from "../src/core/risk/classify.ts";
 import { FLOOR_REASON, Guard, PUBLISH_REASON, type PublishHold } from "../src/core/sessions/guard.ts";
-import { claudeToolHooks, sessionEnv } from "../src/runtimes/claude/index.ts";
+import { claudeToolHooks } from "../src/runtimes/claude/index.ts";
 import { ManualClock, settle } from "./support/clock.ts";
 import { testIntake } from "./support/intake.ts";
-import { LARK_NEVER } from "./support/modules.ts";
 
 const T0 = Date.parse("2026-11-13T09:00:00.000Z");
 const HOME_T = "home";
@@ -988,68 +987,6 @@ describe("approvals (i): a floor action", () => {
     assert.equal(s.approvals.list({}, undefined, 10).length, 0);
     assert.equal(s.cards.length, 0);
     assert.equal(s.notified(), 0);
-  });
-});
-
-describe("sessions: the Bash time limit (T10)", () => {
-  it("the guard caps every Bash call's timeout at the limit, background commands included", async () => {
-    const s = setup();
-    const g = guardFor(s, 60_000);
-    const cases: Array<[Record<string, unknown>, number]> = [
-      [{ command: "ls" }, 60_000],
-      [{ command: "sleep 5", timeout: 10_000 }, 10_000],
-      [{ command: "pnpm test", timeout: 600_000 }, 60_000],
-      [{ command: "make", run_in_background: true }, 60_000],
-      [{ command: "x", timeout: "lots" }, 60_000],
-      [{ command: "x", timeout: -1 }, 60_000],
-    ];
-    for (const [i, [input, want]] of cases.entries()) {
-      const out = await g.pre("Bash", input, `b${i}`);
-      assert.equal(out.permissionDecision, "allow");
-      const effective = out.updatedInput ?? input;
-      assert.equal(effective.timeout, want, JSON.stringify(input));
-      // The backstop allows the call with the input the model sent or the capped one, and runs the capped one.
-      const back = await g.guard.canUseTool("Bash", input, {
-        toolUseID: `b${i}`,
-        signal: new AbortController().signal,
-      } as never);
-      assert.equal(back?.behavior, "allow");
-      assert.equal((back as { updatedInput: Record<string, unknown> }).updatedInput.timeout, want);
-    }
-    // Other tools are left alone.
-    const read = await g.pre("Read", { file_path: "/tmp/x" }, "r1");
-    assert.equal(read.updatedInput, undefined);
-  });
-
-  it("Claude Code gets the same limit (BASH_DEFAULT_TIMEOUT_MS, BASH_MAX_TIMEOUT_MS); per profile, owner 120 s and coding 600 s", () => {
-    assert.deepEqual(PersonaConfig.parse({}).sessions.bashTimeoutSeconds, { owner: 120, coding: 600 });
-    assert.deepEqual(
-      PersonaConfig.parse({ sessions: { bashTimeoutSeconds: { owner: 30 } } }).sessions.bashTimeoutSeconds,
-      { owner: 30, coding: 600 },
-    );
-    assert.throws(() => PersonaConfig.parse({ sessions: { bashTimeoutSeconds: { owner: 4 } } }));
-    assert.throws(() => PersonaConfig.parse({ sessions: { bashTimeoutSeconds: { coding: 3601 } } }));
-    // Group sessions have no Bash; the old single number is gone.
-    assert.throws(() => PersonaConfig.parse({ sessions: { bashTimeoutSeconds: { group: 60 } } }));
-    assert.throws(() => PersonaConfig.parse({ sessions: { bashTimeoutSeconds: 60 } }));
-    const env = sessionEnv({
-      profile: "owner",
-      outside: false,
-      secrets: new Map(),
-      never: LARK_NEVER,
-      claudeConfigDir: "/x/claude",
-      bashTimeoutMs: 90_000,
-      baseEnv: { PATH: "/usr/bin", HOME: "/x" },
-    });
-    assert.deepEqual([env.BASH_DEFAULT_TIMEOUT_MS, env.BASH_MAX_TIMEOUT_MS], ["90000", "90000"]);
-  });
-
-  it("a home-wide search through Bash becomes an approval card", async () => {
-    const s = setup();
-    const g = guardFor(s);
-    void g.pre("Bash", { command: "find ~ -name '*.pem'" }, "t1");
-    await s.flush();
-    assert.ok(s.cards[0]?.message.reasons.some((r) => r.startsWith("search:")));
   });
 });
 

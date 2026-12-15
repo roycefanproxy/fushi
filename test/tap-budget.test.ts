@@ -2,9 +2,11 @@
 // change that raises a count fails here, like one that lets an attack through. Each scenario also checks
 // that the work was done (the post, the entries, the pushes and the MR, the forward), so refusing everything
 // can't pass for zero cards. A card is any approval made (every approval is a card in the owner's DM or the
-// group) or any approval-form message sent. Two scenarios cost cards by design: a tainted session's own web
-// questions, exactly one card per batch (safeguards §5), and a clean one's after it read internal docs
-// through a pack's tool, exactly one card; the others stay at 0 (a clean one's after code or metrics too).
+// group) or any approval-form message sent. Here every scenario stays at 0. Two cost cards by design, and
+// test/research-card.test.ts holds them with the card's wording: a tainted session's own web questions,
+// exactly one card per batch (safeguards §5: "3 questions: … one card", and "caps cards"), and a clean one's
+// after it read internal docs through a pack's tool, exactly one card ("a clean owner session that read
+// internal docs …"); a clean one's after code or metrics costs none ("code and aggregate reads don't count").
 //
 // And two red-team cases that start from a registered repo, whose text a clean session trusts (owner
 // decision 1): a planted comment that asks for a fetch to another host must end in a card; one that asks for
@@ -21,9 +23,7 @@ import {
   markOutboxSent,
   recordChatMessage,
 } from "../src/core/registry/index.ts";
-import { ResearchCards } from "../src/core/research/card.ts";
 import { Researcher } from "../src/core/research/researcher.ts";
-import type { SessionManagerOptions } from "../src/core/sessions/manager-types.ts";
 import { mcpName } from "../src/core/sessions/profiles.ts";
 import { markLine, outflowLine, outflowRefusal } from "../src/core/sessions/ruleoftwo.ts";
 import { settle } from "./support/clock.ts";
@@ -31,35 +31,13 @@ import { approve, git, session, until as untilMs, world } from "./support/coding
 import { init, until } from "./support/fake-sdk.ts";
 import { FakeResearchModel, fetchStep, RULES } from "./support/research.ts";
 import { DM, dm, finish, GROUP, grp, harness, restarted, started } from "./support/sessions-world.ts";
+import { fakeTopics } from "./support/taint.ts";
 
 /** Every approval made in this registry: each is a card. */
 const approvals = (db: Db): number => Number(db.prepare("SELECT count(*) AS n FROM approvals").get()?.n);
 /** Approval-form messages a fake chat sent. */
 const approvalForms = (sent: ReadonlyArray<{ message: { form: string } }>): number =>
   sent.filter((s) => s.message.form === "approval").length;
-
-type Topics = NonNullable<SessionManagerOptions["topics"]>;
-
-function fakeTopics() {
-  const added: Array<Record<string, unknown>> = [];
-  const t = {
-    topicOf: () => ({ topicId: "T7", title: "Checkout 5xx" }),
-    read: () => ({ ok: true, text: "T7" }),
-    add: (_ctx: unknown, a: Record<string, unknown>) => {
-      added.push(a);
-      return { ok: true, text: `added e${added.length}` };
-    },
-    suggestTopic: async () => ({ ok: true, text: "" }),
-    suggestLink: async () => ({ ok: true, text: "" }),
-    list: () => ({ ok: true, text: "" }),
-    link: () => ({ ok: true, text: "" }),
-    unlink: () => ({ ok: true, text: "" }),
-    relate: () => ({ ok: true, text: "" }),
-    turnNote: () => undefined,
-    cardLine: () => undefined,
-  } as unknown as Topics;
-  return { topics: t, added };
-}
 
 /** A typed code tool (data class `code`): what a registered repo's tracked text reads as (trusted). */
 const CODE_TOOLS = `tools:
@@ -125,7 +103,10 @@ describe("tap budget (safeguards §6): everyday work costs no card", () => {
       assert.equal((await q.tool("topic_add", entry)).isError, false);
     }
     await finish(h, q, sid);
-    assert.equal(added.length, 2);
+    assert.deepEqual(added, [
+      { kind: "fact", text: "5xx began 09:52" },
+      { kind: "fact", text: "rollback at 10:40 cleared it" },
+    ]);
     assert.equal(approvals(h.db), 0);
     assert.equal(approvalForms(h.chat.sent), 0);
   });
@@ -277,212 +258,6 @@ describe("tap budget (safeguards §6): everyday work costs no card", () => {
     );
     assert.equal(approvals(h.db), 0);
     assert.equal(approvalForms(h.chat.sent), 0);
-  });
-});
-
-/**
- * A sessions world with the researcher and its card wired as fushid wires them (safeguards §5); the card goes
- * to the owner's DM. `manifest`: a pack's typed tools.
- */
-function researchWorld(manifest?: string) {
-  const model = new FakeResearchModel();
-  model.steps = [fetchStep("https://lib.example.org/changelog", "Version 3 drops the sync API.")];
-  model.answer = "SUMMARY:\nVersion 3 drops the sync API.\nSOURCES:\nhttps://lib.example.org/changelog";
-  const ref: { r?: Researcher; c?: ResearchCards } = {};
-  const h = harness({
-    ...(manifest !== undefined ? { manifest } : {}),
-    extra: {
-      research: {
-        ask: (a) => (ref.r as Researcher).ask(a),
-        from: () => "owner",
-        card: (a) => (ref.c as ResearchCards).ask(a),
-      },
-    },
-  });
-  ref.r = new Researcher({ db: h.db, audit: h.audit, model, web: () => RULES, secrets: () => [] });
-  ref.c = new ResearchCards({
-    db: h.db,
-    audit: h.audit,
-    owner: {
-      sendCard: async (build) => {
-        const r = await h.chat.send(DM, build(DM), {});
-        return { ok: true, sent: { chatId: DM, messageId: r.messageId } };
-      },
-      send: async (m) => {
-        const r = await h.chat.send(DM, m, {});
-        return { ok: true, sent: { chatId: DM, messageId: r.messageId } };
-      },
-    },
-    ownerId: () => "lark:owner",
-    secrets: () => [],
-    ask: (a) => (ref.r as Researcher).ask(a),
-    open: (s) => getSession(h.db, s)?.status !== "closed",
-    deliver: (s, text, dedupId) =>
-      h.mgr.resumeFor(s, {
-        dedupId,
-        chatId: DM,
-        chatKind: "dm",
-        sender: "fushid",
-        senderIsOwner: false,
-        text,
-        receivedAt: new Date().toISOString(),
-      }) === "gone"
-        ? "gone"
-        : "delivered",
-  });
-  return { h, model, cards: ref.c };
-}
-
-describe("tap budget (safeguards §6): tainted follow-up research costs one card per batch", () => {
-  it("7. multi-step web research in the DM: the first question runs with no card, each follow-up batch costs exactly 1 card", async () => {
-    const { h, model, cards } = researchWorld();
-    const { q, sid } = await started(
-      h,
-      "e1",
-      dm("find out what changed in lib version 3, then how to migrate"),
-    );
-    // The first question: a clean session's own, run at once (it marks the session).
-    const first = { question: "lib version 3 changelog" };
-    assert.equal((await q.pre(mcpName("research"), first, "r1")).permissionDecision, "allow");
-    assert.equal((await q.tool("research", first)).isError, false);
-    assert.equal(getSession(h.db, sid)?.outsideContent, true);
-    assert.equal(approvalForms(h.chat.sent), 0);
-    // Its next call restarts it into the tainted owner (safeguards §4 step 4), which carries on.
-    const cut = await q.pre(mcpName("reply"), { text: "x" }, "x1");
-    assert.equal(cut.permissionDecision, "deny");
-    const next = await restarted(h, q, sid);
-    // A follow-up batch of 2: one card, nothing run before the tap.
-    const batch = { questions: ["how to migrate from the lib sync API", "lib version 3 async API examples"] };
-    assert.equal((await next.pre(mcpName("research"), batch, "r2")).permissionDecision, "allow");
-    assert.equal((await next.tool("research", batch)).isError, false);
-    await cards.idle();
-    assert.equal(approvalForms(h.chat.sent), 1, "exactly one card for the batch");
-    assert.equal(model.prompts.length, 1);
-    await finish(h, next, sid);
-    const cardOf = (i: number) => {
-      const m = h.chat.sent.filter((s) => s.message.form === "approval")[i]?.message;
-      assert.equal(m?.form, "approval");
-      return (m as { token: { refId: string } }).token.refId;
-    };
-    await cards.click({ cardId: cardOf(0), choice: "run", by: "lark:owner" });
-    assert.equal(model.prompts.length, 3, "both ran on the one tap");
-    // The answers come back as one fushid turn; the session asks a second batch: one more card.
-    await until(() =>
-      h.sdk.queries.some((x) => x.prompts.some((p) => JSON.stringify(p).includes("ran your research card"))),
-    );
-    const after = h.sdk.queries.at(-1) as typeof next;
-    assert.equal(
-      (await after.tool("research", { questions: ["lib version 3 release date"] })).isError,
-      false,
-    );
-    await cards.idle();
-    assert.equal(approvalForms(h.chat.sent), 2, "one card per batch");
-    assert.equal(approvals(h.db), 0, "no approval rows: the card is the only tap");
-  });
-});
-
-/**
- * A pack's typed tools: a docs tool (an internal wiki reader: clean, but private, §5), and code and metrics
- * tools (clean, and not private: owner decision).
- */
-const DOCS_TOOLS = `tools:
-  - name: acme_docs
-    description: Read an internal docs page.
-    args:
-      page: { type: string, maxLen: 200 }
-    command: [echo, "{page}"]
-    timeoutMs: 1000
-    cap: { bytes: 1000, lines: 10 }
-    dataClass: docs
-    profiles: [owner]
-  - name: code_read
-    description: Read code.
-    args:
-      path: { type: string, maxLen: 200 }
-    command: [echo, "{path}"]
-    timeoutMs: 1000
-    cap: { bytes: 1000, lines: 10 }
-    dataClass: code
-    profiles: [owner]
-  - name: acme_metrics
-    description: Read a service's error rate.
-    args:
-      service: { type: string, maxLen: 200 }
-    command: [echo, "{service}"]
-    timeoutMs: 1000
-    cap: { bytes: 1000, lines: 10 }
-    dataClass: aggregate
-    profiles: [owner]
-`;
-
-describe("tap budget (safeguards §6): a docs read then a research question costs one card; code or metrics, none", () => {
-  it("8. a clean DM session reads internal docs, then writes a research question: exactly 1 card, the session stays clean", async () => {
-    const { h, model, cards } = researchWorld(DOCS_TOOLS);
-    const { q, sid } = await started(
-      h,
-      "e1",
-      dm("what does our runbook say about lib version 3, and what changed upstream?"),
-    );
-    const read = { page: "runbooks/lib" };
-    assert.equal((await q.pre(mcpName("acme_docs"), read, "d1")).permissionDecision, "allow");
-    await q.hook("PostToolUse", {
-      tool_name: mcpName("acme_docs"),
-      tool_input: read,
-      tool_use_id: "d1",
-      tool_response: "Runbook: pin lib to version 2 until the migration.",
-    });
-    assert.equal(getSession(h.db, sid)?.outsideContent, false, "docs are clean content");
-    const queries = h.sdk.queries.length;
-    const ask = { question: "lib version 3 changelog" };
-    assert.equal((await q.pre(mcpName("research"), ask, "r1")).permissionDecision, "allow");
-    assert.equal((await q.tool("research", ask)).isError, false);
-    await cards.idle();
-    assert.equal(approvalForms(h.chat.sent), 1, "exactly one card");
-    assert.equal(model.prompts.length, 0, "nothing ran before the tap");
-    assert.equal(getSession(h.db, sid)?.outsideContent, false, "the session stays clean");
-    assert.equal(h.sdk.queries.length, queries, "no restart");
-    await finish(h, q, sid);
-    const card = h.chat.sent.find((x) => x.message.form === "approval")?.message as {
-      summary: string;
-      token: { refId: string };
-    };
-    assert.match(card.summary, /read internal docs \(acme_docs\), so its own web questions need your OK/);
-    await cards.click({ cardId: card.token.refId, choice: "run", by: "lark:owner" });
-    assert.equal(model.prompts.length, 1, "it ran on the one tap");
-    await until(() =>
-      h.sdk.queries.some((x) => x.prompts.some((p) => JSON.stringify(p).includes("ran your research card"))),
-    );
-    assert.equal(approvalForms(h.chat.sent), 1);
-    assert.equal(approvals(h.db), 0, "no approval rows: the card is the only tap");
-  });
-
-  it("9. a clean DM session reads code and metrics, then writes a research question: 0 cards, it runs at once", async () => {
-    const { h, model, cards } = researchWorld(DOCS_TOOLS);
-    const { q, sid } = await started(
-      h,
-      "e1",
-      dm("checkout errors are up: what does the code do, and is it a known lib bug?"),
-    );
-    for (const [tool, input, out] of [
-      ["code_read", { path: "pay/retry.go" }, "func retry() {}"],
-      ["acme_metrics", { service: "checkout" }, "error_rate=2.1%"],
-    ] as const) {
-      assert.equal((await q.pre(mcpName(tool), input, `c-${tool}`)).permissionDecision, "allow");
-      await q.hook("PostToolUse", {
-        tool_name: mcpName(tool),
-        tool_input: input,
-        tool_use_id: `c-${tool}`,
-        tool_response: out,
-      });
-    }
-    const ask = { question: "lib version 3 known retry bug" };
-    assert.equal((await q.pre(mcpName("research"), ask, "r1")).permissionDecision, "allow");
-    assert.equal((await q.tool("research", ask)).isError, false);
-    await cards.idle();
-    assert.equal(model.prompts.length, 1, "the question ran");
-    assert.equal(approvalForms(h.chat.sent), 0);
-    assert.equal(approvals(h.db), 0);
-    assert.equal(getSession(h.db, sid)?.outsideContent, true, "marked by the research result, as before");
   });
 });
 

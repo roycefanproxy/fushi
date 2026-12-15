@@ -1,14 +1,14 @@
 // The owner's taint per pack tool in running sessions (safeguards §4, owner decision 2026-11-21): the guard's
 // mark reads each session's resolved override (`sessions.taint`, keyed `<pack>/<tool>`). `mark` marks every
 // profile; `clean` keeps only an owner session clean, still sets its private read and writes a
-// `taint.override` audit row. The follow-up and intake paths are in test/scheduler.test.ts.
+// `taint.override` audit row. The follow-up and intake paths are in test/scheduler.test.ts; a hash that isn't
+// the tool's, in test/taint-budget.test.ts (row 7's twin).
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { PersonaConfig } from "../src/core/config/schema.ts";
 import { manifestHash } from "../src/core/manifests/hash.ts";
 import { parseToolsYaml } from "../src/core/manifests/schema.ts";
 import { getSession } from "../src/core/registry/index.ts";
-import { mcpName } from "../src/core/sessions/profiles.ts";
 import {
   codingStarted,
   dm,
@@ -19,6 +19,7 @@ import {
   OWNER,
   started,
 } from "./support/sessions-world.ts";
+import { packRead } from "./support/taint.ts";
 
 const TOOLS = `tools:
   - name: acme_metrics
@@ -55,22 +56,6 @@ function world(tools: Record<string, unknown>, o: { packOf?: boolean } = {}): Ha
   });
 }
 
-/** A pack tool's call as the runtime makes it: the guard allows it (and marks), then it ran. */
-async function read(
-  q: Awaited<ReturnType<typeof started>>["q"],
-  tool: string,
-  input: Record<string, unknown>,
-) {
-  const id = `read-${tool}-${Math.random()}`;
-  assert.equal((await q.pre(mcpName(tool), input, id)).permissionDecision, "allow");
-  await q.hook("PostToolUse", {
-    tool_name: mcpName(tool),
-    tool_input: input,
-    tool_use_id: id,
-    tool_response: "rows",
-  });
-}
-
 const marks = (h: Harness, sid: string) => {
   const s = getSession(h.db, sid);
   return { outside: s?.outsideContent, sources: s?.outsideSources, privateRead: s?.privateRead };
@@ -93,7 +78,7 @@ describe("sessions.taint `mark`: a tool its class keeps clean marks every profil
     const h = world({ "acme/acme_metrics": "mark" });
     const { q, sid } = await started(h, "e1", dm("is the error rate up?"));
     assert.equal(marks(h, sid).outside, false);
-    await read(q, "acme_metrics", { service: "checkout" });
+    await packRead(q, "acme_metrics", { service: "checkout" });
     assert.deepEqual(marks(h, sid), { outside: true, sources: [MARKED], privateRead: undefined });
     assert.deepEqual(overrideRows(h), [], "a mark is no trusted read");
   });
@@ -102,7 +87,7 @@ describe("sessions.taint `mark`: a tool its class keeps clean marks every profil
     const h = world({ "acme/acme_metrics": "mark" });
     const { q, sid } = await started(h, "g1", grp("@FUSHI is the error rate up?", ownerInGroup));
     assert.equal(marks(h, sid).outside, false, "only the owner spoke");
-    await read(q, "acme_metrics", { service: "checkout" });
+    await packRead(q, "acme_metrics", { service: "checkout" });
     assert.deepEqual(marks(h, sid).sources, [MARKED]);
   });
 
@@ -113,7 +98,7 @@ describe("sessions.taint `mark`: a tool its class keeps clean marks every profil
       packOf,
     });
     assert.equal(marks(h, sid).outside, false);
-    await read(q, "acme_metrics", { service: "checkout" });
+    await packRead(q, "acme_metrics", { service: "checkout" });
     assert.deepEqual(marks(h, sid).sources, [MARKED]);
   });
 
@@ -123,19 +108,19 @@ describe("sessions.taint `mark`: a tool its class keeps clean marks every profil
       world({ "acme/acme_metrics": "mark" }, { packOf: false }),
     ]) {
       const { q, sid } = await started(h, "e1", dm("is the error rate up?"));
-      await read(q, "acme_metrics", { service: "checkout" });
+      await packRead(q, "acme_metrics", { service: "checkout" });
       assert.equal(marks(h, sid).outside, false);
     }
   });
 });
 
 describe("sessions.taint `clean`: a user-level tool keeps an owner session clean, nothing else", () => {
-  const clean = (hash = hashOf("user_records")) => ({ "acme/user_records": { mode: "clean", hash } });
+  const clean = () => ({ "acme/user_records": { mode: "clean", hash: hashOf("user_records") } });
 
   it("an owner session stays clean, its private read is set (its web questions get the card), and the read is audited", async () => {
     const h = world(clean());
     const { q, sid } = await started(h, "e1", dm("what does user 42 have?"));
-    await read(q, "user_records", { id: "42" });
+    await packRead(q, "user_records", { id: "42" });
     assert.deepEqual(marks(h, sid), {
       outside: false,
       sources: [],
@@ -155,7 +140,7 @@ describe("sessions.taint `clean`: a user-level tool keeps an owner session clean
       },
     ]);
     // Its data class is unchanged: the tool still says it is user-level data.
-    await read(q, "user_records", { id: "43" });
+    await packRead(q, "user_records", { id: "43" });
     assert.equal(overrideRows(h).length, 2, "a row per read");
   });
 
@@ -163,17 +148,9 @@ describe("sessions.taint `clean`: a user-level tool keeps an owner session clean
     const h = world(clean());
     const { q, sid } = await started(h, "g1", grp("@FUSHI what does user 42 have?", ownerInGroup));
     assert.equal(marks(h, sid).outside, false);
-    await read(q, "user_records", { id: "42" });
+    await packRead(q, "user_records", { id: "42" });
     assert.deepEqual(marks(h, sid).sources, ["user-level data from mcp__fushi__user_records"]);
     assert.deepEqual(overrideRows(h), []);
     assert.equal(GROUP, getSession(h.db, sid)?.chatId);
-  });
-
-  it("a hash that isn't the tool's is ignored: the owner session marks", async () => {
-    const h = world(clean("0123456789abcdef"));
-    const { q, sid } = await started(h, "e1", dm("what does user 42 have?"));
-    await read(q, "user_records", { id: "42" });
-    assert.deepEqual(marks(h, sid).sources, ["user-level data from mcp__fushi__user_records"]);
-    assert.deepEqual(overrideRows(h), []);
   });
 });

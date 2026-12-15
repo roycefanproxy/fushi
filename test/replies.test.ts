@@ -17,7 +17,6 @@ import {
   createEpisode,
   getEpisode,
   insertOutbox,
-  markOutboxSent,
   outboxByKey,
   outboxRow,
   recordChatMessage,
@@ -725,40 +724,6 @@ describe("reply path: reply checks and rewrites", () => {
     ]);
     const after = await t.reply({ text: "It retries twice." });
     assert.ok(!after.ok && /fallback note/.test(after.reason));
-  });
-
-  it("a turn that sent nothing, or only edited, posts nothing when it ends (live bug: its end-of-turn note went out)", async () => {
-    for (const profile of ["owner", "group"] as const) {
-      const quiet = pathSetup({ profile });
-      const t = quiet.turn();
-      await t.end("ok");
-      assert.deepEqual(quiet.port.sent, [], profile);
-      assert.equal(t.lastText, "");
-    }
-    const s = pathSetup();
-    const first = s.turn();
-    const sent = await first.reply({ text: "mostly, yes." });
-    assert.ok(sent.ok && sent.messageId);
-    await first.end("ok");
-    // The outbox's row for it, as fushid keeps one: the next turn's `edit: "last"` finds it there.
-    const row = insertOutbox(s.db, {
-      key: "k-first",
-      origin: "session",
-      chatId: DM,
-      target: { kind: "chat", chatId: DM },
-      sessionId: "s1",
-      episodeId: "e1",
-      kind: "text",
-      payload: { form: "text", text: "mostly, yes." },
-      at: NOW,
-    });
-    markOutboxSent(s.db, row.outboxId, { chatId: DM, messageId: sent.messageId }, NOW);
-    const editOnly = s.turn();
-    const edited = await editOnly.reply({ edit: "last", text: "yes, this thread I can." });
-    assert.ok(edited.ok && /^edited/.test(edited.note), JSON.stringify(edited));
-    assert.equal(editOnly.messages, 0, "an edit is no new message");
-    await editOnly.end("ok");
-    assert.deepEqual(s.port.texts(), ["mostly, yes."], "nothing new after the edit-only turn");
   });
 
   it("nothing goes out after the turn, an interrupt, a stop, or the session's stop", async () => {

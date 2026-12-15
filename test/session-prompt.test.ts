@@ -104,12 +104,6 @@ describe("session prompt: the turn header", () => {
     for (const dial of ["light", "relaxed"] as const)
       assert.doesNotMatch(renderTurn([base], { dial }), /incident|triage/);
   });
-
-  it("several open threads: name the service or alert, never a re-prefix", () => {
-    const t = renderTurn([{ ...base, topic: "checkout errors", chosenAmong: 2 }], { dial: "light" });
-    assert.match(t, /name the service or alert it is about in your answer, once, never as a label or prefix/);
-    assert.doesNotMatch(t, /"re /);
-  });
 });
 
 describe("coding rules: status goes on the progress card", () => {

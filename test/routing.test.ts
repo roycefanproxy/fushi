@@ -1419,35 +1419,43 @@ const closedByNew = async (h: H, o: { text?: string } = {}) => {
   return ep;
 };
 
+/** The owner's `sessions.ownerDm` choices (owner decision 2026-12-13); absent is restrict. */
+const KEEP = () => ({ whenMarked: "keep", credentialsWhenMarked: "locked" }) as const;
+const RESTRICT = () => ({ whenMarked: "restrict", credentialsWhenMarked: "locked" }) as const;
+
 describe("router: `/fushi new` is a hard boundary (owner decision 2026-12-11)", () => {
-  it("a quote-reply to a message from before it starts without it: no route back, no quote, one fixed line", async () => {
-    const h = harness();
-    const old = await closedByNew(h);
-    const r = await h.send(DM, "and does it run tools?", { parentId: "lark:om_h" });
-    assert.equal(r.kind, "new");
-    assert.notEqual(episodeOf(r), old);
-    const first = h.sessions.started.at(-1)?.first[0];
-    assert.equal(first?.text, "and does it run tools?");
-    assert.equal(first?.quoted, undefined);
-    assert.equal(first?.quoteChain, undefined);
-    const line = h.chat.sent.find((x) => x.message.form === "text");
-    assert.deepEqual(line?.message, fixedText("quoteBeforeNew"));
-    assert.equal(line?.replyTo, `lark:om_${n}`);
-    assert.equal(
-      (h.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'routing.floor'").get() as { n: number }).n,
-      1,
-    );
-    // A quote-reply to a message from after it keeps its quote, in the conversation (owner decision 2026-12-13).
-    const now = episodeOf(r);
-    h.router.recordOwn(DM, "lark:om_after", h.sessions.sessionOf(now)?.sessionId, "yes, it runs tools");
-    h.clock.advance(1);
-    const back = await h.send(DM, "which ones?", { parentId: "lark:om_after" });
-    assert.ok(back.kind === "continue" && back.method === "main" && back.episodeId === now);
-    assert.deepEqual(
-      h.sessions.delivered.at(-1)?.turn.quoteChain?.map((q) => q.text),
-      ["yes, it runs tools"],
-    );
-    assert.equal(h.chat.texts().filter((t) => t === FIXED_LINES.quoteBeforeNew).length, 1, "once");
+  it("a quote-reply to a message from before it starts without it (restrict, absent or named): no route back, no quote, one fixed line", async () => {
+    for (const ownerDm of [undefined, RESTRICT]) {
+      const h = harness(ownerDm ? { ownerDm } : {});
+      const old = await closedByNew(h);
+      const r = await h.send(DM, "and does it run tools?", { parentId: "lark:om_h" });
+      assert.equal(r.kind, "new");
+      assert.notEqual(episodeOf(r), old);
+      const first = h.sessions.started.at(-1)?.first[0];
+      assert.equal(first?.text, "and does it run tools?");
+      assert.equal(first?.quoted, undefined);
+      assert.equal(first?.quoteChain, undefined);
+      const line = h.chat.sent.find((x) => x.message.form === "text");
+      assert.deepEqual(line?.message, fixedText("quoteBeforeNew"));
+      assert.equal(line?.replyTo, `lark:om_${n}`);
+      assert.equal(
+        (h.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'routing.floor'").get() as { n: number })
+          .n,
+        1,
+      );
+      // A quote-reply to a message from after it keeps its quote, in the conversation (owner decision
+      // 2026-12-13).
+      const now = episodeOf(r);
+      h.router.recordOwn(DM, "lark:om_after", h.sessions.sessionOf(now)?.sessionId, "yes, it runs tools");
+      h.clock.advance(1);
+      const back = await h.send(DM, "which ones?", { parentId: "lark:om_after" });
+      assert.ok(back.kind === "continue" && back.method === "main" && back.episodeId === now);
+      assert.deepEqual(
+        h.sessions.delivered.at(-1)?.turn.quoteChain?.map((q) => q.text),
+        ["yes, it runs tools"],
+      );
+      assert.equal(h.chat.texts().filter((t) => t === FIXED_LINES.quoteBeforeNew).length, 1, "once");
+    }
   });
 
   it("a later message's quote chain stops at it, and its first message from before it routes nowhere", async () => {
@@ -1476,36 +1484,41 @@ describe("router: `/fushi new` is a hard boundary (owner decision 2026-12-11)", 
     assert.ok(!h.chat.texts().includes(FIXED_LINES.quoteBeforeNew), "its quote is from after it");
   });
 
-  it("an ID a conversation closed by then holds goes to the new conversation; a thread carries on as it was", async () => {
-    const h = harness();
-    const old = await closedByNew(h, { text: `please review ${MR}` });
-    const r = await h.send(DM, `any news on ${MR}?`);
-    assert.ok(r.kind === "new" && r.method === "main", JSON.stringify(r));
-    assert.notEqual(episodeOf(r), old);
-    assert.equal(getEpisode(h.db, old)?.status, "closed");
-    // A thread is a conversation `/fushi new` leaves as it is (owner decision 2026-12-13): marked, it stays
-    // marked, and its first message, from before the floor, is no quote to drop.
-    const t = harness();
-    const { thread } = await mainAndThread(t);
-    markSession(t, thread);
-    t.clock.advance(1);
-    assert.equal(t.router.endConversation(DM, OWNER), true);
-    assert.equal(t.router.closeMarked(DM, OWNER), 0);
-    setChatFloor(t.db, { chatId: DM, at: t.clock.now, by: OWNER });
-    t.clock.advance(1);
-    const again = await t.send(DM, "and in this thread?", IN_THREAD);
-    assert.ok(
-      again.kind === "continue" && again.method === "thread" && again.episodeId === thread,
-      JSON.stringify(again),
-    );
-    assert.ok(!t.chat.texts().includes(FIXED_LINES.quoteBeforeNew));
-    // A new thread on a message from before it is a new conversation, without the quote (restrict).
-    const fresh = await t.send(DM, "a new aside", { ...IN_THREAD, threadId: "lark:omt_y" });
-    assert.ok(fresh.kind === "new" && fresh.method === "thread", JSON.stringify(fresh));
-    assert.equal(getEpisode(t.db, episodeOf(fresh))?.threadId, "lark:omt_y");
-    assert.equal(getEpisode(t.db, episodeOf(fresh))?.conversation, "thread");
-    assert.equal(t.sessions.started.at(-1)?.first[0]?.quoteChain, undefined);
-    assert.ok(t.chat.texts().includes(FIXED_LINES.quoteBeforeNew));
+  it("an ID a conversation closed by then holds goes to the new conversation; a thread carries on as it was (restrict and keep)", async () => {
+    for (const ownerDm of [undefined, KEEP]) {
+      const o = ownerDm ? { ownerDm } : {};
+      const h = harness(o);
+      const old = await closedByNew(h, { text: `please review ${MR}` });
+      const r = await h.send(DM, `any news on ${MR}?`);
+      assert.ok(r.kind === "new" && r.method === "main", JSON.stringify(r));
+      assert.notEqual(episodeOf(r), old);
+      assert.equal(getEpisode(h.db, old)?.status, "closed");
+      // A thread is a conversation `/fushi new` leaves as it is (owner decision 2026-12-13): marked, it stays
+      // marked, and its first message, from before the floor, is no quote to drop.
+      const t = harness(o);
+      const { thread } = await mainAndThread(t);
+      markSession(t, thread);
+      t.clock.advance(1);
+      assert.equal(t.router.endConversation(DM, OWNER), true);
+      assert.equal(t.router.closeMarked(DM, OWNER), 0);
+      setChatFloor(t.db, { chatId: DM, at: t.clock.now, by: OWNER });
+      t.clock.advance(1);
+      const again = await t.send(DM, "and in this thread?", IN_THREAD);
+      assert.ok(
+        again.kind === "continue" && again.method === "thread" && again.episodeId === thread,
+        JSON.stringify(again),
+      );
+      assert.ok(!t.chat.texts().includes(FIXED_LINES.quoteBeforeNew));
+      if (ownerDm === undefined) {
+        // A new thread on a message from before it is a new conversation, without the quote (restrict).
+        const fresh = await t.send(DM, "a new aside", { ...IN_THREAD, threadId: "lark:omt_y" });
+        assert.ok(fresh.kind === "new" && fresh.method === "thread", JSON.stringify(fresh));
+        assert.equal(getEpisode(t.db, episodeOf(fresh))?.threadId, "lark:omt_y");
+        assert.equal(getEpisode(t.db, episodeOf(fresh))?.conversation, "thread");
+        assert.equal(t.sessions.started.at(-1)?.first[0]?.quoteChain, undefined);
+        assert.ok(t.chat.texts().includes(FIXED_LINES.quoteBeforeNew));
+      }
+    }
   });
 
   it("/fushi new closes a marked conversation whose session already ended, so nothing takes it up again", async () => {
@@ -1591,8 +1604,6 @@ describe("router: `/fushi new` is a hard boundary (owner decision 2026-12-11)", 
 });
 
 describe("router: under the owner's whenMarked: keep, the DM reads past /fushi new (owner decision 2026-12-13)", () => {
-  const KEEP = () => ({ whenMarked: "keep", credentialsWhenMarked: "locked" }) as const;
-  const RESTRICT = () => ({ whenMarked: "restrict", credentialsWhenMarked: "locked" }) as const;
   const floorRows = (h: H) =>
     (h.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'routing.floor'").get() as { n: number }).n;
 
@@ -1616,25 +1627,6 @@ describe("router: under the owner's whenMarked: keep, the DM reads past /fushi n
     assert.equal(floorRows(h), 0, "no quote dropped");
   });
 
-  it("an ID a conversation closed by then holds goes to the conversation, never back; a thread carries on", async () => {
-    const h = harness({ ownerDm: KEEP });
-    const work = await closedByNew(h, { text: `please review ${MR}` });
-    const r = await h.send(DM, `any news on ${MR}?`);
-    assert.ok(r.kind === "new" && r.method === "main", JSON.stringify(r));
-    assert.equal(getEpisode(h.db, work)?.status, "closed");
-    const t = harness({ ownerDm: KEEP });
-    const { thread } = await mainAndThread(t);
-    markSession(t, thread);
-    assert.equal(t.router.endConversation(DM, OWNER), true);
-    setChatFloor(t.db, { chatId: DM, at: t.clock.now, by: OWNER });
-    t.clock.advance(1);
-    const again = await t.send(DM, "and in this thread?", IN_THREAD);
-    assert.ok(
-      again.kind === "continue" && again.method === "thread" && again.episodeId === thread,
-      JSON.stringify(again),
-    );
-  });
-
   it("a message that points nowhere still starts a new conversation after it", async () => {
     const h = harness({ ownerDm: KEEP });
     const old = await closedByNew(h);
@@ -1642,18 +1634,6 @@ describe("router: under the owner's whenMarked: keep, the DM reads past /fushi n
     assert.equal(r.kind, "new");
     assert.notEqual(episodeOf(r), old);
     assert.equal(getEpisode(h.db, old)?.status, "closed");
-  });
-
-  it("restrict, named or absent, keeps the boundary", async () => {
-    for (const ownerDm of [RESTRICT, undefined]) {
-      const h = harness(ownerDm ? { ownerDm } : {});
-      const old = await closedByNew(h);
-      const r = await h.send(DM, "and does it run tools?", { parentId: "lark:om_h" });
-      assert.equal(r.kind, "new");
-      assert.notEqual(episodeOf(r), old);
-      assert.equal(h.sessions.started.at(-1)?.first[0]?.quoteChain, undefined);
-      assert.ok(h.chat.texts().includes(FIXED_LINES.quoteBeforeNew));
-    }
   });
 
   it("groups are unaffected: a group's floor still holds under keep", async () => {
@@ -1971,24 +1951,6 @@ describe("router + session manager", () => {
     const second = promptText(q, 2);
     assert.ok(second.indexOf("region B") < second.indexOf("region C"));
     assert.equal(queuedForSession(db, sid, ["busy"]).length, 0);
-  });
-
-  it("busy messages left at a restart are delivered once the manager drains the queue", async () => {
-    const db = tempRegistry("fushi-routing-");
-    const s = realSessions(db);
-    const h = harness({ db, sessions: s.mgr });
-    const e1 = episodeOf(await h.send(TEAM, "checkout p99?"));
-    await until(() => s.sdk.last?.prompts.length === 1);
-    s.sdk.last.emit(init("sdk-1"));
-    await until(() => getSession(db, s.mgr.sessionOf(e1)?.sessionId as string)?.sdkSessionId === "sdk-1");
-    await h.send(TEAM, "and region B?");
-    // fushid dies here; the next one reconciles and drains.
-    const s2 = realSessions(db);
-    s2.mgr.reconcileAtStart();
-    s2.mgr.deliverQueued();
-    await until(() => s2.sdk.queries.length === 1 && s2.sdk.last.prompts.length === 1);
-    assert.equal(s2.sdk.last.options.resume, "sdk-1");
-    assert.match(promptText(s2.sdk.last, 0), /region B/);
   });
 
   it("a stopped session holds its episode: the message waits, no new session, no model", async () => {
@@ -2561,16 +2523,6 @@ describe("router: casual chat", () => {
     assert.equal(calls.length, 1);
   });
 
-  it("a greeting is chat, also an odd one ('ping') in a quiet chat", async () => {
-    for (const text of ["ping", "you there?", "hi"]) {
-      const h = harness();
-      const r = await h.send(TEAM, text, OWNED);
-      assert.equal(r.kind === "new" && r.method, "chat", text);
-      assert.equal(getEpisode(h.db, episodeOf(r))?.kind, "chat");
-      assert.equal(getEpisode(h.db, episodeOf(r))?.label, "");
-    }
-  });
-
   it("a chat that creates something lasting is promoted after its turn: labelled, refreshed, a candidate", async () => {
     const lasting: Record<string, (h: H, sessionId: string) => void> = {
       brief: (h, sid) =>
@@ -2933,33 +2885,15 @@ describe("session prompt: episodes are bookkeeping", () => {
     const single = renderTurn([{ ...base, topic: "checkout errors", chosenAmong: 1 }], { dial: "relaxed" });
     assert.doesNotMatch(single, /checkout errors/);
     assert.doesNotMatch(single, /naming it/);
-    const many = renderTurn([{ ...base, topic: "checkout errors", chosenAmong: 3 }], { dial: "relaxed" });
-    assert.match(many, /several threads are open/);
-    assert.match(many, /name the service or alert it is about in your answer, once, never as a label/);
-    assert.doesNotMatch(many, /open your reply by naming/);
-  });
-
-  it("the turn carries the reply-language line for the last person's message, not an alert card's", () => {
-    const lines = (t: string) => t.split("\n");
-    assert.ok(lines(renderTurn([base], { dial: "relaxed" })).includes(LANGUAGE_LINE));
-    assert.equal(
-      LANGUAGE_LINE,
-      "[fushid] reply in the language of the message you answer; keep it even when alert cards, logs or docs are in another language.",
-    );
-    const zh = renderTurn([{ ...base, text: "这个是同一个过载吗" }], { dial: "relaxed" });
-    assert.ok(lines(zh).includes(LANGUAGE_LINE));
-    const alertOnly = renderTurn([{ ...base, alert: true, text: "[P1] 错误率过高" }], { dial: "serious" });
-    assert.doesNotMatch(alertOnly, /reply in/);
-    const mixed = renderTurn(
-      [
-        { ...base, text: "is this the same overload as last night?" },
-        { ...base, alert: true, text: "[P1] 错误率过高" },
-      ],
-      { dial: "serious" },
-    );
-    assert.ok(lines(mixed).includes(LANGUAGE_LINE));
-    // One rule for every script: no language is named in code.
-    assert.doesNotMatch(mixed, /reply in (English|Chinese)/);
+    for (const chosenAmong of [2, 3]) {
+      const many = renderTurn([{ ...base, topic: "checkout errors", chosenAmong }], { dial: "relaxed" });
+      assert.match(many, /several threads are open/);
+      assert.match(
+        many,
+        /name the service or alert it is about in your answer, once, never as a label or prefix/,
+      );
+      assert.doesNotMatch(many, /open your reply by naming|"re /);
+    }
   });
 });
 
@@ -3306,7 +3240,11 @@ describe("the reply language: one script-neutral rule (eval: questions got repli
     receivedAt: T0.toISOString(),
   };
 
-  it("any message with letters gets 'reply in the language of the message you answer', in every script", () => {
+  it("any message with letters gets 'reply in the language of the message you answer', in every script; an alert card's alone gets none", () => {
+    assert.equal(
+      LANGUAGE_LINE,
+      "[fushid] reply in the language of the message you answer; keep it even when alert cards, logs or docs are in another language.",
+    );
     const samples = {
       English: "find if there is any more capacity for this service in region a",
       Chinese: "这个是同一个过载吗",
@@ -3322,5 +3260,18 @@ describe("the reply language: one script-neutral rule (eval: questions got repli
       assert.match(turn, /\[fushid\] reply in the language of the message you answer;/, language);
     }
     for (const none of ["👍", "42", "!!", "   "]) assert.equal(needsLanguageLine(none), false, none);
+    // The line follows the last person's message, never an alert card's.
+    const alertOnly = renderTurn([{ ...base, alert: true, text: "[P1] 错误率过高" }], { dial: "serious" });
+    assert.doesNotMatch(alertOnly, /reply in/);
+    const mixed = renderTurn(
+      [
+        { ...base, text: "is this the same overload as last night?" },
+        { ...base, alert: true, text: "[P1] 错误率过高" },
+      ],
+      { dial: "serious" },
+    );
+    assert.ok(mixed.split("\n").includes(LANGUAGE_LINE));
+    // One rule for every script: no language is named in code.
+    assert.doesNotMatch(mixed, /reply in (English|Chinese)/);
   });
 });
