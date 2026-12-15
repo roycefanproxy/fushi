@@ -10,7 +10,7 @@ import { describe, it } from "node:test";
 import type { OutboundMessage } from "../src/core/adapter/contract.ts";
 import { checkOwnerTap, resolveOwnerCard, sendOwnerCard, sentCard } from "../src/core/adapter/owner-card.ts";
 import type { AuditEntry } from "../src/core/audit/index.ts";
-import { getCardToken } from "../src/core/registry/index.ts";
+import { getCardToken, useCardToken } from "../src/core/registry/index.ts";
 import { migratedRegistry } from "./support/registry.ts";
 
 const NOW = new Date("2026-12-01T09:00:00.000Z");
@@ -243,5 +243,62 @@ describe("resolveOwnerCard", () => {
     const t = getCardToken(d, m.token.nonce);
     assert.deepEqual([t?.choices, t?.expiresAt], [[], NOW.toISOString()]);
     assert.deepEqual(logs, ["refused", "boom"]);
+  });
+
+  it("expires existing unused tokens of the same purpose and refId, leaving used and other cards' tokens live", async () => {
+    const d = db();
+    const issue = async (purpose: "research" | "skills", refId: string, msgId: string) => {
+      let nonce = "";
+      const r = await sendOwnerCard({
+        db: d,
+        owner: {
+          sendCard: async (build) => {
+            nonce = (build("fake:dm") as { token: { nonce: string } }).token.nonce;
+            return { ok: true, sent: { chatId: "fake:dm", messageId: msgId } };
+          },
+        },
+        purpose,
+        refId,
+        choices: ["yes"],
+        now: () => NOW,
+        render: card,
+      });
+      assert.ok(r.ok);
+      return nonce;
+    };
+    const unused = await issue("research", "r1", "fake:m1");
+    const used = await issue("research", "r1", "fake:m1b");
+    assert.equal(useCardToken(d, used, "fake:owner", "yes", NOW), true);
+    const otherRef = await issue("research", "r2", "fake:m2");
+    const otherPurpose = await issue("skills", "r1", "fake:m3");
+
+    const usedExpiry = getCardToken(d, used)?.expiresAt;
+    const otherRefExpiry = getCardToken(d, otherRef)?.expiresAt;
+    const otherPurposeExpiry = getCardToken(d, otherPurpose)?.expiresAt;
+    const at = new Date(NOW.getTime() + 60_000);
+
+    await resolveOwnerCard({
+      db: d,
+      out: {
+        edit: async () => {
+          throw new Error("edit failed");
+        },
+      },
+      purpose: "research",
+      refId: "r1",
+      chatId: "fake:dm",
+      messageId: "fake:m1",
+      now: at,
+      render: card,
+      resolved: "Superseded",
+      outcome: "cancelled",
+      dmWith: "fake:owner",
+      log: () => {},
+    });
+
+    assert.equal(getCardToken(d, unused)?.expiresAt, at.toISOString());
+    assert.equal(getCardToken(d, used)?.expiresAt, usedExpiry);
+    assert.equal(getCardToken(d, otherRef)?.expiresAt, otherRefExpiry);
+    assert.equal(getCardToken(d, otherPurpose)?.expiresAt, otherPurposeExpiry);
   });
 });
