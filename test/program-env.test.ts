@@ -5,7 +5,7 @@
 // through, or tools spelling the program two ways, refuses the pack; a value the child's environment would
 // drop refuses the call; the runner's own variables always win; the version probe runs without them.
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -18,6 +18,7 @@ import { ToolFingerprints } from "../src/core/packs/index.ts";
 import { loadPacks } from "../src/core/packs/load.ts";
 import { openRegistry } from "../src/core/registry/index.ts";
 import { FUSHI_TOOLS } from "../src/core/sessions/profiles.ts";
+import { fakeSpawn } from "./support/fake-spawn.ts";
 import { HOMES } from "./support/homes.ts";
 import { acmeFiles, BUNDLED, IDENTIFIERS, tempPacks, writePack } from "./support/packs.ts";
 import { audits } from "./support/registry.ts";
@@ -360,7 +361,8 @@ describe("programs.<program>.env: calls and the probe", () => {
   const db = openRegistry(join(mkdtempSync(join(tmpdir(), "fushi-progenv-")), "registry", "fushi.sqlite"));
   /** Runs the command as it is; `env` stands for what a real sandbox sets (its proxy variables). */
   const sandbox = (env: Record<string, string> = {}) => passSandbox({ env });
-  const opts = (s: RunnerSandbox) => ({
+  const envSpawn = fakeSpawn(({ env }) => ({ stdout: JSON.stringify(env) }));
+  const opts = (s: RunnerSandbox, spawn = envSpawn) => ({
     repos: { repos: [] },
     secrets: new Map([["ACME_BOT_SECRET", "s3cret-value-123"]]),
     homes: HOMES,
@@ -369,13 +371,14 @@ describe("programs.<program>.env: calls and the probe", () => {
     actor: "session:t",
     baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tmpdir() },
     sandbox: s,
+    spawn,
   });
   const lastAudit = () => {
     const row = audits(db, "tool.call", "decision", "reason", "refs").at(-1);
     assert.ok(row);
     return { ...row, refs: JSON.parse(row.refs) as Record<string, unknown> };
   };
-  const printEnv = [process.execPath, "-e", "process.stdout.write(JSON.stringify(process.env))"];
+  const printEnv = ["fake-print-env"];
   /** A spec as the loader leaves it, values and all (the loader's checks don't apply to a hand-built one). */
   const tool = (programEnv?: Record<string, string>, command = printEnv): ToolSpec => ({
     ...ToolSpec.parse({
@@ -422,16 +425,15 @@ describe("programs.<program>.env: calls and the probe", () => {
   });
 
   it("a value the child's environment would drop refuses the call before it starts, audited", async () => {
-    const marker = join(mkdtempSync(join(tmpdir(), "fushi-progenv-ran-")), "ran");
-    const writes = [
-      process.execPath,
-      "-e",
-      `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "1")`,
-    ];
+    let spawned = 0;
+    const countSpawn = fakeSpawn(({ env }) => {
+      spawned++;
+      return { stdout: JSON.stringify(env) };
+    });
     const r = await runTool(
-      tool({ METRICS_CLI_NOTE: "x s3cret-value-123 y", METRICS_CLI_MODE: "a" }, writes),
+      tool({ METRICS_CLI_NOTE: "x s3cret-value-123 y", METRICS_CLI_MODE: "a" }),
       {},
-      opts(sandbox()),
+      opts(sandbox(), countSpawn),
     );
     assert.equal(r.outcome, "refused");
     assert.match(
@@ -442,11 +444,12 @@ describe("programs.<program>.env: calls and the probe", () => {
     const row = lastAudit();
     assert.equal(row.decision, "refused");
     assert.equal(row.refs.setEnv, undefined);
-    assert.equal(existsSync(marker), false, "the command never started");
+    assert.equal(spawned, 0, "the command never started");
     // A name that is a loaded secret's is dropped too.
-    const named = await runTool(tool({ ACME_BOT_SECRET: "fine" }), {}, opts(sandbox()));
+    const named = await runTool(tool({ ACME_BOT_SECRET: "fine" }), {}, opts(sandbox(), countSpawn));
     assert.equal(named.outcome, "refused");
     assert.match(named.reason ?? "", /ACME_BOT_SECRET \(a loaded secret's name\) would be dropped/);
+    assert.equal(spawned, 0);
   });
 
   it("the audit row names the fixed variables, never their values", async () => {
@@ -471,6 +474,9 @@ describe("programs.<program>.env: calls and the probe", () => {
       notify: () => {},
       path: () => `${bin}:/usr/bin:/bin`,
       sandbox: sandbox(),
+      spawn: fakeSpawn(({ env }) => ({
+        stdout: `metrics-cli version 1.2.${env.METRICS_CLI_SEEN ?? ""}\n`,
+      })),
     });
     const t = [{ ...tool({ METRICS_CLI_SEEN: "9" }), command: ["metrics-cli", "query"] }];
     const check = await fp.check({

@@ -5,7 +5,7 @@
 // docs and their class, the service index (build, rebuild when the commit moves, word-boundary matches,
 // lookups), the hints once per service per session, and what group sessions see.
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -31,13 +31,13 @@ import {
   valuesAt,
   visible,
 } from "../src/core/knowledge/index.ts";
-import { loadPacks, realSourceGit } from "../src/core/packs/index.ts";
-import { type Db, openRegistry } from "../src/core/registry/index.ts";
+import { loadPacks } from "../src/core/packs/index.ts";
+import type { Db } from "../src/core/registry/index.ts";
 import { FUSHI_TOOLS } from "../src/core/sessions/profiles.ts";
-import { git, TempRepo } from "./support/gitrepo.ts";
+import { type FakeRepo, FakeSourceGit } from "./support/fake-source-git.ts";
 import { LARK_ADAPTERS } from "./support/modules.ts";
 import { BUNDLED, IDENTIFIERS, tempPacks, writePack } from "./support/packs.ts";
-import { audits as auditRows } from "./support/registry.ts";
+import { audits as auditRows, migratedRegistry } from "./support/registry.ts";
 
 const NOW = new Date("2026-11-20T10:00:00Z");
 const OWNER = "lark:owner";
@@ -50,14 +50,12 @@ const ACL = aclSchema(LARK_ADAPTERS).parse({
 const owner: Viewer = { profile: "owner", chatId: DM, outsideMembers: false };
 const team: Viewer = { profile: "group", chatId: TEAM, handle: "checkout-team", outsideMembers: false };
 
-const gitPort = realSourceGit({ secrets: () => new Map(), readOnly: true });
-
 /** Points the repo's `origin/main` (as if fetched) at `commit`. */
-async function pushed(r: TempRepo, commit: string): Promise<void> {
-  await git(["update-ref", "refs/remotes/origin/main", commit], r.dir);
+function pushed(r: FakeRepo, commit: string): void {
+  r.updateRef("refs/remotes/origin/main", commit);
 }
 
-function repoOf(r: TempRepo, extra: Record<string, unknown> = {}): ResolvedRepo {
+function repoOf(r: FakeRepo, extra: Record<string, unknown> = {}): ResolvedRepo {
   const entry = RepoEntry.parse({
     id: "shop",
     gitDir: r.gitDir,
@@ -131,7 +129,8 @@ from: { repo: shop, paths: [docs/draft.md] }`),
 }
 
 interface World {
-  shop: TempRepo;
+  sgit: FakeSourceGit;
+  shop: FakeRepo;
   repo: ResolvedRepo;
   db: Db;
   load: ReturnType<typeof loadPacks>;
@@ -146,8 +145,9 @@ interface World {
 let seq = 0;
 /** A world; with `after`, the next fushid start of that one: its repo and registry, a fresh KnowledgeRefs. */
 async function world(o: { repo?: Record<string, unknown>; after?: World } = {}): Promise<World> {
-  const shop = o.after?.shop ?? (await TempRepo.create("fushi-kr-"));
-  if (!o.after) await pushed(shop, await shop.commit(SHOP, "first"));
+  const sgit = o.after?.sgit ?? new FakeSourceGit();
+  const shop = o.after?.shop ?? sgit.createRepo("shop");
+  if (!o.after) pushed(shop, shop.commit(SHOP, "first"));
   const repo = o.after?.repo ?? repoOf(shop, o.repo ?? {});
   const home = tempPacks();
   writePack(home, "acme", packFiles());
@@ -161,7 +161,7 @@ async function world(o: { repo?: Record<string, unknown>; after?: World } = {}):
     identifiers: IDENTIFIERS,
     now: () => NOW,
   });
-  const db = o.after?.db ?? openRegistry(join(mkdtempSync(join(tmpdir(), "fushi-kr-db-")), "r.sqlite"));
+  const db = o.after?.db ?? migratedRegistry(join(mkdtempSync(join(tmpdir(), "fushi-kr-db-")), "r.sqlite"));
   const audit = new AuditLog(db);
   const texts: string[] = [];
   const cards: World["cards"] = [];
@@ -170,7 +170,7 @@ async function world(o: { repo?: Record<string, unknown>; after?: World } = {}):
   const refs = new KnowledgeRefs({
     db,
     audit,
-    git: gitPort,
+    git: sgit,
     repos: () => [repo],
     checks: () => ({ secrets: ["hunter2-secret"], identifiers: IDENTIFIERS }),
     owner: {
@@ -203,7 +203,7 @@ async function world(o: { repo?: Record<string, unknown>; after?: World } = {}):
     refs,
   });
   await access.prepare();
-  return { shop, repo, db, load, refs, access, texts, cards, edits, lib: () => access.library() };
+  return { sgit, shop, repo, db, load, refs, access, texts, cards, edits, lib: () => access.library() };
 }
 
 const read = (w: World, doc: string, profile: "owner" | "group" = "owner") =>
@@ -238,11 +238,11 @@ describe("docs from a repo (§2.8)", () => {
 
   it("reads the remote-tracking default branch: never a local commit or an uncommitted edit", async () => {
     const w = await world();
-    const at = await readCommit(gitPort, w.repo);
-    assert.equal(at, await git(["rev-parse", "refs/remotes/origin/main"], w.shop.dir));
+    const at = await readCommit(w.sgit, w.repo);
+    assert.equal(at, await w.sgit.resolve(w.shop.gitDir, "refs/remotes/origin/main"));
     // A local commit not fetched from the remote, and a working-tree edit on top: neither is served.
-    await w.shop.commit({ "docs/regions.md": "# Regions\n\nLOCAL COMMIT\n" }, "local");
-    writeFileSync(join(w.shop.dir, "data/map.yaml"), "geo:\n  WORKTREE-EDIT: []\n");
+    w.shop.commit({ "docs/regions.md": "# Regions\n\nLOCAL COMMIT\n" }, "local");
+    w.shop.write({ "data/map.yaml": "geo:\n  WORKTREE-EDIT: []\n" });
     await w.access.prepare();
     const r = read(w, "acme/regions");
     assert.ok(r.text.includes("dc-east-1b"));
@@ -275,7 +275,7 @@ describe("docs from a repo (§2.8)", () => {
 
   it("a missing repo, a missing path or an untracked file: the doc is unavailable, the owner told once, the pack loads", async () => {
     const w = await world();
-    writeFileSync(join(w.shop.dir, "docs/draft.md"), "# Draft\n\nnot committed\n");
+    w.shop.write({ "docs/draft.md": "# Draft\n\nnot committed\n" });
     await w.access.prepare();
     assert.equal(w.load.refused.length, 0);
     for (const id of ["acme/gone", "acme/missing", "acme/draft"]) {
@@ -547,10 +547,11 @@ describe("the service index (§2.8)", () => {
   const services = { files: "services/**/service.{yaml,json}", name: "items[].id" };
 
   it("maps each name to the folder holding its file, at the read commit, and rebuilds when it moves", async () => {
-    const shop = await TempRepo.create("fushi-svc-");
-    await pushed(shop, await shop.commit(SHOP));
+    const sgit = new FakeSourceGit();
+    const shop = sgit.createRepo("shop");
+    pushed(shop, shop.commit(SHOP));
     const repo = repoOf(shop, { services });
-    const index = new ServiceIndex({ git: gitPort, repos: () => [repo], commitTtlMs: 0 });
+    const index = new ServiceIndex({ git: sgit, repos: () => [repo], commitTtlMs: 0 });
     await index.refresh(true);
     assert.deepEqual(
       index.entries("acme.svc.orders").map((e) => [e.repo, e.folder, e.agents]),
@@ -561,10 +562,10 @@ describe("the service index (§2.8)", () => {
     assert.equal(index.entries("payments-gateway").length, 1, "a name off the common prefix");
     assert.equal(index.entries("acme.svc.hidden").length, 0, "outside the glob");
     // A local commit isn't read; a fetched one is.
-    await shop.commit({ "services/cart/service.yaml": "items:\n  - id: acme.svc.cart\n" });
+    const c2 = shop.commit({ "services/cart/service.yaml": "items:\n  - id: acme.svc.cart\n" });
     await index.refresh(true);
     assert.equal(index.entries("acme.svc.cart").length, 0);
-    await pushed(shop, await git(["rev-parse", "HEAD"], shop.dir));
+    pushed(shop, c2);
     await index.refresh(true);
     assert.equal(index.entries("acme.svc.cart")[0]?.folder, "services/cart");
   });
@@ -577,15 +578,16 @@ describe("the service index (§2.8)", () => {
   });
 
   it("hints once per service per session, from messages and tool arguments; lookups by name and prefix", async () => {
-    const shop = await TempRepo.create("fushi-svc-");
-    await pushed(shop, await shop.commit(SHOP));
+    const sgit = new FakeSourceGit();
+    const shop = sgit.createRepo("shop");
+    pushed(shop, shop.commit(SHOP));
     const repo = repoOf(shop, {
       services,
       knowledge: [{ path: "knowledge/AGENTS.md", class: "group-safe" }, "knowledge/internal.md"],
     });
-    const index = new ServiceIndex({ git: gitPort, repos: () => [repo], commitTtlMs: 0 });
+    const index = new ServiceIndex({ git: sgit, repos: () => [repo], commitTtlMs: 0 });
     await index.refresh(true);
-    const db = openRegistry(join(mkdtempSync(join(tmpdir(), "fushi-svc-db-")), "r.sqlite"));
+    const db = migratedRegistry(join(mkdtempSync(join(tmpdir(), "fushi-svc-db-")), "r.sqlite"));
     const vis = new Map([
       ["repo/shop/knowledge/AGENTS", "group-safe"],
       ["repo/shop/knowledge/internal", "owner-only"],

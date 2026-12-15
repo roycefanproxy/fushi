@@ -4,7 +4,7 @@
 // The fixtures are the kernel's own lines, captured on macOS 26 (2026-12-10). The stream here is a fake `log`
 // (a node script), so this runs on every platform.
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -130,10 +130,10 @@ describe("denials: the kernel's tagged lines", () => {
 });
 
 /** sandboxd's violation report as `log stream --style ndjson` gives it: the kernel's line, then the report. */
-function report(denied: string, tag: string): string {
+function report(denied: string, tag: string, nonce = "0123456789ab"): string {
   return [
     `Sandbox: acme-cli(91713) deny(1) ${denied}`,
-    `fushi:0123456789ab ${tag}`,
+    `fushi:${nonce} ${tag}`,
     "Process:         acme-cli [91713]",
     "Path:            /opt/acme/lib/acme-cli/bin/acme-cli",
     "Load Address:    0",
@@ -149,7 +149,7 @@ function report(denied: string, tag: string): string {
     "Release Type:    User",
     "Report Version:  8",
     "",
-    `MetaData: {"operation":"${denied.split(" ")[0]}","message":"fushi:0123456789ab ${tag}","platform_binary":"no","process":"acme-cli","uid":501,"errno":1}`,
+    `MetaData: {"operation":"${denied.split(" ")[0]}","message":"fushi:${nonce} ${tag}","platform_binary":"no","process":"acme-cli","uid":501,"errno":1}`,
     "",
     "Failed to symbolicate: NULL symbolicator",
   ].join("\n");
@@ -210,27 +210,48 @@ describe("denials: the profile's tags", () => {
 
 /**
  * A fake `log`: prints the header (unless told not to), then the records in `early` at once and those in
- * `lines` after `delayMs`, then waits.
+ * `lines` after `delayMs`, then waits. Runs as `/bin/sh` (fast startup, immediate SIGTERM exit).
  */
 function fakeLog(o: { header?: boolean; lines?: string[]; early?: string[]; delayMs?: number } = {}): {
   path: string;
-  pidFile: string;
 } {
   const dir = mkdtempSync(join(tmpdir(), "fushi-fake-log-"));
   const path = join(dir, "log");
-  const pidFile = join(dir, "pid");
-  writeFileSync(
-    path,
-    `#!${process.execPath}
-require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
-${o.header === false ? "" : `process.stdout.write('Filtering the log data using "x"\\n');`}
-for (const l of ${JSON.stringify(o.early ?? [])}) process.stdout.write(l + "\\n");
-setTimeout(() => { for (const l of ${JSON.stringify(o.lines ?? [])}) process.stdout.write(l + "\\n"); }, ${o.delayMs ?? 0});
-setInterval(() => {}, 1000);
-`,
-  );
+  const earlyFile = join(dir, "early.txt");
+  const linesFile = join(dir, "lines.txt");
+  const script = ["#!/bin/sh"];
+  if (o.header !== false) script.push(`printf '%s\\n' 'Filtering the log data using "x"'`);
+  if (o.early && o.early.length > 0) {
+    writeFileSync(earlyFile, `${o.early.join("\n")}\n`);
+    script.push(`cat "${earlyFile}"`);
+  }
+  if (o.lines && o.lines.length > 0) {
+    writeFileSync(linesFile, `${o.lines.join("\n")}\n`);
+    if (o.delayMs && o.delayMs > 0) script.push(`sleep ${(o.delayMs / 1000).toFixed(3)}`);
+    script.push(`cat "${linesFile}"`);
+  }
+  script.push("exec sleep 60");
+  writeFileSync(path, `${script.join("\n")}\n`);
   chmodSync(path, 0o755);
-  return { path, pidFile };
+  return { path };
+}
+
+/** Records the pid `openDenialStream` spawned as soon as `spawnStreaming` returns (no pid-file race). */
+function pidRecorder() {
+  let pid: number | undefined;
+  return {
+    pid: () => {
+      assert.ok(pid !== undefined, "expected openDenialStream to spawn a child");
+      return pid;
+    },
+    record: {
+      id: "0123456789abcdef",
+      add: (p: number) => {
+        pid = p;
+      },
+      remove: () => {},
+    },
+  };
 }
 
 describe("denials: a diagnosis's own stream", () => {
@@ -247,25 +268,29 @@ describe("denials: a diagnosis's own stream", () => {
         record(line("ba9876543210", 8)),
         record(line("0123456789ab", 77), { processID: 77, senderImagePath: "/tmp/other" }),
         record(line("cccccccccccc")),
+        // A sentinel line delivered last so we wait for the whole batch without a fixed sleep.
+        sandboxdRecord(report("process-exec* /usr/bin/security", "keychain", "dddddddddddd")),
       ],
-      delayMs: 300,
+      delayMs: 100,
     });
-    const s = await openDenialStream({ log: log.path, platform: "darwin" })();
+    const rec = pidRecorder();
+    const s = await openDenialStream({ log: log.path, platform: "darwin", record: rec.record })();
     assert.ok(!("unavailable" in s));
     try {
       s.expect("0123456789ab");
-      await new Promise((r) => setTimeout(r, 150));
-      await waitUntil(() => s.take("0123456789ab").length > 0, 3_000);
-      await new Promise((r) => setTimeout(r, 200));
+      s.expect("dddddddddddd");
+      await waitUntil(() => s.take("dddddddddddd").length > 0, 3_000);
       assert.deepEqual(s.take("0123456789ab"), [
         { nonce: "0123456789ab", tag: "keychain", op: "mach-lookup", target: "com.apple.SecurityServer" },
+      ]);
+      assert.deepEqual(s.take("dddddddddddd"), [
+        { nonce: "dddddddddddd", tag: "keychain", op: "process-exec*", target: "/usr/bin/security" },
       ]);
       assert.deepEqual(s.take("ba9876543210"), []);
       // A nonce expected only now gets nothing of what came before.
       s.expect("cccccccccccc");
       assert.deepEqual(s.take("cccccccccccc"), []);
-      await waitUntil(() => existsSync(log.pidFile), 3_000);
-      const pid = Number(readFileSync(log.pidFile, "utf8"));
+      const pid = rec.pid();
       assert.ok(alive(pid));
       s.close();
       await waitUntil(() => !alive(pid), 3_000);
@@ -276,27 +301,28 @@ describe("denials: a diagnosis's own stream", () => {
 
   it("no header in time, or not macOS: unavailable, and nothing left running", async () => {
     const log = fakeLog({ header: false });
+    const rec = pidRecorder();
     const t0 = Date.now();
-    const s = await openDenialStream({ log: log.path, platform: "darwin" })();
+    const s = await openDenialStream({ log: log.path, platform: "darwin", record: rec.record })(
+      undefined,
+      150,
+    );
     assert.ok("unavailable" in s);
     assert.match(s.unavailable, /no header/);
-    assert.ok(Date.now() - t0 < 6000);
-    await waitUntil(() => existsSync(log.pidFile), 3_000);
-    const pid = Number(readFileSync(log.pidFile, "utf8"));
-    await waitUntil(() => !alive(pid), 3_000);
+    assert.ok(Date.now() - t0 < 2000);
+    await waitUntil(() => !alive(rec.pid()), 3_000);
     const linux = await openDenialStream({ log: log.path, platform: "linux" })();
     assert.ok("unavailable" in linux);
   });
 
   it("an aborted diagnosis stops its stream", async () => {
     const log = fakeLog();
+    const rec = pidRecorder();
     const stop = new AbortController();
-    const s = await openDenialStream({ log: log.path, platform: "darwin" })(stop.signal);
+    const s = await openDenialStream({ log: log.path, platform: "darwin", record: rec.record })(stop.signal);
     assert.ok(!("unavailable" in s));
-    await waitUntil(() => existsSync(log.pidFile), 3_000);
-    const pid = Number(readFileSync(log.pidFile, "utf8"));
     stop.abort();
-    await waitUntil(() => !alive(pid), 3_000);
+    await waitUntil(() => !alive(rec.pid()), 3_000);
   });
 });
 
@@ -313,8 +339,15 @@ describe("denials: a watched call's own reader (tool health, owner decision 2026
     hosts: ["api.acme.example"],
     writable: ["~/.acme-docs"],
   });
-  /** `attachMs`: a slow machine's fake `log` (a node script) may take long to start; the bound has its own test. */
-  const health = (log: string, attachMs = 15_000) => {
+  /** `attachMs`: a slow machine's fake `log` may take a moment to start; the bound has its own test. */
+  const health = (
+    log: string,
+    attachMs = 15_000,
+    o: {
+      record?: ReturnType<typeof pidRecorder>["record"];
+      openStream?: ConstructorParameters<typeof ToolHealth>[0]["openStream"];
+    } = {},
+  ) => {
     const db = migratedRegistry(join(mkdtempSync(join(tmpdir(), "fushi-watch-")), "r.sqlite"));
     return new ToolHealth({
       db,
@@ -328,29 +361,34 @@ describe("denials: a watched call's own reader (tool health, owner decision 2026
       run: async () => {
         throw new Error("a watched call is never re-run");
       },
-      openStream: openDenialStream({ log, platform: "darwin" }),
+      openStream:
+        o.openStream ??
+        openDenialStream({ log, platform: "darwin", ...(o.record ? { record: o.record } : {}) }),
       captureCalls: () => true,
       callAttachMs: attachMs,
       stopped: () => false,
     });
   };
-  const pidOf = async (log: { pidFile: string }) => {
-    await waitUntil(() => existsSync(log.pidFile), 3_000);
-    return Number(readFileSync(log.pidFile, "utf8"));
-  };
 
   it("a call whose only line is sandboxd's report (a program's first denial) gets FUSHI's words naming keychain: true", async () => {
-    const log = fakeLog({
-      lines: [sandboxdRecord(report("process-exec* /usr/bin/security", "keychain"))],
-      delayMs: 100,
+    const line = sandboxdRecord(report("process-exec* /usr/bin/security", "keychain"));
+    const expected = new Set<string>();
+    const h = health("", 15_000, {
+      openStream: async () => ({
+        expect: (nonce) => expected.add(nonce),
+        take: (nonce) => {
+          if (!expected.has(nonce)) return [];
+          const d = denialOfRecord(line);
+          return d && d.nonce === nonce ? [d] : [];
+        },
+        close: () => {},
+      }),
     });
-    const h = health(log.path);
     const watch = await h.watchCall(blind, new AbortController().signal);
     assert.ok(watch);
     let captured: Awaited<ReturnType<typeof watch.finish>>;
     try {
       watch.tagged("0123456789ab");
-      await new Promise((r) => setTimeout(r, 400));
       captured = await watch.finish("failed");
     } finally {
       watch.close();
@@ -383,52 +421,53 @@ describe("denials: a watched call's own reader (tool health, owner decision 2026
 
   it("the reader stops with the call", async () => {
     const log = fakeLog();
-    const watch = await health(log.path).watchCall(blind, new AbortController().signal);
+    const rec = pidRecorder();
+    const watch = await health(log.path, 15_000, { record: rec.record }).watchCall(
+      blind,
+      new AbortController().signal,
+    );
     assert.ok(watch);
-    const pid = await pidOf(log);
-    assert.ok(alive(pid));
+    assert.ok(alive(rec.pid()));
     await watch.finish("failed");
     watch.close();
-    await waitUntil(() => !alive(pid), 3_000);
+    await waitUntil(() => !alive(rec.pid()), 3_000);
   });
 
   it("a stopped call (its turn's signal, as a session stop or the kill switch sends) and the kill switch's stop hook both stop it", async () => {
     const log = fakeLog();
+    const rec = pidRecorder();
     const stop = new AbortController();
-    const watch = await health(log.path).watchCall(blind, stop.signal);
+    const watch = await health(log.path, 15_000, { record: rec.record }).watchCall(blind, stop.signal);
     assert.ok(watch);
-    const pid = await pidOf(log);
     stop.abort();
-    await waitUntil(() => !alive(pid), 3_000);
+    await waitUntil(() => !alive(rec.pid()), 3_000);
     watch.close();
 
     const log2 = fakeLog();
-    const h = health(log2.path);
+    const rec2 = pidRecorder();
+    const h = health(log2.path, 15_000, { record: rec2.record });
     const watch2 = await h.watchCall(blind, new AbortController().signal);
     assert.ok(watch2);
-    const pid2 = await pidOf(log2);
     h.interrupt();
-    await waitUntil(() => !alive(pid2), 3_000);
+    await waitUntil(() => !alive(rec2.pid()), 3_000);
     watch2.close();
   });
 
   it("a reader with no header within the bound: the call runs without one, nothing is left running, doctor counts it", async () => {
+    assert.equal(CALL_ATTACH_MS, 750);
+    const bound = 150;
     const log = fakeLog({ header: false });
-    const h = health(log.path, CALL_ATTACH_MS);
+    const rec = pidRecorder();
+    const h = health(log.path, bound, { record: rec.record });
     const t0 = Date.now();
     const watch = await h.watchCall(blind, new AbortController().signal);
     const waited = Date.now() - t0;
     assert.equal(watch, undefined);
     // Not held up past the bound (a busy machine's timers run a little late).
-    assert.ok(waited >= CALL_ATTACH_MS && waited < CALL_ATTACH_MS + 5000, `${waited} ms`);
+    assert.ok(waited >= bound - 5 && waited < bound + 5000, `${waited} ms`);
     assert.equal(h.captureReport().missed, 1);
     assert.match(h.captureReport().lastMiss?.why ?? "", /no header/);
-    // Nothing left running: stopped before it even started (no pid written), or killed since.
-    await new Promise((r) => setTimeout(r, 1500));
-    if (existsSync(log.pidFile)) {
-      const pid = Number(readFileSync(log.pidFile, "utf8"));
-      await waitUntil(() => !alive(pid), 3_000);
-    }
+    await waitUntil(() => !alive(rec.pid()), 3_000);
   });
 });
 
@@ -468,9 +507,9 @@ describe("denials: readers a hard-killed fushid left", () => {
     const log = fakeLog();
     const s = await openDenialStream({ log: log.path, platform: "darwin", record: a })();
     assert.ok(!("unavailable" in s));
-    await waitUntil(() => existsSync(log.pidFile), 3_000);
-    const pid = Number(readFileSync(log.pidFile, "utf8"));
-    assert.ok(a.recorded().has(pid));
+    const [pid] = [...a.recorded()];
+    assert.ok(pid !== undefined);
+    assert.ok(alive(pid));
     s.close();
     await waitUntil(() => !alive(pid) && !a.recorded().has(pid), 3_000);
   });

@@ -18,6 +18,7 @@ import { runProbe } from "../manifests/run.ts";
 import type { RunnerSandbox } from "../manifests/sandbox.ts";
 import type { ToolSpec } from "../manifests/schema.ts";
 import { CHANGE_WARN_DAYS, changeWords, parseRange, satisfies, versionOf } from "../manifests/versions.ts";
+import type { SpawnOptions, SpawnResult } from "../process/spawn.ts";
 import { type Db, fingerprint, recordFingerprint, type ToolFingerprint } from "../registry/index.ts";
 import type { Secrets } from "../secrets/file.ts";
 import { Serial } from "../util/serial.ts";
@@ -115,6 +116,8 @@ export interface ToolFingerprintsOptions {
   log?: (message: string) => void;
   /** How long a probe may run; default PROBE_TIMEOUT_MS. */
   probeTimeoutMs?: number;
+  /** Tests only: replaces the probe's child process spawn. */
+  spawn?: (argv: readonly string[], options: SpawnOptions) => Promise<SpawnResult>;
 }
 
 /** What a pack load gives the check. */
@@ -427,6 +430,7 @@ export class ToolFingerprints {
         baseEnv: { ...process.env, PATH: this.#path() ?? "" },
         killGraceMs: 500,
         ...(this.#o.sandbox ? { sandbox: this.#o.sandbox } : {}),
+        ...(this.#o.spawn ? { spawn: this.#o.spawn } : {}),
       });
     } catch (err) {
       return { error: `${shown} failed: ${(err as Error).message}` };

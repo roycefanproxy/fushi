@@ -3,7 +3,7 @@
 // change, writes an audit row, and `fushi doctor` warns for a week; a pack's `programs` entry sets the probe's
 // arguments and the versions its tools expect. Nothing is blocked.
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,12 +16,12 @@ import { parseToolsYaml, type ToolSpec } from "../src/core/manifests/schema.ts";
 import { parseRange, satisfies, versionOf } from "../src/core/manifests/versions.ts";
 import { type ProgramSetting, type ProgramSource, ToolFingerprints } from "../src/core/packs/index.ts";
 import { loadPacks } from "../src/core/packs/load.ts";
-import { openRegistry } from "../src/core/registry/index.ts";
 import { FUSHI_TOOLS } from "../src/core/sessions/profiles.ts";
 import { daemonStatus, programCheck } from "../src/daemon/status.ts";
+import { type FakeSpawnReply, fakeSpawn } from "./support/fake-spawn.ts";
 import { HOMES } from "./support/homes.ts";
 import { acmeFiles, BUNDLED, IDENTIFIERS, tempPacks, writePack } from "./support/packs.ts";
-import { audits } from "./support/registry.ts";
+import { audits, migratedRegistry } from "./support/registry.ts";
 import { passSandbox } from "./support/runner-sandbox.ts";
 import { NO_LOOPBACK, NO_REAL_SANDBOX } from "./support/sandbox.ts";
 
@@ -42,10 +42,19 @@ function world() {
   const root = mkdtempSync(join(tmpdir(), "fushi-drift-"));
   const bin = join(root, "bin");
   mkdirSync(bin);
-  const db = openRegistry(join(root, "registry", "fushi.sqlite"));
+  const db = migratedRegistry(join(root, "registry", "fushi.sqlite"));
   const audit = new AuditLog(db, { secretValues: () => [] });
   const notes: string[] = [];
   const clock = { now: new Date("2026-12-01T09:00:00Z") };
+  const versions = new Map<string, string>();
+  const handlers = new Map<string, (argv: readonly string[]) => FakeSpawnReply>();
+  const spawn = fakeSpawn(({ argv }) => {
+    const name = argv[0] ?? "";
+    const custom = handlers.get(name);
+    if (custom) return custom(argv);
+    const v = versions.get(name);
+    return v !== undefined ? { stdout: `${v}\n` } : { exitCode: 127, stderr: `not found: ${name}\n` };
+  });
   const fingerprints = (o: { timeoutMs?: number } = {}) =>
     new ToolFingerprints({
       db,
@@ -57,24 +66,36 @@ function world() {
       path: () => `${bin}:/usr/bin:/bin`,
       now: () => clock.now,
       sandbox: passThrough,
+      spawn,
       ...(o.timeoutMs ? { probeTimeoutMs: o.timeoutMs } : {}),
     });
-  /** A CLI in `bin` whose version is the content of `<root>/<name>.version` (its file stays the same). */
-  const cli = (name: string, version: string, body = `cat "${root}/${name}.version"`) => {
-    writeFileSync(join(root, `${name}.version`), `${version}\n`);
+  /**
+   * A real executable file in `bin` (so PATH resolution and sha256 hashing are real) whose version probe is
+   * answered by `spawn` (or `body`, for the real-sandbox [mac] test).
+   */
+  const cli = (
+    name: string,
+    version: string,
+    bodyOrHandler?: string | ((argv: readonly string[]) => FakeSpawnReply),
+  ) => {
+    versions.set(name, version);
+    if (typeof bodyOrHandler === "function") handlers.set(name, bodyOrHandler);
+    else handlers.delete(name);
     const file = join(bin, name);
+    const body = typeof bodyOrHandler === "string" ? bodyOrHandler : `echo ${JSON.stringify(version)}`;
     writeFileSync(file, `#!/bin/sh\n${body}\n`);
     chmodSync(file, 0o755);
     return file;
   };
-  const setVersion = (name: string, version: string) =>
-    writeFileSync(join(root, `${name}.version`), `${version}\n`);
+  const setVersion = (name: string, version: string) => {
+    versions.set(name, version);
+  };
   const rows = () =>
     audits(db, "tools.fingerprint", "decision", "refs").map((r) => ({
       decision: r.decision,
       refs: JSON.parse(r.refs) as Record<string, unknown>,
     }));
-  return { root, bin, db, notes, clock, fingerprints, cli, setVersion, rows };
+  return { root, bin, db, notes, clock, spawn, fingerprints, cli, setVersion, rows };
 }
 
 describe("CLI version drift: records, notices and doctor", () => {
@@ -129,6 +150,7 @@ describe("CLI version drift: records, notices and doctor", () => {
       notify: () => {},
       path: () => `${w.bin}:/usr/bin:/bin`,
       sandbox: recording,
+      spawn: w.spawn,
     });
     await fp.check({ tools: tools(tool("metric_query", ["metrics-cli", "query"])) });
     assert.equal(asked.length, 1);
@@ -163,6 +185,7 @@ describe("CLI version drift: records, notices and doctor", () => {
       notify: () => {},
       path: () => `${w.bin}:/usr/bin:/bin`,
       sandbox: recording,
+      spawn: w.spawn,
     });
     const a = `${tool("gh_pr", ["gh", "pr"])}    credentials: [~/.config/gh/hosts.yml]\n    writable: [~/.cache/gh]\n`;
     const b = `${tool("gh_api", ["gh", "api"])}    credentials: [~/.config/gh/hosts.yml, ~/.netrc]\n`;
@@ -237,10 +260,10 @@ describe("CLI version drift: records, notices and doctor", () => {
 
   it("the pack's versionArgs replace --version", async () => {
     const w = world();
-    w.cli(
-      "metrics-cli",
-      "",
-      'if [ "$1" = version ] && [ "$2" = --short ]; then echo 3.0.0; else echo "unknown flag $1" >&2; exit 2; fi',
+    w.cli("metrics-cli", "", (argv) =>
+      argv[1] === "version" && argv[2] === "--short"
+        ? { stdout: "3.0.0\n" }
+        : { stderr: `unknown flag ${argv[1] ?? ""}\n`, exitCode: 2 },
     );
     const t = tools(tool("metric_query", ["metrics-cli", "query"]));
     const plain = await w.fingerprints().check({ tools: t });
@@ -312,15 +335,13 @@ describe("CLI version drift: records, notices and doctor", () => {
 
   it("a probe that times out keeps the recorded version and tells nothing", async () => {
     const w = world();
-    w.cli("metrics-cli", "2.3.1", `[ -f "${w.root}/slow" ] && sleep 10\ncat "${w.root}/metrics-cli.version"`);
+    let hanging = false;
+    w.cli("metrics-cli", "2.3.1", () => (hanging ? { timedOut: true } : { stdout: "2.3.1\n" }));
     const t = tools(tool("metric_query", ["metrics-cli", "query"]));
-    // The first run of a new file can be slow on macOS (it is checked once): the default timeout.
     const first = (await w.fingerprints().check({ tools: t })).programs[0];
     assert.equal(first?.version, "2.3.1", first?.versionError ?? "");
-    writeFileSync(join(w.root, "slow"), "");
-    const started = Date.now();
+    hanging = true;
     const slow = await w.fingerprints({ timeoutMs: 1000 }).check({ tools: t });
-    assert.ok(Date.now() - started < 6000, "killed at its timeout");
     assert.equal(slow.programs[0]?.version, "2.3.1");
     assert.equal(slow.programs[0]?.versionError, "metrics-cli --version timed out after 1000 ms");
     assert.equal(slow.changes.length, 0);
@@ -329,7 +350,7 @@ describe("CLI version drift: records, notices and doctor", () => {
       w.rows().map((r) => r.decision),
       ["recorded"],
     );
-    rmSync(join(w.root, "slow"));
+    hanging = false;
   });
 
   it("a version outside the pack's expected range is a doctor warning, and the notice says so", async () => {

@@ -293,6 +293,8 @@ export interface TarEntry {
   type?: "file" | "dir" | "symlink" | "hardlink" | "fifo";
   content?: string;
   link?: string;
+  /** Octal file mode (default 0o755 for dirs, 0o644 for files). */
+  mode?: number;
 }
 
 /** A plain ustar archive of `entries`, for archives GitHub would never send. */
@@ -305,7 +307,7 @@ export function makeTar(entries: readonly TarEntry[]): Buffer {
     const put = (off: number, len: number, v: string) => h.write(v.slice(0, len), off, len, "utf8");
     const oct = (n: number, len: number) => `${n.toString(8).padStart(len - 1, "0")}\0`;
     put(0, 100, e.name);
-    put(100, 8, oct(e.type === "dir" ? 0o755 : 0o644, 8));
+    put(100, 8, oct(e.mode ?? (e.type === "dir" ? 0o755 : 0o644), 8));
     put(108, 8, oct(0, 8));
     put(116, 8, oct(0, 8));
     put(124, 12, oct(body.length, 12));

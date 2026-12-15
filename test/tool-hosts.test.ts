@@ -25,6 +25,7 @@ import {
 import { getSession } from "../src/core/registry/index.ts";
 import { mcpName } from "../src/core/sessions/profiles.ts";
 import { daemonStatus, toolHostCheck } from "../src/daemon/status.ts";
+import { fakeSpawn } from "./support/fake-spawn.ts";
 import { HOMES } from "./support/homes.ts";
 import { migratedRegistry } from "./support/registry.ts";
 import { passSandbox } from "./support/runner-sandbox.ts";
@@ -82,20 +83,25 @@ const tool = (over: Record<string, unknown>): ToolSpec =>
     ...over,
   });
 
-/** Runs forever: the runner's timeout kills it. */
-const HANG = [process.execPath, "-e", "setInterval(Object, 1000)"];
+/** Commands answered by `spawn` below (no child process started). */
+const HANG = ["fake-host-tool", "hang"];
 /** Exits 1 with Go's wording for a failed name lookup. */
-const NO_SUCH_HOST = [
-  process.execPath,
-  "-e",
-  "process.stderr.write('dial tcp: lookup api.one.test: no such host\\n'); process.exit(1)",
-];
+const NO_SUCH_HOST = ["fake-host-tool", "no-such-host"];
 /** Exits 2 for a bad flag: the tool's own failure, nothing about the network. */
-const BAD_FLAG = [
-  process.execPath,
-  "-e",
-  "process.stderr.write('unknown flag: --bogus\\n'); process.exit(2)",
-];
+const BAD_FLAG = ["fake-host-tool", "bad-flag"];
+
+const spawn = fakeSpawn(({ argv }) => {
+  switch (argv[1]) {
+    case "hang":
+      return { timedOut: true };
+    case "no-such-host":
+      return { stderr: "dial tcp: lookup api.one.test: no such host\n", exitCode: 1 };
+    case "bad-flag":
+      return { stderr: "unknown flag: --bogus\n", exitCode: 2 };
+    default:
+      return { exitCode: 0 };
+  }
+});
 
 function options(over: Partial<RunOptions> = {}): RunOptions & { db: ReturnType<typeof migratedRegistry> } {
   const db = migratedRegistry(join(mkdtempSync(join(tmpdir(), "fushi-toolhosts-")), "registry.db"));
@@ -109,6 +115,7 @@ function options(over: Partial<RunOptions> = {}): RunOptions & { db: ReturnType<
     actor: "session:test",
     baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tmpdir(), LANG: "C" },
     sandbox: OPEN,
+    spawn,
     killGraceMs: 100,
     ...over,
   };
@@ -442,8 +449,8 @@ describe("taint: the line is fushid's, so it marks no session", () => {
       userLevel: () => true,
       extra: {
         reachability: r,
-        // The real runner in a pass-through sandbox, with the manager's options (its `reachability`).
-        runTool: (spec, args, o) => runTool(spec, args, { ...o, sandbox: OPEN, killGraceMs: 100 }),
+        // The real runner in a pass-through sandbox with the spawn seam, and the manager's `reachability`.
+        runTool: (spec, args, o) => runTool(spec, args, { ...o, sandbox: OPEN, spawn, killGraceMs: 100 }),
       },
     });
     const { q, sid } = await started(h, "e1", dm("is checkout's error rate up this week?"));

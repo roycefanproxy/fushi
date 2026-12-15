@@ -19,6 +19,7 @@ import {
 import { type RunRecord, runTool } from "../src/core/manifests/run.ts";
 import { OutputSpec, parseToolsYaml, ToolSpec } from "../src/core/manifests/schema.ts";
 import { openRegistry } from "../src/core/registry/index.ts";
+import { type FakeSpawnReply, fakeSpawn } from "./support/fake-spawn.ts";
 import { HOMES } from "./support/homes.ts";
 import { audits } from "./support/registry.ts";
 import { passSandbox } from "./support/runner-sandbox.ts";
@@ -391,15 +392,42 @@ describe("skills and packs 7: the runner passes only the reduction", () => {
   });
 
   it("a failing or non-JSON run passes nothing: no stdout, no stderr in the reason", async () => {
+    const fakeTool = parseToolsYaml(`tools:
+  - name: acme_logs_signatures
+    description: Log signatures.
+    command: [fake-reduce]
+    timeoutMs: 20000
+    cap: { bytes: 4000, lines: 40 }
+    dataClass: aggregate
+    profiles: [owner, group]
+    okExitCodes: [0]
+    output: { reduce: log_signatures, messagePath: msg }
+`).tools[0] as ToolSpec;
     const r = await runTool(
-      tool("console.log('raw user 7301234567890123'); console.error('raw err 7301234567890123')"),
+      fakeTool,
       {},
-      opts,
+      {
+        ...opts,
+        sandbox: passSandbox(),
+        spawn: fakeSpawn(() => ({
+          stdout: "raw user 7301234567890123\n",
+          stderr: "raw err 7301234567890123\n",
+          exitCode: 0,
+        })),
+      },
     );
     assert.equal(r.outcome, "failed");
     assert.equal(r.text, "");
     assert.doesNotMatch(r.reason ?? "", /7301234567890123/);
-    const f = await runTool(tool("console.error('line 7301234567890123'); process.exit(3)"), {}, opts);
+    const f = await runTool(
+      fakeTool,
+      {},
+      {
+        ...opts,
+        sandbox: passSandbox(),
+        spawn: fakeSpawn(() => ({ stderr: "line 7301234567890123\n", exitCode: 3 })),
+      },
+    );
     assert.equal(f.outcome, "failed");
     assert.equal(f.text, "");
     assert.doesNotMatch(f.reason ?? "", /7301234567890123/);
@@ -579,6 +607,13 @@ describe("timeseries_summary", () => {
 describe("timeseries_summary through the runner", () => {
   const db = openRegistry(join(mkdtempSync(join(tmpdir(), "fushi-series-")), "registry", "fushi.sqlite"));
   const passThrough = passSandbox();
+  const T0 = Date.UTC(2026, 10, 30, 10, 0, 0) / 1000;
+  const out = Array.from({ length: 30 }, (_, k) => ({
+    metric: "queue.depth",
+    tags: { shard: `s${k}` },
+    dps: Object.fromEntries(Array.from({ length: 240 }, (_, i) => [String(T0 + 30 * i), k + (i % 5)])),
+  }));
+  const rawOut = JSON.stringify(out);
   const opts = {
     repos: { repos: [] },
     secrets: new Map<string, string>(),
@@ -588,23 +623,15 @@ describe("timeseries_summary through the runner", () => {
     actor: "session:t",
     baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tmpdir() },
     sandbox: passThrough,
+    spawn: fakeSpawn(() => ({ stdout: rawOut })),
   };
-  const dir = mkdtempSync(join(tmpdir(), "fushi-series-scripts-"));
-  const T0 = Date.UTC(2026, 10, 30, 10, 0, 0) / 1000;
-  const out = Array.from({ length: 30 }, (_, k) => ({
-    metric: "queue.depth",
-    tags: { shard: `s${k}` },
-    dps: Object.fromEntries(Array.from({ length: 240 }, (_, i) => [String(T0 + 30 * i), k + (i % 5)])),
-  }));
-  const file = join(dir, "series.js");
-  writeFileSync(file, `process.stdout.write(${JSON.stringify(JSON.stringify(out))});`);
   const tool = parseToolsYaml(`tools:
   - name: queue_depth
     description: Queue depth by shard.
     args:
       top: { type: int, min: 1, max: 100, optional: true, default: 30 }
       raw: { type: enum, values: [yes, no], optional: true, default: no }
-    command: [${JSON.stringify(process.execPath)}, ${JSON.stringify(file)}, "--top={top}"]
+    command: [fake-series, "--top={top}"]
     timeoutMs: 20000
     cap: { bytes: 65536, lines: 200 }
     dataClass: aggregate
@@ -697,6 +724,7 @@ describe("output.errorPath: a failed call's error", () => {
       join(mkdtempSync(join(tmpdir(), "fushi-errorpath-")), "registry", "fushi.sqlite"),
     );
     const records: RunRecord[] = [];
+    const replies = new Map<string, FakeSpawnReply>();
     const opts = {
       repos: { repos: [] },
       secrets: new Map<string, string>(),
@@ -706,21 +734,22 @@ describe("output.errorPath: a failed call's error", () => {
       actor: "session:t",
       baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tmpdir() },
       sandbox: passSandbox(),
+      spawn: fakeSpawn(({ argv }) => {
+        const reply = replies.get(argv[1] ?? "");
+        if (!reply) throw new Error(`unexpected fake-errorpath command: ${argv.join(" ")}`);
+        return reply;
+      }),
       record: (r: RunRecord) => records.push(r),
     };
-    const dir = mkdtempSync(join(tmpdir(), "fushi-errorpath-scripts-"));
     let n = 0;
     /** A tool whose command prints `stdout`, writes a raw line to stderr and exits `code`. */
     const tool = (output: string, stdout: string, code = 1) => {
-      const file = join(dir, `e${++n}.js`);
-      writeFileSync(
-        file,
-        `process.stdout.write(${JSON.stringify(stdout)}); process.stderr.write("stderr raw 7301234567890123\\n"); process.exitCode = ${code};`,
-      );
+      const key = `e${++n}`;
+      replies.set(key, { stdout, stderr: "stderr raw 7301234567890123\n", exitCode: code });
       return parseToolsYaml(`tools:
   - name: acme_query
     description: A query.
-    command: [${JSON.stringify(process.execPath)}, ${JSON.stringify(file)}]
+    command: [fake-errorpath, ${key}]
     timeoutMs: 20000
     cap: { bytes: 4000, lines: 40 }
     dataClass: aggregate

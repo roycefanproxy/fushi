@@ -2,7 +2,7 @@
 // declared scope, whole words): the schema's rules, the runner's tries and waits within `timeoutMs`, one audit
 // row, nothing of the output anywhere.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -18,6 +18,8 @@ import {
 } from "../src/core/manifests/index.ts";
 import { toolLines } from "../src/core/packs/card.ts";
 import { openRegistry } from "../src/core/registry/index.ts";
+import { settle } from "./support/clock.ts";
+import { type FakeSpawnReply, fakeSpawn } from "./support/fake-spawn.ts";
 import { HOMES } from "./support/homes.ts";
 import { audits } from "./support/registry.ts";
 import { passSandbox } from "./support/runner-sandbox.ts";
@@ -172,42 +174,50 @@ describe("retry and errorTokens in the schema", () => {
 
 describe("retry and errorTokens through the runner", () => {
   const db = openRegistry(join(mkdtempSync(join(tmpdir(), "fushi-retry-")), "registry", "fushi.sqlite"));
-  const dir = mkdtempSync(join(tmpdir(), "fushi-retry-scripts-"));
   const rows = () => audits(db, TOOL_AUDIT_KIND, "decision", "reason", "refs");
+  const handlers = new Map<string, () => FakeSpawnReply>();
+  const spawn = fakeSpawn(({ argv }) => {
+    const h = handlers.get(argv[1] ?? "");
+    if (!h) throw new Error(`unexpected fake-retry command: ${argv.join(" ")}`);
+    return h();
+  });
   let n = 0;
 
   /**
-   * A tool whose command runs `body` its first `failures` runs (by default: prints `token` with a raw line to
-   * stdout and stderr and exits 1), then prints "done" and succeeds. The runs are counted in a file.
+   * A tool whose command replies with `fail` its first `failures` runs (by default: prints `token` with a raw
+   * line to stdout and stderr and exits 1), then prints "done" and succeeds. Runs are counted in memory.
    */
-  function tool(o: { failures: number; token?: string; body?: string; yaml?: string; timeoutMs?: number }) {
+  function tool(o: {
+    failures: number;
+    token?: string;
+    fail?: FakeSpawnReply | (() => FakeSpawnReply);
+    yaml?: string;
+    timeoutMs?: number;
+  }) {
     const id = ++n;
-    const counter = join(dir, `count${id}`);
-    writeFileSync(counter, "0");
-    const file = join(dir, `t${id}.js`);
-    const failing =
-      o.body ??
-      `process.stdout.write(${JSON.stringify(`{"error":{"code":"${o.token ?? "Other"}","message":"${RAW}"}}`)});
-       process.stderr.write(${JSON.stringify(`${o.token ?? "Other"} ${RAW}\n`)});
-       process.exitCode = 1;`;
-    writeFileSync(
-      file,
-      `const fs = require("fs");
-       const c = Number(fs.readFileSync(${JSON.stringify(counter)}, "utf8")) + 1;
-       fs.writeFileSync(${JSON.stringify(counter)}, String(c));
-       if (c <= ${o.failures}) { ${failing} } else process.stdout.write("done");`,
-    );
+    const key = `t${id}`;
+    let count = 0;
+    const defaultFail: FakeSpawnReply = {
+      stdout: `{"error":{"code":"${o.token ?? "Other"}","message":"${RAW}"}}`,
+      stderr: `${o.token ?? "Other"} ${RAW}\n`,
+      exitCode: 1,
+    };
+    handlers.set(key, () => {
+      count++;
+      if (count <= o.failures) return typeof o.fail === "function" ? o.fail() : (o.fail ?? defaultFail);
+      return { stdout: "done" };
+    });
     const spec = parseToolsYaml(`tools:
   - name: acme_logs_${id}
     description: Searches logs.
-    command: [${JSON.stringify(process.execPath)}, ${JSON.stringify(file)}]
+    command: [fake-retry, ${key}]
     timeoutMs: ${o.timeoutMs ?? 600000}
     cap: { bytes: 4000, lines: 40 }
     dataClass: aggregate
     profiles: [owner]
 ${o.yaml ?? ""}`).tools[0];
     assert.ok(spec);
-    return { spec, runs: () => Number(readFileSync(counter, "utf8")) };
+    return { spec, runs: () => count };
   }
   const RETRY = (on = "RateLimited", more = "") =>
     `    idempotent: true\n    errorTokens: { from: stderr, tokens: ["${on}", Other2] }\n    retry: { on: ["${on}"]${more} }\n`;
@@ -225,6 +235,7 @@ ${o.yaml ?? ""}`).tools[0];
       actor: "session:t",
       baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tmpdir() },
       sandbox: passSandbox(),
+      spawn,
       clock: () => now,
       random: () => 0.5,
       sleep: async (ms) => {
@@ -334,7 +345,7 @@ ${o.yaml ?? ""}`).tools[0];
     ]) {
       const inside = tool({
         failures: 99,
-        body: `process.stderr.write(${JSON.stringify(`${line}\n`)}); process.exitCode = 2;`,
+        fail: { stderr: `${line}\n`, exitCode: 2 },
         yaml: RETRY("429"),
       });
       const i = options();
@@ -346,7 +357,7 @@ ${o.yaml ?? ""}`).tools[0];
     // A sentence's closing full stop still ends the word.
     const stop = tool({
       failures: 1,
-      body: `process.stderr.write("throttled: 429.\\n"); process.exitCode = 2;`,
+      fail: { stderr: "throttled: 429.\n", exitCode: 2 },
       yaml: RETRY("429"),
     });
     const st = options();
@@ -360,11 +371,11 @@ ${o.yaml ?? ""}`).tools[0];
 
     const hang = tool({
       failures: 1,
-      body: `process.stderr.write("E429\\n"); setInterval(() => 0, 1000);`,
+      fail: { stderr: "E429\n", timedOut: true },
       yaml: RETRY("E429"),
       timeoutMs: 400,
     });
-    const c = options({ killGraceMs: 100, clock: () => Date.now() });
+    const c = options({ killGraceMs: 100 });
     const rc = await runTool(hang.spec, {}, c.o);
     assert.equal(rc.outcome, "timedOut");
     assert.equal(hang.runs(), 1);
@@ -406,7 +417,7 @@ ${o.yaml ?? ""}`).tools[0];
       runTool(t.spec, {}, { ...blocked.o, actor: `session:${i}` }),
     );
     // Let those reach their waits.
-    while (waiting.length < RETRY_WAITS_PER_TOOL) await new Promise((r) => setTimeout(r, 20));
+    while (waiting.length < RETRY_WAITS_PER_TOOL) await settle();
     const extra = await runTool(t.spec, {}, { ...options().o, actor: "session:other" });
     assert.equal(extra.outcome, "failed");
     // Generic: it doesn't say whose waits they are, or how many.
@@ -430,11 +441,11 @@ ${o.yaml ?? ""}`).tools[0];
       },
     });
     const first = runTool(t.spec, {}, blocked.o);
-    while (waiting < 1) await new Promise((r) => setTimeout(r, 20));
+    while (waiting < 1) await settle();
     const same = await runTool(t.spec, {}, { ...options().o, actor: "session:same" });
     assert.match(same.reason ?? "", /\[not retried: the tool is busy\]$/);
     const other = runTool(t.spec, {}, { ...blocked.o, actor: "session:else" });
-    while (waiting < 2) await new Promise((r) => setTimeout(r, 20));
+    while (waiting < 2) await settle();
     release();
     assert.equal((await first).attempts, 2);
     assert.equal((await other).attempts, 2);
@@ -483,8 +494,14 @@ ${o.yaml ?? ""}`).tools[0];
     // The error says "partial failure"; the user records elsewhere in the output hold the other tokens.
     const t = tool({
       failures: 1,
-      body: `process.stdout.write(JSON.stringify({ error: { code: "E429", message: "partial failure" }, users: [{ id: "u7731", country: "CN", role: "admin" }] }));
-             process.stderr.write("admin u7731 CN\\n"); process.exitCode = 1;`,
+      fail: {
+        stdout: JSON.stringify({
+          error: { code: "E429", message: "partial failure" },
+          users: [{ id: "u7731", country: "CN", role: "admin" }],
+        }),
+        stderr: "admin u7731 CN\n",
+        exitCode: 1,
+      },
       yaml:
         "    output: { project: [data], jsonStart: true, errorPath: error.message }\n" +
         "    errorTokens: { from: [error.code], tokens: [admin, CN, u7731, E429] }\n",
@@ -502,13 +519,16 @@ ${o.yaml ?? ""}`).tools[0];
   it("a shaping tool that times out with partial output names no tokens", async () => {
     const t = tool({
       failures: 1,
-      body: `process.stdout.write('{"error":{"code":"VIP"},"rows":[{"user":"alice","flag":"VIP"}'); setInterval(() => 0, 1000);`,
+      fail: {
+        stdout: '{"error":{"code":"VIP"},"rows":[{"user":"alice","flag":"VIP"}',
+        timedOut: true,
+      },
       yaml:
         "    output: { reduce: log_signatures, errorPath: error.code }\n" +
         "    errorTokens: { from: [error.code], tokens: [VIP, alice] }\n",
       timeoutMs: 1500,
     });
-    const r = await runTool(t.spec, {}, options({ killGraceMs: 100, clock: () => Date.now() }).o);
+    const r = await runTool(t.spec, {}, options({ killGraceMs: 100 }).o);
     assert.equal(r.outcome, "timedOut");
     assert.ok(!(r.reason ?? "").includes("matched"));
     assert.ok(!(r.reason ?? "").includes("alice"));
