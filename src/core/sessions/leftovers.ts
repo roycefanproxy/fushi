@@ -27,7 +27,13 @@ import type { ApprovalOutcome, CardButton, CardToken, OutboundMessage } from "..
 import type { ChatOut } from "../adapter/membership.ts";
 import type { OwnerDm } from "../adapter/owner.ts";
 import type { AuditLog } from "../audit/index.ts";
-import { commandLines, type MemberRow, memberTable, STRAGGLER_GRACE_MS } from "../process/tree.ts";
+import {
+  commandLines,
+  groupAlive,
+  type MemberRow,
+  memberTable,
+  STRAGGLER_GRACE_MS,
+} from "../process/tree.ts";
 import type { Db } from "../registry/index.ts";
 import { Serial } from "../util/serial.ts";
 
@@ -45,6 +51,8 @@ const LINE_MAX = 120;
 const START_SLACK_MS = 2_000;
 /** A card that couldn't list the processes to show tries again this often. */
 const RETRY_MS = 60_000;
+/** Re-reads of `ps` when `groupAlive` still sees a group absent from a non-atomic listing. */
+const MISSED_GROUP_REREADS = 2;
 /** The expiry is checked at least this often (a sleeping Mac delays timers). */
 const EXPIRY_CHECK_MS = 60_000;
 
@@ -69,6 +77,8 @@ export interface LeftoverProbe {
   members(): MemberRow[] | undefined;
   commands(pids: readonly number[]): Promise<Map<number, { line: string; cut: boolean }> | undefined>;
   signal(pgid: number, sig: NodeJS.Signals): void;
+  /** Atomic kernel check (`kill(-pgid, 0)`) used to confirm a group really emptied before marking it gone. */
+  groupAlive?(pgid: number): boolean;
 }
 
 const PS_PROBE: LeftoverProbe = {
@@ -82,6 +92,7 @@ const PS_PROBE: LeftoverProbe = {
       // Gone already.
     }
   },
+  groupAlive,
 };
 
 export interface LeftoverCardsOptions {
@@ -207,15 +218,27 @@ export class LeftoverCards {
 
   async #end(card: Card, e: LeftoverEntry, by: string): Promise<void> {
     const refs = { cardId: card.cardId, pgid: e.pgid, sessionIds: e.sessionIds };
-    const rows = this.#probe.members();
-    if (!rows) {
-      this.#audit("refused", refs, by, "the processes couldn't be listed");
+    const list = () => this.#probe.members()?.filter((r) => r.pgid === e.pgid && r.pid !== process.pid);
+    let now = list();
+    for (
+      let i = 0;
+      i < MISSED_GROUP_REREADS && now !== undefined && now.length === 0 && this.#probe.groupAlive?.(e.pgid);
+      i++
+    ) {
+      now = list();
+    }
+    if (!now || (now.length === 0 && this.#probe.groupAlive?.(e.pgid))) {
+      this.#audit(
+        "refused",
+        refs,
+        by,
+        now ? "group alive but missing from ps" : "the processes couldn't be listed",
+      );
       await this.#line(
         `I couldn't list this Mac's processes, so nothing in group ${e.pgid} was ended. Tap End again in a moment.`,
       );
       return;
     }
-    const now = rows.filter((r) => r.pgid === e.pgid && r.pid !== process.pid);
     if (now.length === 0) {
       this.#finish(e, "gone", "had ended by itself: nothing to end");
       this.#audit("gone", refs, by);
@@ -276,13 +299,48 @@ export class LeftoverCards {
     this.#expire(card);
     if (open(card).length === 0) return;
     if (!this.#o.connected()) return this.#log(`card ${card.cardId} waits for the chat`);
-    const rows = this.#probe.members();
+    let rows = this.#probe.members();
     if (!rows) {
       this.#log(`card ${card.cardId}: the processes couldn't be listed: again in ${RETRY_MS / 1000} s`);
       this.#retryLater();
       return;
     }
-    const inGroup = (e: LeftoverEntry) => rows.filter((r) => r.pgid === e.pgid && r.pid !== process.pid);
+    const membersOf = (list: readonly MemberRow[], pgid: number) =>
+      list.filter((r) => r.pgid === pgid && r.pid !== process.pid);
+    const byGroup = new Map<number, MemberRow[]>();
+    const missed: LeftoverEntry[] = [];
+    for (const e of open(card)) {
+      const inIt = membersOf(rows, e.pgid);
+      if (inIt.length === 0 && this.#probe.groupAlive?.(e.pgid)) {
+        missed.push(e);
+        continue;
+      }
+      byGroup.set(e.pgid, inIt);
+    }
+    for (let i = 0; i < MISSED_GROUP_REREADS && missed.length > 0; i++) {
+      rows = this.#probe.members();
+      if (!rows) {
+        this.#log(`card ${card.cardId}: the processes couldn't be listed: again in ${RETRY_MS / 1000} s`);
+        this.#retryLater();
+        return;
+      }
+      for (let j = missed.length - 1; j >= 0; j--) {
+        const e = missed[j] as LeftoverEntry;
+        const inIt = membersOf(rows, e.pgid);
+        if (inIt.length > 0 || !this.#probe.groupAlive?.(e.pgid)) {
+          byGroup.set(e.pgid, inIt);
+          missed.splice(j, 1);
+        }
+      }
+    }
+    if (missed.length > 0) {
+      this.#log(
+        `card ${card.cardId}: groups ${missed.map((e) => e.pgid).join(", ")} were alive but missing from ps: again in ${RETRY_MS / 1000} s`,
+      );
+      this.#retryLater();
+      return;
+    }
+    const inGroup = (e: LeftoverEntry) => byGroup.get(e.pgid) ?? [];
     for (const e of open(card)) {
       const inIt = inGroup(e);
       const reused = inIt.some((r) => r.pid === e.pgid);

@@ -21,6 +21,7 @@ import {
   type GateRow,
   gateLine,
   gateToken,
+  groupAlive,
   killTree,
   type MemberRow,
   memberTable,
@@ -864,8 +865,6 @@ describe("a relay, and when a recorded group was last seen alive", () => {
   const H2 = 2 * 60 * 60_000;
   /** Each generation starts the next in the same group, then exits: every member is young, its leader gone. */
   const relay = () => child(["/bin/sh", "-c", "r() { ( sleep 0.5; r ) & }; r; sleep 0.3"]);
-  /** The group's members now; undefined when `ps` couldn't say (never read as an empty group). */
-  const inGroup = (pgid: number) => memberTable()?.filter((r) => r.pgid === pgid);
 
   it("within a live run a relay whose record is two hours old dies: a leaderless group is never skipped there", async () => {
     const r = relay();
@@ -873,10 +872,20 @@ describe("a relay, and when a recorded group was last seen alive", () => {
     try {
       await waitUntil(() => r.exitCode !== null, 5_000);
       await new Promise((ok) => setTimeout(ok, 800));
-      assert.ok((inGroup(pgid)?.length ?? 0) > 0, "the relay runs on, its leader gone");
+      assert.ok(groupAlive(pgid), "the relay runs on, its leader gone");
+      // Grab one ps snapshot that caught the relay (ps is non-atomic and can miss a handoff).
+      let snap: MemberRow[] = [];
+      await waitUntil(
+        () => {
+          snap = memberTable() ?? [];
+          return snap.some((row) => row.pgid === pgid);
+        },
+        5_000,
+        50,
+      );
       const now = Date.now();
       // At start, seen two hours ago: skipped (it may have emptied while fushid was down).
-      const stale = stragglers(memberTable() ?? [], new Map(), {
+      const stale = stragglers(snap, new Map(), {
         tagged: () => false,
         groups: () => [{ pgid, at: now - H2, seen: now - H2 }],
         crashWindow: { ms: CRASH_WINDOW_MS, at: now },
@@ -884,7 +893,7 @@ describe("a relay, and when a recorded group was last seen alive", () => {
       assert.deepEqual(stale.groups, []);
       assert.deepEqual(stale.ambiguous, [pgid], "the owner's to decide");
       // At start, seen just before the crash: ended.
-      const fresh = stragglers(memberTable() ?? [], new Map(), {
+      const fresh = stragglers(snap, new Map(), {
         tagged: () => false,
         groups: () => [{ pgid, at: now - H2, seen: now - 10_000 }],
         crashWindow: { ms: CRASH_WINDOW_MS, at: now },
@@ -896,7 +905,7 @@ describe("a relay, and when a recorded group was last seen alive", () => {
         200,
       ).done;
       assert.deepEqual(done.ended.groups, [pgid]);
-      await waitUntil(() => inGroup(pgid)?.length === 0, 5_000, 50);
+      await waitUntil(() => !groupAlive(pgid), 5_000, 50);
     } finally {
       try {
         process.kill(-pgid, "SIGKILL");
@@ -910,7 +919,7 @@ describe("a relay, and when a recorded group was last seen alive", () => {
     try {
       await waitUntil(() => r.exitCode !== null, 5_000);
       await new Promise((ok) => setTimeout(ok, 800));
-      assert.ok((inGroup(pgid)?.length ?? 0) > 0, "the relay runs on, its leader gone");
+      assert.ok(groupAlive(pgid), "the relay runs on, its leader gone");
       const t0 = Date.now();
       const h = harness();
       const { sid } = await started(h, "e1", dm("hi"));
@@ -933,8 +942,91 @@ describe("a relay, and when a recorded group was last seen alive", () => {
         },
       });
       next.mgr.reconcileAtStart();
-      await waitUntil(() => inGroup(pgid)?.length === 0, 10_000, 50);
+      // Check kernel pgrp membership atomically: a non-atomic `ps` poll can miss a live relay mid-handoff
+      // before the 2 s retry fires.
+      await waitUntil(() => !groupAlive(pgid), 10_000, 50);
       assert.ok(lists >= 2, "ended by the retry");
+      assert.deepEqual(offers, [], "judged at the start: ended, never the owner's to decide");
+      await waitUntil(() => getSession(h.db, sid)?.cliGroups.length === 0, 5_000);
+    } finally {
+      try {
+        process.kill(-pgid, "SIGKILL");
+      } catch {}
+    }
+  });
+
+  it("endStragglers: a ps listing that misses a live relay mid-handoff re-reads and still ends it", async () => {
+    assert.equal(groupAlive(0), false);
+    assert.equal(groupAlive(1), false);
+    assert.equal(groupAlive(-5), false);
+    const r = relay();
+    const pgid = r.pid as number;
+    try {
+      await waitUntil(() => r.exitCode !== null, 5_000);
+      await new Promise((ok) => setTimeout(ok, 800));
+      assert.ok(groupAlive(pgid), "the relay runs on, its leader gone");
+      let calls = 0;
+      const done = await endStragglers(
+        { tagged: () => false, groups: () => [{ pgid, at: Date.now() - H2 }] },
+        undefined,
+        200,
+        {
+          // Call 1 simulates a non-atomic `ps` walking past the relay mid-handoff (exit 0, no rows for pgid).
+          members: () => (calls++ === 0 ? [] : memberTable()),
+          tags: async () => new Map(),
+        },
+      ).done;
+      assert.equal(done.complete, true);
+      assert.deepEqual(done.ended.groups, [pgid], "re-read caught and ended the missed relay");
+      assert.ok(calls >= 2, `re-read ps after seeing pgid alive (calls=${calls})`);
+      await waitUntil(() => !groupAlive(pgid), 5_000, 50);
+    } finally {
+      try {
+        process.kill(-pgid, "SIGKILL");
+      } catch {}
+    }
+  });
+
+  it("fushid's start: when ps keeps missing a live relay, the sweep fails closed, keeps its record, and the retry ends it", async () => {
+    const r = relay();
+    const pgid = r.pid as number;
+    try {
+      await waitUntil(() => r.exitCode !== null, 5_000);
+      await new Promise((ok) => setTimeout(ok, 800));
+      assert.ok(groupAlive(pgid), "the relay runs on, its leader gone");
+      const t0 = Date.now();
+      const h = harness();
+      const { sid } = await started(h, "e1", dm("hi"));
+      updateSession(h.db, sid, { cliGroups: [{ pgid, at: t0 - H2, seen: t0 - 10_000 }] });
+      let lists = 0;
+      const offers: unknown[] = [];
+      const next = harness({
+        db: h.db,
+        home: h.home,
+        realKills: true,
+        extra: {
+          // Attempt 0's read and both immediate re-reads return `[]` (exit 0, missing the live relay).
+          // The 2 s retry sees it, with fushid's clock ten minutes after start.
+          sweepReads: {
+            members: () => (lists++ < 3 ? [] : memberTable()),
+            tags: async () => new Map(),
+          },
+          processClock: () => (lists === 0 ? t0 : t0 + 10 * 60_000),
+          leftovers: { offer: (g) => offers.push(g) },
+        },
+      });
+      next.mgr.reconcileAtStart();
+      // Attempt 0 read ps 3 times (initial + 2 re-reads), saw pgid still alive, failed closed, and kept the record.
+      await new Promise((ok) => setTimeout(ok, 200));
+      assert.equal(lists, 3);
+      assert.ok(groupAlive(pgid), "relay still alive before retry");
+      assert.deepEqual(
+        getSession(h.db, sid)?.cliGroups.map((g) => g.pgid),
+        [pgid],
+        "record kept while ps keeps missing the live relay",
+      );
+      await waitUntil(() => !groupAlive(pgid), 10_000, 50);
+      assert.ok(lists >= 4, "ended by the retry");
       assert.deepEqual(offers, [], "judged at the start: ended, never the owner's to decide");
       await waitUntil(() => getSession(h.db, sid)?.cliGroups.length === 0, 5_000);
     } finally {
@@ -965,7 +1057,7 @@ describe("a relay, and when a recorded group was last seen alive", () => {
           },
         },
       );
-      await waitUntil(() => inGroup(pgid)?.length === 0, 5_000, 50);
+      await waitUntil(() => !groupAlive(pgid), 5_000, 50);
       assert.ok(
         Date.now() - t0 < 2_000 && !tagsDone,
         `killed after ${Date.now() - t0} ms, before the tags came`,
@@ -1029,6 +1121,55 @@ describe("a relay, and when a recorded group was last seen alive", () => {
       [],
     );
     run.end();
+  });
+
+  it("the watch: a ps listing that misses a live group mid-handoff never drops its record or approved exemption", async () => {
+    let clock = 1_000_000;
+    let rows = parseGateTable(["200 100 200 S", "301 1 300 S"].join("\n"));
+    const kernelAlive = new Set<number>([300, 500]);
+    const kept: Array<Array<{ pgid: number; seen?: number | undefined }>> = [];
+    const lines = new Map<number, string>();
+    const run = new RunProcesses(TAG, {
+      now: () => clock,
+      watchMs: 20,
+      onGroups: (g) => kept.push(g.map(({ pgid, seen }) => ({ pgid, seen }))),
+      probe: {
+        table: async () => rows,
+        commands: async (pids) => new Map(pids.map((pid) => [pid, lines.get(pid) ?? "x"])),
+        resume: () => {},
+        groupAlive: (g) => kernelAlive.has(g),
+      },
+    });
+    try {
+      run.attach(200);
+      run.record([300]);
+      // Also register an approved group 500.
+      const line = run.approve("toolu_handoff");
+      rows = parseGateTable(["200 100 200 S", "301 1 300 S", "500 200 500 Ts"].join("\n"));
+      lines.set(500, `zsh -c eval '${line}nohup ./w &'`);
+      await waitUntil(() => run.approvedGroups().includes(500), 2_000);
+
+      // `ps` misses both 300 and 500 mid-handoff, while the kernel still holds both groups.
+      rows = parseGateTable(["200 100 200 S"].join("\n"));
+      clock += 31_000;
+      await waitUntil(() => kept.some((g) => g.some((x) => x.pgid === 300 && x.seen === clock)), 2_000);
+      assert.deepEqual(
+        run.groups.map((g) => g.pgid),
+        [300],
+        "recorded group kept when groupAlive confirms it still lives",
+      );
+      assert.deepEqual(
+        run.approvedGroups(),
+        [500],
+        "approved group kept when groupAlive confirms it still lives",
+      );
+
+      // Once the kernel agrees both groups emptied, the watch drops both.
+      kernelAlive.clear();
+      await waitUntil(() => run.groups.length === 0 && run.approvedGroups().length === 0, 2_000);
+    } finally {
+      run.end();
+    }
   });
 
   it("a sweep's closes share one tag listing for their SIGTERM pass and one for their SIGKILL pass", async () => {
