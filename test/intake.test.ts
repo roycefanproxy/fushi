@@ -5,7 +5,7 @@ import { bindCardToken, issueCardToken, tokenHash } from "../src/core/adapter/ca
 import type { AdapterEvent, CardActionEvent, CardToken } from "../src/core/adapter/contract.ts";
 import type { OwnerCommands } from "../src/core/adapter/intake.ts";
 import { aclSchema } from "../src/core/config/schema.ts";
-import type { Db } from "../src/core/registry/index.ts";
+import { type Db, upsertGroup } from "../src/core/registry/index.ts";
 import { renderTurn } from "../src/core/sessions/prompt.ts";
 import { intakeWorld } from "./support/intake.ts";
 import { audits, tempRegistry } from "./support/registry.ts";
@@ -241,6 +241,50 @@ describe("intake: bot added and members", () => {
     });
     await s.run();
     assert.deepEqual(s.calls, [["outsideMemberJoined", { chatId: f("team"), count: 1 }]]);
+  });
+
+  it("hands an unknown group's first message to groupAdded once, while keeping the drop and ignoring known groups", async () => {
+    const s = setup();
+    s.adapter.addGroup("ghost", { name: "Bot-created", members: { bob: HOME } });
+    s.adapter.deliverMessage(msg({ chat: "ghost", mentionsBot: true, text: "do not copy me" }));
+    s.adapter.deliverMessage(msg({ chat: "ghost", mentionsBot: true, text: "second message" }));
+    assert.deepEqual(await s.run(), ["dropped", "dropped"]);
+    assert.deepEqual(
+      s.audits("acl.decision").map((a) => a.reason),
+      ["chat-not-allowlisted", "chat-not-allowlisted"],
+    );
+    assert.deepEqual(s.audits("chat.unknown_group"), [{ decision: "setup-card", reason: "mention" }]);
+    assert.equal(s.calls.length, 1);
+    assert.equal(s.calls[0]?.[0], "groupAdded");
+    const call = s.calls[0]?.[1] as {
+      metadata?: { name: string };
+      firstContact?: { eventType: string; mentionsBot: boolean; senderId?: string };
+    };
+    assert.equal(call.metadata?.name, "Bot-created");
+    assert.deepEqual(call.firstContact, {
+      eventType: "message",
+      mentionsBot: true,
+      senderId: f("bob"),
+    });
+
+    // Groups already in the `groups` table (undecided, ignored, left) and bot_removed do not trigger groupAdded.
+    for (const [id, status] of [
+      ["g-undecided", "undecided"],
+      ["g-ignored", "ignored"],
+      ["g-left", "left"],
+    ] as const) {
+      s.adapter.addGroup(id, { name: id, members: { bob: HOME } });
+      upsertGroup(s.db, { chatId: f(id), status, name: id, at: NOW });
+      s.adapter.deliverMessage(msg({ chat: id, mentionsBot: true }));
+    }
+    s.adapter.deliver({
+      type: "bot_removed",
+      dedupId: f("rm-1"),
+      receivedAt: NOW.toISOString(),
+      chatId: f("never-known"),
+    });
+    await s.run();
+    assert.equal(s.calls.length, 1);
   });
 });
 

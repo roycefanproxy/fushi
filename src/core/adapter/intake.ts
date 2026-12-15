@@ -29,6 +29,7 @@ import {
   chatCursor,
   type Db,
   enqueueInbound,
+  getGroup,
   isStopped,
   markEventSeen,
   openArrivedList,
@@ -105,6 +106,17 @@ function ownerDmCommand(event: Pick<MessageEvent, "text" | "parentId">): boolean
   );
 }
 
+/**
+ * Context when a group is registered on first contact rather than through a `bot_added` event (for example a
+ * group the bot created itself, where the chat platform never sends `bot_added`). Never carries message text.
+ */
+export interface GroupFirstContact {
+  eventType: "message" | "members_added";
+  mentionsBot: boolean;
+  /** Internal ID of the user who @mentioned FUSHI, when `mentionsBot` is true and the sender is a user. */
+  senderId?: string;
+}
+
 /** T18 handles the owner's commands and clicks; `fushid` parses them itself, never the model. */
 export interface OwnerCommands {
   /** A `/fushi …` command from the verified owner (in a group: only `/fushi stop …` and `/fushi help …`). */
@@ -125,8 +137,16 @@ export interface OwnerCommands {
     messageId: string;
     input?: NonNullable<CardActionEvent["input"]>;
   }): void;
-  /** FUSHI was added to a group: the setup card for the owner's DM, from metadata only. */
-  groupAdded(input: { event: BotAddedEvent; metadata?: GroupMetadata; error?: string }): void;
+  /**
+   * FUSHI was added to a group (or first heard from an unknown group): the setup card for the owner's DM,
+   * from metadata only.
+   */
+  groupAdded(input: {
+    event: BotAddedEvent;
+    metadata?: GroupMetadata;
+    error?: string;
+    firstContact?: GroupFirstContact;
+  }): void;
   /** Someone from outside your organisation joined an allowlisted group. */
   outsideMemberJoined(input: { chatId: string; count: number }): void;
   /** Messages landed on the away list (a history read, or redeliveries after it): the owner's DM notice, alerts first. */
@@ -294,6 +314,8 @@ export class Intake {
   #historyDone = false;
   /** Ignored clicks per person who isn't the owner, in this process. */
   readonly #nonOwnerClicks = new Map<string, number>();
+  /** Unknown groups already handed to `groupAdded` in this process (guards bursts before the DB row lands). */
+  readonly #firstContact = new Set<string>();
   /** Long connection drops: a live message sent in one arrived while away. */
   readonly #away: Array<{ from: number; to: number }> = [];
   /** While a catch-up runs: live messages wait on this, in arrival order. */
@@ -554,7 +576,16 @@ export class Intake {
 
   async #message(event: MessageEvent, caughtUp: boolean, via?: "poll"): Promise<IntakeOutcome> {
     const decision = await this.#decide(event, via);
-    if (decision.kind === "drop") return "dropped";
+    if (decision.kind === "drop") {
+      if (event.chatKind === "group" && via !== "poll") {
+        await this.#unknownGroup(event.chatId, event.dedupId, event.receivedAt, event.tenantId, {
+          eventType: "message",
+          mentionsBot: event.mentionsBot,
+          ...(event.mentionsBot && event.senderKind === "user" ? { senderId: event.senderId } : {}),
+        });
+      }
+      return "dropped";
+    }
     this.#stickerSighting(event);
     if (!caughtUp && this.#sentWhileAway(event)) {
       this.#queueDown(event, decision, "redelivered");
@@ -664,23 +695,18 @@ export class Intake {
 
   async #botAdded(event: BotAddedEvent): Promise<IntakeOutcome> {
     const acl = this.#o.acl();
+    this.#rememberFirstContact(event.chatId);
     this.#write(event.addedBy ?? "unknown", "chat.bot_added", "setup-card", undefined, {
       chatId: event.chatId,
       addedBy: event.addedBy ?? null,
       tenantId: event.tenantId,
       chatIsExternal: event.chatIsExternal,
     });
-    const adapter = this.#o.adapter();
-    let metadata: GroupMetadata | undefined;
-    let error: string | undefined;
-    if (!adapter) error = "adapter not running";
-    else {
-      try {
-        metadata = await adapter.groupMetadata(event.chatId, acl.owner.tenantId, event.addedBy);
-      } catch (err) {
-        error = (err as Error).message;
-      }
-    }
+    const { metadata, error } = await this.#fetchGroupMetadata(
+      event.chatId,
+      acl.owner.tenantId,
+      event.addedBy,
+    );
     this.#o.commands.groupAdded({
       event,
       ...(metadata ? { metadata } : {}),
@@ -689,7 +715,7 @@ export class Intake {
     return "setup";
   }
 
-  #membersAdded(event: MembersAddedEvent): IntakeOutcome {
+  async #membersAdded(event: MembersAddedEvent): Promise<IntakeOutcome> {
     const acl = this.#o.acl();
     const outside = event.members.filter((m) => m.tenantId !== acl.owner.tenantId).length;
     this.#write("fushid", "chat.members_added", outside > 0 ? "outside-members" : "audited", undefined, {
@@ -699,8 +725,83 @@ export class Intake {
     });
     if (outside > 0 && acl.chats.some((c) => c.id === event.chatId)) {
       this.#o.commands.outsideMemberJoined({ chatId: event.chatId, count: outside });
+    } else if (!acl.chats.some((c) => c.id === event.chatId)) {
+      await this.#unknownGroup(
+        event.chatId,
+        event.dedupId,
+        event.receivedAt,
+        event.members[0]?.tenantId ?? acl.owner.tenantId,
+        { eventType: "members_added", mentionsBot: false },
+      );
     }
     return "audited";
+  }
+
+  /**
+   * First contact from a group chat with no row in `groups` (for instance a group the bot created itself, so
+   * the platform never sent `bot_added`): reuse the `groupAdded` setup-card path once. The inbound event
+   * keeps its own drop/audit semantics; message text never crosses into the card.
+   */
+  async #unknownGroup(
+    chatId: string,
+    dedupId: string,
+    receivedAt: string,
+    tenantId: string,
+    firstContact: GroupFirstContact,
+  ): Promise<void> {
+    const acl = this.#o.acl();
+    if (acl.chats.some((c) => c.id === chatId)) return;
+    if (this.#firstContact.has(chatId)) return;
+    if (getGroup(this.#o.db, chatId) !== undefined) return;
+    this.#rememberFirstContact(chatId);
+    this.#write(
+      firstContact.senderId ?? "fushid",
+      "chat.unknown_group",
+      "setup-card",
+      firstContact.mentionsBot ? "mention" : firstContact.eventType,
+      {
+        chatId,
+        eventType: firstContact.eventType,
+        mentionsBot: firstContact.mentionsBot,
+      },
+    );
+    const { metadata, error } = await this.#fetchGroupMetadata(chatId, acl.owner.tenantId);
+    const event: BotAddedEvent = {
+      type: "bot_added",
+      dedupId: `first-contact:${dedupId}`,
+      receivedAt,
+      chatId,
+      tenantId,
+      chatIsExternal: (metadata?.outsideMembers ?? 0) > 0,
+    };
+    this.#o.commands.groupAdded({
+      event,
+      ...(metadata ? { metadata } : {}),
+      ...(error === undefined ? {} : { error }),
+      firstContact,
+    });
+  }
+
+  #rememberFirstContact(chatId: string): void {
+    if (this.#firstContact.size >= 1000) {
+      const oldest = this.#firstContact.values().next().value;
+      if (oldest !== undefined) this.#firstContact.delete(oldest);
+    }
+    this.#firstContact.add(chatId);
+  }
+
+  async #fetchGroupMetadata(
+    chatId: string,
+    homeTenantId: string,
+    addedBy?: string,
+  ): Promise<{ metadata?: GroupMetadata; error?: string }> {
+    const adapter = this.#o.adapter();
+    if (!adapter) return { error: "adapter not running" };
+    try {
+      return { metadata: await adapter.groupMetadata(chatId, homeTenantId, addedBy) };
+    } catch (err) {
+      return { error: (err as Error).message };
+    }
   }
 
   #reaction(event: Extract<AdapterEvent, { type: "rating" | "reaction" }>): IntakeOutcome {
