@@ -37,6 +37,7 @@ import { FUSHI_TOOLS } from "../src/core/sessions/profiles.ts";
 import { git, TempRepo } from "./support/gitrepo.ts";
 import { LARK_ADAPTERS } from "./support/modules.ts";
 import { BUNDLED, IDENTIFIERS, tempPacks, writePack } from "./support/packs.ts";
+import { audits as auditRows } from "./support/registry.ts";
 
 const NOW = new Date("2026-11-20T10:00:00Z");
 const OWNER = "lark:owner";
@@ -476,9 +477,7 @@ describe("the change notice and the override (§2.8)", () => {
     assert.equal(classOverrides(w.db).has("acme/regions"), false);
     assert.equal(read(w, "acme/regions", "group").isError, false, "the group reads it again");
     assert.equal(visible(w.lib().get("acme/regions") as never, team), true);
-    const audits = w.db
-      .prepare("SELECT actor, decision, refs FROM audit WHERE kind = 'knowledge.override_reset'")
-      .all() as Array<{ actor: string; decision: string; refs: string }>;
+    const audits = auditRows(w.db, "knowledge.override_reset", "actor", "decision", "refs");
     assert.equal(audits.length, 1);
     assert.equal(audits[0]?.actor, OWNER);
     assert.equal(audits[0]?.decision, "removed");

@@ -17,6 +17,7 @@ import {
 import { spawnProcess } from "../src/core/process/spawn.ts";
 import { type Db, openRegistry } from "../src/core/registry/index.ts";
 import { HOMES } from "./support/homes.ts";
+import { audits } from "./support/registry.ts";
 import { passSandbox } from "./support/runner-sandbox.ts";
 import { NO_REAL_SANDBOX } from "./support/sandbox.ts";
 
@@ -79,14 +80,7 @@ const write = (path: string, text: string) => {
   writeFileSync(join(repoDir, path), text);
 };
 
-const auditRows = () =>
-  db
-    .prepare("SELECT decision, reason, refs FROM audit WHERE kind = ? ORDER BY audit_id")
-    .all(TOOL_AUDIT_KIND) as {
-    decision: string;
-    reason: string | null;
-    refs: string;
-  }[];
+const auditRows = () => audits(db, TOOL_AUDIT_KIND, "decision", "reason", "refs");
 
 function options(over: Partial<RunOptions> = {}): RunOptions {
   return {

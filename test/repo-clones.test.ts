@@ -50,6 +50,7 @@ import {
 } from "../src/core/workspace/index.ts";
 import { waitUntil } from "./support/clock.ts";
 import { codeHostGitconfig, codeHostRemote, git } from "./support/gitrepo.ts";
+import { audits as auditRows } from "./support/registry.ts";
 
 const T0 = Date.parse("2026-11-16T01:00:00.000Z");
 const MIN = 60_000;
@@ -181,12 +182,7 @@ async function env(o: EnvOptions = {}) {
     await git(["-C", checkout, "push", "-q", "origin", "master"]);
     return git(["-C", checkout, "rev-parse", "HEAD"]);
   };
-  const audits = (kind: string) =>
-    db.prepare("SELECT decision, refs, reason FROM audit WHERE kind = ? ORDER BY rowid").all(kind) as Array<{
-      decision: string;
-      refs: string;
-      reason: string | null;
-    }>;
+  const audits = (kind: string) => auditRows(db, kind, "decision", "refs", "reason");
   const clonePath = join(paths.reposDir, "mono");
   /** The first clone, made. */
   const cloned = async () => {

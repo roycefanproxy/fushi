@@ -49,7 +49,7 @@ import { SdkStickerModel, STICKER_MODEL, stickerModelOptions } from "../src/runt
 import { png } from "./support/images.ts";
 import { testIntake } from "./support/intake.ts";
 import { LARK_NEVER } from "./support/modules.ts";
-import { migratedRegistry } from "./support/registry.ts";
+import { audits as auditRows, migratedRegistry } from "./support/registry.ts";
 import { cardsFor } from "./support/stickers.ts";
 
 const HOME = "home";
@@ -570,16 +570,10 @@ function setup(
     return { ref: f(key), chatId: f(chat), messageId: f(id) };
   };
   const audits = (kind: string) =>
-    (
-      db
-        .prepare("SELECT actor, decision, reason, refs FROM audit WHERE kind = ? ORDER BY audit_id")
-        .all(kind) as Array<{
-        actor: string;
-        decision: string;
-        reason: string | null;
-        refs: string;
-      }>
-    ).map((r) => ({ ...r, refs: JSON.parse(r.refs) as Record<string, unknown> }));
+    auditRows(db, kind, "actor", "decision", "reason", "refs").map((r) => ({
+      ...r,
+      refs: JSON.parse(r.refs) as Record<string, unknown>,
+    }));
   return { db, adapter, lib, modelCalls, framesCalls: () => framesCalls, send, audits, chatOut, ownerDm };
 }
 

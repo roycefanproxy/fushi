@@ -10,6 +10,7 @@ import { CARD_WAIT_MS, progressStopClicks, type SessionManager } from "../src/co
 import { settle } from "./support/clock.ts";
 import { assistant, failure, streamEvent, success, toolResult, until } from "./support/fake-sdk.ts";
 import { ownerCommands, testIntake } from "./support/intake.ts";
+import { audits } from "./support/registry.ts";
 import {
   AFTER,
   ALICE,
@@ -590,10 +591,7 @@ describe("sessions: the progress card is split at each reply", () => {
       value: { ...stop, choice: "stop" },
     });
     assert.equal(await intake.handle(click(ALICE, "lark:home")), "ignored");
-    const ignored = h.db
-      .prepare("SELECT actor, decision, reason FROM audit WHERE kind = 'chat.card_click'")
-      .all()
-      .map((r) => ({ ...r }));
+    const ignored = audits(h.db, "chat.card_click", "actor", "decision", "reason");
     assert.deepEqual(ignored, [{ actor: ALICE, decision: "ignored", reason: "not-owner" }], "audited");
     assert.equal(getSession(h.db, sid)?.status, "active", "a non-owner's click changes nothing");
     assert.deepEqual(h.chat.log, ["open"]);

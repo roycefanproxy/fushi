@@ -33,6 +33,7 @@ import {
   Upgrades,
 } from "../src/core/upgrade/upgrades.ts";
 import { daemonStatus } from "../src/daemon/status.ts";
+import { audits } from "./support/registry.ts";
 
 const LIVE = "a".repeat(40);
 const NEW = "b".repeat(40);
@@ -420,13 +421,9 @@ describe("upgrades: /fushi upgrade", () => {
 
   it("a card the platform refuses, or whose send throws, is audited card_failed like the other cards", async () => {
     const failed = (x: ReturnType<typeof world>) =>
-      (
-        x.db
-          .prepare(
-            "SELECT actor, reason, refs FROM audit WHERE kind = 'upgrade.card' AND decision = 'card_failed'",
-          )
-          .all() as Array<{ actor: string; reason: string | null; refs: string }>
-      ).map((r) => [r.actor, r.reason, JSON.parse(r.refs)]);
+      audits(x.db, "upgrade.card", "actor", "decision", "reason", "refs")
+        .filter((r) => r.decision === "card_failed")
+        .map((r) => [r.actor, r.reason, JSON.parse(r.refs)]);
     const w = world();
     w.failing.sends = true;
     await w.ask();

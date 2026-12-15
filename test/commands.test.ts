@@ -69,7 +69,7 @@ import {
 import { type LoginConfig, Scheduler } from "../src/core/scheduler/index.ts";
 import { daemonStatus } from "../src/daemon/status.ts";
 import { ManualClock } from "./support/clock.ts";
-import { migratedRegistry } from "./support/registry.ts";
+import { auditCount, audits as auditRows, migratedRegistry } from "./support/registry.ts";
 
 const NOW = new Date("2026-11-12T10:00:00.000Z");
 const HOME = "home";
@@ -420,15 +420,7 @@ function setup(o: { logins?: LoginConfig[]; controls?: boolean; historyKept?: bo
     const r = await run();
     return { outcome: r[0], said: said() };
   };
-  const audits = (kind: string) =>
-    db
-      .prepare("SELECT actor, decision, reason, refs FROM audit WHERE kind = ? ORDER BY audit_id")
-      .all(kind) as Array<{
-      actor: string;
-      decision: string;
-      reason: string | null;
-      refs: string;
-    }>;
+  const audits = (kind: string) => auditRows(db, kind, "actor", "decision", "reason", "refs");
   const session = (
     id: string,
     chatId: string,
@@ -2694,10 +2686,7 @@ describe("owner commands: people notes", () => {
       (await s.owner("/fushi person Nobody Known role x")).said[0] ?? "",
       /^No one named "Nobody Known"/,
     );
-    assert.equal(
-      s.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'people.write'").get()?.n !== 0,
-      true,
-    );
+    assert.equal(auditCount(s.db, "people.write") !== 0, true);
   });
 
   it("someone else's /fushi person is ordinary input and writes nothing", async () => {

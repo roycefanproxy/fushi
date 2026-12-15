@@ -29,6 +29,7 @@ import { profileDef, writtenQuestions } from "../src/core/sessions/profile-regis
 import { mcpName } from "../src/core/sessions/profiles.ts";
 import { until } from "./support/fake-sdk.ts";
 import { testIntake } from "./support/intake.ts";
+import { audits } from "./support/registry.ts";
 import { FakeResearchModel, fetchStep, RULES } from "./support/research.ts";
 import { ALICE, AT, DM, dm, finish, grp, harness, OWNER, started } from "./support/sessions-world.ts";
 import { packRead } from "./support/taint.ts";
@@ -103,16 +104,10 @@ function cardWorld(o: { now?: () => Date; failSend?: boolean; manifest?: string 
     },
   });
   const audit = (kind: string) =>
-    (
-      h.db
-        .prepare("SELECT actor, decision, reason, refs FROM audit WHERE kind = ? ORDER BY audit_id")
-        .all(kind) as Array<{
-        actor: string;
-        decision: string;
-        reason: string | null;
-        refs: string;
-      }>
-    ).map((r) => ({ ...r, refs: JSON.parse(r.refs) as Record<string, unknown> }));
+    audits(h.db, kind, "actor", "decision", "reason", "refs").map((r) => ({
+      ...r,
+      refs: JSON.parse(r.refs) as Record<string, unknown>,
+    }));
   return { h, model, cards: ref.c, card: cards, edits, lines, delivered, audit };
 }
 

@@ -29,6 +29,7 @@ import { OWNER_RULES, OWNER_RULES_KEPT } from "../src/core/sessions/prompt.ts";
 import { packAndConfigRequests } from "../src/daemon/compose.ts";
 import { success, until } from "./support/fake-sdk.ts";
 import { acmeFiles, BUNDLED, IDENTIFIERS, packRequestsWorld, RESERVED, writePack } from "./support/packs.ts";
+import { audits } from "./support/registry.ts";
 import { dm, grp, harness, started } from "./support/sessions-world.ts";
 
 const TOOL = "mcp__fushi__pack_request";
@@ -670,9 +671,7 @@ describe("pack_request show with a tool in an owner DM session", () => {
     const refused = await q.tool("pack_request", { action: "show", pack: "acme", tool: "acme_nope" });
     assert.equal(refused.isError, true);
     assert.match(refused.text, /has no loaded tool `acme_nope`/);
-    const rows = h.db
-      .prepare("SELECT actor, decision, refs FROM audit WHERE kind = 'pack.request' ORDER BY audit_id")
-      .all() as Array<{ actor: string; decision: string; refs: string }>;
+    const rows = audits(h.db, "pack.request", "actor", "decision", "refs");
     assert.deepEqual(
       rows.map((x) => [x.actor, x.decision, JSON.parse(x.refs)]),
       [

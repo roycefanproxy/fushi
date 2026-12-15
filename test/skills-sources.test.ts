@@ -44,6 +44,7 @@ import { SkillSources } from "../src/core/packs/updates.ts";
 import { type Db, offers, openRegistry } from "../src/core/registry/index.ts";
 import { skill, TempRepo, git as tgit } from "./support/gitrepo.ts";
 import { BUNDLED, IDENTIFIERS, writePack } from "./support/packs.ts";
+import { auditCount, audits } from "./support/registry.ts";
 import { fakeOwnerDm } from "./support/sessions-world.ts";
 
 const sgit = realSourceGit({ secrets: () => new Map() });
@@ -496,12 +497,8 @@ describe("skills and packs 9: updates, Pin, Not now and rollback", () => {
     assert.ok(readSnapshot(sourceSnapshotDir(s.h.sourcesDir, "team", c3)));
     assert.equal(s.changed(), 1);
     assert.match((s.fake.edits.at(-1) as { resolved?: string }).resolved ?? "", /^Pinned team at/);
-    const row = s.db
-      .prepare("SELECT refs FROM audit WHERE kind = 'skills.pin' AND decision = 'pinned'")
-      .get() as {
-      refs: string;
-    };
-    assert.match(row.refs, new RegExp(`"from":"${s.c1}","to":"${c3}"`));
+    const row = audits(s.db, "skills.pin", "decision", "refs").find((r) => r.decision === "pinned");
+    assert.match(row?.refs ?? "", new RegExp(`"from":"${s.c1}","to":"${c3}"`));
     // Rollback: an old commit by its short hash; the kept snapshot is used.
     assert.match(await s.sources.pin("team", s.c1.slice(0, 8), "lark:owner"), /^Pinned team at .* \(was /);
     assert.equal(s.lock.current().pins.get("team"), s.c1);
@@ -524,10 +521,7 @@ describe("skills and packs 9: updates, Pin, Not now and rollback", () => {
     await s.sources.click({ offerId: "so_1", choice: "pin", by: "lark:owner" });
     assert.equal(s.lock.current().pins.get("team"), s.c1);
     assert.equal(s.changed(), 0);
-    assert.equal(
-      (s.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'skills.pin'").get() as { n: number }).n,
-      0,
-    );
+    assert.equal(auditCount(s.db, "skills.pin"), 0);
     // The newer card's Pin pins.
     await s.sources.click({ offerId: "so_2", choice: "pin", by: "lark:owner" });
     assert.equal(s.lock.current().pins.get("team"), c3);

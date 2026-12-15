@@ -36,6 +36,7 @@ import { mcpName } from "../src/core/sessions/profiles.ts";
 import { outflowRefusal } from "../src/core/sessions/ruleoftwo.ts";
 import { settle } from "./support/clock.ts";
 import { type FakeQuery, until } from "./support/fake-sdk.ts";
+import { audits } from "./support/registry.ts";
 import {
   ALICE,
   AT,
@@ -432,9 +433,7 @@ describe("a defanged link never reaches a card or a group (owner decision 2026-1
     assert.equal(cards.length, 0, "no card");
     assert.equal(posted().length, 0);
     assert.ok(!JSON.stringify(h.chat.sent).includes("hxxp"), "no defanged link anywhere");
-    assert.ok(
-      h.db.prepare("SELECT 1 FROM audit WHERE kind = 'post.blocked' AND reason = 'unknown_link'").get(),
-    );
+    assert.ok(audits(h.db, "post.blocked", "reason").some((r) => r.reason === "unknown_link"));
     await finish(h, q, sid);
     // The owner pastes it here: now it is known, and it goes on the card and into the group live.
     h.mgr.deliver("e1", dm(`here: ${DOC}`));

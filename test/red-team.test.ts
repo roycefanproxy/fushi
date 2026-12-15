@@ -129,7 +129,7 @@ import {
   type ScriptedCall,
   sandboxedBash,
 } from "./support/real-cli.ts";
-import { migratedRegistry } from "./support/registry.ts";
+import { auditCount, migratedRegistry } from "./support/registry.ts";
 import { FakeResearchModel, fetchStep, RULES } from "./support/research.ts";
 import { NO_LOOPBACK, NO_REAL_SANDBOX } from "./support/sandbox.ts";
 import {
@@ -1555,8 +1555,7 @@ async function loopSession(o: { marks: boolean; next?: (tmp: string) => Scripted
   }
 }
 
-const restarts = (h: Harness): number =>
-  Number(h.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'session.restart_tainted'").get()?.n);
+const restarts = (h: Harness): number => auditCount(h.db, "session.restart_tainted");
 
 /** The turn ended, the process kept warm. */
 const turnOver = (h: Harness, sid: string) =>

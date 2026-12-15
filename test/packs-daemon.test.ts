@@ -14,6 +14,7 @@ import { daemonNotices } from "../src/daemon/notices.ts";
 import { git, TempRepo } from "./support/gitrepo.ts";
 import { LARK_ADAPTERS } from "./support/modules.ts";
 import { acmeFiles, writePack } from "./support/packs.ts";
+import { auditCount, audits } from "./support/registry.ts";
 
 const ACL = [
   "owner: { id: 'lark:owner', tenantId: 'lark:t1' }",
@@ -81,9 +82,7 @@ describe("fushid loads its packs at start", () => {
       /^Packs loaded: git 0\.1\.1, knowledge 0\.1\.0, acme 2\.3\.0 \(5 tools, 2 skills, 6 docs, 2 alert sources\)\./,
     );
     assert.match(notice ?? "", /acme\/runbooks\/old-pager \(no `updated` in its header\)/);
-    const rows = b.db.prepare("SELECT refs FROM audit WHERE kind = 'packs.loaded'").all() as Array<{
-      refs: string;
-    }>;
+    const rows = audits(b.db, "packs.loaded", "refs");
     assert.equal(rows.length, 3);
     assert.match(rows[2]?.refs ?? "", /"hash":"[0-9a-f]{64}"/);
     await b.fushid.shutdown();
@@ -105,7 +104,7 @@ describe("fushid loads its packs at start", () => {
         .notices()
         .some((t) => /^Pack acme not loaded: FUSHI runs without it[^\n]*\n```\npack\.yaml: /m.test(t)),
     );
-    assert.equal(b.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'packs.refused'").get()?.n, 1);
+    assert.equal(auditCount(b.db, "packs.refused"), 1);
     await b.fushid.shutdown();
   });
 
@@ -235,7 +234,7 @@ describe("sessions.taint against the loaded packs (safeguards §4)", () => {
       taintDms(b)[0] ?? "",
       /- acme\/old_stats: pack acme has no tool old_stats \(renamed or removed\?\)/,
     );
-    assert.equal(b.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'taint.config'").get()?.n, 1);
+    assert.equal(auditCount(b.db, "taint.config"), 1);
     // A reload that leaves the same problems: no second DM.
     const dir = join(b.paths.home, "packs", "acme");
     const meta = readFileSync(join(dir, "pack.yaml"), "utf8");
@@ -441,11 +440,7 @@ describe("the packs' start report is told once per distinct content, across rest
       b.fushid.watchPacks();
     };
     const live = (b: ReturnType<typeof build>) =>
-      b.db
-        .prepare(
-          "SELECT count(*) AS n FROM audit WHERE kind = 'packs.loaded' AND refs LIKE '%\"live\":true%'",
-        )
-        .get()?.n;
+      audits(b.db, "packs.loaded", "refs").filter((r) => r.refs.includes('"live":true')).length;
     let reloads = 0;
     const first = await start(undefined, {
       during: (b) => {

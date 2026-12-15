@@ -67,6 +67,7 @@ import { init, until } from "./support/fake-sdk.ts";
 import { HOMES } from "./support/homes.ts";
 import { testIntake } from "./support/intake.ts";
 import { LARK_ADAPTERS } from "./support/modules.ts";
+import { audits } from "./support/registry.ts";
 import { passSandbox } from "./support/runner-sandbox.ts";
 import { harness } from "./support/sessions-world.ts";
 
@@ -549,12 +550,7 @@ describe("T17 Recorder: size limits and the 14 days (§2.1)", () => {
     rec.tap(spec("acme_stats"), ctx({ episodeId: "e9" }))?.({ ...one, at: now });
     await rec.flush();
     assert.equal(told.length, 2, "a day later the owner hears again");
-    const rows = db
-      .prepare("SELECT decision, refs FROM audit WHERE kind = 'eval.recordings_pruned'")
-      .all() as Array<{
-      decision: string;
-      refs: string;
-    }>;
+    const rows = audits(db, "eval.recordings_pruned", "decision", "refs");
     assert.ok(rows.length >= 2);
     assert.ok(rows.every((r) => r.decision === "size"));
   });
@@ -576,14 +572,9 @@ describe("T17 Recorder: size limits and the 14 days (§2.1)", () => {
       store.recordings().map((x) => x.episode),
       ["new"],
     );
-    const row = db
-      .prepare("SELECT decision, refs FROM audit WHERE kind = 'eval.recordings_pruned'")
-      .get() as {
-      decision: string;
-      refs: string;
-    };
-    assert.equal(row.decision, "expired");
-    assert.deepEqual(JSON.parse(row.refs), { folders: 1, files: 1 });
+    const row = audits(db, "eval.recordings_pruned", "decision", "refs")[0];
+    assert.equal(row?.decision, "expired");
+    assert.deepEqual(JSON.parse(row?.refs ?? "{}"), { folders: 1, files: 1 });
   });
 });
 
@@ -1204,12 +1195,14 @@ describe("T17 save card: an incident, recorded and saved (§1b)", () => {
       w.lastEdit() ?? "",
       /^✓ Saved as C41\. What was the real cause\? Quote-reply this card with one line\.$/,
     );
-    const row = w.db.prepare("SELECT actor, refs FROM audit WHERE kind = 'eval.case_saved'").get() as {
-      actor: string;
-      refs: string;
-    };
-    assert.equal(row.actor, OWNER);
-    assert.deepEqual(JSON.parse(row.refs), { cardId: "ec1", caseId: "C41", messages: 3, recordings: 1 });
+    const row = audits(w.db, "eval.case_saved", "actor", "refs")[0];
+    assert.equal(row?.actor, OWNER);
+    assert.deepEqual(JSON.parse(row?.refs ?? "{}"), {
+      cardId: "ec1",
+      caseId: "C41",
+      messages: 3,
+      recordings: 1,
+    });
     // A second tap on the used token does nothing.
     assert.equal(await w.click(card, "save"), "rejected");
     assert.equal(existsSync(join(w.store.casesDir, "C42")), false);
@@ -1232,9 +1225,7 @@ describe("T17 save card: an incident, recorded and saved (§1b)", () => {
     const r = await control.cause("C41", "a cache node ran out of memory", {} as never);
     assert.equal(r.case.truth, "a cache node ran out of memory");
     assert.equal(w.lastEdit(), "✓ C41 · cause: a cache node ran out of memory");
-    const truths = w.db
-      .prepare("SELECT actor, decision FROM audit WHERE kind = 'eval.case_truth' ORDER BY audit_id")
-      .all() as Array<{ actor: string; decision: string }>;
+    const truths = audits(w.db, "eval.case_truth", "actor", "decision");
     assert.deepEqual(
       truths.map((t) => [t.actor, t.decision]),
       [

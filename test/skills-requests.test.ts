@@ -604,10 +604,8 @@ describe("skills_request and skills_list: nothing raw from git reaches a clean s
       h.logs.some((l) => /^skills\.request: failed \(.*SENTINEL-G2/.test(l)),
       h.logs.join("\n"),
     );
-    const row = h.db
-      .prepare("SELECT decision FROM audit WHERE kind = 'skills.request' ORDER BY audit_id DESC LIMIT 1")
-      .get() as { decision: string };
-    assert.equal(row.decision, "error");
+    const row = audits(h.db, "skills.request", "decision").at(-1);
+    assert.equal(row?.decision, "error");
   });
 
   it("a check that failed after the fetch reads like a failed fetch: git's words, and the session marked", async () => {
@@ -643,10 +641,8 @@ describe("skills_request and skills_list: nothing raw from git reaches a clean s
       ),
       h.logs.join("\n"),
     );
-    const row = h.db
-      .prepare("SELECT decision, refs FROM audit WHERE kind = 'tool.error' ORDER BY audit_id DESC LIMIT 1")
-      .get() as { decision: string; refs: string };
-    assert.equal(row.decision, "error");
-    assert.deepEqual(JSON.parse(row.refs), { tool: "skills_list" });
+    const row = audits(h.db, "tool.error", "decision", "refs").at(-1);
+    assert.equal(row?.decision, "error");
+    assert.deepEqual(JSON.parse(row?.refs ?? "{}"), { tool: "skills_list" });
   });
 });

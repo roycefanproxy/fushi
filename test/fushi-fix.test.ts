@@ -41,7 +41,7 @@ import type { Live } from "../src/core/sessions/manager-types.ts";
 import { FUSHI_TOOLS } from "../src/core/sessions/profiles.ts";
 import { daemonStatus } from "../src/daemon/status.ts";
 import { packRequestsWorld } from "./support/packs.ts";
-import { migratedRegistry } from "./support/registry.ts";
+import { audits, migratedRegistry } from "./support/registry.ts";
 
 const HOME = "home";
 const OWNER = f("owner");
@@ -323,10 +323,7 @@ function world(
     });
     await run();
   };
-  const rows = (kind: string) =>
-    db
-      .prepare("SELECT actor, decision, refs FROM audit WHERE kind = ? ORDER BY audit_id")
-      .all(kind) as Array<{ actor: string; decision: string; refs: string }>;
+  const rows = (kind: string) => audits(db, kind, "actor", "decision", "refs");
   return {
     root,
     db,

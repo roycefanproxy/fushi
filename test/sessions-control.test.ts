@@ -22,6 +22,7 @@ import {
   streamEvent,
   until,
 } from "./support/fake-sdk.ts";
+import { auditCount, audits } from "./support/registry.ts";
 import {
   AFTER,
   ALICE,
@@ -310,7 +311,7 @@ describe("sessions: restart, resume and compaction", () => {
     assert.equal(h.sdk.last.options.resume, undefined);
     assert.match(promptText(h.sdk.last), /retry storm/);
     assert.match(promptText(h.sdk.last), /session card \(restored\)/);
-    assert.ok(h.db.prepare("SELECT 1 FROM audit WHERE kind = 'session.resume_failed'").get());
+    assert.ok(auditCount(h.db, "session.resume_failed") > 0);
   });
 
   it("a compaction brings the card back through SessionStart(compact), or the next tool result when that didn't fire", async () => {
@@ -571,12 +572,10 @@ describe("sessions: remember and recall", () => {
 describe("sessions: forget, undo and tidy (owner sessions only)", () => {
   const mem = (h: Harness, name: string) => join(h.paths.memoryDir, name);
   const auditRows = (h: Harness, kind: string) =>
-    (
-      h.db.prepare("SELECT decision, refs FROM audit WHERE kind = ? ORDER BY audit_id").all(kind) as Array<{
-        decision: string;
-        refs: string;
-      }>
-    ).map((r) => ({ decision: r.decision, refs: JSON.parse(r.refs) as Record<string, unknown> }));
+    audits(h.db, kind, "decision", "refs").map((r) => ({
+      decision: r.decision,
+      refs: JSON.parse(r.refs) as Record<string, unknown>,
+    }));
   const writes = (h: Harness) =>
     h.db
       .prepare("SELECT fact_id, op, diff, owner_confirmed FROM memory_writes ORDER BY write_id")

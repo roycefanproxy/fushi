@@ -21,6 +21,7 @@ import { FUSHI_TOOLS } from "../src/core/sessions/profiles.ts";
 import { daemonStatus, programCheck } from "../src/daemon/status.ts";
 import { HOMES } from "./support/homes.ts";
 import { acmeFiles, BUNDLED, IDENTIFIERS, tempPacks, writePack } from "./support/packs.ts";
+import { audits } from "./support/registry.ts";
 import { passSandbox } from "./support/runner-sandbox.ts";
 import { NO_LOOPBACK, NO_REAL_SANDBOX } from "./support/sandbox.ts";
 
@@ -69,14 +70,10 @@ function world() {
   const setVersion = (name: string, version: string) =>
     writeFileSync(join(root, `${name}.version`), `${version}\n`);
   const rows = () =>
-    (
-      db
-        .prepare("SELECT decision, refs FROM audit WHERE kind = 'tools.fingerprint' ORDER BY audit_id")
-        .all() as Array<{
-        decision: string;
-        refs: string;
-      }>
-    ).map((r) => ({ decision: r.decision, refs: JSON.parse(r.refs) as Record<string, unknown> }));
+    audits(db, "tools.fingerprint", "decision", "refs").map((r) => ({
+      decision: r.decision,
+      refs: JSON.parse(r.refs) as Record<string, unknown>,
+    }));
   return { root, bin, db, notes, clock, fingerprints, cli, setVersion, rows };
 }
 

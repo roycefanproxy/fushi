@@ -11,6 +11,7 @@ import { spawnProcess } from "../src/core/process/spawn.ts";
 import { loadSecrets } from "../src/core/secrets/file.ts";
 import { cli, ID, nowhere, SocketProxy, type World, world } from "./support/cli-world.ts";
 import { waitUntil } from "./support/clock.ts";
+import { auditCount } from "./support/registry.ts";
 
 const worlds: World[] = [];
 async function w0(o: Parameters<typeof world>[0] = {}): Promise<World> {
@@ -431,10 +432,7 @@ describe("g. a dropped connection: a retry never acts twice", () => {
     const sent = proxy.of("secrets.set");
     assert.equal(sent.length, 2);
     assert.equal(sent[0]?.key, sent[1]?.key);
-    const rows = w.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'secrets.set'").get() as {
-      n: number;
-    };
-    assert.ok(rows.n <= 1);
+    assert.ok(auditCount(w.db, "secrets.set") <= 1);
     assert.equal(loadSecrets(w.paths.secretsDir, w.paths.secretsFile)?.get("OTHER_SECRET"), "v-123456");
     await proxy.close();
   });

@@ -71,6 +71,7 @@ import { FakeRuntime } from "./support/fake-runtime.ts";
 import { until } from "./support/fake-sdk.ts";
 import { HOMES } from "./support/homes.ts";
 import { LARK_SESSIONS } from "./support/modules.ts";
+import { auditCount, audits } from "./support/registry.ts";
 import { outputText, type Script, ScriptedRuntime, type Step } from "./support/scripted-runtime.ts";
 import { harness } from "./support/sessions-world.ts";
 
@@ -576,12 +577,7 @@ describe("the Replay runner and the virtual clock", () => {
     const bad = await run(spec("acme_stats"), { service: "checkout", region: "r9" }, opts(audit));
     assert.equal(bad.outcome, "refused");
     assert.deepEqual([coverage.covered, coverage.missed, coverage.exact], [1, 1, 0]);
-    const rows = db
-      .prepare("SELECT decision, refs FROM audit WHERE kind = 'tool.call' ORDER BY audit_id")
-      .all() as Array<{
-      decision: string;
-      refs: string;
-    }>;
+    const rows = audits(db, "tool.call", "decision", "refs");
     assert.deepEqual(
       rows.map((x) => [x.decision, (JSON.parse(x.refs) as { replay: string }).replay]),
       [
@@ -1425,11 +1421,8 @@ describe("eval runs: estimate, report, comparison, cost cap, kill switch", { con
         .map((e) => (e.kind === "variant" ? e.line.replace(/\$[\d.]+/, "$") : "")),
       ["C07 oncall ✗ 2 turns $", "C07 dm ✓ 1 turns $"],
     );
-    const audit = db
-      .prepare("SELECT decision FROM audit WHERE kind = 'eval.run' ORDER BY audit_id")
-      .all() as Array<{ decision: string }>;
     assert.deepEqual(
-      audit.map((a) => a.decision),
+      audits(db, "eval.run", "decision").map((a) => a.decision),
       ["started", "done"],
     );
     // The judge changes its mind: both variants flip correctness, marked changed against the last report.
@@ -1847,10 +1840,7 @@ describe("G6 in the session manager: the guard's allowed set follows builtinTool
     assert.equal(s.spec.maxCostUsd, 1.5);
     assert.equal((await s.call("Bash", { command: "ls" })).decision, "deny");
     assert.equal((await s.call("Read", { file_path: join(home, "notes.txt") })).decision, "allow");
-    const row = db.prepare("SELECT kind FROM audit WHERE kind = 'guard.profile'").get() as
-      | { kind: string }
-      | undefined;
-    assert.equal(row?.kind, "guard.profile");
+    assert.ok(auditCount(db, "guard.profile") > 0);
   });
 });
 

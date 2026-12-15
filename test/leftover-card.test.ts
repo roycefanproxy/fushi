@@ -29,7 +29,7 @@ import {
 import { ManualClock, settle, waitUntil } from "./support/clock.ts";
 import { testIntake } from "./support/intake.ts";
 import { alive } from "./support/real-cli.ts";
-import { migratedRegistry } from "./support/registry.ts";
+import { audits as auditRows, migratedRegistry } from "./support/registry.ts";
 
 const OWNER = "lark:owner";
 const DM = "lark:oc_dm";
@@ -122,16 +122,7 @@ function world(o: { probe?: LeftoverProbe; connected?: boolean } = {}) {
     await cardsMod.click({ cardId: r.token.refId, choice: b.choice, by: OWNER, chatId: DM, messageId });
   };
   const audits = (decision?: string) =>
-    (
-      db
-        .prepare("SELECT actor, decision, reason, refs FROM audit WHERE kind = ? ORDER BY audit_id")
-        .all(LEFTOVER_AUDIT) as Array<{
-        actor: string;
-        decision: string;
-        reason: string | null;
-        refs: string;
-      }>
-    )
+    auditRows(db, LEFTOVER_AUDIT, "actor", "decision", "reason", "refs")
       .map((r) => ({ ...r, refs: JSON.parse(r.refs) as Record<string, unknown> }))
       .filter((r) => decision === undefined || r.decision === decision);
   return {

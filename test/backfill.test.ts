@@ -35,6 +35,7 @@ import {
 } from "../src/core/registry/index.ts";
 import { daemonStatus } from "../src/daemon/status.ts";
 import { drain, queuedChat } from "./support/intake.ts";
+import { audits } from "./support/registry.ts";
 
 const NOW = new Date("2026-11-12T10:00:00.000Z");
 const HOUR = 3_600_000;
@@ -643,13 +644,7 @@ describe("missed messages by their own age", () => {
     return { s, trigger: t, setNow };
   }
 
-  const backfillAudit = (s: ReturnType<typeof setup>) =>
-    s.db
-      .prepare("SELECT decision, refs FROM audit WHERE kind = 'inbound.backfill' ORDER BY audit_id")
-      .all() as Array<{
-      decision: string;
-      refs: string;
-    }>;
+  const backfillAudit = (s: ReturnType<typeof setup>) => audits(s.db, "inbound.backfill", "decision", "refs");
 
   it("at start: missed messages younger than the live window are answered, older ones wait on the away list", async () => {
     const s = setup(undefined, { startedAt: NOW });
@@ -861,12 +856,7 @@ describe("a catch-up read that fails (owner decision 2026-12-01)", () => {
       deliver(on: boolean) {
         delivers = on;
       },
-      gapRows: () =>
-        (
-          s.db
-            .prepare("SELECT decision FROM audit WHERE kind = ? ORDER BY audit_id")
-            .all(HISTORY_GAP_KIND) as Array<{ decision: string }>
-        ).map((r) => r.decision),
+      gapRows: () => audits(s.db, HISTORY_GAP_KIND, "decision").map((r) => r.decision),
       teamReads: () => s.adapter.historyReads.filter((r) => r.chat === "team"),
     };
     return w;

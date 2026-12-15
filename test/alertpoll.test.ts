@@ -26,6 +26,7 @@ import {
   setStopped,
 } from "../src/core/registry/index.ts";
 import { intakeWorld, ownerCommands } from "./support/intake.ts";
+import { audits as auditRows } from "./support/registry.ts";
 
 const NOW = new Date("2026-11-12T10:00:00.000Z");
 const SEC = 1000;
@@ -99,13 +100,10 @@ function setup(
       ...m,
     });
   const audits = () =>
-    (
-      db
-        .prepare(
-          "SELECT actor, decision, reason, refs FROM audit WHERE kind = 'acl.decision' ORDER BY audit_id",
-        )
-        .all() as Array<{ actor: string; decision: string; reason: string; refs: string }>
-    ).map((r) => ({ ...r, refs: JSON.parse(r.refs) as Record<string, unknown> }));
+    auditRows(db, "acl.decision", "actor", "decision", "reason", "refs").map((r) => ({
+      ...r,
+      refs: JSON.parse(r.refs) as Record<string, unknown>,
+    }));
   const settle = async () => {
     for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
   };

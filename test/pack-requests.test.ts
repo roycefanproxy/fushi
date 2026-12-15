@@ -3009,10 +3009,8 @@ describe("pack_request in an owner DM session: the refusal's detail reaches the 
       said,
       `not asked: the source doesn't load as pack acme: ${PACK_FAULTS["policy-format"]}. ${DETAIL_TO_OWNER}`,
     );
-    const rows = h.db.prepare("SELECT reason FROM audit WHERE kind = 'guard.request'").all() as Array<{
-      reason: string;
-    }>;
-    assert.ok(rows.length > 0 && rows.every((x) => !x.reason.includes("SYSTEM NOTE")));
+    const rows = audits(h.db, "guard.request", "reason");
+    assert.ok(rows.length > 0 && rows.every((x) => !(x.reason ?? "").includes("SYSTEM NOTE")));
     // The owner's notice: the detail, from fushid, sent once however often it is asked.
     await until(() => sent.length === 1);
     notice = sent[0]?.text ?? "";

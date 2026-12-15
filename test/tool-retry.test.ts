@@ -19,6 +19,7 @@ import {
 import { toolLines } from "../src/core/packs/card.ts";
 import { openRegistry } from "../src/core/registry/index.ts";
 import { HOMES } from "./support/homes.ts";
+import { audits } from "./support/registry.ts";
 import { passSandbox } from "./support/runner-sandbox.ts";
 
 const RAW = "raw line 7301234567890123 user=alice";
@@ -172,10 +173,7 @@ describe("retry and errorTokens in the schema", () => {
 describe("retry and errorTokens through the runner", () => {
   const db = openRegistry(join(mkdtempSync(join(tmpdir(), "fushi-retry-")), "registry", "fushi.sqlite"));
   const dir = mkdtempSync(join(tmpdir(), "fushi-retry-scripts-"));
-  const rows = () =>
-    db
-      .prepare("SELECT decision, reason, refs FROM audit WHERE kind = ? ORDER BY audit_id")
-      .all(TOOL_AUDIT_KIND) as { decision: string; reason: string | null; refs: string }[];
+  const rows = () => audits(db, TOOL_AUDIT_KIND, "decision", "reason", "refs");
   let n = 0;
 
   /**

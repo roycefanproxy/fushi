@@ -32,7 +32,7 @@ import type { SessionManager } from "../src/core/sessions/manager.ts";
 import { packRequest } from "../src/core/sessions/manager-packs.ts";
 import type { Live } from "../src/core/sessions/manager-types.ts";
 import { mcpName } from "../src/core/sessions/profiles.ts";
-import { migratedRegistry } from "./support/registry.ts";
+import { audits, migratedRegistry } from "./support/registry.ts";
 import { dm, finish, harness, LOG_LINES, markedOwner, started } from "./support/sessions-world.ts";
 
 const HOME = "/nonexistent-home/owner";
@@ -216,14 +216,7 @@ function world(
         nonce,
         l.map((x) => ({ nonce, ...x })),
       ),
-    rows: (kind: string) =>
-      db
-        .prepare("SELECT decision, reason, refs FROM audit WHERE kind = ? ORDER BY audit_id")
-        .all(kind) as Array<{
-        decision: string;
-        reason: string | null;
-        refs: string;
-      }>,
+    rows: (kind: string) => audits(db, kind, "decision", "reason", "refs"),
   };
 }
 

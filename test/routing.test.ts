@@ -92,7 +92,7 @@ import type { Options, Query, SDKMessage, SpareProcess } from "../src/runtimes/c
 import { ManualClock } from "./support/clock.ts";
 import { init, success, until } from "./support/fake-sdk.ts";
 import { LARK_NEVER } from "./support/modules.ts";
-import { tempRegistry } from "./support/registry.ts";
+import { auditCount, audits, tempRegistry } from "./support/registry.ts";
 import { harness as sessionsHarness } from "./support/sessions-world.ts";
 
 const T0 = new Date("2026-11-12T10:00:00.000Z");
@@ -657,11 +657,7 @@ describe("router: the owner's DM is one conversation, threads their own (owner d
     const r = await h.send(DM, "back again");
     assert.ok(r.kind === "continue" && r.episodeId === main);
     assert.equal(getEpisode(h.db, main)?.kind, "chat", "coming back after the window labels nothing");
-    assert.equal(
-      (h.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'episode.promoted'").get() as { n: number })
-        .n,
-      0,
-    );
+    assert.equal(auditCount(h.db, "episode.promoted"), 0);
   });
 
   it("the first message after the upgrade carries on the chat episode the owner was in, if opened after /fushi new", async () => {
@@ -1106,11 +1102,9 @@ describe("router: asking in text (groups; the owner's DM never asks)", () => {
   });
 
   const auditOf = (h: H, decision: string) =>
-    (
-      h.db.prepare("SELECT refs FROM audit WHERE kind = 'routing' AND decision = ?").all(decision) as Array<{
-        refs: string;
-      }>
-    ).map((r) => JSON.parse(r.refs) as Record<string, unknown>);
+    audits(h.db, "routing", "decision", "refs")
+      .filter((r) => r.decision === decision)
+      .map((r) => JSON.parse(r.refs) as Record<string, unknown>);
 
   it("an unanswered ask goes to the stated default when its window ends: a chat episode that answers it", async () => {
     const h = harness(GROUP_ASKS);
@@ -1432,11 +1426,7 @@ describe("router: `/fushi new` is a hard boundary (owner decision 2026-12-11)", 
       const line = h.chat.sent.find((x) => x.message.form === "text");
       assert.deepEqual(line?.message, fixedText("quoteBeforeNew"));
       assert.equal(line?.replyTo, `lark:om_${n}`);
-      assert.equal(
-        (h.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'routing.floor'").get() as { n: number })
-          .n,
-        1,
-      );
+      assert.equal(auditCount(h.db, "routing.floor"), 1);
       // A quote-reply to a message from after it keeps its quote, in the conversation (owner decision
       // 2026-12-13).
       const now = episodeOf(r);
@@ -1574,11 +1564,7 @@ describe("router: `/fushi new` is a hard boundary (owner decision 2026-12-11)", 
     setChatFloor(q.db, { chatId: DM, at: q.clock.now, by: OWNER });
     const a = await q.send(DM, "the review", { parentId: askMsg });
     assert.equal(episodeOf(a), e2);
-    assert.equal(
-      (q.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'routing.floor'").get() as { n: number }).n,
-      0,
-      "the quote wasn't dropped",
-    );
+    assert.equal(auditCount(q.db, "routing.floor"), 0, "the quote wasn't dropped");
     assert.ok(!q.chat.texts().includes(FIXED_LINES.quoteBeforeNew));
   });
 
@@ -1598,8 +1584,7 @@ describe("router: `/fushi new` is a hard boundary (owner decision 2026-12-11)", 
 });
 
 describe("router: under the owner's whenMarked: keep, the DM reads past /fushi new (owner decision 2026-12-13)", () => {
-  const floorRows = (h: H) =>
-    (h.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'routing.floor'").get() as { n: number }).n;
+  const floorRows = (h: H) => auditCount(h.db, "routing.floor");
 
   it("a quote-reply to a message from before it keeps its quote, as context in the conversation, with no fixed line", async () => {
     const h = harness({ ownerDm: KEEP });
@@ -2439,14 +2424,7 @@ describe("router: casual chat", () => {
     return { refresher, calls, clock };
   }
 
-  const promotions = (h: H) =>
-    (
-      h.db
-        .prepare("SELECT decision FROM audit WHERE kind = 'episode.promoted' ORDER BY rowid")
-        .all() as Array<{
-        decision: string;
-      }>
-    ).map((r) => r.decision);
+  const promotions = (h: H) => audits(h.db, "episode.promoted", "decision").map((r) => r.decision);
 
   it("a question answered with tools stays chat: follow-ups in the window join it, no label, no refresh", async () => {
     const h = harness();

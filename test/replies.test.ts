@@ -49,7 +49,7 @@ import { defang, heldLinks, linkKey, stripLinkQueries } from "../src/core/replyc
 import { EpisodeRefresher, type ModelReply, validateSummary } from "../src/core/routing/index.ts";
 import { postKey } from "../src/core/sessions/manager-helpers.ts";
 import { ManualClock, settle } from "./support/clock.ts";
-import { tempRegistry } from "./support/registry.ts";
+import { audits, tempRegistry } from "./support/registry.ts";
 import { FakePort, seedSession, testReplyPath } from "./support/reply-path.ts";
 
 const NOW = new Date("2026-11-12T10:00:00.000Z");
@@ -401,11 +401,8 @@ describe("reply path: composition", () => {
     await t.end("ok");
     assert.deepEqual(s.port.texts().slice(8), ["Done: pushed, MR opened"], "the newest, exactly once");
     assert.equal(t.lastText, "Done: pushed, MR opened");
-    const audit = s.db.prepare("SELECT decision FROM audit WHERE kind = 'reply.held'").all() as Array<{
-      decision: string;
-    }>;
     assert.deepEqual(
-      audit.map((r) => r.decision),
+      audits(s.db, "reply.held", "decision").map((r) => r.decision),
       ["sent"],
     );
   });
@@ -430,12 +427,9 @@ describe("reply path: composition", () => {
         await t.end("interrupted");
       } else await t.end(end);
       assert.equal(s.port.sent.length, 3 + out, end);
-      const audit = s.db.prepare("SELECT decision, reason FROM audit WHERE kind = 'reply.held'").get() as {
-        decision: string;
-        reason: string | null;
-      };
+      const audit = audits(s.db, "reply.held", "decision", "reason")[0];
       assert.deepEqual(
-        [audit.decision, audit.reason],
+        [audit?.decision, audit?.reason],
         out ? ["sent", null] : ["dropped", "interrupted"],
         end,
       );
@@ -512,9 +506,7 @@ describe("reply path: composition", () => {
     assert.ok(!person.ok && person.check === "alert_person" && /the oncall/.test(person.reason));
     const secret = t.checkNow(`Testing with ${SECRET}`);
     assert.ok(!secret.ok && secret.check === "secret" && !secret.reason.includes(SECRET));
-    const rows = s.db
-      .prepare("SELECT reason, refs FROM audit WHERE kind = 'note.blocked' ORDER BY audit_id")
-      .all() as Array<{ reason: string; refs: string }>;
+    const rows = audits(s.db, "note.blocked", "reason", "refs");
     assert.deepEqual(
       rows.map((r) => r.reason),
       ["alert_person", "secret"],
@@ -637,7 +629,7 @@ describe("reply path: reply checks and rewrites", () => {
     assert.ok(!sec.ok && /^blocked \(secret\)/.test(sec.reason) && !sec.reason.includes(SECRET));
     assert.equal(g.port.sent.length, 0);
     // Audited without the text.
-    const audit = JSON.stringify(g.db.prepare("SELECT * FROM audit WHERE kind = 'reply.blocked'").all());
+    const audit = JSON.stringify(audits(g.db, "reply.blocked"));
     assert.ok(audit.includes("identifier") && audit.includes("secret"));
     assert.ok(!audit.includes("7301234567890123") && !audit.includes(SECRET));
   });
@@ -1468,11 +1460,11 @@ describe("outbox", () => {
       newKey: () => `line${++n}`,
     });
     const rows = () =>
-      (
-        s.db
-          .prepare("SELECT decision, reason, refs FROM audit WHERE kind = 'chat.send' ORDER BY audit_id")
-          .all() as Array<{ decision: string; reason: string; refs: string }>
-      ).map((r) => [r.decision, r.reason, JSON.parse(r.refs).form]);
+      audits(s.db, "chat.send", "decision", "reason", "refs").map((r) => [
+        r.decision,
+        r.reason,
+        JSON.parse(r.refs).form,
+      ]);
     await outbox.send(toTeam, text("v0.3.0 didn't confirm"), { origin: "owner_notice" });
     assert.equal(outboxByKey(s.db, "line1")?.status, "pending");
     assert.deepEqual(rows(), [["held", "adapter-not-running: waits for the chat connection", "text"]]);

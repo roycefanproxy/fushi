@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { AuditLog } from "../src/core/audit/index.ts";
 import { auditNotices, memoryNotices, noticeSignature, withoutCommit } from "../src/core/audit/once.ts";
-import { migratedRegistry } from "./support/registry.ts";
+import { audits, migratedRegistry } from "./support/registry.ts";
 
 const file = () => join(mkdtempSync(join(tmpdir(), "fushi-once-")), "r", "fushi.sqlite");
 
@@ -39,9 +39,7 @@ describe("notices told once per content (once.ts)", () => {
     assert.equal(n2.claim("alias-warning:k", "w1"), false, "same content: not again");
     assert.deepEqual(n2.told(""), ["alias-warning:k"]);
     assert.equal(n2.claim("taint:p/t", "tool_missing::x"), true, "cleared before the restart: told again");
-    const rows = db2
-      .prepare("SELECT decision, reason, refs FROM audit WHERE kind = 'notice.once' ORDER BY audit_id")
-      .all() as Array<{ decision: string; reason: string; refs: string }>;
+    const rows = audits(db2, "notice.once", "decision", "reason", "refs");
     assert.deepEqual(
       rows.map((r) => [r.decision, r.reason]),
       [

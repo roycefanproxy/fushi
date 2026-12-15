@@ -53,6 +53,7 @@ import {
 } from "./support/coding-world.ts";
 import { type FakeQuery, init, success } from "./support/fake-sdk.ts";
 import { realCli, sandboxedBash } from "./support/real-cli.ts";
+import { audits } from "./support/registry.ts";
 import { NO_LOOPBACK, NO_REAL_SANDBOX } from "./support/sandbox.ts";
 
 describe("coding (d): the coding profile's sandbox, web, push rules and repo memory", () => {
@@ -607,13 +608,7 @@ describe("coding (e, f): closed MRs, dirty worktrees, abandon, idle, stop, kill,
     assert.equal(closeReasonOf(w.db, quiet.sid), "idle");
     assert.equal((w.owner.edits.at(-1) as { resolved?: string } | undefined)?.resolved, "✓ Closed.");
     assert.deepEqual(
-      (
-        w.db
-          .prepare("SELECT decision FROM audit WHERE kind = 'coding.card' ORDER BY audit_id")
-          .all() as Array<{
-          decision: string;
-        }>
-      ).map((r) => r.decision),
+      audits(w.db, "coding.card", "decision").map((r) => r.decision),
       ["close"],
     );
   });
@@ -627,11 +622,9 @@ describe("coding (e, f): closed MRs, dirty worktrees, abandon, idle, stop, kill,
     for (const s of [quiet, dirty]) s.q.emit(init(`sdk-${s.sid}`), success());
     await waitUntil(() => [quiet, dirty].every((s) => getSession(w.db, s.sid)?.turn === "finished"));
     const ignored = () =>
-      (
-        w.db
-          .prepare("SELECT reason, refs FROM audit WHERE kind = 'coding.card' AND decision = 'ignored'")
-          .all() as Array<{ reason: string; refs: string }>
-      ).map((r) => [r.reason, (JSON.parse(r.refs) as { worktreeId: string }).worktreeId]);
+      audits(w.db, "coding.card", "decision", "reason", "refs")
+        .filter((r) => r.decision === "ignored")
+        .map((r) => [r.reason, (JSON.parse(r.refs) as { worktreeId: string }).worktreeId]);
     // The idle card, kept; then a stale Close on it.
     w.clock.now += 7 * DAY + MIN;
     await w.coding.sweep();

@@ -22,7 +22,7 @@ import { Outbox, outboxChatPort } from "../src/core/replychecks/index.ts";
 import { FUSHI_TOOLS } from "../src/core/sessions/profiles.ts";
 import { intakeWorld, ownerCommands } from "./support/intake.ts";
 import { LARK_ADAPTERS } from "./support/modules.ts";
-import { tempRegistry } from "./support/registry.ts";
+import { audits, tempRegistry } from "./support/registry.ts";
 import { seedSession, testReplyPath } from "./support/reply-path.ts";
 
 const NOW = new Date("2026-11-12T10:00:00.000Z");
@@ -207,9 +207,7 @@ describe("post_only: inbound", () => {
     decideAndAudit(event({ senderId: ALERTS, senderKind: "bot" }), acl, audit);
     decideAndAudit(event({ senderId: OWNER, text: "unmentioned" }), acl, audit);
     decideAndAudit(event({ senderId: OWNER, text: "/fushi stop" }), acl, audit);
-    const rows = db
-      .prepare("SELECT decision, reason FROM audit WHERE kind = 'acl.decision' ORDER BY audit_id")
-      .all() as Array<{ decision: string; reason: string }>;
+    const rows = audits(db, "acl.decision", "decision", "reason");
     assert.deepEqual(
       rows.map((r) => [r.decision, r.reason]),
       [

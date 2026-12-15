@@ -54,7 +54,7 @@ import { ManualClock, settle } from "./support/clock.ts";
 import { type FakeQuery, FakeSdk, failure, init, success, until } from "./support/fake-sdk.ts";
 import { testIntake } from "./support/intake.ts";
 import { LARK_ADAPTERS, LARK_SESSIONS } from "./support/modules.ts";
-import { migratedRegistry } from "./support/registry.ts";
+import { auditCount, audits, migratedRegistry } from "./support/registry.ts";
 import { CAPS as SESSIONS_CAPS } from "./support/sessions-world.ts";
 
 /** Monday 2026-11-16 09:29 in Singapore. */
@@ -566,10 +566,8 @@ describe("scheduler: a. the owner sets up a daily oncall handover", () => {
     assert.equal(await w.click(card, "approve", ALICE), "ignored");
     await w.desk.idle();
     assert.equal(w.approvals.pending().length, 1);
-    const rows = w.db
-      .prepare("SELECT decision, reason FROM audit WHERE kind = 'chat.card_click'")
-      .all() as Array<{ decision: string; reason: string }>;
-    assert.deepEqual({ ...rows.at(-1) }, { decision: "ignored", reason: "not-owner" });
+    const rows = audits(w.db, "chat.card_click", "decision", "reason");
+    assert.deepEqual(rows.at(-1), { decision: "ignored", reason: "not-owner" });
     assert.equal(w.db.prepare("SELECT count(*) AS n FROM jobs").get()?.n, 0);
   });
 
@@ -787,7 +785,7 @@ describe("scheduler: b. a run, posted, silent or not at all", () => {
       runsOf(w2.db, j2).map((r) => r.outcome),
       ["posted", "silent", "posted"],
     );
-    assert.ok(w2.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'job.no_state'").get()?.n);
+    assert.ok(auditCount(w2.db, "job.no_state"));
     assert.equal(jobId.length > 0, true);
   });
 
@@ -1166,12 +1164,7 @@ describe("scheduler: the owner's taint overrides (sessions.taint) hold for a con
     return { outside: s?.outsideContent, sources: s?.outsideSources, privateRead: s?.privateRead };
   };
   const trusted = (w: World) =>
-    (
-      w.db.prepare("SELECT actor, refs FROM audit WHERE kind = 'taint.override'").all() as Array<{
-        actor: string;
-        refs: string;
-      }>
-    ).map(
+    audits(w.db, "taint.override", "actor", "refs").map(
       (r) =>
         ({ actor: r.actor, ...(JSON.parse(r.refs) as Record<string, unknown>) }) as Record<string, unknown>,
     );
@@ -1328,7 +1321,7 @@ describe("scheduler: a pack reload under a warm session: a condition's output is
       });
       assert.match(r.text, /It already holds/);
       assert.deepEqual(marked(w, sid), [sc.source]);
-      assert.equal(w.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'taint.override'").get()?.n, 0);
+      assert.equal(auditCount(w.db, "taint.override"), 0);
     });
 
     it(`a check that holds later (\`takeIn\`): ${sc.what} marks`, async () => {
@@ -1365,7 +1358,7 @@ describe("scheduler: a pack reload under a warm session: a condition's output is
       await until(() => w.sdk.queries.length > queries && w.sdk.last.prompts.length > 0);
       assert.equal(q.prompts.length, prompts, "the clean variant never read it");
       assert.deepEqual(marked(w, sid), [sc.source]);
-      assert.equal(w.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'taint.override'").get()?.n, 0);
+      assert.equal(auditCount(w.db, "taint.override"), 0);
     });
   }
 
@@ -1398,7 +1391,7 @@ describe("scheduler: a pack reload under a warm session: a condition's output is
       scheduled: { kind: "followup", jobId: "q", ownerSetUp: true, output: ran },
     });
     await until(() => getSession(w.db, sid)?.outsideContent === true);
-    assert.equal(w.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'taint.override'").get()?.n, 0);
+    assert.equal(auditCount(w.db, "taint.override"), 0);
   });
 });
 
@@ -1496,10 +1489,7 @@ describe("scheduler: e. sleep and restarts", () => {
     const before = w.sdk.queries.length;
     await w.sched.tick();
     await until(() => w.sdk.queries.length > before && w.sdk.last.prompts.length > 0);
-    assert.ok(
-      w.db.prepare("SELECT 1 FROM audit WHERE kind = 'scheduler.wake'").get(),
-      "the late tick is a wake",
-    );
+    assert.ok(auditCount(w.db, "scheduler.wake") > 0, "the late tick is a wake");
     const runs = runsOf(w.db, id).reverse();
     assert.deepEqual(
       runs.map((r) => [r.slot.slice(11, 16), r.outcome ?? "running", r.reason ?? ""]),

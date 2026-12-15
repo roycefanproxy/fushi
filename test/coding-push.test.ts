@@ -24,6 +24,7 @@ import {
 } from "./support/coding-world.ts";
 import { assistant, init, success } from "./support/fake-sdk.ts";
 import { published } from "./support/publish.ts";
+import { audits as auditRows } from "./support/registry.ts";
 
 describe("coding: fushid pushes the session's own branch (push_branch, owner decision 2026-11-17)", () => {
   /** What the session does in its tree before it asks: a change and a commit, no push. */
@@ -32,14 +33,7 @@ describe("coding: fushid pushes the session's own branch (push_branch, owner dec
     await git(["-C", path, "commit", "-qam", `fix: ${text}`]);
     return git(["-C", path, "rev-parse", "HEAD"]);
   };
-  const audits = (w: World) =>
-    w.db
-      .prepare("SELECT decision, reason, refs FROM audit WHERE kind = 'branch.push' ORDER BY audit_id")
-      .all() as Array<{
-      decision: string;
-      reason: string | null;
-      refs: string;
-    }>;
+  const audits = (w: World) => auditRows(w.db, "branch.push", "decision", "reason", "refs");
 
   it("the turn's end closes its progress card with fushid's own summary: its time, the commits made, the push", async () => {
     const w = await world({ progress: true, persona: { replies: { progressAfterMs: 0 } } });

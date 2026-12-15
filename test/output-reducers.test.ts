@@ -20,6 +20,7 @@ import { type RunRecord, runTool } from "../src/core/manifests/run.ts";
 import { OutputSpec, parseToolsYaml, ToolSpec } from "../src/core/manifests/schema.ts";
 import { openRegistry } from "../src/core/registry/index.ts";
 import { HOMES } from "./support/homes.ts";
+import { audits } from "./support/registry.ts";
 import { passSandbox } from "./support/runner-sandbox.ts";
 import { NO_REAL_SANDBOX } from "./support/sandbox.ts";
 
@@ -385,10 +386,8 @@ describe("skills and packs 7: the runner passes only the reduction", () => {
     assert.match(r.text, /^\[log_signatures\] 50 entries, 1 signatures/);
     assert.match(r.text, /user <\*> kicked from conv <\*>/);
     assert.doesNotMatch(r.text, /7301234|kicked from conv 99/);
-    const row = db
-      .prepare("SELECT refs FROM audit WHERE kind = 'tool.call' ORDER BY audit_id DESC")
-      .get() as { refs: string };
-    assert.match(row.refs, /"reduced":"log_signatures"/);
+    const row = audits(db, "tool.call", "refs").at(-1);
+    assert.match(row?.refs ?? "", /"reduced":"log_signatures"/);
   });
 
   it("a failing or non-JSON run passes nothing: no stdout, no stderr in the reason", async () => {
@@ -613,13 +612,7 @@ describe("timeseries_summary through the runner", () => {
     output: { reduce: timeseries_summary, seriesLimit: top, top: 10, reduceUnless: raw=yes }
 `).tools[0] as ToolSpec;
   const lastRefs = () =>
-    JSON.parse(
-      (
-        db.prepare("SELECT refs FROM audit WHERE kind = 'tool.call' ORDER BY audit_id DESC").get() as {
-          refs: string;
-        }
-      ).refs,
-    ) as Record<string, unknown>;
+    JSON.parse(audits(db, "tool.call", "refs").at(-1)?.refs ?? "{}") as Record<string, unknown>;
 
   it("a whole breakdown fits the cap as a summary; the default limit flags it as possibly cut", async () => {
     const r = await runTool(tool, {}, opts);
@@ -735,11 +728,11 @@ describe("output.errorPath: a failed call's error", () => {
     output: ${output}
 `).tools[0] as ToolSpec;
     };
-    const lastAudit = () =>
-      db.prepare("SELECT reason, refs FROM audit WHERE kind = 'tool.call' ORDER BY audit_id DESC").get() as {
-        reason: string | null;
-        refs: string;
-      };
+    const lastAudit = () => {
+      const row = audits(db, "tool.call", "reason", "refs").at(-1);
+      assert.ok(row);
+      return row;
+    };
     const series = "{ reduce: timeseries_summary, errorPath: [error.message, error.code] }";
 
     it("a failed reducer tool returns only its errorPath fields: no text, no stderr, no other field", async () => {

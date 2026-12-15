@@ -22,7 +22,7 @@ import { aclSchema } from "../src/core/config/schema.ts";
 import { type Db, stickerKnown, stickerSightings } from "../src/core/registry/index.ts";
 import { testIntake } from "./support/intake.ts";
 import { FakeLarkPlatform } from "./support/lark-platform.ts";
-import { tempRegistry } from "./support/registry.ts";
+import { audits, tempRegistry } from "./support/registry.ts";
 
 const HOME = "tenant_home";
 
@@ -383,12 +383,9 @@ for (const [name, make] of [
       const e = last();
       assert.equal(e.type, "rating");
       assert.equal(await intake.handle(e), "rated");
-      const row = h.db.prepare("SELECT actor, refs FROM audit WHERE kind = 'chat.rating'").get() as {
-        actor: string;
-        refs: string;
-      };
-      assert.equal(row.actor, id("on_owner"));
-      assert.deepEqual(JSON.parse(row.refs), {
+      const row = audits(h.db, "chat.rating", "actor", "refs")[0];
+      assert.equal(row?.actor, id("on_owner"));
+      assert.deepEqual(JSON.parse(row?.refs ?? "{}"), {
         chatId: id("oc_team"),
         messageId: r.sent.messageId,
         action: "added",

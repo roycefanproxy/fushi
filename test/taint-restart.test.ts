@@ -14,6 +14,7 @@ import { mcpName } from "../src/core/sessions/profiles.ts";
 import { markLine, outflowRefusal, restartedInput, webRefusal } from "../src/core/sessions/ruleoftwo.ts";
 import { settle } from "./support/clock.ts";
 import { init, success, taskStarted, until } from "./support/fake-sdk.ts";
+import { audits } from "./support/registry.ts";
 import {
   ALICE,
   codingStarted,
@@ -100,9 +101,8 @@ describe("what taint changes: the restart at the mark (safeguards §4 step 4)", 
     // The owner hears once what changed and why, and how to start clean.
     assert.equal(texts.filter((t) => t === markLine().text).length, 1, texts.join("\n"));
     assert.match(markLine().text, /\/fushi new/);
-    const audited = h.db.prepare("SELECT decision FROM audit WHERE kind = 'session.restart_tainted'").all();
     assert.deepEqual(
-      audited.map((r) => r.decision),
+      audits(h.db, "session.restart_tainted", "decision").map((r) => r.decision),
       ["resumed"],
     );
   });

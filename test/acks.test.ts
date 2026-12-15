@@ -28,6 +28,7 @@ import { Outbox, outboxChatPort } from "../src/core/replychecks/index.ts";
 import type { ComposedTurn, SessionManager } from "../src/core/sessions/index.ts";
 import { ManualClock, settle } from "./support/clock.ts";
 import { type FakeQuery, type FakeSdk, failure, init, success, until } from "./support/fake-sdk.ts";
+import { audits } from "./support/registry.ts";
 import { harness } from "./support/sessions-world.ts";
 
 const AT = new Date("2026-11-12T10:00:00.000Z");
@@ -272,12 +273,10 @@ describe("the ack reaction", () => {
     await settle();
     assert.equal(s.adapter.unreactCalls, 1);
     assert.equal(s.logs.filter((l) => l.includes("was not removed")).length, 1);
-    const audits = s.db
-      .prepare("SELECT decision, reason FROM audit WHERE kind = 'chat.unreact'")
-      .all() as Array<{ decision: string; reason: string }>;
-    assert.equal(audits.length, 1);
-    assert.equal(audits[0]?.decision, "failed");
-    assert.match(audits[0]?.reason ?? "", /timed out/);
+    const unreacts = audits(s.db, "chat.unreact", "decision", "reason");
+    assert.equal(unreacts.length, 1);
+    assert.equal(unreacts[0]?.decision, "failed");
+    assert.match(unreacts[0]?.reason ?? "", /timed out/);
     // Nothing tries again: not the kill switch, not a restart's resume.
     assert.equal(s.outbox.clearAcks({ kind: "all" }, "stopped"), 0);
     await s.outbox.resumeAtStart();

@@ -55,7 +55,7 @@ import type {
   SDKMessage,
 } from "../src/runtimes/claude/sdk.ts";
 import { until } from "./support/fake-sdk.ts";
-import { migratedRegistry } from "./support/registry.ts";
+import { audits, migratedRegistry } from "./support/registry.ts";
 import { FakeResearchModel, fetchStep, INJECTED, RULES, searchStep } from "./support/research.ts";
 import {
   ALICE,
@@ -85,10 +85,7 @@ function researcherWorld(o: { limits?: Partial<typeof RESEARCH_LIMITS>; db?: Db;
     ...(o.limits ? { limits: o.limits } : {}),
     ...(o.now ? { now: o.now } : {}),
   });
-  const rows = () =>
-    db
-      .prepare("SELECT actor, decision, reason, refs FROM audit WHERE kind = ? ORDER BY audit_id")
-      .all(RESEARCH_AUDIT) as Array<{ actor: string; decision: string; reason: string | null; refs: string }>;
+  const rows = () => audits(db, RESEARCH_AUDIT, "actor", "decision", "reason", "refs");
   return { db, audit, model, researcher, rows };
 }
 
@@ -340,7 +337,7 @@ describe("company.domains is the researcher's company block list (safeguards §5
     assert.equal(tellCompanyDomainsAliasOnce({ db, audit, persona: old, tell }), false);
     assert.deepEqual(told, [COMPANY_DOMAINS_ALIAS_LINE]);
     assert.match(told[0] ?? "", /`research\.companyDomains`.*`company\.domains`/);
-    const rows = db.prepare("SELECT reason FROM audit WHERE kind = 'config.deprecated'").all();
+    const rows = audits(db, "config.deprecated", "reason");
     assert.deepEqual(
       rows.map((r) => r.reason),
       ["research.companyDomains"],
@@ -773,10 +770,7 @@ function sessionsWorld(extra: Partial<SessionManagerOptions> = {}) {
       text,
       ...(more.contentType ? { contentType: more.contentType } : {}),
     });
-  const rows = () =>
-    h.db
-      .prepare("SELECT actor, decision, refs FROM audit WHERE kind = ? ORDER BY audit_id")
-      .all(RESEARCH_AUDIT) as Array<{ actor: string; decision: string; refs: string }>;
+  const rows = () => audits(h.db, RESEARCH_AUDIT, "actor", "decision", "refs");
   return { h, model, record, rows, researcher: ref.r };
 }
 

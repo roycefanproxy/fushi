@@ -9,6 +9,7 @@ import { PersonaConfig } from "../src/core/config/schema.ts";
 import { manifestHash } from "../src/core/manifests/hash.ts";
 import { parseToolsYaml } from "../src/core/manifests/schema.ts";
 import { getSession } from "../src/core/registry/index.ts";
+import { audits } from "./support/registry.ts";
 import {
   codingStarted,
   dm,
@@ -62,13 +63,10 @@ const marks = (h: Harness, sid: string) => {
 };
 
 const overrideRows = (h: Harness) =>
-  (
-    h.db.prepare("SELECT actor, decision, refs FROM audit WHERE kind = 'taint.override'").all() as Array<{
-      actor: string;
-      decision: string;
-      refs: string;
-    }>
-  ).map((r) => ({ ...r, refs: JSON.parse(r.refs) as Record<string, unknown> }));
+  audits(h.db, "taint.override", "actor", "decision", "refs").map((r) => ({
+    ...r,
+    refs: JSON.parse(r.refs) as Record<string, unknown>,
+  }));
 
 const MARKED = "aggregate data from mcp__fushi__acme_metrics (sessions.taint: mark)";
 const ownerInGroup = { sender: OWNER, senderIsOwner: true };

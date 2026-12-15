@@ -24,6 +24,7 @@ import { type Db, lastCheck, offers, openRegistry } from "../src/core/registry/i
 import { CHECK_FAILED } from "../src/core/sessions/manager-skills.ts";
 import { cli, world as cliWorld } from "./support/cli-world.ts";
 import { git, skill, TempRepo } from "./support/gitrepo.ts";
+import { audits } from "./support/registry.ts";
 import { fakeOwnerDm } from "./support/sessions-world.ts";
 
 const sgit = realSourceGit({ secrets: () => new Map() });
@@ -117,11 +118,7 @@ async function world(o: { lock?: string | null } = {}) {
     changed: () => changed++,
     now: () => new Date("2026-11-28T10:15:00Z"),
   });
-  const rows = (kind: string) =>
-    db.prepare("SELECT decision, refs FROM audit WHERE kind = ? ORDER BY audit_id").all(kind) as Array<{
-      decision: string;
-      refs: string;
-    }>;
+  const rows = (kind: string) => audits(db, kind, "decision", "refs");
   const backups = () => readdirSync(root).filter((n) => n.includes(".pre-skills-"));
   return {
     root,
@@ -563,10 +560,8 @@ describe("skills management: a check that fails after the fetch", () => {
       // The owner's status shows git's words; a session's says only that it failed.
       assert.match(u.sources.sourceLines()[0] ?? "", /\(failed: .*SENTINEL-G1/);
       assert.doesNotMatch(u.sources.sourceLines({ errors: false })[0] ?? "", /SENTINEL/);
-      const row = u.db
-        .prepare("SELECT decision FROM audit WHERE kind = 'skills.check' ORDER BY audit_id DESC LIMIT 1")
-        .get() as { decision: string };
-      assert.equal(row.decision, "failed");
+      const row = audits(u.db, "skills.check", "decision").at(-1);
+      assert.equal(row?.decision, "failed");
       assert.equal(u.fake.cards.length, 0, "no card");
     }
   });
@@ -594,12 +589,8 @@ describe("skills management: update cards only for what you use", () => {
         `^- team: pinned ${u.c1.slice(0, 12)}, upstream at ${c3.slice(0, 12)} \\(2 commits, none touching your skills; \`/fushi skills check team\` offers it anyway\\), checked `,
       ),
     );
-    const row = u.db
-      .prepare("SELECT refs FROM audit WHERE kind = 'skills.check' AND decision = 'skipped'")
-      .get() as {
-      refs: string;
-    };
-    assert.deepEqual((JSON.parse(row.refs) as { watched: string[] }).watched, [
+    const row = audits(u.db, "skills.check", "decision", "refs").find((r) => r.decision === "skipped");
+    assert.deepEqual((JSON.parse(row?.refs ?? "{}") as { watched: string[] }).watched, [
       "skills/alpha",
       "skills/report",
       "lib",

@@ -30,6 +30,7 @@ import { grantRefusal, neverWritable } from "../src/core/sessions/writescope.ts"
 import { type ClaudeProfileInput, sessionOptions } from "../src/runtimes/claude/options.ts";
 import { type FakeQuery, success, until } from "./support/fake-sdk.ts";
 import { sandboxedBash } from "./support/real-cli.ts";
+import { audits } from "./support/registry.ts";
 import { NO_REAL_SANDBOX } from "./support/sandbox.ts";
 import {
   dm,
@@ -745,11 +746,8 @@ describe("workspace_request install: an allowlisted brew command, outside the sa
     assert.match(ran.text, /`brew install --formula jq` ran outside the sandbox: exit 0/);
     assert.match(ran.text, /==> Installing jq/);
     assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["install", "--formula", "jq"]);
-    const audit = w.h.db
-      .prepare("SELECT decision FROM audit WHERE kind = 'workspace.install' ORDER BY rowid")
-      .all() as Array<{ decision: string }>;
     assert.deepEqual(
-      audit.map((r) => r.decision),
+      audits(w.h.db, "workspace.install", "decision").map((r) => r.decision),
       ["started", "succeeded"],
     );
     // One tap, one run.

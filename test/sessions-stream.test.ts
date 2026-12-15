@@ -50,6 +50,7 @@ import {
   toolResult,
   until,
 } from "./support/fake-sdk.ts";
+import { audits as auditRows } from "./support/registry.ts";
 import {
   AFTER,
   ALICE,
@@ -868,11 +869,7 @@ describe("sessions: chat_history", () => {
     }
   }
   const audits = (h: Harness) =>
-    h.db
-      .prepare(
-        "SELECT actor, decision, reason, refs FROM audit WHERE kind = 'session.chat_history' ORDER BY audit_id",
-      )
-      .all() as Array<{ actor: string; decision: string; reason: string | null; refs: string }>;
+    auditRows(h.db, "session.chat_history", "actor", "decision", "reason", "refs");
 
   it("owner and group sessions have it, coding sessions don't; it reads the session's own chat only", async () => {
     const log = new StubLog();
@@ -955,14 +952,7 @@ describe("sessions: background work keeps the turn open (live bug: a late answer
       const x = (e.data as { session?: { sessionId: string; turn: string } }).session;
       return e.event === "session.updated" && x?.sessionId === sid && x.turn === "finished";
     }).length;
-  const audits = (h: Harness, kind: string) =>
-    h.db
-      .prepare("SELECT decision, reason, refs FROM audit WHERE kind = ? ORDER BY audit_id")
-      .all(kind) as Array<{
-      decision: string;
-      reason: string | null;
-      refs: string;
-    }>;
+  const audits = (h: Harness, kind: string) => auditRows(h.db, kind, "decision", "reason", "refs");
   /** The live sequence: "On it…", three background subagents launched, the turn's result while they run. */
   async function launch(h: Harness, ids = ["t1", "t2", "t3"]) {
     const { q, sid } = await started(h, "e1", dm("look into three things"));

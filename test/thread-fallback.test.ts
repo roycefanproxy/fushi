@@ -22,7 +22,7 @@ import {
 import { fixedText } from "../src/core/replychecks/fixed.ts";
 import { Outbox, outboxChatPort } from "../src/core/replychecks/outbox.ts";
 import { codingDmLine } from "../src/daemon/coding-lines.ts";
-import { migratedRegistry } from "./support/registry.ts";
+import { audits as auditRows, migratedRegistry } from "./support/registry.ts";
 
 const DM = "lark:oc_dm";
 const ROOT = "lark:om_hdr";
@@ -101,11 +101,7 @@ function world() {
     outbox,
     now: () => T0,
   });
-  const audits = () =>
-    db.prepare("SELECT decision, refs FROM audit WHERE kind = 'outbox.thread_refused'").all() as Array<{
-      decision: string;
-      refs: string;
-    }>;
+  const audits = () => auditRows(db, "outbox.thread_refused", "decision", "refs");
   return { db, outbox, platform, dmLine, audits, logs };
 }
 

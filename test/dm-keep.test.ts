@@ -32,6 +32,7 @@ import {
 } from "../src/core/sessions/ruleoftwo.ts";
 import { settle } from "./support/clock.ts";
 import { type FakeQuery, init, until } from "./support/fake-sdk.ts";
+import { audits } from "./support/registry.ts";
 import {
   ALICE,
   codingStarted,
@@ -144,9 +145,8 @@ describe("whenMarked: keep, credentials locked (the default sub-option)", () => 
     assert.equal(texts.filter((t) => t === keptMarkLine().text).length, 1, texts.join("\n"));
     assert.equal(texts.filter((t) => t === markLine().text).length, 0);
     assert.ok(!texts.some((t) => /restart/i.test(t)), texts.join("\n"));
-    const decisions = h.db.prepare("SELECT decision FROM audit WHERE kind = 'session.tainted'").all();
     assert.deepEqual(
-      decisions.map((r) => r.decision),
+      audits(h.db, "session.tainted", "decision").map((r) => r.decision),
       ["restart"],
     );
   });
@@ -254,9 +254,8 @@ describe("whenMarked: keep, credentialsWhenMarked: open", () => {
     assert.equal(h.sdk.queries.length, 1);
     await settle();
     assert.equal(h.chat.texts().filter((t) => t === keptMarkLine().text).length, 1);
-    const decisions = h.db.prepare("SELECT decision FROM audit WHERE kind = 'session.tainted'").all();
     assert.deepEqual(
-      decisions.map((r) => r.decision),
+      audits(h.db, "session.tainted", "decision").map((r) => r.decision),
       ["kept"],
     );
   });

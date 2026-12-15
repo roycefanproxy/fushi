@@ -39,7 +39,7 @@ import {
   topicRequest,
   topicStore,
 } from "../src/core/topics/index.ts";
-import { tempRegistry } from "./support/registry.ts";
+import { audits, tempRegistry } from "./support/registry.ts";
 import { OwnerDmLog } from "./support/sessions-world.ts";
 
 const T0 = new Date("2026-11-13T09:58:00.000Z");
@@ -1134,9 +1134,7 @@ describe("topics (k): archive, nudge, reopen, delete; never deleted automaticall
     await h.linker.idle();
     assert.equal(topicStore.getTopic(h.db, "T1"), undefined);
     assert.equal((h.db.prepare("SELECT count(*) AS n FROM topic_log").get() as { n: number }).n, 0);
-    const rows = h.db.prepare("SELECT refs FROM audit WHERE kind = 'topic.deleted'").all() as Array<{
-      refs: string;
-    }>;
+    const rows = audits(h.db, "topic.deleted", "refs");
     assert.equal(rows.length, 1);
     assert.match(rows[0]?.refs ?? "", /"topicId":"T1"/);
   });
@@ -1186,9 +1184,7 @@ describe("topics (k): archive, nudge, reopen, delete; never deleted automaticall
     await h.linker.idle();
     assert.equal(topicStore.getCard(h.db, card.token.refId)?.status, "pending");
     assert.equal(h.owner.edits.length, edits, "the card isn't edited");
-    const rows = h.db
-      .prepare("SELECT actor, decision, reason, refs FROM audit WHERE kind = 'topic.card' ORDER BY audit_id")
-      .all() as Array<{ actor: string; decision: string; reason: string | null; refs: string }>;
+    const rows = audits(h.db, "topic.card", "actor", "decision", "reason", "refs");
     assert.deepEqual(
       rows.map((r) => [r.actor, r.decision, r.reason, JSON.parse(r.refs)]),
       [[OWNER, "ignored", "unknown choice", { cardId: card.token.refId, choice: "merge" }]],

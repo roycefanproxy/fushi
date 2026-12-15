@@ -15,6 +15,7 @@ import { FLOOR_REASON, Guard, NO_PROCESS } from "../src/core/sessions/index.ts";
 import { claudeToolHooks, GUARD_TIMEOUT_S, sessionEnv } from "../src/runtimes/claude/index.ts";
 import { init, success, until } from "./support/fake-sdk.ts";
 import { LARK_NEVER } from "./support/modules.ts";
+import { auditCount } from "./support/registry.ts";
 import { NO_REAL_SANDBOX } from "./support/sandbox.ts";
 import {
   AT,
@@ -821,7 +822,7 @@ describe("sessions: the PreToolUse guard (Q1 = A)", () => {
       (out as { hookSpecificOutput: { permissionDecision: string } }).hookSpecificOutput.permissionDecision,
       "deny",
     );
-    assert.ok(h.db.prepare("SELECT 1 FROM audit WHERE kind = 'guard.error'").get());
+    assert.ok(auditCount(h.db, "guard.error") > 0);
   });
 
   it("subagents are held to their own tools", async () => {

@@ -28,6 +28,7 @@ import {
   toolResult,
   until,
 } from "./support/fake-sdk.ts";
+import { audits as auditRows } from "./support/registry.ts";
 import {
   AFTER,
   ALICE,
@@ -308,9 +309,7 @@ describe("sessions: images", () => {
     assert.equal(refused.isError, true);
     assert.match(refused.text, /post_only/);
     assert.equal(images.reads.length, before);
-    const audits = h.db
-      .prepare("SELECT decision, reason FROM audit WHERE kind = 'session.view_image' ORDER BY audit_id")
-      .all() as Array<{ decision: string; reason: string }>;
+    const audits = auditRows(h.db, "session.view_image", "decision", "reason");
     assert.equal(audits.length, 2);
     assert.ok(audits.every((a) => a.decision === "refused"));
   });
@@ -354,12 +353,9 @@ describe("sessions: skills and packs", () => {
     const s = q.options.settings as Record<string, unknown>;
     assert.deepEqual([s.syncClaudeAiSkills, s.disableSkillShellExecution], [false, true]);
     await finish(h, q, sid);
-    const row = h.db.prepare("SELECT decision, refs FROM audit WHERE kind = 'skills.check'").get() as {
-      decision: string;
-      refs: string;
-    };
-    assert.equal(row.decision, "ok");
-    assert.match(row.refs, /team@1{40}/);
+    const row = auditRows(h.db, "skills.check", "decision", "refs")[0];
+    assert.equal(row?.decision, "ok");
+    assert.match(row?.refs ?? "", /team@1{40}/);
     // A group session: no skills, no plugins, whatever the set says.
     const g = await started(h, "g1", grp("hi"));
     assert.deepEqual([g.q.options.skills, g.q.options.plugins], [[], []]);
@@ -406,10 +402,8 @@ describe("sessions: skills and packs", () => {
       assert.equal(h.sdk.last.prompts.length, 0, "the turn never reached the process");
       assert.equal(mismatches.length, 1);
       assert.match(mismatches[0]?.problems.join("; ") ?? "", problem);
-      const row = h.db.prepare("SELECT decision FROM audit WHERE kind = 'skills.check'").get() as {
-        decision: string;
-      };
-      assert.equal(row.decision, "mismatch");
+      const row = auditRows(h.db, "skills.check", "decision")[0];
+      assert.equal(row?.decision, "mismatch");
     });
   }
 
@@ -452,14 +446,7 @@ describe("sessions: skills and packs", () => {
 
 describe("T19: one session.turn row per turn (docs/m0/walkthroughs/metrics.md §2.3)", () => {
   const turnRows = (h: Harness) =>
-    (
-      h.db
-        .prepare("SELECT decision, refs FROM audit WHERE kind = 'session.turn' ORDER BY audit_id")
-        .all() as Array<{
-        decision: string;
-        refs: string;
-      }>
-    ).map(
+    auditRows(h.db, "session.turn", "decision", "refs").map(
       (r): Record<string, unknown> => ({
         decision: r.decision,
         ...(JSON.parse(r.refs) as Record<string, unknown>),
@@ -670,9 +657,7 @@ describe("sessions: a crash mid-turn loses no message (follow-ups Q2, G2)", () =
       rows(h3, sid).map((r) => r.status),
       ["dropped"],
     );
-    const audit = h3.db
-      .prepare("SELECT refs FROM audit WHERE kind = 'session.restart_messages' ORDER BY rowid")
-      .all() as Array<{ refs: string }>;
+    const audit = auditRows(h3.db, "session.restart_messages", "refs");
     assert.deepEqual(
       audit.map((a) => JSON.parse(a.refs)),
       [
@@ -764,9 +749,7 @@ describe("sessions: a crash mid-turn loses no message (follow-ups Q2, G2)", () =
       notes[0] as string,
       /^I couldn't finish your .* message to our DM: FUSHI crashed twice while working on it\. Resend it if it still matters\.$/,
     );
-    const dropped = h4.db.prepare("SELECT refs FROM audit WHERE kind = 'inbound.dropped'").all() as Array<{
-      refs: string;
-    }>;
+    const dropped = auditRows(h4.db, "inbound.dropped", "refs");
     assert.equal(JSON.parse(dropped[0]?.refs ?? "{}").reason, "crash_twice");
   });
 
@@ -891,15 +874,7 @@ describe("sessions: follow-ups (docs/m0/walkthroughs/followups.md)", () => {
       seenAt: string | null;
     };
   const audits = (h: Harness, kind: string) =>
-    (
-      h.db
-        .prepare("SELECT decision, reason, refs FROM audit WHERE kind = ? ORDER BY audit_id")
-        .all(kind) as Array<{
-        decision: string;
-        reason: string | null;
-        refs: string;
-      }>
-    ).map((a) => ({
+    auditRows(h.db, kind, "decision", "reason", "refs").map((a) => ({
       decision: a.decision,
       reason: a.reason,
       refs: JSON.parse(a.refs) as Record<string, unknown>,

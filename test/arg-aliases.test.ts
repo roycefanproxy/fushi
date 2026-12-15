@@ -30,6 +30,7 @@ import { openRegistry } from "../src/core/registry/index.ts";
 import { buildFushiServer, type FushiToolsOptions } from "../src/core/sessions/tools.ts";
 import { git, TempRepo } from "./support/gitrepo.ts";
 import { HOMES } from "./support/homes.ts";
+import { audits } from "./support/registry.ts";
 import { passSandbox } from "./support/runner-sandbox.ts";
 
 const VALUES = ["region-a", "region-b", "region-c"];
@@ -663,8 +664,10 @@ describe("the runner and the session's schema", () => {
     assert.equal(r.text, "--region=region-a\n");
     assert.equal(r.note, "region: `zone-a2` → `region-a`");
     assert.equal(refreshed, 1);
-    const row = db.prepare("SELECT refs FROM audit WHERE kind = 'tool.call'").get() as { refs: string };
-    assert.deepEqual(JSON.parse(row.refs).aliased, [{ arg: "region", from: "zone-a2", to: "region-a" }]);
+    const row = audits(db, "tool.call", "refs")[0];
+    assert.deepEqual(JSON.parse(row?.refs ?? "{}").aliased, [
+      { arg: "region", from: "zone-a2", to: "region-a" },
+    ]);
     // A tool without aliases doesn't refresh.
     const plain = parseToolsYaml(
       "tools:\n  - name: plain\n    description: x\n    args: { r: { type: enum, values: [a] } }\n    command: [/bin/echo, '{r}']\n    timeoutMs: 1000\n    cap: { bytes: 100, lines: 5 }\n    dataClass: aggregate\n    profiles: [owner]\n",

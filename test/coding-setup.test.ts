@@ -16,6 +16,7 @@ import { getWorktree, setStopped } from "../src/core/registry/index.ts";
 import { waitUntil } from "./support/clock.ts";
 import { approve, git, OWNER, promptText, session, T0, type World, world } from "./support/coding-world.ts";
 import { init } from "./support/fake-sdk.ts";
+import { audits } from "./support/registry.ts";
 
 describe("coding: fushid runs the repo's setup before the session starts (coordinator §2.9)", {
   concurrency: 8,
@@ -58,11 +59,7 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
   /** Taps a card that no longer waits (answered already): ignored and audited, not edited. Its reason. */
   const tapIgnored = async (w: World, kind: string, choice: string): Promise<string> => {
     const ignored = () =>
-      w.db
-        .prepare(
-          "SELECT reason FROM audit WHERE kind = 'coding.card' AND decision = 'ignored' ORDER BY audit_id",
-        )
-        .all() as Array<{ reason: string }>;
+      audits(w.db, "coding.card", "decision", "reason").filter((r) => r.decision === "ignored");
     const [edits, before] = [w.owner.edits.length, ignored().length];
     w.coding.click({ cardId: cardRef(w, kind), choice, by: OWNER });
     await waitUntil(() => ignored().length > before);
@@ -72,11 +69,7 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
   };
   const header = (w: World) => w.owner.texts().find((t) => t.startsWith("**Coding:")) ?? "";
   const setupAudits = (w: World) =>
-    (
-      w.db
-        .prepare("SELECT decision, refs FROM audit WHERE kind = 'worktree.setup' ORDER BY audit_id")
-        .all() as Array<{ decision: string; refs: string }>
-    ).map(
+    audits(w.db, "worktree.setup", "decision", "refs").map(
       (a): Record<string, unknown> => ({
         ...(JSON.parse(a.refs) as Record<string, unknown>),
         decision: a.decision,

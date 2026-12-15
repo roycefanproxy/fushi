@@ -22,6 +22,7 @@ import { AuditLog } from "../src/core/audit/index.ts";
 import { aclSchema } from "../src/core/config/schema.ts";
 import { openRegistry } from "../src/core/registry/index.ts";
 import { fakeSips, jpeg, NOT_AN_IMAGE, png } from "./support/images.ts";
+import { audits as auditRows } from "./support/registry.ts";
 
 const HOME = "home";
 const acl = aclSchema(["fake"]).parse({
@@ -60,13 +61,10 @@ function setup(
     return f(`${id}/k`);
   };
   const audits = () =>
-    (
-      db
-        .prepare(
-          "SELECT actor, decision, reason, refs FROM audit WHERE kind = 'session.image' ORDER BY audit_id",
-        )
-        .all() as Array<{ actor: string; decision: string; reason: string | null; refs: string }>
-    ).map((r) => ({ ...r, refs: JSON.parse(r.refs) as Record<string, unknown> }));
+    auditRows(db, "session.image", "actor", "decision", "reason", "refs").map((r) => ({
+      ...r,
+      refs: JSON.parse(r.refs) as Record<string, unknown>,
+    }));
   return { adapter, reader, post, audits, tmp };
 }
 

@@ -32,6 +32,7 @@ import { FLOOR_REASON, Guard, PUBLISH_REASON, type PublishHold } from "../src/co
 import { claudeToolHooks } from "../src/runtimes/claude/index.ts";
 import { ManualClock, settle } from "./support/clock.ts";
 import { testIntake } from "./support/intake.ts";
+import { audits as auditRows } from "./support/registry.ts";
 
 const T0 = Date.parse("2026-11-13T09:00:00.000Z");
 const HOME_T = "home";
@@ -247,11 +248,7 @@ function setup(o: { runTool?: (signal: AbortSignal) => Promise<ToolResult> } = {
       ...o,
       value: { ...card.message.token, ...o.token, choice: o.choice ?? "approve" },
     });
-  const audits = (kind: string) =>
-    db.prepare("SELECT decision, reason FROM audit WHERE kind = ? ORDER BY audit_id").all(kind) as Array<{
-      decision: string;
-      reason: string | null;
-    }>;
+  const audits = (kind: string) => auditRows(db, kind, "decision", "reason");
   const flush = async () => {
     await settle();
     await desk.idle();

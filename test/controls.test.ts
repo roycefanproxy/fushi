@@ -51,6 +51,7 @@ import { type AdapterLink, Daemon } from "../src/daemon/lifecycle.ts";
 import { daemonStatus, protocolState } from "../src/daemon/status.ts";
 import { ManualClock } from "./support/clock.ts";
 import { drain, queuedChat } from "./support/intake.ts";
+import { audits as auditRows } from "./support/registry.ts";
 
 const NOW = new Date("2026-11-12T10:00:00.000Z");
 const HOME = "home";
@@ -177,15 +178,7 @@ function setup(
   const ownerDm = (id: string) =>
     adapter.deliverMessage({ id, chat: "dm", sender: "owner", tenant: HOME, text: "hi", sentAt: NOW });
   const audits = (kind: string) =>
-    (
-      db
-        .prepare("SELECT actor, decision, reason FROM audit WHERE kind = ? ORDER BY audit_id")
-        .all(kind) as Array<{
-        actor: string;
-        decision: string;
-        reason: string | null;
-      }>
-    ).map((r) => [r.actor, r.decision, r.reason]);
+    auditRows(db, kind, "actor", "decision", "reason").map((r) => [r.actor, r.decision, r.reason]);
   return {
     db,
     adapter,
@@ -737,11 +730,7 @@ describe("controls card as a view of the daemon's status", () => {
     assert.equal(s.adapter.pins.get("dm"), undefined);
     assert.equal(controlsCard(s.db)?.placement, "top_notice");
     assert.deepEqual(
-      (
-        s.db.prepare("SELECT refs FROM audit WHERE kind = 'chat.controls_card'").all() as Array<{
-          refs: string;
-        }>
-      ).map((r) => JSON.parse(r.refs).placement),
+      auditRows(s.db, "chat.controls_card", "refs").map((r) => JSON.parse(r.refs).placement),
       ["top_notice"],
     );
     // A reconnection within the run puts it again (it can't be read back).
@@ -873,13 +862,9 @@ describe("controls card: a new card at each start", () => {
     );
     // Its tokens are revoked all the same.
     assert.equal(liveTokensOffCard(s), 0);
-    const refs = (
-      s.db
-        .prepare("SELECT refs FROM audit WHERE kind = 'chat.controls_card' AND decision = 'replaced'")
-        .get() as {
-        refs: string;
-      }
-    ).refs;
+    const refs =
+      auditRows(s.db, "chat.controls_card", "decision", "refs").find((r) => r.decision === "replaced")
+        ?.refs ?? "{}";
     assert.deepEqual(JSON.parse(refs), {
       chatId: f("dm"),
       messageId: f(old.id),

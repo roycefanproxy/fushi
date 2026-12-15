@@ -73,6 +73,7 @@ import {
 } from "../src/core/registry/index.ts";
 import { HOMES } from "./support/homes.ts";
 import { testIntake } from "./support/intake.ts";
+import { audits as auditRows } from "./support/registry.ts";
 import { NO_LOOPBACK, NO_REAL_SANDBOX } from "./support/sandbox.ts";
 
 // ---- host patterns ----
@@ -296,16 +297,7 @@ function cardSetup(
     return r;
   };
   const audits = (kind: string) =>
-    (
-      db
-        .prepare("SELECT actor, decision, reason, refs FROM audit WHERE kind = ? ORDER BY audit_id")
-        .all(kind) as Array<{
-        actor: string;
-        decision: string;
-        reason: string | null;
-        refs: string;
-      }>
-    ).map((r) => ({
+    auditRows(db, kind, "actor", "decision", "refs").map((r) => ({
       actor: r.actor,
       decision: r.decision,
       refs: JSON.parse(r.refs) as Record<string, unknown>,
