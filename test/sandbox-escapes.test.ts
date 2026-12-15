@@ -1294,7 +1294,12 @@ describe("[mac] no sandboxed command reads another process's arguments, environm
     assert.match(pid, /^\d+$/);
     try {
       const argv = [probe, pid, marker];
-      const free = (await run(argv)).stdout.text;
+      // Wait for the backgrounded shell to exec `sleeper` before probing it (under load, `echo $!` returns while it is still `/bin/bash`).
+      let free = "";
+      for (const end = Date.now() + 5_000; Date.now() < end; await delay(50)) {
+        free = (await run(argv)).stdout.text;
+        if (/^path \/.*sleeper$/m.test(free)) break;
+      }
       assert.match(free, /^args marker$/m, `the control reads the environment: ${free}`);
       assert.match(free, /^path \/.*sleeper$/m, free);
       assert.match(free, /^fds listed$/m, free);
