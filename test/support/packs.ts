@@ -1,10 +1,24 @@
 // Fixture packs for the T14 tests: a temporary `~/.fushi/packs/` with an in-house-style pack (placeholder
-// names only), written file by file so a test can break exactly one thing.
+// names only), written file by file so a test can break exactly one thing. And the `pack_request` world:
+// PackRequests over temp folders, with the real loader.
+import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { PersonaConfig } from "../../src/core/config/schema.ts";
+import { type ConfigChangeRecord, ConfigTrial, changeRecordFile } from "../../src/core/config/trial.ts";
+import {
+  asPackRequest,
+  type PackRequestInput,
+  PackRequests,
+  type PackRequestsOptions,
+  packRecordKey,
+} from "../../src/core/packs/install.ts";
+import { loadPacks, type PackLoad } from "../../src/core/packs/load.ts";
+import type { RefusalDetail } from "../../src/core/packs/refusal-notice.ts";
 import { builtinIdentifiers } from "../../src/core/replychecks/checks.ts";
+import { FUSHI_TOOLS } from "../../src/core/sessions/profiles.ts";
 
 export const BUNDLED = fileURLToPath(new URL("../../packs", import.meta.url));
 
@@ -156,3 +170,162 @@ export function tempPacks(): string {
 }
 
 export const IDENTIFIERS = builtinIdentifiers(["lark", "fake"]);
+
+/** The install-record key a test fushid signs with (`packRecordKey`, as compose derives it from the registry's). */
+export const KEY = packRecordKey(Buffer.alloc(32, 7));
+/** FUSHI's own tool names, which no pack tool may take. */
+export const RESERVED = new Set(Object.values(FUSHI_TOOLS).flat());
+/** The approval and session a tap runs under. */
+export const WHO = { approvalId: "a1", sessionId: "s1" };
+/** acme's stats tool's manifest, relative to the pack. */
+export const STATS = "skills/metrics/tools.yaml";
+/** The owner's own fix: the stats tool reaches the Keychain. */
+export const KEYCHAIN = [{ op: "set", tool: "acme_stats", path: ["keychain"], value: true }];
+
+/** A `change` of `pack` with these operations, read as a session's input is (it must read). */
+export function change(ops: unknown[], pack = "acme"): PackRequestInput {
+  const r = asPackRequest({ action: "change", pack, ops });
+  assert.ok(!("refused" in r), JSON.stringify(r));
+  return r;
+}
+
+/** A pack-request world's folders, config and live load: what `options` builds PackRequests' options from. */
+export interface PackHome {
+  home: string;
+  /** `<home>/src`, the source folder's parent. */
+  srcRoot: string;
+  /** `<home>/src/acme`. */
+  sourceDir: string;
+  /** `<home>/packs`, FUSHI's installed packs. */
+  packsDir: string;
+  personaDir: string;
+  /** `<home>/backups/packs`. */
+  backupsDir: string;
+  readonly config: PersonaConfig;
+  /** The live load, with pack `name` read from `dir` when staged. */
+  load: (stageAt?: { name: string; dir: string }) => PackLoad;
+  /** The change records of the restarts PackRequests asked for. */
+  restarts: ConfigChangeRecord[];
+  /** The refusal details PackRequests told the owner. */
+  told: RefusalDetail[];
+}
+
+/**
+ * PackRequests over a temp FUSHI home: `packs/`, a persona and the pack backups, and pack acme's source in
+ * `src/acme`, installed as it is unless `installed` says otherwise. config.yaml loads git, knowledge and acme,
+ * acme sourced from that folder, plus what `config` adds; the load is the real loader's. Its restarts and the
+ * details it tells the owner are kept; its clock reads 2026-12-11 10:00 UTC; `options` sets any other option.
+ */
+export function packRequestsWorld(
+  o: {
+    /** The temp folder's name prefix. */
+    prefix?: string;
+    /** The source's files (default: acme's). */
+    source?: Record<string, string> | undefined;
+    /** The installed folder's files (default: the source's); null: not installed. */
+    installed?: Record<string, string> | null | undefined;
+    /** config.yaml's fields over the defaults (`packs`, and acme's `packSources` entry). */
+    config?: (sourceDir: string) => Record<string, unknown>;
+    /** The staged pack loads even when config.yaml's `packs` doesn't name it, as compose's load does. */
+    loadStaged?: boolean;
+    /** PackRequests' options over the defaults. */
+    options?: Partial<PackRequestsOptions> | ((w: PackHome) => Partial<PackRequestsOptions>);
+  } = {},
+): PackHome & { requests: PackRequests; setConfig: (input: Record<string, unknown>) => void } {
+  const home = mkdtempSync(join(tmpdir(), o.prefix ?? "fushi-packs-"));
+  const packsDir = join(home, "packs");
+  const personaDir = join(home, "personas", "fushi");
+  const backupsDir = join(home, "backups", "packs");
+  mkdirSync(packsDir, { recursive: true });
+  mkdirSync(personaDir, { recursive: true });
+  const srcRoot = join(home, "src");
+  mkdirSync(srcRoot, { recursive: true });
+  const source = o.source ?? acmeFiles();
+  const sourceDir = writePack(srcRoot, "acme", source);
+  if (o.installed !== null) writePack(packsDir, "acme", o.installed ?? source);
+  let config = PersonaConfig.parse({
+    packs: ["git", "knowledge", "acme"],
+    packSources: { acme: { dir: sourceDir } },
+    ...o.config?.(sourceDir),
+  });
+  const load = (stageAt?: { name: string; dir: string }) =>
+    loadPacks({
+      names:
+        o.loadStaged && stageAt && !config.packs.includes(stageAt.name)
+          ? [...config.packs, stageAt.name]
+          : config.packs,
+      bundledDir: BUNDLED,
+      homeDir: packsDir,
+      ...(stageAt ? { stageAt } : {}),
+      reservedTools: RESERVED,
+      handles: new Set(),
+      secrets: [],
+      identifiers: IDENTIFIERS,
+    });
+  const restarts: ConfigChangeRecord[] = [];
+  const told: RefusalDetail[] = [];
+  const base: PackHome = {
+    home,
+    srcRoot,
+    sourceDir,
+    packsDir,
+    personaDir,
+    backupsDir,
+    get config() {
+      return config;
+    },
+    load,
+    restarts,
+    told,
+  };
+  const requests = new PackRequests({
+    homeDir: packsDir,
+    backupsDir,
+    personaDir,
+    config: () => config,
+    snapshot: () => undefined,
+    load: (name, dir) => load({ name, dir }),
+    live: () => load(),
+    sourceLimits: () => ({ home: join(home, "home"), inside: [packsDir, join(home, "backups")] }),
+    recordKey: () => KEY,
+    restart: (r) => restarts.push(r),
+    tellOwner: (r) => {
+      told.push(r);
+      return true;
+    },
+    now: () => new Date("2026-12-11T10:00:00Z"),
+    ...(typeof o.options === "function" ? o.options(base) : o.options),
+  });
+  return Object.assign(base, {
+    requests,
+    /** config.yaml as the owner changed it. */
+    setConfig: (input: Record<string, unknown>) => {
+      config = PersonaConfig.parse(input);
+    },
+  });
+}
+
+/**
+ * A trial of the change recorded in `personaDir` that never comes back healthy: it starts, then 3 minutes of
+ * one-second ticks run out and it rolls the change back. The records it gave up, oldest first; it fails the
+ * test if the change held.
+ */
+export function failedTrial(personaDir: string): ConfigChangeRecord[] {
+  let t = Date.now();
+  const gaveUp: ConfigChangeRecord[] = [];
+  const trial = new ConfigTrial({
+    recordFile: changeRecordFile(personaDir),
+    now: () => new Date(t),
+    setInterval: () => 1,
+    clearInterval: () => {},
+    confirmed: () => assert.fail("the change held"),
+    gaveUp: (r) => gaveUp.push(r),
+    ended: () => {},
+  });
+  assert.ok(trial.start(), "a change on trial");
+  for (let i = 0; i < 180; i++) {
+    t += 1000;
+    trial.tick();
+  }
+  return gaveUp;
+}

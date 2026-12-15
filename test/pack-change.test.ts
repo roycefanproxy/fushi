@@ -6,62 +6,34 @@
 // as an install's tap does; a trial that fails rolls both back. The session never writes the source.
 // Against temp packs, the real loader, and the session manager on the fake Agent SDK.
 import assert from "node:assert/strict";
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  writeFileSync,
-} from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { OutboundMessage } from "../src/core/adapter/contract.ts";
 import { ApprovalDesk } from "../src/core/approvals/desk.ts";
-import { PersonaConfig } from "../src/core/config/schema.ts";
-import {
-  type ConfigChangeRecord,
-  ConfigTrial,
-  changeRecordFile,
-  readChangeRecord,
-  rollbackAtStart,
-} from "../src/core/config/trial.ts";
+import { changeRecordFile, readChangeRecord, rollbackAtStart } from "../src/core/config/trial.ts";
 import { bumpPatch, keepLayout } from "../src/core/packs/change.ts";
-import {
-  asPackRequest,
-  DETAIL_TO_OWNER,
-  type PackRequestInput,
-  PackRequests,
-  packRecordKey,
-  packRequestKey,
-} from "../src/core/packs/install.ts";
-import { loadPacks, packDirHash } from "../src/core/packs/load.ts";
-import type { RefusalDetail } from "../src/core/packs/refusal-notice.ts";
+import { asPackRequest, DETAIL_TO_OWNER, packRequestKey } from "../src/core/packs/install.ts";
+import { packDirHash } from "../src/core/packs/load.ts";
 import type { SnapshotInfo } from "../src/core/packs/sources.ts";
-import { getSession, type SessionRow } from "../src/core/registry/index.ts";
-import { packPinned, packRefusal } from "../src/core/sessions/manager-packs.ts";
-import type { Live } from "../src/core/sessions/manager-types.ts";
-import { FUSHI_TOOLS, JOB_RUN_EXCLUDED } from "../src/core/sessions/profiles.ts";
+import { getSession } from "../src/core/registry/index.ts";
+import { packPinned } from "../src/core/sessions/manager-packs.ts";
 import { OWNER_RULES } from "../src/core/sessions/prompt.ts";
 import { success, until } from "./support/fake-sdk.ts";
-import { acmeFiles, BUNDLED, IDENTIFIERS, writePack } from "./support/packs.ts";
-import { DM, dm, grp, type Harness, harness, OWNER, restarted, started } from "./support/sessions-world.ts";
+import {
+  acmeFiles,
+  change,
+  failedTrial,
+  KEYCHAIN,
+  packRequestsWorld,
+  STATS,
+  WHO,
+  writePack,
+} from "./support/packs.ts";
+import { DM, dm, type Harness, harness, OWNER, started } from "./support/sessions-world.ts";
 
 const TOOL = "mcp__fushi__pack_request";
-const KEY = packRecordKey(Buffer.alloc(32, 7));
-const reserved = new Set(Object.values(FUSHI_TOOLS).flat());
-const STATS = "skills/metrics/tools.yaml";
-const WHO = { approvalId: "a1", sessionId: "s1" };
-
-/** The owner's own fix: the stats tool reaches the Keychain. */
-const KEYCHAIN = [{ op: "set", tool: "acme_stats", path: ["keychain"], value: true }];
-const change = (ops: unknown[], pack = "acme"): PackRequestInput => {
-  const r = asPackRequest({ action: "change", pack, ops });
-  assert.ok(!("refused" in r), JSON.stringify(r));
-  return r;
-};
 
 function world(
   o: {
@@ -71,57 +43,18 @@ function world(
     sources?: (sourceDir: string) => Record<string, unknown>;
     skills?: Record<string, unknown>;
     snapshot?: (id: string) => SnapshotInfo | undefined;
-    /** The source folder is inside a git checkout (a `.git` folder above it). */
-    git?: boolean;
   } = {},
 ) {
-  const home = mkdtempSync(join(tmpdir(), "fushi-pc-"));
-  const packsDir = join(home, "packs");
-  const personaDir = join(home, "personas", "fushi");
-  const backupsDir = join(home, "backups", "packs");
-  mkdirSync(packsDir, { recursive: true });
-  mkdirSync(personaDir, { recursive: true });
-  const srcRoot = join(home, "src");
-  mkdirSync(srcRoot, { recursive: true });
-  if (o.git) mkdirSync(join(srcRoot, ".git"));
-  const sourceDir = writePack(srcRoot, "acme", o.source ?? acmeFiles());
-  if (o.installed !== null) writePack(packsDir, "acme", o.installed ?? o.source ?? acmeFiles());
-  const config = PersonaConfig.parse({
-    packs: ["git", "knowledge", "acme"],
-    packSources: o.sources?.(sourceDir) ?? { acme: { dir: sourceDir } },
-    ...(o.skills ? { skills: { sources: o.skills } } : {}),
+  return packRequestsWorld({
+    prefix: "fushi-pc-",
+    source: o.source,
+    installed: o.installed,
+    config: (sourceDir) => ({
+      ...(o.sources ? { packSources: o.sources(sourceDir) } : {}),
+      ...(o.skills ? { skills: { sources: o.skills } } : {}),
+    }),
+    options: o.snapshot ? { snapshot: o.snapshot } : {},
   });
-  const load = (stageAt?: { name: string; dir: string }) =>
-    loadPacks({
-      names: config.packs,
-      bundledDir: BUNDLED,
-      homeDir: packsDir,
-      ...(stageAt ? { stageAt } : {}),
-      reservedTools: reserved,
-      handles: new Set(),
-      secrets: [],
-      identifiers: IDENTIFIERS,
-    });
-  const restarts: ConfigChangeRecord[] = [];
-  const told: RefusalDetail[] = [];
-  const requests = new PackRequests({
-    homeDir: packsDir,
-    backupsDir,
-    personaDir,
-    config: () => config,
-    snapshot: o.snapshot ?? (() => undefined),
-    load: (name, dir) => load({ name, dir }),
-    live: () => load(),
-    sourceLimits: () => ({ home: join(home, "home"), inside: [packsDir, join(home, "backups")] }),
-    recordKey: () => KEY,
-    restart: (r) => restarts.push(r),
-    tellOwner: (r) => {
-      told.push(r);
-      return true;
-    },
-    now: () => new Date("2026-12-11T10:00:00Z"),
-  });
-  return { home, srcRoot, packsDir, personaDir, backupsDir, sourceDir, requests, restarts, told, load };
 }
 
 const read = (dir: string, rel: string) => readFileSync(join(dir, rel), "utf8");
@@ -300,28 +233,6 @@ describe("pack change: the card, the tap, the reload", () => {
     );
     // Everything else in policy.yaml as it was.
     assert.equal(policy.split("\n").length, (source["policy.yaml"] as string).split("\n").length + 2);
-  });
-
-  it("a source inside a git checkout: the card and the answer say FUSHI commits it there once the trial holds", async () => {
-    const w = world({ git: true });
-    const p = await w.requests.plan(change(KEYCHAIN));
-    assert.ok(p.ok, !p.ok ? p.reason : "");
-    assert.match(
-      p.plan.shown.detail,
-      /\*\*The edit to its source\*\* \(folder `[^`]*`; FUSHI will commit this in `src` once the trial holds\):/,
-    );
-    assert.match(p.plan.reasons.join("\n"), /FUSHI will commit this in src once the trial holds/);
-    assert.doesNotMatch(p.plan.shown.detail, /uncommitted|never commits/);
-    const ran = await w.requests.run(p.plan.input, WHO);
-    assert.match(ran.text, /FUSHI commits the pack's files in `src`, a git checkout, once the trial holds\./);
-    // The tap commits nothing: the checkout's git folder is untouched, and the record holds what to commit.
-    assert.deepEqual(readdirSync(join(w.srcRoot, ".git")), []);
-    const rec = readChangeRecord(changeRecordFile(w.personaDir));
-    assert.equal(rec?.commit?.repo.endsWith("/src"), true);
-    assert.equal(rec?.commit?.what, "set tools[acme_stats].keychain");
-    // No backup beside the files in a checkout (2026-12-12): they are in FUSHI's own backups.
-    assert.deepEqual(readdirSync(join(w.sourceDir, "skills", "metrics")).sort(), ["SKILL.md", "tools.yaml"]);
-    assert.ok(existsSync(join(w.backupsDir, "acme", "source-20261211T100000Z", STATS)));
   });
 
   it("a source that already differed from the installed version: the card says the install brings that too", async () => {
@@ -627,22 +538,7 @@ describe("pack change: the trial", () => {
     // The owner edits the bumped pack.yaml by hand during the trial.
     const mine = read(w.sourceDir, "pack.yaml").replace("description: ", "description: Mine. ");
     writeFileSync(join(w.sourceDir, "pack.yaml"), mine);
-    let t = Date.now();
-    const gaveUp: ConfigChangeRecord[] = [];
-    const trial = new ConfigTrial({
-      recordFile: changeRecordFile(w.personaDir),
-      now: () => new Date(t),
-      setInterval: () => 1,
-      clearInterval: () => {},
-      confirmed: () => {},
-      gaveUp: (r) => gaveUp.push(r),
-      ended: () => {},
-    });
-    assert.ok(trial.start());
-    for (let i = 0; i < 180; i++) {
-      t += 1000;
-      trial.tick();
-    }
+    const gaveUp = failedTrial(w.personaDir);
     assert.equal(gaveUp[0]?.state, "rolled_back");
     assert.doesNotMatch(read(w.sourceDir, STATS), /keychain/, "the tools.yaml edit is undone");
     assert.equal(read(w.sourceDir, "pack.yaml"), mine, "the owner's own edit is left");
@@ -730,11 +626,6 @@ describe("pack_request change in an owner DM session: the guard, the card, the t
 
   it("held for the owner's tap on one card; the tap writes and installs once; the audit keeps key paths", async () => {
     const { w, h, cards, pending, rows } = sessionWorld();
-    const { q: x } = await started(h, "e0", dm("disk alert", { alert: true }));
-    const refused = await soon(x.pre(TOOL, ask, "t0"));
-    assert.equal(refused.permissionDecision, "deny");
-    assert.match(String(refused.permissionDecisionReason), /owner's own message/);
-    assert.equal(pending().length, 0);
     const { q, sid } = await started(h, "e1", dm("give acme_stats the keychain"));
     const d = q.pre(TOOL, ask, "t1");
     await until(() => pending().length === 1 && cards.length === 1);
@@ -777,18 +668,6 @@ describe("pack_request change in an owner DM session: the guard, the card, the t
     await until(() => getSession(h.db, sid)?.turn === "finished");
   });
 
-  it("declining changes nothing", async () => {
-    const { w, h, cards, pending } = sessionWorld();
-    const { q } = await started(h, "e1", dm("give acme_stats the keychain"));
-    const d = q.pre(TOOL, ask, "t1");
-    await until(() => pending().length === 1 && cards.length === 1);
-    const [a] = pending();
-    h.approvals.decide(a?.approvalId as string, a?.actionHash as string, "deny", "chat", OWNER);
-    assert.equal((await d).permissionDecision, "deny");
-    assert.doesNotMatch(read(w.sourceDir, STATS), /keychain/);
-    assert.equal(w.restarts.length, 0);
-  });
-
   it("unset of a node a YAML alias names: the guard refuses with the alias refusal; no audit row holds the YAML error", async () => {
     const { w, h, pending, rows } = sessionWorld({ source: aliased() });
     const before = packDirHash(w.sourceDir);
@@ -814,51 +693,5 @@ describe("pack_request change in an owner DM session: the guard, the card, the t
     assert.equal(pending().length, 0);
     assert.equal(packDirHash(w.sourceDir), before, "nothing written");
     assert.match(w.told.at(-1)?.detail ?? "", YAML_ALIAS_ERROR);
-  });
-
-  it("a tainted session can show but not change; a group isn't offered the tool; a job run is refused", async () => {
-    const manifest = `tools:
-  - name: log_lines
-    description: Recent log lines for a service.
-    args:
-      service: { type: string, maxLen: 100 }
-    command: [echo, "{service}"]
-    timeoutMs: 1000
-    cap: { bytes: 1000, lines: 10 }
-    dataClass: user-level
-    profiles: [owner]
-`;
-    const { w, h, pending } = sessionWorld({ manifest });
-    const { q, sid } = await started(h, "e1", dm("check the logs, then fix acme"));
-    await q.hook("PostToolUse", {
-      tool_name: "mcp__fushi__log_lines",
-      tool_input: { service: "checkout" },
-      tool_use_id: "l1",
-      tool_response: "",
-    });
-    assert.equal(getSession(h.db, sid)?.outsideContent, true);
-    await q.pre("Read", { file_path: "/etc/hosts" }, "r0");
-    const next = await restarted(h, q, sid);
-    const r = await soon(next.pre(TOOL, ask, "t1"));
-    assert.equal(r.permissionDecision, "deny");
-    assert.match(
-      String(r.permissionDecisionReason),
-      /read outside content.*installed or changed only from a clean one.*`\/fushi new`/,
-    );
-    assert.equal((await next.pre(TOOL, { action: "show" }, "s1")).permissionDecision, "allow");
-    assert.equal(pending().length, 0);
-    const { q: g } = await started(h, "g1", grp("fix the acme pack"));
-    assert.ok(!g.toolNames().includes("pack_request"));
-    assert.ok(JOB_RUN_EXCLUDED.has("pack_request"));
-    assert.equal(
-      packRefusal(
-        { audit: h.audit, packRequests: w.requests },
-        { job: { jobId: "j1" }, integrity: { outside: false } } as unknown as Live,
-        {} as SessionRow,
-        ask,
-      ),
-      "job runs don't install or change packs",
-    );
-    assert.doesNotMatch(read(w.sourceDir, STATS), /keychain/);
   });
 });

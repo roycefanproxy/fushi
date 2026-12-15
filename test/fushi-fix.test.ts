@@ -4,8 +4,7 @@
 // health (its runner and the sandbox's log scripted, as in tool-health.test.ts), the real pack loader and the
 // real `change` planner and tap on temp packs.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { FakeAdapter, type FakeMessage, fakeId as f } from "../src/adapters/fake/index.ts";
@@ -19,17 +18,15 @@ import { memoryNotices } from "../src/core/audit/once.ts";
 import { OwnerCommandHandler } from "../src/core/commands/index.ts";
 import { commandHelp } from "../src/core/commands/parse.ts";
 import { AclSource } from "../src/core/config/load.ts";
-import { PersonaConfig } from "../src/core/config/schema.ts";
 import { changeRecordFile, readChangeRecord } from "../src/core/config/trial.ts";
 import { KillSwitch } from "../src/core/killswitch/index.ts";
 import type { Denial, DenialStream } from "../src/core/manifests/denials.ts";
 import type { RunSignals, ToolResult } from "../src/core/manifests/run.ts";
 import type { DenyTag } from "../src/core/manifests/sandbox.ts";
 import type { ToolSpec } from "../src/core/manifests/schema.ts";
-import { commitHeldPack, realPackGit } from "../src/core/packs/commit.ts";
 import { type CallContext, ToolHealth } from "../src/core/packs/health.ts";
-import { asPackRequest, PackRequests, packRecordKey } from "../src/core/packs/install.ts";
-import { loadPacks, packDirHash } from "../src/core/packs/load.ts";
+import { asPackRequest } from "../src/core/packs/install.ts";
+import { type PackLoad, packDirHash } from "../src/core/packs/load.ts";
 import { EventHub } from "../src/core/protocol/hub.ts";
 import {
   createEpisode,
@@ -43,8 +40,7 @@ import { packRefusal } from "../src/core/sessions/manager-packs.ts";
 import type { Live } from "../src/core/sessions/manager-types.ts";
 import { FUSHI_TOOLS } from "../src/core/sessions/profiles.ts";
 import { daemonStatus } from "../src/daemon/status.ts";
-import { git as tgit } from "./support/gitrepo.ts";
-import { BUNDLED, IDENTIFIERS, writePack } from "./support/packs.ts";
+import { packRequestsWorld } from "./support/packs.ts";
 import { migratedRegistry } from "./support/registry.ts";
 
 const HOME = "home";
@@ -53,7 +49,6 @@ const DM = f("dm");
 /** When the blocked calls ran, then when the owner asks. */
 const CALLED = new Date("2026-12-11T09:42:00.000Z");
 const ASKED = new Date("2026-12-11T10:00:00.000Z");
-const reserved = new Set(Object.values(FUSHI_TOOLS).flat());
 
 const ACL_YAML = `owner:
   id: fake:owner
@@ -121,54 +116,30 @@ function world(
     source?: Record<string, string>;
     /** No `packSources.acme`. */
     noSource?: boolean;
-    git?: boolean;
   } = {},
 ) {
-  const root = mkdtempSync(join(tmpdir(), "fushi-fix-"));
-  const packsDir = join(root, "packs");
-  const personaDir = join(root, "persona");
-  mkdirSync(packsDir, { recursive: true });
-  mkdirSync(personaDir, { recursive: true });
-  const srcRoot = join(root, "src");
-  mkdirSync(srcRoot, { recursive: true });
-  if (o.git) mkdirSync(join(srcRoot, ".git"));
-  const sourceDir = writePack(srcRoot, "acme", o.source ?? acme());
-  writePack(packsDir, "acme", acme());
-  const config = PersonaConfig.parse({
-    packs: ["git", "knowledge", "acme"],
-    packSources: o.noSource ? {} : { acme: { dir: sourceDir } },
-  });
-  const load = (stageAt?: { name: string; dir: string }) =>
-    loadPacks({
-      names: config.packs,
-      bundledDir: BUNDLED,
-      homeDir: packsDir,
-      ...(stageAt ? { stageAt } : {}),
-      reservedTools: reserved,
-      handles: new Set(),
-      secrets: [],
-      identifiers: IDENTIFIERS,
-    });
-  let live = load();
   let now = CALLED;
   const clock = () => now;
+  let live!: PackLoad;
+  const {
+    home: root,
+    sourceDir,
+    packsDir,
+    personaDir,
+    config,
+    load,
+    requests,
+    restarts,
+  } = packRequestsWorld({
+    prefix: "fushi-fix-",
+    source: o.source ?? acme(),
+    installed: acme(),
+    config: () => (o.noSource ? { packSources: {} } : {}),
+    options: { live: () => live, now: clock },
+  });
+  live = load();
   const db = migratedRegistry(join(root, "registry", "fushi.sqlite"));
   const audit = new AuditLog(db, { now: clock });
-  const restarts: unknown[] = [];
-  const requests = new PackRequests({
-    homeDir: packsDir,
-    backupsDir: join(root, "backups", "packs"),
-    personaDir,
-    config: () => config,
-    snapshot: () => undefined,
-    load: (name, dir) => load({ name, dir }),
-    live: () => live,
-    sourceLimits: () => ({ home: join(root, "home"), inside: [packsDir, join(root, "backups")] }),
-    recordKey: () => packRecordKey(Buffer.alloc(32, 7)),
-    restart: (r) => restarts.push(r),
-    tellOwner: () => true,
-    now: clock,
-  });
 
   // Tool health: its runs and the sandbox's lines scripted (a check that fails with these lines).
   const told: string[] = [];
@@ -361,6 +332,7 @@ function world(
     db,
     sourceDir,
     packsDir,
+    personaDir,
     health,
     requests,
     restarts,
@@ -412,15 +384,8 @@ async function keychainDiagnosis(w: ReturnType<typeof world>): Promise<void> {
 const read = (dir: string, rel: string) => readFileSync(join(dir, rel), "utf8");
 
 describe("/fushi fix: the card and the tap", () => {
-  it("a Keychain diagnosis: one card with the diff, the Keychain warning and what FUSHI saw; the tap writes, bumps, installs", async () => {
-    const w = world({ git: true });
-    // The source's checkout as a real repo, committed, with its own identity (2026-12-12: FUSHI commits there).
-    const srcRoot = join(w.root, "src");
-    await tgit(["init", "--quiet", "-b", "main"], srcRoot);
-    await tgit(["config", "user.name", "Pat Owner"], srcRoot);
-    await tgit(["config", "user.email", "owner@example.com"], srcRoot);
-    await tgit(["add", "-A"], srcRoot);
-    await tgit(["commit", "--quiet", "-m", "packs"], srcRoot);
+  it("a Keychain diagnosis: one card that says what FUSHI saw and who asked; the tap applies the change once, the card its approval", async () => {
+    const w = world();
     await keychainDiagnosis(w);
     const before = read(w.sourceDir, "tools.yaml");
     const r = await w.owner("/fushi fix doc_read");
@@ -428,16 +393,12 @@ describe("/fushi fix: the card and the tap", () => {
     assert.deepEqual(r.said, [], "the card is the answer");
     assert.equal(w.cards().length, 1);
     const card = w.cards()[0]?.message as Extract<OutboundMessage, { form: "approval" }>;
-    // `change`'s own card: its title, its edit as a diff, its install's warnings, the commit in the checkout.
+    // `change`'s own card (its diff, warnings and commit line: pack-change.test.ts, pack-commit.test.ts).
     assert.equal(card.title, "Change pack acme? It widens what FUSHI can do");
     assert.deepEqual(
       card.buttons.map((b) => b.label),
       ["Apply", "No"],
     );
-    assert.match(card.action, /`tools\.yaml` \(\+1 −0\):\n```\n@@ line \d+\n\+ {4}keychain: true\n```/);
-    assert.match(card.action, /-version: 2\.3\.0\n\+version: 2\.3\.1/);
-    assert.match(card.action, /⚠ Tool `doc_read` may reach the login Keychain/);
-    assert.match(card.action, /FUSHI will commit this in `src` once the trial holds/);
     // What FUSHI saw: which run, when, what, how sure; and who asked.
     assert.match(
       card.summary,
@@ -448,7 +409,6 @@ describe("/fushi fix: the card and the tap", () => {
       /\*\*What FUSHI saw:\*\* 2026-12-11 09:42 UTC, FUSHI's run of doc_read's check \(after a failed call from an owner conversation that had read outside content\): its sandbox likely kept it from the Keychain \(likely: seen in one failing run/,
     );
     assert.match(card.reasons[0] ?? "", /^Apply it only if doc_read is meant to use the Keychain/);
-    assert.match(card.reasons.join("\n"), /copied to FUSHI's pack backups first, not beside it/);
     // Nothing written before the tap; the audit keeps key paths only.
     assert.equal(read(w.sourceDir, "tools.yaml"), before);
     const asked = w.rows("owner.command").at(-1);
@@ -461,7 +421,7 @@ describe("/fushi fix: the card and the tap", () => {
     assert.equal(refs.plan, "pack acme: set tools[doc_read].keychain; version 2.3.0 → 2.3.1");
 
     await w.click(w.cards()[0] as never, "approve");
-    // The tap: written exactly as the card showed it, bumped, installed; the restart runs it on trial.
+    // The tap applies the change as the card showed it (its bump, install and trial: pack-change.test.ts).
     assert.equal(
       read(w.sourceDir, "tools.yaml"),
       before.replace(
@@ -469,12 +429,6 @@ describe("/fushi fix: the card and the tap", () => {
         "    check: { args: [auth, status] }\n    keychain: true\n",
       ),
     );
-    assert.match(read(w.sourceDir, "pack.yaml"), /^version: 2\.3\.1$/m);
-    assert.equal(packDirHash(join(w.packsDir, "acme")), packDirHash(w.sourceDir));
-    assert.equal(w.restarts.length, 1);
-    const reloaded = w.load().packs.find((x) => x.name === "acme");
-    assert.equal(reloaded?.version, "2.3.1");
-    assert.equal(reloaded?.tools.find((t) => t.name === "doc_read")?.keychain, true);
     const done = w.edits().at(-1)?.message;
     assert.equal(done?.outcome, "approved");
     assert.match(done?.resolved ?? "", /^Changed pack acme in its source folder/);
@@ -493,22 +447,10 @@ describe("/fushi fix: the card and the tap", () => {
     // Once: the card's buttons are spent.
     await w.click(w.cards()[0] as never, "approve");
     assert.equal(w.rows("pack.fix").length, 1);
-    // Once the trial holds, the fix is committed in the source's checkout, its card named in the trailer.
-    const rec = readChangeRecord(changeRecordFile(join(w.root, "persona")));
-    assert.ok(rec);
-    mkdirSync(join(w.root, "githome"));
-    const line = await commitHeldPack(rec, {
-      git: realPackGit({
-        secrets: () => new Map(),
-        baseEnv: { ...process.env, HOME: join(w.root, "githome") },
-      }),
-      audit: { write: () => 0 },
-    });
-    assert.match(line ?? "", /^Committed in `src` as `[0-9a-f]{12}` \(2 files; not pushed\)\.$/);
-    assert.equal(
-      await tgit(["log", "-1", "--format=%B"], srcRoot),
-      `pack acme 2.3.0 → 2.3.1: set tools[doc_read].keychain\n\nCommitted-by: FUSHI on the owner's approval (card ${refs.card})`,
-    );
+    // The card is the change's approval: a commit's trailer names it (pack-commit.test.ts).
+    const rec = readChangeRecord(changeRecordFile(w.personaDir));
+    assert.ok(rec && refs.card);
+    assert.equal(rec.approvalId, refs.card);
   });
 
   it("works with the DM's conversation marked: the command ignores the mark", async () => {

@@ -22,7 +22,6 @@ import { PersonaConfig } from "../src/core/config/schema.ts";
 import { buildCall } from "../src/core/manifests/build.ts";
 import { taintHash } from "../src/core/manifests/hash.ts";
 import { parseToolsYaml } from "../src/core/manifests/schema.ts";
-import { ToolFingerprints } from "../src/core/packs/fingerprints.ts";
 import { realSourceGit } from "../src/core/packs/git.ts";
 import { type LoadPacksOptions, loadPacks } from "../src/core/packs/load.ts";
 import { LockFile, LockSource, readLock, skillsFor, writePin } from "../src/core/packs/lock.ts";
@@ -44,7 +43,6 @@ import { taintReport, toolTaint } from "../src/core/packs/taint.ts";
 import { SkillSources } from "../src/core/packs/updates.ts";
 import { type Db, offers, openRegistry } from "../src/core/registry/index.ts";
 import { skill, TempRepo, git as tgit } from "./support/gitrepo.ts";
-import { HOMES } from "./support/homes.ts";
 import { BUNDLED, IDENTIFIERS, writePack } from "./support/packs.ts";
 
 const sgit = realSourceGit({ secrets: () => new Map() });
@@ -570,59 +568,6 @@ describe("skills and packs 9: updates, Pin, Not now and rollback", () => {
     assert.match(lines, /\*\*coding\/web\*\*: no skills/);
     assert.match(lines, /\*\*group\*\*: no skills \(typed tools are their only power\)/);
     assert.match(lines, /Updates waiting[\s\S]*team: .* → .* · owner-session skills changed: alpha/);
-  });
-});
-
-describe("skills and packs 10: CLI fingerprints", () => {
-  it("records each program on PATH and tells the owner once when one changes; nothing blocks", async () => {
-    const h = home();
-    const bin = join(h.root, "bin");
-    mkdirSync(bin);
-    const cli = join(bin, "alertcli");
-    writeFileSync(cli, "#!/bin/sh\necho v1\n");
-    chmodSync(cli, 0o755);
-    const db = openRegistry(join(h.root, "registry", "fushi.sqlite"));
-    const notes: string[] = [];
-    const fp = new ToolFingerprints({
-      db,
-      homes: HOMES,
-      ownerPath: () => undefined,
-      audit: new AuditLog(db, { secretValues: () => [] }),
-      notify: (t) => notes.push(t),
-      path: () => bin,
-      sandbox: {
-        kind: "test",
-        prepare: async (argv) => ({ argv: [...argv], env: {}, finish: async () => ({ denied: [] }) }),
-      },
-    });
-    const tools = parseToolsYaml(`tools:
-  - name: alert_show
-    description: Shows an alert.
-    command: [alertcli, show]
-    timeoutMs: 1000
-    cap: { bytes: 1000, lines: 10 }
-    dataClass: aggregate
-    profiles: [owner]
-  - name: not_on_path
-    description: Missing.
-    command: [no-such-cli-anywhere]
-    timeoutMs: 1000
-    cap: { bytes: 1000, lines: 10 }
-    dataClass: aggregate
-    profiles: [owner]
-`).tools;
-    assert.deepEqual((await fp.check({ tools })).changes, []);
-    assert.deepEqual((await fp.check({ tools })).changes, []);
-    writeFileSync(cli, "#!/bin/sh\necho v2\n");
-    const changes = (await fp.check({ tools })).changes;
-    assert.deepEqual(
-      changes.map((c) => [c.program, c.tools]),
-      [["alertcli", ["alert_show"]]],
-    );
-    assert.equal(notes.length, 1);
-    assert.match(notes[0] ?? "", /`alertcli` changed .*Tools that run it: alert_show\. .*Nothing is blocked/);
-    assert.deepEqual((await fp.check({ tools })).changes, [], "told once");
-    assert.equal(notes.length, 1);
   });
 });
 

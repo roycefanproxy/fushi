@@ -79,13 +79,24 @@ import { Outbox, outboxChatPort, outboxOut } from "../src/core/replychecks/outbo
 import { packRefusal } from "../src/core/sessions/manager-packs.ts";
 import { REQUEST_FAILED } from "../src/core/sessions/manager-tools.ts";
 import type { Live } from "../src/core/sessions/manager-types.ts";
-import { FUSHI_TOOLS, JOB_RUN_EXCLUDED } from "../src/core/sessions/profiles.ts";
+import { JOB_RUN_EXCLUDED } from "../src/core/sessions/profiles.ts";
 import { OWNER_RULES } from "../src/core/sessions/prompt.ts";
 import { packAndConfigRequests } from "../src/daemon/compose.ts";
 import { CODEHOST_TOOLS } from "./support/coding-world.ts";
 import { success, until } from "./support/fake-sdk.ts";
 import { FakeLarkPlatform } from "./support/lark-platform.ts";
-import { acmeFiles, BUNDLED, doc, IDENTIFIERS, writePack } from "./support/packs.ts";
+import {
+  acmeFiles,
+  BUNDLED,
+  doc,
+  failedTrial,
+  IDENTIFIERS,
+  KEY,
+  packRequestsWorld,
+  RESERVED,
+  STATS,
+  writePack,
+} from "./support/packs.ts";
 import { migratedRegistry } from "./support/registry.ts";
 import {
   ALICE,
@@ -103,8 +114,6 @@ import {
 } from "./support/sessions-world.ts";
 
 const TOOL = "mcp__fushi__pack_request";
-/** This fushid's install-record key (`packRecordKey`), as compose derives it from the registry's. */
-const KEY = packRecordKey(Buffer.alloc(32, 7));
 /** A record signed as fushid signs one (the format pinned here): with `key`, over all but `mac`. */
 const signed = (body: Record<string, unknown>, key: Buffer) => ({
   ...body,
@@ -113,7 +122,6 @@ const signed = (body: Record<string, unknown>, key: Buffer) => ({
     .update(canonicalJson(body))
     .digest("hex"),
 });
-const reserved = new Set(Object.values(FUSHI_TOOLS).flat());
 
 const tool = (name: string, extra: string[] = [], command = "[metrics-cli, query, '--service={service}']") =>
   [
@@ -178,91 +186,53 @@ function world(
     health?: PackRequestsOptions["health"];
   } = {},
 ) {
-  const home = mkdtempSync(join(tmpdir(), "fushi-pr-"));
-  const packsDir = join(home, "packs");
-  const personaDir = join(home, "personas", "fushi");
-  const backupsDir = join(home, "backups", "packs");
-  mkdirSync(packsDir, { recursive: true });
-  mkdirSync(personaDir, { recursive: true });
-  const srcRoot = join(home, "src");
-  const sourceDir = writePack(srcRoot, "acme", o.source ?? nextFiles());
-  if (o.installed !== null) writePack(packsDir, "acme", o.installed ?? installedFiles());
-  if (o.other) writePack(packsDir, "other", o.other);
-  const parse = (sources: Record<string, unknown>, packs?: string[], skills = o.skills) =>
-    PersonaConfig.parse({
-      packs: packs ?? ["git", "knowledge", "acme", ...(o.other ? ["other"] : [])],
-      packSources: sources,
-      ...(skills ? { skills: { sources: skills } } : {}),
-      ...(o.taint ? { sessions: { taint: { tools: o.taint } } } : {}),
-    });
-  let config = parse(o.sources?.(sourceDir) ?? { acme: { dir: sourceDir } }, o.packs);
-  // As compose's: the live load, with one pack read from another folder.
-  const load = (stageAt?: { name: string; dir: string }) =>
-    loadPacks({
-      names: stageAt && !config.packs.includes(stageAt.name) ? [...config.packs, stageAt.name] : config.packs,
-      bundledDir: BUNDLED,
-      homeDir: packsDir,
-      ...(stageAt ? { stageAt } : {}),
-      reservedTools: reserved,
-      handles: new Set(),
-      secrets: [],
-      identifiers: IDENTIFIERS,
-    });
-  const restarts: ConfigChangeRecord[] = [];
-  const holds: string[] = [];
-  /** What fushid told the owner of each refusal (the detail the session never gets). */
-  const told: RefusalDetail[] = [];
-  let t = new Date("2026-12-03T10:00:00Z").getTime();
-  const requests = new PackRequests({
-    homeDir: packsDir,
-    backupsDir,
-    personaDir,
-    config: () => config,
-    snapshot: o.snapshot ?? (() => undefined),
-    load: (o.loadOne ?? ((real) => real))((name, dir) => load({ name, dir })),
-    live: () => load(),
-    // The temp folders are where these tests live: FUSHI's home stands in for them.
-    sourceLimits: () => ({
-      home: join(home, "home"),
-      inside: [
-        join(home, "packs"),
-        join(home, "backups"),
-        ...(o.inside ?? []).map((d) => d.replace("<home>", home)),
-      ],
-    }),
-    watch: { pause: () => holds.push("pause"), resume: () => holds.push("resume") },
-    recordKey: () => KEY,
-    restart: (r) => restarts.push(r),
-    tellOwner: (r) => {
-      told.push(r);
-      return o.reached === "hang" ? new Promise<boolean>(() => {}) : (o.reached ?? true);
-    },
-    ...(o.tellWaitMs !== undefined ? { tellWaitMs: o.tellWaitMs } : {}),
-    ...(o.health ? { health: o.health } : {}),
-    now: () => new Date(t),
+  const config = (sources: Record<string, unknown>, packs?: string[], skills = o.skills) => ({
+    packs: packs ?? ["git", "knowledge", "acme", ...(o.other ? ["other"] : [])],
+    packSources: sources,
+    ...(skills ? { skills: { sources: skills } } : {}),
+    ...(o.taint ? { sessions: { taint: { tools: o.taint } } } : {}),
   });
-  return {
-    home,
-    packsDir,
-    personaDir,
-    backupsDir,
-    sourceDir,
-    get config() {
-      return config;
-    },
+  const holds: string[] = [];
+  let t = new Date("2026-12-03T10:00:00Z").getTime();
+  const w = packRequestsWorld({
+    prefix: "fushi-pr-",
+    source: o.source ?? nextFiles(),
+    installed: o.installed === null ? null : (o.installed ?? installedFiles()),
+    config: (sourceDir) => config(o.sources?.(sourceDir) ?? { acme: { dir: sourceDir } }, o.packs),
+    // As compose's: the live load, with one pack read from another folder.
+    loadStaged: true,
+    options: ({ home, load, told }) => ({
+      snapshot: o.snapshot ?? (() => undefined),
+      load: (o.loadOne ?? ((real) => real))((name, dir) => load({ name, dir })),
+      // The temp folders are where these tests live: FUSHI's home stands in for them.
+      sourceLimits: () => ({
+        home: join(home, "home"),
+        inside: [
+          join(home, "packs"),
+          join(home, "backups"),
+          ...(o.inside ?? []).map((d) => d.replace("<home>", home)),
+        ],
+      }),
+      watch: { pause: () => holds.push("pause"), resume: () => holds.push("resume") },
+      tellOwner: (r) => {
+        told.push(r);
+        return o.reached === "hang" ? new Promise<boolean>(() => {}) : (o.reached ?? true);
+      },
+      ...(o.tellWaitMs !== undefined ? { tellWaitMs: o.tellWaitMs } : {}),
+      ...(o.health ? { health: o.health } : {}),
+      now: () => new Date(t),
+    }),
+  });
+  if (o.other) writePack(w.packsDir, "other", o.other);
+  return Object.assign(w, {
     /** config.yaml's `packSources` (and `packs`) as the owner changed them. */
-    reconfigure: (sources: Record<string, unknown>, packs?: string[], skills?: Record<string, unknown>) => {
-      config = parse(sources, packs ?? config.packs, skills ?? config.skills.sources);
-    },
-    requests,
-    restarts,
+    reconfigure: (sources: Record<string, unknown>, packs?: string[], skills?: Record<string, unknown>) =>
+      w.setConfig(config(sources, packs ?? w.config.packs, skills ?? w.config.skills.sources)),
     holds,
-    told,
-    load,
     tick: (ms: number) => {
       t += ms;
     },
-  };
+  });
 }
 
 const install = { action: "install" as const, pack: "acme" };
@@ -389,7 +359,7 @@ describe("pack requests: the plan, before any card", () => {
           names: [],
           bundledDir: BUNDLED,
           homeDir: w.packsDir,
-          reservedTools: reserved,
+          reservedTools: RESERVED,
           handles: new Set(),
           secrets: [],
           identifiers: IDENTIFIERS,
@@ -399,7 +369,7 @@ describe("pack requests: the plan, before any card", () => {
           names: [],
           bundledDir: BUNDLED,
           homeDir: w.packsDir,
-          reservedTools: reserved,
+          reservedTools: RESERVED,
           handles: new Set(),
           secrets: [],
           identifiers: IDENTIFIERS,
@@ -424,7 +394,7 @@ describe("pack requests: the plan, before any card", () => {
         writePack(d, "acme", installedFiles());
         return d;
       })(),
-      reservedTools: reserved,
+      reservedTools: RESERVED,
       handles: new Set(),
       secrets: [],
       identifiers: IDENTIFIERS,
@@ -606,22 +576,8 @@ describe("pack requests: the trial and the rollback", () => {
     assert.ok(p.ok, !p.ok ? p.reason : "");
     assert.equal(p.plan.shown.run, "Install");
     assert.equal((await w.requests.run(p.plan.input, { approvalId: "a1", sessionId: "s1" })).ok, true);
-    let t = Date.now();
-    const gaveUp: ConfigChangeRecord[] = [];
-    const trial = new ConfigTrial({
-      recordFile: changeRecordFile(w.personaDir),
-      now: () => new Date(t),
-      setInterval: () => 1,
-      clearInterval: () => {},
-      confirmed: () => {},
-      gaveUp: (r) => gaveUp.push(r),
-      ended: () => {},
-    });
-    assert.ok(trial.start(), "the installed folder is the change's");
-    for (let i = 0; i < 180; i++) {
-      t += 1000;
-      trial.tick();
-    }
+    // The installed folder is the change's: the trial starts, and gives up.
+    const gaveUp = failedTrial(w.personaDir);
     assert.equal(gaveUp[0]?.state, "rolled_back");
     assert.equal(existsSync(join(w.packsDir, "acme")), false, "a first install: no folder now");
   });
@@ -633,7 +589,6 @@ function edited(edit: (f: Record<string, string>) => void, base: () => Record<st
   edit(f);
   return f;
 }
-const STATS = "skills/metrics/tools.yaml";
 
 describe("pack requests: a check is held to a command's rules (tool health)", () => {
   it("a check argument naming a path in a pack is refused before any card, as a command item is", async () => {
@@ -939,28 +894,9 @@ describe("pack requests: what a version changes is never invisible", () => {
     );
   });
 
-  it("a tool that comes to reach the Keychain warns; a new one says so on its line and on the card", async () => {
-    const keychain = (f: Record<string, string>) => {
-      f[STATS] = (f[STATS] as string).replace(
-        "    profiles: [owner, group]",
-        "    profiles: [owner, group]\n    keychain: true",
-      );
-    };
-    const p = await world({ installed: acmeFiles(), source: edited(keychain) }).requests.plan(install);
-    assert.ok(p.ok, !p.ok ? p.reason : "");
-    assert.match(
-      p.plan.shown.detail,
-      /⚠ Tool `acme_stats` may reach the login Keychain \(FUSHI's own Claude login is there\)\./,
-    );
-    // A first install: the tool's own line says it.
-    const first = await world({ installed: null, source: edited(keychain) }).requests.plan(install);
-    assert.ok(first.ok, !first.ok ? first.reason : "");
-    assert.match(
-      first.plan.shown.detail,
-      /`acme_stats`.*reaches the login Keychain \(FUSHI's own Claude login is there\)/,
-    );
-    // The installed pack's card, field by field.
-    const spec = ToolSpec.parse({
+  it("a tool that comes to reach the Keychain or read a credential file warns; a new one says so on its line and on the card", async () => {
+    /** A CLI that keeps its own token, as the installed pack's card shows it field by field. */
+    const gh = {
       name: "acme_gh",
       description: "A CLI that keeps its own token.",
       command: ["gh", "api", "/zen"],
@@ -969,54 +905,47 @@ describe("pack requests: what a version changes is never invisible", () => {
       dataClass: "aggregate",
       profiles: ["owner"],
       keychain: true,
-    });
-    assert.ok(
-      toolLines(spec, undefined).includes(
-        "keychain: yes (it reaches the login Keychain, where FUSHI's own Claude login is)",
-      ),
-    );
-    assert.ok(!toolLines({ ...spec, keychain: undefined }, undefined).some((l) => l.includes("Keychain")));
-  });
-
-  it("a tool that comes to read a credential file warns; a new one says so on its line and on the card", async () => {
-    const creds = (f: Record<string, string>) => {
-      f[STATS] = (f[STATS] as string).replace(
-        "    profiles: [owner, group]",
-        "    profiles: [owner, group]\n    credentials: [~/.config/gh/hosts.yml]",
-      );
     };
-    const p = await world({ installed: acmeFiles(), source: edited(creds) }).requests.plan(install);
-    assert.ok(p.ok, !p.ok ? p.reason : "");
-    assert.match(
-      p.plan.shown.detail,
-      /⚠ Tool `acme_stats` may read your credentials `~\/\.config\/gh\/hosts\.yml`\./,
-    );
-    const first = await world({ installed: null, source: edited(creds) }).requests.plan(install);
-    assert.ok(first.ok, !first.ok ? first.reason : "");
-    assert.match(
-      first.plan.shown.detail,
-      /`acme_stats`.*reads your credentials `~\/\.config\/gh\/hosts\.yml`/,
-    );
-    const spec = ToolSpec.parse({
-      name: "acme_gh",
-      description: "A CLI that keeps its own token.",
-      command: ["gh", "api", "/zen"],
-      timeoutMs: 10_000,
-      cap: { bytes: 4096, lines: 20 },
-      dataClass: "aggregate",
-      profiles: ["owner"],
-      keychain: true,
-      credentials: ["~/.config/gh/hosts.yml"],
-    });
-    assert.ok(
-      toolLines(spec, undefined).includes(
-        "credentials: ~/.config/gh/hosts.yml (it reads these, which no other tool may)",
-      ),
-    );
-    assert.ok(
-      !toolLines({ ...spec, credentials: undefined }, undefined).some((l) => l.startsWith("credentials")),
-    );
-    // The paths: plain, absolute or under the home, a file or a folder.
+    for (const c of [
+      {
+        field: "keychain: true",
+        widens: /⚠ Tool `acme_stats` may reach the login Keychain \(FUSHI's own Claude login is there\)\./,
+        line: /`acme_stats`.*reaches the login Keychain \(FUSHI's own Claude login is there\)/,
+        spec: gh,
+        shown: "keychain: yes (it reaches the login Keychain, where FUSHI's own Claude login is)",
+        without: { keychain: undefined },
+        gone: (l: string) => l.includes("Keychain"),
+      },
+      {
+        field: "credentials: [~/.config/gh/hosts.yml]",
+        widens: /⚠ Tool `acme_stats` may read your credentials `~\/\.config\/gh\/hosts\.yml`\./,
+        line: /`acme_stats`.*reads your credentials `~\/\.config\/gh\/hosts\.yml`/,
+        spec: { ...gh, credentials: ["~/.config/gh/hosts.yml"] },
+        shown: "credentials: ~/.config/gh/hosts.yml (it reads these, which no other tool may)",
+        without: { credentials: undefined },
+        gone: (l: string) => l.startsWith("credentials"),
+      },
+    ]) {
+      const widened = (f: Record<string, string>) => {
+        f[STATS] = (f[STATS] as string).replace(
+          "    profiles: [owner, group]",
+          `    profiles: [owner, group]\n    ${c.field}`,
+        );
+      };
+      const p = await world({ installed: acmeFiles(), source: edited(widened) }).requests.plan(install);
+      assert.ok(p.ok, !p.ok ? p.reason : "");
+      assert.match(p.plan.shown.detail, c.widens);
+      // A first install: the tool's own line says it.
+      const first = await world({ installed: null, source: edited(widened) }).requests.plan(install);
+      assert.ok(first.ok, !first.ok ? first.reason : "");
+      assert.match(first.plan.shown.detail, c.line);
+      // The installed pack's card, field by field.
+      const spec = ToolSpec.parse(c.spec);
+      assert.ok(toolLines(spec, undefined).includes(c.shown), c.field);
+      assert.ok(!toolLines({ ...spec, ...c.without }, undefined).some(c.gone), c.field);
+    }
+    // A credential file's path: plain, absolute or under the home, a file or a folder.
+    const spec = ToolSpec.parse({ ...gh, credentials: ["~/.config/gh/hosts.yml"] });
     for (const bad of [["relative"], ["~/"], ["/"], ["~/.config/gh/"], ['~/a"b'], ["~/../x"], ["~/x", "~/x"]])
       assert.throws(() => ToolSpec.parse({ ...spec, credentials: bad }), JSON.stringify(bad));
   });
@@ -2110,7 +2039,7 @@ describe("compose's wiring: config_request checks a pack source as an install ca
         names: config.packs,
         bundledDir: BUNDLED,
         homeDir: join(root, "packs"),
-        reservedTools: reserved,
+        reservedTools: RESERVED,
         handles: new Set(),
         secrets: [],
         identifiers: IDENTIFIERS,
