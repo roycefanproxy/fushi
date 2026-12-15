@@ -3,9 +3,6 @@
 // at-most-once, the membership check, the stop flag, drops, the restart resend window) and the episode
 // label and summary refresh. Everything external is a fake: the chat platform, the model.
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, it } from "node:test";
 import fc from "fast-check";
 import { FakeAdapter, fakeId as f } from "../src/adapters/fake/index.ts";
@@ -18,11 +15,8 @@ import { aclSchema, PersonaConfig } from "../src/core/config/schema.ts";
 import {
   claimOutbox,
   createEpisode,
-  type Db,
   getEpisode,
-  insertEpisode,
   insertOutbox,
-  insertSession,
   markOutboxSent,
   outboxByKey,
   outboxRow,
@@ -34,8 +28,6 @@ import {
 import {
   APPROVAL_REFUSAL,
   builtinIdentifiers,
-  type ChatPort,
-  type ChatSendOptions,
   checkGroupText,
   compileIdentifiers,
   FALLBACK_NOTE,
@@ -50,7 +42,6 @@ import {
   POST_CARD_MAX_CHARS,
   postMessage,
   type RepliesConfig,
-  ReplyPath,
   SessionReads,
   type TurnInfo,
   textFields,
@@ -59,7 +50,8 @@ import { defang, heldLinks, linkKey, stripLinkQueries } from "../src/core/replyc
 import { EpisodeRefresher, type ModelReply, validateSummary } from "../src/core/routing/index.ts";
 import { postKey } from "../src/core/sessions/manager-helpers.ts";
 import { ManualClock, settle } from "./support/clock.ts";
-import { migratedRegistry } from "./support/registry.ts";
+import { tempRegistry } from "./support/registry.ts";
+import { FakePort, seedSession, testReplyPath } from "./support/reply-path.ts";
 
 const NOW = new Date("2026-11-12T10:00:00.000Z");
 const SECRET = "s3cr3t-value-123";
@@ -88,34 +80,6 @@ const CAPS: Capabilities = {
   progressCards: false,
   attachmentRead: false,
 };
-
-function tempDb(): Db {
-  const db = migratedRegistry(
-    join(mkdtempSync(join(tmpdir(), "fushi-replies-")), "registry", "fushi.sqlite"),
-  );
-  setStopped(db, false, "console", NOW);
-  return db;
-}
-
-function seed(
-  db: Db,
-  sessionId: string,
-  chatId: string,
-  profile: "owner" | "group",
-  episodeId = `e-${sessionId}`,
-) {
-  insertEpisode(db, { episodeId, chatId, at: NOW });
-  insertSession(db, {
-    sessionId,
-    chatId,
-    episodeId,
-    profile,
-    model: "m",
-    cwd: "/",
-    dial: "relaxed",
-    at: NOW,
-  });
-}
 
 const ids = builtinIdentifiers(["lark", "fake"]);
 const groupCtx = (read: Set<string> = new Set()) => ({
@@ -230,8 +194,8 @@ describe("reply checks", () => {
 
 describe("session reads", () => {
   it("keeps line hashes of what a session read, persisted and capped, never the text", () => {
-    const db = tempDb();
-    seed(db, "s1", GROUP, "group");
+    const db = tempRegistry("fushi-replies-", { running: NOW });
+    seedSession(db, "s1", GROUP, "group", NOW);
     const reads = new SessionReads({ db, minChars: () => 8, max: 3 });
     assert.equal(reads.add("s1", "short\nfunc doPay(ctx) error {\n  return retry(ctx)\n"), 2);
     assert.equal(reads.add("s1", "func doPay(ctx) error {\nline three is long\nline four is long"), 1);
@@ -247,29 +211,6 @@ describe("session reads", () => {
 
 // ---------------------------------------------------------------------------------------------------------
 
-class Port implements ChatPort {
-  readonly sent: Array<{ chatId: string; message: OutboundMessage; o: ChatSendOptions }> = [];
-  readonly edits: Array<{ chatId: string; messageId: string; message: OutboundMessage }> = [];
-  caps: Capabilities = CAPS;
-  refuse: string | undefined;
-  capabilities(): Capabilities {
-    return this.caps;
-  }
-  async send(chatId: string, message: OutboundMessage, o: ChatSendOptions) {
-    if (this.refuse) return { ok: false as const, reason: this.refuse };
-    this.sent.push({ chatId, message, o });
-    const id = message.form === "react" ? message.on : `lark:om_s${this.sent.length}`;
-    return { ok: true as const, messageId: id };
-  }
-  async edit(chatId: string, messageId: string, message: OutboundMessage) {
-    this.edits.push({ chatId, messageId, message });
-    return true;
-  }
-  texts(): string[] {
-    return this.sent.map((s) => (s.message.form === "text" ? s.message.text : s.message.form));
-  }
-}
-
 function pathSetup(
   o: Partial<TurnInfo> & {
     config?: Partial<RepliesConfig>;
@@ -279,22 +220,21 @@ function pathSetup(
     alertPersons?: string[];
   } = {},
 ) {
-  const db = tempDb();
+  const db = tempRegistry("fushi-replies-", { running: NOW });
   const profile = o.profile ?? "owner";
   const chatId = o.chatId ?? (profile === "group" ? GROUP : DM);
-  seed(db, "s1", chatId, profile === "group" ? "group" : "owner", "e1");
-  const port = new Port();
+  seedSession(db, "s1", chatId, profile === "group" ? "group" : "owner", NOW, "e1");
+  const port = new FakePort(CAPS);
   const reads = new SessionReads({ db, minChars: () => 8 });
   if (o.read) reads.add("s1", o.read);
   const audit = new AuditLog(db, { now: () => NOW });
   const config = { ...PersonaConfig.parse({}).replies, ...o.config };
-  const path = new ReplyPath({
+  const path = testReplyPath({
     db,
     chat: () => port,
     reads,
     config: () => config,
     secrets: () => [SECRET],
-    identifiers: () => ids,
     audit,
     groups: () => [
       { chatId: GROUP, name: "Team", kind: "team" },
@@ -1317,7 +1257,7 @@ const OWNER = f("owner");
 const TEAM = f("team");
 
 function outboxSetup(o: { resendMs?: number } = {}) {
-  const db = tempDb();
+  const db = tempRegistry("fushi-replies-", { running: NOW });
   const adapter = new FakeAdapter({ store: new RegistryAdapterStore(db), sink: () => {}, now: () => NOW });
   adapter.addDm("dm", "owner", HOME);
   adapter.addGroup("team", { members: { owner: HOME, bob: HOME } });
@@ -1460,7 +1400,7 @@ describe("outbox", () => {
 
   it("a stopped or killed session's waiting sends are dropped and never sent", async () => {
     const s = outboxSetup();
-    seed(s.db, "s1", TEAM, "group");
+    seedSession(s.db, "s1", TEAM, "group", NOW);
     await s.outbox.send(toTeam, text("a"), { origin: "session", sessionId: "s1", gapMs: 1500 });
     const waiting = s.outbox.send(toTeam, text("b"), { origin: "session", sessionId: "s1", gapMs: 1500 });
     await settle();
@@ -1613,7 +1553,7 @@ describe("outbox", () => {
 
   it("at start, finished rows past the retention and closed sessions' reads are pruned", async () => {
     const s = outboxSetup();
-    seed(s.db, "s1", TEAM, "group");
+    seedSession(s.db, "s1", TEAM, "group", NOW);
     new SessionReads({ db: s.db, minChars: () => 8 }).add("s1", "a line that is long enough");
     const old = insertOutbox(s.db, {
       key: "old-sent",
@@ -1650,7 +1590,7 @@ describe("outbox", () => {
 
   it("ports: the session port carries origin, session and gap; the owner-notice port is exempt from a stop", async () => {
     const s = outboxSetup();
-    seed(s.db, "s1", TEAM, "group");
+    seedSession(s.db, "s1", TEAM, "group", NOW);
     const port = outboxChatPort(s.outbox, () => s.adapter.capabilities);
     const r = await port.send(TEAM, text("hi"), {
       sessionId: "s1",
@@ -1701,7 +1641,7 @@ class FakeModel {
 
 describe("episode label and summary refresh", () => {
   function setup() {
-    const db = tempDb();
+    const db = tempRegistry("fushi-replies-", { running: NOW });
     createEpisode(db, {
       episodeId: "e1",
       chatId: DM,

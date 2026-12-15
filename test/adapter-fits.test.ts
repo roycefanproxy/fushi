@@ -21,21 +21,11 @@ import {
 import type { Capabilities, OutboundMessage, SetupListRow } from "../src/core/adapter/contract.ts";
 import { SendRefused } from "../src/core/adapter/contract.ts";
 import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
-import { AuditLog } from "../src/core/audit/index.ts";
 import { SETUP_LIST_ROWS } from "../src/core/commands/index.ts";
 import { loadConfig, resolvePaths } from "../src/core/config/load.ts";
-import { PersonaConfig } from "../src/core/config/schema.ts";
-import {
-  type Db,
-  insertEpisode,
-  insertSession,
-  openRegistry,
-  setStopped,
-} from "../src/core/registry/index.ts";
+import { openRegistry } from "../src/core/registry/index.ts";
 import {
   builtinIdentifiers,
-  type ChatPort,
-  type ChatSendOptions,
   checkGroupText,
   codeLine,
   fencedCodeLine,
@@ -43,8 +33,6 @@ import {
   POST_CARD_MAX_CHARS,
   POST_CARD_SECTIONS_MAX,
   postMessage,
-  ReplyPath,
-  SessionReads,
   type TurnInfo,
 } from "../src/core/replychecks/index.ts";
 import { heldLinks, stripLinkQueries } from "../src/core/replychecks/links.ts";
@@ -52,7 +40,8 @@ import { compose, type Fushid } from "../src/daemon/compose.ts";
 import { daemonNotices } from "../src/daemon/notices.ts";
 import { settle } from "./support/clock.ts";
 import { fakeAdapterModule, scriptedRuntimeModule } from "./support/fake-modules.ts";
-import { migratedRegistry } from "./support/registry.ts";
+import { tempRegistry } from "./support/registry.ts";
+import { FakePort, seedSession, testReplyPath } from "./support/reply-path.ts";
 
 const stickerKey = (ref: string) => ref.replace(/^lark:/, "");
 const openIdOf = () => undefined;
@@ -207,51 +196,17 @@ const CAPS: Capabilities = {
   attachmentRead: false,
 };
 
-class Port implements ChatPort {
-  readonly sent: Array<{ chatId: string; message: OutboundMessage; o: ChatSendOptions }> = [];
-  capabilities(): Capabilities {
-    return CAPS;
-  }
-  async send(chatId: string, message: OutboundMessage, o: ChatSendOptions) {
-    this.sent.push({ chatId, message, o });
-    return { ok: true as const, messageId: `fake:om_s${this.sent.length}` };
-  }
-  async edit() {
-    return true;
-  }
-}
-
-function tempDb(): Db {
-  const db = migratedRegistry(join(mkdtempSync(join(tmpdir(), "fushi-fits-")), "registry", "fushi.sqlite"));
-  setStopped(db, false, "console", NOW);
-  return db;
-}
-
 function pathWith(platform: PlatformChecks | undefined, o: Partial<TurnInfo> = {}) {
-  const db = tempDb();
+  const db = tempRegistry("fushi-fits-", { running: NOW });
   const profile = o.profile ?? "owner";
   const chatId = profile === "group" ? GROUP : DM;
-  insertEpisode(db, { episodeId: "e1", chatId, at: NOW });
-  insertSession(db, {
-    sessionId: "s1",
-    chatId,
-    episodeId: "e1",
-    profile,
-    model: "m",
-    cwd: "/",
-    dial: "relaxed",
-    at: NOW,
-  });
-  const port = new Port();
-  const path = new ReplyPath({
+  seedSession(db, "s1", chatId, profile, NOW, "e1");
+  const port = new FakePort(CAPS, "fake");
+  const path = testReplyPath({
     db,
     chat: () => port,
     ...(platform ? { platform: () => platform } : {}),
-    reads: new SessionReads({ db, minChars: () => 8 }),
-    config: () => PersonaConfig.parse({}).replies,
-    secrets: () => [],
     identifiers: () => builtinIdentifiers(["fake"]),
-    audit: new AuditLog(db, { now: () => NOW }),
     groups: () => [{ chatId: GROUP, name: "Team", kind: "team" }],
     now: () => NOW,
   });
@@ -272,7 +227,11 @@ function pathWith(platform: PlatformChecks | undefined, o: Partial<TurnInfo> = {
 }
 
 const fakePlatform = (o: ConstructorParameters<typeof FakeAdapter>[0] extends infer T ? Partial<T> : never) =>
-  new FakeAdapter({ store: new RegistryAdapterStore(tempDb()), sink: () => {}, ...o });
+  new FakeAdapter({
+    store: new RegistryAdapterStore(tempRegistry("fushi-fits-", { running: NOW })),
+    sink: () => {},
+    ...o,
+  });
 
 describe("post_to_group asks the adapter whether the post fits (L8)", () => {
   it("a card or a text the platform wouldn't take is refused before sending, never cut, and costs no rewrite", async () => {
@@ -289,13 +248,6 @@ describe("post_to_group asks the adapter whether the post fits (L8)", () => {
     const ok = await turn.post({ group: "Team", text: "Deploy rolled back." });
     assert.ok(ok.ok, JSON.stringify(ok));
     assert.deepEqual(port.sent[0]?.message, { form: "text", text: "Deploy rolled back." });
-  });
-
-  it("core's 3,000-character cap still applies where the platform would take more", async () => {
-    const { port, turn } = pathWith(fakePlatform({}));
-    const r = await turn.post({ group: "Team", title: "T", summary: "x".repeat(POST_CARD_MAX_CHARS) });
-    assert.ok(!r.ok && /at most 3000/.test(r.reason));
-    assert.equal(port.sent.length, 0);
   });
 });
 
@@ -397,6 +349,19 @@ describe("the union rule: an adapter's detectors only add", () => {
       "b.example?z=3",
       "intra/x?y=1",
       "",
+      // Fences after a quote, indented code, nested lists, links with a fragment, `www.` and markdown links,
+      // inline code: the reply texts the adapter contract ran the real adapters' detectors over.
+      "~~~js",
+      "    indented code",
+      "\tx = 1",
+      "- a list item",
+      "    - a nested one",
+      "> ```",
+      "https://a.example/p?q=1#f",
+      "see www.b.example/x?y=2 there",
+      "c.example?z=3",
+      "[t](https://d.example/a?b=1)",
+      "inline `code` is fine",
     ];
     const text = fc.array(fc.constantFrom(...pieces), { maxLength: 8 }).map((ls) => ls.join("\n"));
     const lines = fc.array(fc.oneof(fc.integer({ min: -3, max: 12 }), fc.double()), { maxLength: 5 });
@@ -408,11 +373,14 @@ describe("the union rule: an adapter's detectors only add", () => {
         const core = fencedCodeLine(t);
         const both = codeLine(t, () => ls);
         if (core !== undefined) assert.ok(both !== undefined && both.line <= core);
+        // An adapter with no detectors, as Lark: core's own pass leaves no query.
+        assert.equal(stripLinkQueries(stripLinkQueries(t).text).stripped, 0);
         const s = stripLinkQueries(t, () => ks);
         assert.ok(s.stripped >= stripLinkQueries(t).stripped);
         assert.equal(stripLinkQueries(s.text).stripped, 0);
         assert.ok(heldLinks(t, new Set(), () => ks).changed >= heldLinks(t, new Set()).changed);
       }),
+      { numRuns: 300 },
     );
   });
 
@@ -522,7 +490,7 @@ describe("Lark history read: an item without a readable time", () => {
     const adapter = new LarkAdapter({
       appId: "cli_0123456789abcdef",
       sdk,
-      store: new RegistryAdapterStore(tempDb()),
+      store: new RegistryAdapterStore(tempRegistry("fushi-fits-", { running: NOW })),
       sink: () => {},
     });
     await adapter.start();

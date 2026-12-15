@@ -20,7 +20,6 @@ import { describe, it } from "node:test";
 import { FakeAdapter, fakeId as f } from "../src/adapters/fake/index.ts";
 import { parseCardValue } from "../src/adapters/lark/normalise.ts";
 import type { AdapterEvent, CardToken, OutboundMessage } from "../src/core/adapter/contract.ts";
-import { Intake, unwiredHandlers } from "../src/core/adapter/intake.ts";
 import { ChatOut } from "../src/core/adapter/membership.ts";
 import { OwnerDm } from "../src/core/adapter/owner.ts";
 import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
@@ -71,6 +70,7 @@ import { cli, world } from "./support/cli-world.ts";
 import { ManualClock, settle } from "./support/clock.ts";
 import { FakeSdk, init, until } from "./support/fake-sdk.ts";
 import { HOMES } from "./support/homes.ts";
+import { testIntake } from "./support/intake.ts";
 import { LARK_ADAPTERS, LARK_SESSIONS } from "./support/modules.ts";
 
 const MIN = 60_000;
@@ -949,12 +949,11 @@ function cardWorld(o: { record?: boolean } = {}) {
       return () => `ec${++n}`;
     })(),
   });
-  const intake = new Intake({
+  const intake = testIntake({
     db,
     audit,
     acl: () => acl,
     adapter: () => adapter,
-    ...unwiredHandlers(() => {}),
     evals: { click: (i) => void cards.click(i), rated: (r) => cards.rated(r) },
     ownerReplies: { take: (m) => cards.ownerReply(m) },
     now: clock,

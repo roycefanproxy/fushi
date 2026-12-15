@@ -9,7 +9,6 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { EventMessage } from "../protocol/v1.ts";
 import type { Capabilities, OutboundMessage } from "../src/core/adapter/contract.ts";
-import { Intake, type OwnerCommands } from "../src/core/adapter/intake.ts";
 import { ApprovalDesk, Approvals } from "../src/core/approvals/index.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
 import { resolvePaths } from "../src/core/config/load.ts";
@@ -53,6 +52,7 @@ import { daemonStatus } from "../src/daemon/status.ts";
 import { claudeRuntime } from "../src/runtimes/claude/index.ts";
 import { ManualClock, settle } from "./support/clock.ts";
 import { type FakeQuery, FakeSdk, failure, init, success, until } from "./support/fake-sdk.ts";
+import { testIntake } from "./support/intake.ts";
 import { LARK_ADAPTERS, LARK_SESSIONS } from "./support/modules.ts";
 import { migratedRegistry } from "./support/registry.ts";
 
@@ -355,27 +355,7 @@ function world(
     });
   const ks = new KillSwitch({ db, hub, status, hooks: sessionStopHooks(mgr, sched), now });
   ks.onChange((st) => sched.killSwitchChanged(st));
-  const noop = () => {};
-  const commands: OwnerCommands = {
-    command: noop,
-    stopAll: noop,
-    startAll: noop,
-    cardClick: noop,
-    groupAdded: noop,
-    outsideMemberJoined: noop,
-    arrivedWhileAway: noop,
-    nonOwnerClicks: noop,
-  };
-  const intake = new Intake({
-    db,
-    audit,
-    acl: () => acl,
-    adapter: () => undefined,
-    router: { route: noop },
-    commands,
-    approvals: { decide: (i) => desk.click(i) },
-    now,
-  });
+  const intake = testIntake({ db, audit, acl: () => acl, approvals: { decide: (i) => desk.click(i) }, now });
   let k = 0;
   return {
     db,

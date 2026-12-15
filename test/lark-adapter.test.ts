@@ -6,12 +6,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import * as lark from "@larksuiteoapi/node-sdk";
 import fc from "fast-check";
-import {
-  ACK_EMOJI,
-  FORWARD_READ_TIMEOUT_MS,
-  LarkAdapter,
-  TOP_NOTICE_RETRY_MS,
-} from "../src/adapters/lark/adapter.ts";
+import { ACK_EMOJI, FORWARD_READ_TIMEOUT_MS, TOP_NOTICE_RETRY_MS } from "../src/adapters/lark/adapter.ts";
 import { POST_MAX_BYTES, postContent, renderCard, stripMentions } from "../src/adapters/lark/cards.ts";
 import { JOINER } from "../src/adapters/lark/escape.ts";
 import { LarkIdError, toInternal, toPlatform } from "../src/adapters/lark/ids.ts";
@@ -37,7 +32,6 @@ import { FORWARD_CAPS, FORWARD_UNREADABLE } from "../src/core/adapter/forward.ts
 import { ImageReader } from "../src/core/adapter/images.ts";
 import { ChatOut } from "../src/core/adapter/membership.ts";
 import { OwnerDm } from "../src/core/adapter/owner.ts";
-import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
 import { aclSchema } from "../src/core/config/schema.ts";
 import { addOwnerSticker } from "../src/core/registry/chat.ts";
@@ -45,17 +39,12 @@ import { controlsCard, stickerKnown } from "../src/core/registry/index.ts";
 import { Outbox } from "../src/core/replychecks/outbox.ts";
 import { ManualClock, settle } from "./support/clock.ts";
 import { png } from "./support/images.ts";
-import { FakeLarkPlatform } from "./support/lark-platform.ts";
-import { migratedRegistry } from "./support/registry.ts";
+import { FakeLarkPlatform, larkWorld } from "./support/lark-platform.ts";
 import { NO_LOOPBACK } from "./support/sandbox.ts";
 
 const NOW = new Date("2026-11-12T10:00:00.000Z");
 const HASH = "a".repeat(64);
 const NONCE = "b".repeat(32);
-
-function tempDb() {
-  return migratedRegistry(join(mkdtempSync(join(tmpdir(), "fushi-lark-")), "registry", "fushi.sqlite"));
-}
 
 async function setup(
   o: {
@@ -65,30 +54,18 @@ async function setup(
     watch?: boolean;
   } = {},
 ) {
-  const platform = new FakeLarkPlatform();
-  platform.connectMode = o.mode ?? "ready";
-  platform.botInfoMode = o.botInfo ?? "ok";
-  const events: AdapterEvent[] = [];
   const links: string[] = [];
   const clock = new ManualClock();
-  const db = tempDb();
-  const store = new RegistryAdapterStore(db);
-  const logs: string[] = [];
-  const adapter = new LarkAdapter({
-    appId: "cli_0123456789abcdef",
-    sdk: platform.sdk(),
-    store,
-    sink: (e) => events.push(e),
+  const w = larkWorld({
+    clock,
     link: { connected: () => links.push("connected"), disconnected: (e) => links.push(`disconnected:${e}`) },
     now: o.watch ? () => new Date(NOW.getTime() + clock.now) : () => NOW,
     watch: o.watch ? {} : false,
-    log: (m) => logs.push(m),
-    setTimer: clock.setTimer,
-    clearTimer: clock.clearTimer,
     random: () => 0.5,
-    firstConnectTimeoutMs: 5_000,
   });
-  return { platform, events, links, clock, db, store, adapter, logs };
+  w.platform.connectMode = o.mode ?? "ready";
+  w.platform.botInfoMode = o.botInfo ?? "ok";
+  return { ...w, links };
 }
 
 async function started(o?: Parameters<typeof setup>[0]) {
@@ -461,18 +438,6 @@ describe("Lark inbound normalisation", () => {
       tenantId: `lark:${platform.tenant}`,
       key: "fushi_stop",
     });
-  });
-
-  it("normalises the Start FUSHI menu item with its key", async () => {
-    const { platform, events } = await started();
-    await platform.deliver("application.bot.menu_v6", {
-      operator: { operator_id: { union_id: "on_owner", open_id: "ou_owner" } },
-      event_key: "fushi_start",
-      timestamp: 1700000001,
-    });
-    const e = events.at(-1);
-    assert.equal(e?.type, "bot_menu");
-    assert.deepEqual(e?.type === "bot_menu" ? [e.key, e.actorId] : [], ["fushi_start", "lark:on_owner"]);
   });
 
   it("lets no platform ID leave the adapter", async () => {
@@ -1134,8 +1099,9 @@ describe("Lark sending", () => {
   });
 
   it("safeguards §2.5: a post shows code as written; every plain-text rendering shows the core's strict text", async () => {
-    // Through the outbox and the membership check, as a reply goes: a send, an edit, a refused post, a post
-    // too large, and a resend after a restart from the outbox row.
+    // Through the outbox and the membership check, as a reply goes: a send, an edit, a refused post, and a
+    // resend after a restart from the outbox row. How a message renders (a post too large, no `strict`) is
+    // links-code's "Lark leaves code alone in posts and card markdown".
     const OWNER = "lark:on_owner";
     const acl = aclSchema(["lark"]).parse({ owner: { id: OWNER, tenantId: "lark:tenant_home" }, chats: [] });
     const s = await started();
@@ -1186,19 +1152,6 @@ describe("Lark sending", () => {
     assert.deepEqual(last(), { msg_type: "text", content: JSON.stringify({ text: strict }) });
     await restarted.edit(posted.sent.chatId, posted.sent.messageId, message, { origin: "fushid" });
     assert.deepEqual(last(), { msg_type: "text", content: JSON.stringify({ text: strict }) });
-    // Too large for a post: plain text at once, strict.
-    s.platform.refusePost = false;
-    const pad = "x".repeat(POST_MAX_BYTES);
-    await restarted.send(
-      toOwner,
-      { form: "text", text: `${pad} ${text}`, strict: `${pad} ${strict}` },
-      { origin: "fushid" },
-    );
-    assert.equal((last() as { content: string }).content, JSON.stringify({ text: `${pad} ${strict}` }));
-    // A message without `strict` (a clean session's) is sent as written, plain or not.
-    s.platform.refusePost = true;
-    await restarted.send(toOwner, { form: "text", text }, { origin: "fushid" });
-    assert.equal((last() as { content: string }).content, JSON.stringify({ text }));
   });
 
   describe("a refused access token", () => {

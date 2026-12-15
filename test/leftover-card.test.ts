@@ -12,7 +12,6 @@ import { describe, it } from "node:test";
 import { parseCardValue } from "../src/adapters/lark/normalise.ts";
 import { redeemCardAction } from "../src/core/adapter/cards.ts";
 import type { CardActionEvent, OutboundMessage } from "../src/core/adapter/contract.ts";
-import { Intake } from "../src/core/adapter/intake.ts";
 import { redactor } from "../src/core/approvals/redact.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
 import { aclSchema } from "../src/core/config/schema.ts";
@@ -28,6 +27,7 @@ import {
   shortCommand,
 } from "../src/core/sessions/leftovers.ts";
 import { ManualClock, settle } from "./support/clock.ts";
+import { testIntake } from "./support/intake.ts";
 import { migratedRegistry } from "./support/registry.ts";
 
 const OWNER = "lark:owner";
@@ -456,14 +456,10 @@ describe("the leftover card: the owner's answers", () => {
     await w.cardsMod.offer([group(41234)]);
     const { messageId, message } = w.shown();
     const clicks: Array<{ cardId: string; choice: string; messageId: string }> = [];
-    const intake = new Intake({
+    const intake = testIntake({
       db: w.db,
       audit: new AuditLog(w.db),
       acl: () => aclSchema(["lark"]).parse({ owner: { id: OWNER, tenantId: "lark:t" }, chats: [] }),
-      adapter: () => undefined,
-      router: { route: () => {} },
-      commands: {} as never,
-      approvals: { decide: () => {} },
       leftovers: { click: (i) => void clicks.push(i) },
       // The card's clock: its token expires 24 h after it was issued, at T0, whatever today's date is.
       now: () => new Date(w.clock.now),

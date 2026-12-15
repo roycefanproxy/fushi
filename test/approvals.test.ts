@@ -7,7 +7,6 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { FakeAdapter, fakeId as f } from "../src/adapters/fake/index.ts";
 import type { CardActionEvent, CardToken, OutboundMessage } from "../src/core/adapter/contract.ts";
-import { Intake, type OwnerCommands } from "../src/core/adapter/intake.ts";
 import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
 import {
   APPROVAL_TTL_MS,
@@ -32,6 +31,7 @@ import type { RiskContext } from "../src/core/risk/classify.ts";
 import { FLOOR_REASON, Guard, PUBLISH_REASON, type PublishHold } from "../src/core/sessions/guard.ts";
 import { claudeToolHooks, sessionEnv } from "../src/runtimes/claude/index.ts";
 import { ManualClock, settle } from "./support/clock.ts";
+import { testIntake } from "./support/intake.ts";
 import { LARK_NEVER } from "./support/modules.ts";
 
 const T0 = Date.parse("2026-11-13T09:00:00.000Z");
@@ -221,25 +221,13 @@ function setup(o: { runTool?: (signal: AbortSignal) => Promise<ToolResult> } = {
   const adapter = new FakeAdapter({ store: new RegistryAdapterStore(db), sink: () => {}, now });
   adapter.addDm("dm", "owner", HOME_T);
   adapter.addGroup("team", { members: { owner: HOME_T, alice: HOME_T } });
-  const noop = () => {};
-  const commands: OwnerCommands = {
-    command: noop,
-    stopAll: noop,
-    startAll: noop,
-    cardClick: noop,
-    groupAdded: noop,
-    outsideMemberJoined: noop,
-    arrivedWhileAway: noop,
-    nonOwnerClicks: noop,
-  };
   const routed: unknown[] = [];
-  const intake = new Intake({
+  const intake = testIntake({
     db,
     audit,
     acl: () => acl,
     adapter: () => adapter,
     router: { route: (m) => routed.push(m) },
-    commands,
     approvals: { decide: (i) => desk.click(i) },
     ownerReplies: { take: (m) => desk.ownerReply(m) },
     now,
@@ -965,43 +953,24 @@ describe("approvals (g): a stop or the kill switch while pending or running", ()
 });
 
 describe("approvals (h): clicks that don't count", () => {
-  it("anyone but the owner, a replayed click, a wrong hash, an old card: rejected and audited, nothing decided", async () => {
+  // Anyone but the owner, another tenant, a wrong hash and a replayed click or the card's other button are the
+  // intake's checks, before any card's purpose: intake.test.ts, "card clicks and the bot menu".
+  it("a console decision quoting another hash is a conflict; a card for an approval decided there no longer counts", async () => {
     const s = setup();
     const g = guardFor(s);
-    const held = g.pre("Bash", { command: "rm -rf ~/a" }, "t1");
-    await s.flush();
-    const card = s.cards[0] as Card;
-    assert.equal(await s.click(card, { actorId: ALICE }), "ignored");
-    assert.equal(await s.click(card, { tenantId: f("other") }), "ignored");
-    assert.equal(await s.click(card, { token: { hash: "d".repeat(64) } }), "rejected");
-    assert.equal(s.approvals.get("a1")?.status, "pending");
-    assert.equal(await s.click(card, { choice: "deny" }), "accepted");
-    assert.equal((await held).permissionDecision, "deny");
-    // The same click again (a replay), and the other button of the same card.
-    assert.equal(await s.click(card, { choice: "deny" }), "rejected");
-    assert.equal(await s.click(card), "rejected");
-    assert.deepEqual(
-      s.audits("chat.card_click").map((x) => [x.decision, x.reason]),
-      [
-        ["ignored", "not-owner"],
-        ["ignored", "not-owner"],
-        ["rejected", "hash-mismatch"],
-        ["accepted", null],
-        ["rejected", "already-used"],
-        ["rejected", "already-used"],
-      ],
-    );
-    // A console decision quoting another hash is a conflict.
-    void g.pre("Bash", { command: "rm -rf ~/b" }, "t2");
+    void g.pre("Bash", { command: "rm -rf ~/b" }, "t1");
     await s.flush();
     assert.throws(
-      () => s.approvals.decide("a2", "0".repeat(64), "approve", "console", "console"),
+      () => s.approvals.decide("a1", "0".repeat(64), "approve", "console", "console"),
       /actionHash/,
     );
-    // A card for an approval decided elsewhere: its buttons no longer count.
-    s.approvals.decide("a2", s.approvals.get("a2")?.actionHash as string, "deny", "console", "console");
-    assert.equal(await s.click(s.cards[1] as Card), "rejected");
-    assert.equal(s.audits("chat.card_click").at(-1)?.reason, "approval-not-pending");
+    assert.equal(s.approvals.get("a1")?.status, "pending");
+    s.approvals.decide("a1", s.approvals.get("a1")?.actionHash as string, "deny", "console", "console");
+    assert.equal(await s.click(s.cards[0] as Card), "rejected");
+    assert.deepEqual(
+      s.audits("chat.card_click").map((x) => [x.decision, x.reason]),
+      [["rejected", "approval-not-pending"]],
+    );
   });
 });
 

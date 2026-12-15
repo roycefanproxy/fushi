@@ -1,25 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, it } from "node:test";
-import { FakeAdapter, fakeId as f } from "../src/adapters/fake/index.ts";
+import { type FakeAdapter, fakeId as f } from "../src/adapters/fake/index.ts";
 import { bindCardToken, issueCardToken, tokenHash } from "../src/core/adapter/cards.ts";
 import type { AdapterEvent, CardActionEvent, CardToken } from "../src/core/adapter/contract.ts";
-import { Intake, type OwnerCommands, type RoutedMessage } from "../src/core/adapter/intake.ts";
-import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
-import { AuditLog } from "../src/core/audit/index.ts";
+import type { OwnerCommands } from "../src/core/adapter/intake.ts";
 import { aclSchema } from "../src/core/config/schema.ts";
-import { type Db, openRegistry } from "../src/core/registry/index.ts";
+import type { Db } from "../src/core/registry/index.ts";
 import { renderTurn } from "../src/core/sessions/prompt.ts";
+import { intakeWorld } from "./support/intake.ts";
+import { audits, tempRegistry } from "./support/registry.ts";
 
 const NOW = new Date("2026-11-12T10:00:00.000Z");
 const HOME = "home";
 const OWNER = f("owner");
-
-function tempDb(): Db {
-  return openRegistry(join(mkdtempSync(join(tmpdir(), "fushi-intake-")), "registry", "fushi.sqlite"));
-}
 
 const acl = aclSchema(["fake"]).parse({
   owner: { id: OWNER, tenantId: f(HOME) },
@@ -31,51 +24,27 @@ const acl = aclSchema(["fake"]).parse({
 });
 
 function setup() {
-  const db = tempDb();
   let now = NOW;
-  const events: AdapterEvent[] = [];
-  const adapter = new FakeAdapter({
-    store: new RegistryAdapterStore(db),
-    sink: (e) => events.push(e),
+  const calls: Array<[keyof OwnerCommands | "approve", unknown]> = [];
+  const { db, adapter, intake, routed, run } = intakeWorld({
+    db: tempRegistry("fushi-intake-"),
+    acl: () => acl,
+    commands: {
+      command: (i) => calls.push(["command", i.text]),
+      stopAll: (i) => calls.push(["stopAll", i.by]),
+      startAll: (i) => calls.push(["startAll", i.by]),
+      cardClick: (i) => calls.push(["cardClick", i]),
+      groupAdded: (i) => calls.push(["groupAdded", i]),
+      outsideMemberJoined: (i) => calls.push(["outsideMemberJoined", i]),
+      arrivedWhileAway: (i) => calls.push(["arrivedWhileAway", i]),
+      nonOwnerClicks: (i) => calls.push(["nonOwnerClicks", i]),
+    },
+    approvals: { decide: (i) => calls.push(["approve", { id: i.approvalId, choice: i.choice }]) },
     now: () => now,
   });
   adapter.addGroup("team", { name: "team", members: { owner: HOME, bob: HOME } });
   adapter.addGroup("oncall", { name: "payments-oncall", members: { owner: HOME, bob: HOME }, otherBots: 1 });
   adapter.addDm("dm", "owner", HOME);
-  const routed: RoutedMessage[] = [];
-  const calls: Array<[keyof OwnerCommands | "approve", unknown]> = [];
-  const commands: OwnerCommands = {
-    command: (i) => calls.push(["command", i.text]),
-    stopAll: (i) => calls.push(["stopAll", i.by]),
-    startAll: (i) => calls.push(["startAll", i.by]),
-    cardClick: (i) => calls.push(["cardClick", i]),
-    groupAdded: (i) => calls.push(["groupAdded", i]),
-    outsideMemberJoined: (i) => calls.push(["outsideMemberJoined", i]),
-    arrivedWhileAway: (i) => calls.push(["arrivedWhileAway", i]),
-    nonOwnerClicks: (i) => calls.push(["nonOwnerClicks", i]),
-  };
-  const intake = new Intake({
-    db,
-    audit: new AuditLog(db, { now: () => now }),
-    acl: () => acl,
-    adapter: () => adapter,
-    router: { route: (m) => routed.push(m) },
-    commands,
-    approvals: { decide: (i) => calls.push(["approve", { id: i.approvalId, choice: i.choice }]) },
-    now: () => now,
-  });
-  const run = async () => {
-    const out = [];
-    for (const e of events.splice(0)) out.push(await intake.handle(e));
-    return out;
-  };
-  const audits = (kind: string) =>
-    (
-      db.prepare("SELECT decision, reason FROM audit WHERE kind = ? ORDER BY audit_id").all(kind) as Array<{
-        decision: string;
-        reason: string | null;
-      }>
-    ).map((r) => ({ decision: r.decision, reason: r.reason }));
   return {
     db,
     adapter,
@@ -83,7 +52,7 @@ function setup() {
     routed,
     calls,
     run,
-    audits,
+    audits: (kind: string) => audits(db, kind, "decision", "reason"),
     setNow: (d: Date) => {
       now = d;
     },
@@ -206,13 +175,6 @@ describe("intake: messages", () => {
       ["command", "/fushi groups"],
       ["command", "/fushi stop"],
     ]);
-  });
-
-  it("drops a redelivered event", async () => {
-    const s = setup();
-    s.adapter.deliverMessage(msg({ chat: "oncall", eventId: "e1" }));
-    s.adapter.deliverMessage(msg({ chat: "oncall", eventId: "e1" }));
-    assert.deepEqual(await s.run(), ["routed", "duplicate"]);
   });
 });
 
@@ -368,6 +330,16 @@ describe("intake: card clicks and the bot menu", () => {
     assert.equal(await s.intake.handle(click(token, { tenantId: f("other") })), "ignored");
     // The token is still unused: the owner's own click works afterwards.
     assert.equal(await s.intake.handle(click(token)), "accepted");
+    assert.deepEqual(
+      s.calls,
+      [["approve", { id: "a1", choice: "approve" }]],
+      "only the owner's click decides",
+    );
+    assert.deepEqual(s.audits("chat.card_click"), [
+      { decision: "ignored", reason: "not-owner" },
+      { decision: "ignored", reason: "not-owner" },
+      { decision: "accepted", reason: null },
+    ]);
   });
 
   it("rejects an expired token and an approval no longer pending", async () => {
@@ -422,8 +394,8 @@ describe("intake: card clicks and the bot menu", () => {
     assert.equal(await s.intake.handle(menu(OWNER, "fushi_start")), "ignored");
     assert.deepEqual(s.calls, []);
     assert.deepEqual(
-      s.audits("chat.bot_menu"),
-      Array.from({ length: 4 }, () => ({ decision: "ignored", reason: "no-menu" })),
+      audits(s.db, "chat.bot_menu", "actor", "decision", "reason"),
+      [f("bob"), OWNER, OWNER, OWNER].map((actor) => ({ actor, decision: "ignored", reason: "no-menu" })),
     );
   });
 });

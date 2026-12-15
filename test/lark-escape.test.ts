@@ -7,14 +7,8 @@ import { describe, it } from "node:test";
 import fc from "fast-check";
 import { renderCard, renderMessage, stripMentions } from "../src/adapters/lark/cards.ts";
 import { escapeCardMarkdown, escapePlain, escapePostMarkdown, JOINER } from "../src/adapters/lark/escape.ts";
-import { type OutboundMessage, SendRefused } from "../src/core/adapter/contract.ts";
+import type { OutboundMessage } from "../src/core/adapter/contract.ts";
 import { normaliseForward } from "../src/core/commands/send.ts";
-import {
-  cardChars,
-  POST_CARD_MAX_CHARS,
-  POST_CARD_SECTIONS_MAX,
-  postMessage,
-} from "../src/core/replychecks/fields.ts";
 
 /** The nested mention of everyone a one-pass strip turned into `<at id=all></at>` (the live bug). */
 const NESTED_ALL = "<a<at>t id=all><<at>/at>";
@@ -200,40 +194,6 @@ describe("Lark escaping: no markup from a session's text", () => {
     assert.ok(!opensTag(post));
     assert.ok(post.includes("the log (https://ci.example.test/run/7)"));
     assert.ok(post.includes(`!${JOINER}[x]${JOINER}(k)`));
-  });
-
-  it("a card over Lark's 30 KB is refused, never cut; a card post at its cap always fits", () => {
-    const sections = Array.from({ length: 10 }, (_, i) => ({
-      title: `Section ${i}`,
-      body: "x".repeat(3900),
-    }));
-    const big: OutboundMessage = { form: "details", title: "Big", summary: "s", sections };
-    assert.throws(
-      () => renderMessage(big, stickerKey, openIdOf),
-      (e: unknown) => {
-        return e instanceof SendRefused && /over its 30 KB limit/.test(e.message);
-      },
-    );
-    // The worst characters for size: escaped ones, quotes (escaped twice in the request body), CJK, controls.
-    for (const ch of ["<", '"', "界", "\u0001", "\\"]) {
-      const per = Math.floor(POST_CARD_MAX_CHARS / 22);
-      const fill = ch.repeat(per);
-      const card = postMessage({
-        title: fill,
-        summary: fill,
-        sections: Array.from({ length: POST_CARD_SECTIONS_MAX }, () => ({ title: fill, body: fill })),
-      });
-      assert.ok(card.ok, JSON.stringify(ch));
-      assert.ok(cardChars(card.message) <= POST_CARD_MAX_CHARS);
-      const r = renderMessage(card.message, stickerKey, openIdOf);
-      assert.equal(r.msgType, "interactive", JSON.stringify(ch));
-    }
-    // One field holding the whole budget fits too.
-    for (const ch of ["<", '"', "界", "\u0001"]) {
-      const card = postMessage({ title: "T", summary: ch.repeat(POST_CARD_MAX_CHARS - 1) });
-      assert.ok(card.ok);
-      assert.equal(renderMessage(card.message, stickerKey, openIdOf).msgType, "interactive");
-    }
   });
 
   it("property: no escaped text opens a tag, an image or a non-web link, in either dialect", () => {

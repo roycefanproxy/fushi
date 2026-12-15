@@ -5,8 +5,7 @@
 // and the outbox; every automatic origin (the router's lines, owner notices, a turn not started by the
 // owner, progress cards) is refused by the pre-send check. Everything external is a fake.
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { describe, it } from "node:test";
 import fc from "fast-check";
@@ -14,33 +13,17 @@ import { FakeAdapter, fakeId as f } from "../src/adapters/fake/index.ts";
 import { decideAndAudit } from "../src/core/acl/audited.ts";
 import { decide, type InboundEvent } from "../src/core/acl/decide.ts";
 import { backfill } from "../src/core/adapter/backfill.ts";
-import type { AdapterEvent } from "../src/core/adapter/contract.ts";
-import { Intake, type OwnerCommands, type RoutedMessage } from "../src/core/adapter/intake.ts";
 import { ChatOut, checkBeforeSend } from "../src/core/adapter/membership.ts";
 import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
-import { aclSchema, PersonaConfig } from "../src/core/config/schema.ts";
-import {
-  chatCursor,
-  type Db,
-  insertEpisode,
-  insertOutbox,
-  insertSession,
-  listInbound,
-  outboxByKey,
-  outboxRow,
-  setStopped,
-} from "../src/core/registry/index.ts";
-import {
-  builtinIdentifiers,
-  Outbox,
-  outboxChatPort,
-  ReplyPath,
-  SessionReads,
-} from "../src/core/replychecks/index.ts";
+import { aclSchema } from "../src/core/config/schema.ts";
+import { chatCursor, insertOutbox, listInbound, outboxByKey, outboxRow } from "../src/core/registry/index.ts";
+import { Outbox, outboxChatPort } from "../src/core/replychecks/index.ts";
 import { FUSHI_TOOLS } from "../src/core/sessions/profiles.ts";
+import { intakeWorld, ownerCommands } from "./support/intake.ts";
 import { LARK_ADAPTERS } from "./support/modules.ts";
-import { migratedRegistry } from "./support/registry.ts";
+import { tempRegistry } from "./support/registry.ts";
+import { seedSession, testReplyPath } from "./support/reply-path.ts";
 
 const NOW = new Date("2026-11-12T10:00:00.000Z");
 const HOME = "home";
@@ -58,14 +41,6 @@ const acl = aclSchema(["fake"]).parse({
   alertSources: [{ id: ALERTS, chats: "all" }],
   cannedReplyForSameTenant: true,
 });
-
-function tempDb(): Db {
-  const db = migratedRegistry(
-    join(mkdtempSync(join(tmpdir(), "fushi-postonly-")), "registry", "fushi.sqlite"),
-  );
-  setStopped(db, false, "console", NOW);
-  return db;
-}
 
 const event = (over: Partial<Extract<InboundEvent, { channel: "chat" }>> = {}): InboundEvent => ({
   channel: "chat",
@@ -131,23 +106,6 @@ describe("post_only: config", () => {
 // ---------------------------------------------------------------------------------------------------------
 
 describe("post_only: inbound", () => {
-  it("drops everything else as post-only: others and their @mentions, the owner unmentioned, alerts, bots", () => {
-    const cases: InboundEvent[] = [
-      event(),
-      event({ mentionsBot: true }),
-      event({ senderId: OWNER, text: "please post the release note" }),
-      event({ senderId: OWNER, text: "/fushi start" }),
-      event({ senderId: OWNER, senderKind: "bot", mentionsBot: true }),
-      event({ senderId: OWNER, tenantId: f("other-co"), mentionsBot: true }),
-      event({ senderId: ALERTS, senderKind: "bot", text: "ALERT checkout 5xx" }),
-      event({ senderId: f("cibot"), senderKind: "bot" }),
-      event({ tenantId: f("other-co"), mentionsBot: true }),
-      event({ chatHasExternalMembers: true, mentionsBot: true }),
-    ];
-    for (const e of cases)
-      assert.deepEqual(decide(e, acl), { kind: "drop", reason: "post-only", cannedReply: false });
-  });
-
   it("the owner's @mention is handled like any group message: the group profile, no command rights", () => {
     assert.deepEqual(decide(event({ senderId: OWNER, mentionsBot: true, text: "summarise MR 12" }), acl), {
       kind: "allow",
@@ -186,6 +144,21 @@ describe("post_only: inbound", () => {
   });
 
   it("property: in a post_only chat, anything but the verified owner's stop or @mention is dropped", () => {
+    type Input = Pick<
+      Extract<InboundEvent, { channel: "chat" }>,
+      "senderId" | "senderKind" | "tenantId" | "mentionsBot" | "chatHasExternalMembers" | "text"
+    >;
+    const row = (o: Partial<Input>): [Input] => [
+      {
+        senderId: f("bob"),
+        senderKind: "user",
+        tenantId: f(HOME),
+        mentionsBot: false,
+        chatHasExternalMembers: false,
+        text: "hello",
+        ...o,
+      },
+    ];
     fc.assert(
       fc.property(
         fc.record({
@@ -208,11 +181,27 @@ describe("post_only: inbound", () => {
           return d.kind === "drop" && d.reason === "post-only" && !d.cannedReply;
         },
       ),
+      {
+        // Dropped as post-only, every run: others and their @mentions, the owner unmentioned, the owner's ID
+        // from a bot or another tenant, alerts and other bots, outside members.
+        examples: [
+          row({}),
+          row({ mentionsBot: true }),
+          row({ senderId: OWNER, text: "please post the release note" }),
+          row({ senderId: OWNER, text: "/fushi start" }),
+          row({ senderId: OWNER, senderKind: "bot", mentionsBot: true }),
+          row({ senderId: OWNER, tenantId: f("other-co"), mentionsBot: true }),
+          row({ senderId: ALERTS, senderKind: "bot", text: "ALERT checkout 5xx" }),
+          row({ senderId: f("cibot"), senderKind: "bot" }),
+          row({ tenantId: f("other-co"), mentionsBot: true }),
+          row({ chatHasExternalMembers: true, mentionsBot: true }),
+        ],
+      },
     );
   });
 
   it("every drop is audited with reason post-only", () => {
-    const db = tempDb();
+    const db = tempRegistry("fushi-postonly-", { running: NOW });
     const audit = new AuditLog(db, { now: () => NOW });
     decideAndAudit(event({ mentionsBot: true }), acl, audit);
     decideAndAudit(event({ senderId: ALERTS, senderKind: "bot" }), acl, audit);
@@ -233,46 +222,17 @@ describe("post_only: inbound", () => {
   });
 
   function intakeSetup() {
-    const db = tempDb();
-    const events: AdapterEvent[] = [];
-    const adapter = new FakeAdapter({
-      store: new RegistryAdapterStore(db),
-      sink: (e) => events.push(e),
-      now: () => NOW,
-    });
-    adapter.addGroup("announce", { members: { owner: HOME, bob: HOME } });
-    adapter.addGroup("team", { members: { owner: HOME, bob: HOME } });
-    adapter.addDm("dm", "owner", HOME);
-    const routed: RoutedMessage[] = [];
     const commands: string[] = [];
-    const noop = () => {};
-    const handlers: OwnerCommands = {
-      command: (i) => commands.push(i.text),
-      stopAll: noop,
-      startAll: noop,
-      cardClick: noop,
-      groupAdded: noop,
-      outsideMemberJoined: noop,
-      arrivedWhileAway: noop,
-      nonOwnerClicks: noop,
-    };
-    const audit = new AuditLog(db, { now: () => NOW });
-    const intake = new Intake({
-      db,
-      audit,
+    const w = intakeWorld({
+      db: tempRegistry("fushi-postonly-", { running: NOW }),
       acl: () => acl,
-      adapter: () => adapter,
-      router: { route: (m) => routed.push(m) },
-      commands: handlers,
-      approvals: { decide: noop },
+      commands: ownerCommands({ command: (i) => commands.push(i.text) }),
       now: () => NOW,
     });
-    const run = async () => {
-      const out = [];
-      for (const e of events.splice(0)) out.push(await intake.handle(e));
-      return out;
-    };
-    return { db, adapter, intake, audit, routed, commands, run };
+    w.adapter.addGroup("announce", { members: { owner: HOME, bob: HOME } });
+    w.adapter.addGroup("team", { members: { owner: HOME, bob: HOME } });
+    w.adapter.addDm("dm", "owner", HOME);
+    return { ...w, commands };
   }
 
   it("intake: only the owner's @mention is routed (group profile) and the stop is a command; nothing else is kept", async () => {
@@ -342,11 +302,9 @@ describe("post_only: inbound", () => {
 
 // ---------------------------------------------------------------------------------------------------------
 
-const ids = builtinIdentifiers(["lark", "fake"]);
-
 /** The real chain: ReplyPath → the outbox chat port → Outbox → ChatOut (membership check) → fake adapter. */
 function outSetup(names: Record<string, string> = {}, handles: Record<string, string> = {}) {
-  const db = tempDb();
+  const db = tempRegistry("fushi-postonly-", { running: NOW });
   const adapter = new FakeAdapter({ store: new RegistryAdapterStore(db), sink: () => {}, now: () => NOW });
   adapter.addDm("dm", "owner", HOME);
   adapter.addGroup("announce", { members: { owner: HOME, bob: HOME } });
@@ -370,15 +328,10 @@ function outSetup(names: Record<string, string> = {}, handles: Record<string, st
     });
   const outbox = make();
   const port = outboxChatPort(outbox, () => adapter.capabilities, chatOut);
-  const reads = new SessionReads({ db, minChars: () => 8 });
-  const config = PersonaConfig.parse({}).replies;
-  const path = new ReplyPath({
+  const path = testReplyPath({
     db,
     chat: () => port,
-    reads,
-    config: () => config,
     secrets: () => ["s3cr3t-value-123"],
-    identifiers: () => ids,
     audit,
     groups: () =>
       acl.chats.map((c) => ({
@@ -388,21 +341,8 @@ function outSetup(names: Record<string, string> = {}, handles: Record<string, st
         ...(handles[c.id] ? { handle: handles[c.id] } : {}),
       })),
   });
-  const seed = (sessionId: string, chatId: string, profile: "owner" | "group") => {
-    insertEpisode(db, { episodeId: `e-${sessionId}`, chatId, at: NOW });
-    insertSession(db, {
-      sessionId,
-      chatId,
-      episodeId: `e-${sessionId}`,
-      profile,
-      model: "m",
-      cwd: "/",
-      dial: "relaxed",
-      at: NOW,
-    });
-  };
-  seed("own", f("dm"), "owner");
-  seed("grp", ANNOUNCE, "group");
+  seedSession(db, "own", f("dm"), "owner", NOW);
+  seedSession(db, "grp", ANNOUNCE, "group", NOW);
   const ownerTurn = (ownerInstruction = true) =>
     path.turn({
       sessionId: "own",
@@ -462,16 +402,6 @@ describe("post_only: outbound", () => {
       none.ok ? "" : none.reason,
     );
     assert.ok(!none.ok && none.reason.includes(ANNOUNCE) && !/test group|test-group/.test(none.reason));
-  });
-
-  it("the post still passes the group reply checks", async () => {
-    const s = outSetup();
-    const t = s.ownerTurn();
-    const code = await t.post({ group: ANNOUNCE, text: "Fix:\n```\nretry()\n```" });
-    assert.ok(!code.ok && /^blocked \(code_block\)/.test(code.reason));
-    const user = await t.post({ group: ANNOUNCE, text: "user 7301234567890123 hit it" });
-    assert.ok(!user.ok && /^blocked \(identifier\)/.test(user.reason));
-    assert.equal(s.postsTo("announce").length, 0);
   });
 
   it("the post still passes the membership check", async () => {

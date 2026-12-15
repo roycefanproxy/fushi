@@ -17,8 +17,7 @@ import {
 } from "../src/adapters/lark/adapter.ts";
 import { STICKER_FIELDS, stickerCard } from "../src/adapters/lark/cards.ts";
 import { cardFormInput, type HistoryItem } from "../src/adapters/lark/normalise.ts";
-import type { AdapterEvent, OutboundMessage } from "../src/core/adapter/contract.ts";
-import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
+import type { OutboundMessage } from "../src/core/adapter/contract.ts";
 import {
   MIGRATIONS,
   openRegistry,
@@ -27,32 +26,16 @@ import {
   stickerNote,
 } from "../src/core/registry/index.ts";
 import { AUDIENCE_FIELDS } from "../src/core/stickers/library.ts";
-import { ManualClock, settle } from "./support/clock.ts";
+import { settle } from "./support/clock.ts";
 import { png } from "./support/images.ts";
-import { FakeLarkPlatform } from "./support/lark-platform.ts";
+import { type FakeLarkPlatform, larkWorld } from "./support/lark-platform.ts";
 
 const HASH = "a".repeat(64);
 const NONCE = "b".repeat(32);
 
 async function started() {
-  const platform = new FakeLarkPlatform();
-  const events: AdapterEvent[] = [];
-  const logs: string[] = [];
-  const clock = new ManualClock();
   let now = Date.parse("2026-11-13T10:00:00.000Z");
-  const db = openRegistry(join(mkdtempSync(join(tmpdir(), "fushi-lark-stk-")), "registry", "fushi.sqlite"));
-  const adapter = new LarkAdapter({
-    appId: "cli_0123456789abcdef",
-    sdk: platform.sdk(),
-    store: new RegistryAdapterStore(db),
-    sink: (e) => events.push(e),
-    now: () => new Date(now),
-    watch: false,
-    log: (m) => logs.push(m),
-    setTimer: clock.setTimer,
-    clearTimer: clock.clearTimer,
-    firstConnectTimeoutMs: 5_000,
-  });
+  const { platform, events, logs, adapter } = larkWorld({ now: () => new Date(now) });
   await adapter.start();
   return { platform, events, logs, adapter, advance: (ms: number) => (now += ms) };
 }

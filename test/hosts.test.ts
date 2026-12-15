@@ -28,7 +28,6 @@ import { FakeAdapter, fakeId as f } from "../src/adapters/fake/index.ts";
 import { parseCardValue } from "../src/adapters/lark/normalise.ts";
 import { stateCheck } from "../src/cli/doctor.ts";
 import type { CardActionEvent, OutboundMessage } from "../src/core/adapter/contract.ts";
-import { Intake } from "../src/core/adapter/intake.ts";
 import { ChatOut } from "../src/core/adapter/membership.ts";
 import { OwnerDm } from "../src/core/adapter/owner.ts";
 import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
@@ -74,6 +73,7 @@ import {
   openRegistry,
 } from "../src/core/registry/index.ts";
 import { HOMES } from "./support/homes.ts";
+import { testIntake } from "./support/intake.ts";
 import { NO_LOOPBACK, NO_REAL_SANDBOX } from "./support/sandbox.ts";
 
 // ---- host patterns ----
@@ -259,23 +259,11 @@ function cardSetup(
     now: () => clock.now,
     newId: () => `host_${++n}`,
   });
-  const intake = new Intake({
+  const intake = testIntake({
     db,
     audit,
     acl: () => acl,
     adapter: () => adapter,
-    router: { route: () => {} },
-    commands: {
-      command: () => {},
-      stopAll: () => {},
-      startAll: () => {},
-      nonOwnerClicks: () => {},
-      cardClick: () => {},
-      groupAdded: () => {},
-      outsideMemberJoined: () => {},
-      arrivedWhileAway: () => {},
-    },
-    approvals: { decide: () => {} },
     hosts: { decide: (i) => void hosts.decide(i) },
     now: () => clock.now,
   });
