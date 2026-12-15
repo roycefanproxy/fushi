@@ -12,7 +12,6 @@ import type {
 import { planForm } from "../src/core/adapter/forms.ts";
 import {
   formatDuration,
-  PROGRESS_AFTER_MS,
   PROGRESS_IDLE,
   PROGRESS_MIN_INTERVAL_MS,
   PROGRESS_STEPS_MAX,
@@ -25,7 +24,7 @@ import { ManualClock } from "./support/clock.ts";
 
 type Op = { at: number; op: "open" | "update" | "close"; view?: ProgressView; summary?: ProgressSummary };
 
-/** These tests run with a 3 s threshold; fushid's default is PROGRESS_AFTER_MS (20 s). */
+/** These tests run with a 3 s threshold; fushid's default is `replies.progressAfterMs` (20 s). */
 const AFTER = 3_000;
 
 function card(o: { refuseOpen?: boolean; failClose?: boolean; minIntervalMs?: number; since?: number } = {}) {
@@ -225,10 +224,6 @@ describe("the progress card", () => {
     skew.record("Read", { file_path: "/r/a.ts" });
     await skew.clock.advance(AFTER);
     assert.deepEqual(skew.ops[0]?.at, AFTER);
-  });
-
-  it("fushid's threshold is 20 s: a normal reply never gets a card", () => {
-    assert.equal(PROGRESS_AFTER_MS, 20_000);
   });
 
   it("a refused open means no card for the segment; a failed collapse is logged once", async () => {

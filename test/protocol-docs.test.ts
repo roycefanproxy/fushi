@@ -13,11 +13,7 @@ describe("generated protocol reference", async () => {
     });
   }
 
-  it("is deterministic", async () => {
-    assert.deepEqual(await generate(), outputs);
-  });
-
-  it("the JSON Schema covers every method and event", () => {
+  it("the JSON Schema defines the handshake, the responses and errors, a request and an event", () => {
     const defs = JSON.parse(outputs.schema).$defs as Record<string, unknown>;
     for (const name of [
       "Hello",

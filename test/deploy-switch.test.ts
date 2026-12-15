@@ -99,8 +99,8 @@ describe("tools/deploy-live.sh: the switch", {
     assert.deepEqual(w.log("launcher.log").slice(-1), [`start ${sha12(v905)} trial`]);
     assert.equal(w.current(), sha12(v905));
 
-    // v9.0.4 re-pointed on the origin after the clone saw it: the unforced fetch keeps the first, and the
-    // deploy refuses it.
+    // v9.0.4 re-pointed on GitHub after the last scan saw it: the registry's ledger keeps the first commit,
+    // and the deploy refuses it.
     rmSync(join(w.state, "running"));
     const head = origin.c.head as string;
     await git(["tag", "-f", "-a", "v9.0.4", "-m", "moved", head], o);

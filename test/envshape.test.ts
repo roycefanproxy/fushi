@@ -1,14 +1,13 @@
 // Credentials by the shape of their name (safeguards §3, owner decision 2026-11-20, option c;
-// src/core/process/envshape.ts): a clean owner session inherits the owner's environment less every
-// variable whose name looks like a credential, the shell capture's filter uses the same list, a name the
-// owner passes (`sessions.env.pass`) goes through, FUSHI's own and the bot's never do, and a tainted owner
-// session gets fushid's basics only.
+// src/core/process/envshape.ts): a clean owner session inherits the owner's environment less every variable
+// whose name looks like a credential, the shell capture's filter uses the same list (its tests are
+// test/shellenv.test.ts's), a name the owner passes (`sessions.env.pass`) goes through, FUSHI's own and the
+// bot's never do, and a tainted owner session gets fushid's basics only.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { larkModule } from "../src/adapters/lark/index.ts";
 import { PersonaConfig } from "../src/core/config/schema.ts";
 import { credentialName, neverPassedFor, stripCredentials } from "../src/core/process/envshape.ts";
-import { filterEnv } from "../src/core/process/shellenv.ts";
 import { buildEnv } from "../src/core/process/spawn.ts";
 import { sessionEnv } from "../src/runtimes/claude/env.ts";
 import { fakeAdapterModule } from "./support/fake-modules.ts";
@@ -165,30 +164,6 @@ describe("credentials by the shape of their name", () => {
       base,
     );
     assert.equal(coding.BUILD_ID, base.BUILD_ID);
-  });
-
-  it("the shell capture uses the same list, with the same pass and the same never", () => {
-    const raw = {
-      GITHUB_TOKEN: "v",
-      NPM_TOKEN: "v",
-      CHAT_APP_SECRET: "v",
-      SSH_AUTH_SOCK: "/tmp/a",
-      GOPROXY: "x",
-    };
-    const f = filterEnv({
-      raw,
-      secrets: new Map(),
-      never: NEVER,
-      rules: { include: [], exclude: [], pass: ["NPM_TOKEN", "CHAT_APP_SECRET"] },
-    });
-    assert.deepEqual(Object.keys(f.passed).sort(), ["GOPROXY", "NPM_TOKEN", "SSH_AUTH_SOCK"]);
-    assert.deepEqual(
-      f.dropped.map((d) => [d.name, d.reason]),
-      [
-        ["CHAT_APP_SECRET", "bot or FUSHI credentials"],
-        ["GITHUB_TOKEN", "secret-like name"],
-      ],
-    );
   });
 
   it("a session's environment: the clean owner's stripped by shape, the tainted owner's fushid's basics", () => {

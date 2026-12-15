@@ -175,6 +175,8 @@ describe("denials: the profile's tags", () => {
     assert.throws(() => denyTag('x") (allow default', "read"), /bad sandbox tag/);
   });
 
+  // The goldens (test/golden/seatbelt/) pin each tagged deny's message, the Keychain's denies of an undeclared
+  // tool among them, and the profile of a tool that declares `keychain`, which has none.
   it("every deny of a tagged profile names the call; an untagged profile is as before; allows are the same", () => {
     const tagged = seatbeltProfile(
       12345,
@@ -192,18 +194,6 @@ describe("denials: the profile's tags", () => {
     assert.doesNotMatch(plain, /with message|no-report/);
     const allows = (p: string) => p.split("\n").filter((l) => l.startsWith("(allow "));
     assert.deepEqual(allows(tagged), allows(plain));
-    // Undeclared, the Keychain's services and `security` get denies of their own that say so.
-    assert.match(
-      tagged,
-      /\(deny mach-lookup \(global-name "com\.apple\.SecurityServer"\).*fushi:0123456789ab keychain/,
-    );
-    assert.match(tagged, /\(deny process-exec\* \(literal "\/usr\/bin\/security"\).*keychain"\)\)/);
-    const declared = seatbeltProfile(undefined, undefined, [], undefined, undefined, {
-      keychain: true,
-      tag: "0123456789ab",
-    });
-    assert.doesNotMatch(declared, /\(deny mach-lookup/);
-    assert.doesNotMatch(declared, /usr\/bin\/security/);
   });
 
   it("tags off: no nonce", () => {

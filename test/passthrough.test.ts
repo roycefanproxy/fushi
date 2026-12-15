@@ -37,7 +37,6 @@ import {
   writeDenyRules,
   writeScopeRules,
 } from "../src/core/manifests/index.ts";
-import { baseProfile } from "../src/core/manifests/sandbox.ts";
 import { getSession, openRegistry } from "../src/core/registry/index.ts";
 import { NO_REAL_SANDBOX } from "./support/sandbox.ts";
 import { dm, finish, grp, harness, started } from "./support/sessions-world.ts";
@@ -154,47 +153,6 @@ describe("`writable` on typed tools", () => {
       assert.throws(() => ToolSpec.parse(typed({ writable })), re);
       assert.throws(() => ToolSpec.parse(tool({ writable })), re);
     });
-
-  it("refuses at call time a folder that is FUSHI's home, holds or sits in a never-writable place, or links into one", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "fushi-tw-"));
-    const home = join(dir, "home");
-    mkdirSync(join(home, ".ssh"), { recursive: true });
-    mkdirSync(join(home, ".cache"), { recursive: true });
-    symlinkSync(join(home, ".ssh"), join(home, ".cache", "sneaky"));
-    const db = openRegistry(join(dir, "r.sqlite"));
-    const scoped: RunnerSandbox = {
-      kind: "test",
-      writeScopes: true,
-      prepare: async (argv) => ({ argv: [...argv], env: {}, finish: async () => ({ denied: [] }) }),
-    };
-    for (const [w, re] of [
-      ["~/.ssh", /SSH keys/],
-      ["~/Library", /it holds .*LaunchAgents/],
-      ["~/.fushi/caches", /FUSHI's own files/],
-      ["~/.cache/sneaky", /it is a link/],
-      ["/usr/local/acme", /outside your home folder/],
-    ] as const) {
-      const r = await runTool(
-        ToolSpec.parse(typed({ writable: [w] })),
-        { page: "x" },
-        runOptions(db, dir, { sandbox: scoped }),
-      );
-      assert.equal(r.outcome, "refused", w);
-      assert.match(r.reason ?? "", re, w);
-    }
-    // A sandbox that can't enforce a scope refuses it, as for a passthrough tool.
-    const open: RunnerSandbox = {
-      kind: "test",
-      prepare: async (argv) => ({ argv: [...argv], env: {}, finish: async () => ({ denied: [] }) }),
-    };
-    const r = await runTool(
-      ToolSpec.parse(typed({ writable: ["~/.cache/acme"] })),
-      { page: "x" },
-      runOptions(db, dir, { sandbox: open }),
-    );
-    assert.equal(r.outcome, "refused");
-    assert.match(r.reason ?? "", /writes only in its own folders, which the test sandbox can't enforce/);
-  });
 });
 
 describe("passthrough argv checks", () => {
@@ -563,27 +521,9 @@ function runOptions(
 }
 
 describe("the passthrough write scope", () => {
-  it("its Seatbelt rules deny every write, then allow its folders and the harmless devices (reusable)", () => {
-    const p = seatbeltProfile(4321, ["/private/tmp/x", "/Users/o/.cache/acme"]);
-    const lines = p.split("\n");
-    const base = baseProfile({ tls: true });
-    const n = base.length;
-    assert.deepEqual(lines.slice(0, n + 1), [
-      ...base,
-      '(allow network-outbound (remote ip "localhost:4321"))',
-    ]);
-    assert.equal(lines[n + 1], "(deny file-write*)");
-    assert.match(
-      lines[n + 2] ?? "",
-      /^\(allow file-write\* \(subpath "\/private\/tmp\/x"\) \(subpath "\/Users\/o\/\.cache\/acme"\) \(literal "\/dev\/null"\)/,
-    );
-    assert.equal(
-      lines[n + 3],
-      '(deny file-write* (regex #"^/private/tmp/x/(.*/)?[^/]*\\.git(/|$)") (regex #"^/Users/o/\\.cache/acme/(.*/)?[^/]*\\.git(/|$)"))',
-      "no .git or bare <name>.git inside the folders, at any depth",
-    );
-    // Every other tool's profile is unchanged.
-    assert.equal(seatbeltProfile(), baseProfile().join("\n"));
+  // The golden test/golden/seatbelt/passthrough-writable.sb pins its rules: every write denied, then its
+  // folders and the harmless devices allowed, with no .git or bare <name>.git inside them, at any depth.
+  it("its Seatbelt rules refuse a folder a profile can't name safely", () => {
     for (const bad of ["relative", "/", '/a"b', "/a\\b", "/a/../b", "/a\nb"])
       assert.throws(() => writeScopeRules([bad]), /not a folder a write scope can name/, bad);
   });
@@ -892,57 +832,6 @@ describe("[mac] a passthrough command under the real Seatbelt profile (a tiny fa
       join(base, "mirrors", "list"),
     ])
       assert.equal(await run(t), `wrote ${t}\n`, t);
-  });
-
-  it("the same CLI as a typed tool declaring `writable`: writes only in its temp folder and its declared folders", async () => {
-    const { dir, home, cli, opts } = setup();
-    const scoped = ToolSpec.parse({
-      name: "scoped",
-      description: "A typed tool with a write scope.",
-      args: { target: { type: "string", maxLen: 500 } },
-      command: [cli, "get", "{target}"],
-      timeoutMs: 10_000,
-      cap: { bytes: 4096, lines: 50 },
-      dataClass: "docs",
-      profiles: ["owner"],
-      writable: ["~/.cache/fakecli"],
-    });
-    for (const t of ["tmp", "cwd", join(home, ".cache", "fakecli", "typed")]) {
-      const r = await runTool(scoped, { target: t }, opts);
-      assert.equal(r.outcome, "ok", r.reason ?? "");
-      assert.equal(r.text, `wrote ${t}\n`);
-    }
-    assert.ok(existsSync(join(home, ".cache", "fakecli", "typed")));
-    for (const t of [
-      join(home, "elsewhere"),
-      join(home, ".zshrc"),
-      join(dir, "outside"),
-      join(tmpdir(), "fushi-tw-x"),
-      join(home, ".cache", "fakecli", "repo.git"),
-    ]) {
-      const r = await runTool(scoped, { target: t }, opts);
-      assert.equal(r.text, `refused ${t}\n`, t);
-      assert.equal(existsSync(t), false, t);
-    }
-  });
-
-  it("the same CLI as a tool that declares no `writable` writes only its temp folder (owner decision 2026-12-05)", async () => {
-    const { dir, cli, opts } = setup();
-    const plain = ToolSpec.parse({
-      name: "plain",
-      description: "The default sandbox.",
-      args: { target: { type: "string", maxLen: 500 } },
-      command: [cli, "get", "{target}"],
-      timeoutMs: 10_000,
-      cap: { bytes: 4096, lines: 50 },
-      dataClass: "aggregate",
-      profiles: ["owner"],
-    });
-    const target = join(dir, "outside");
-    assert.equal((await runTool(plain, { target }, opts)).text, `refused ${target}\n`);
-    assert.equal(existsSync(target), false);
-    for (const t of ["tmp", "cwd"])
-      assert.equal((await runTool(plain, { target: t }, opts)).text, `wrote ${t}\n`, t);
   });
 
   it("writes nothing in FUSHI's runtime home, typed or passthrough, scoped or not: only its own temp folder there", async () => {

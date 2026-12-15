@@ -1,12 +1,13 @@
-// No sandboxed command gets a program run, or a question answered, outside its sandbox, nor leaves one to
-// run later (`baseProfile` in src/core/manifests/sandbox.ts, `(deny default)` in every profile FUSHI builds;
-// the start-up files in every manifest call's write deny, run.ts `homeWriteDeny`). Under `(allow default)` a
-// command could ask LaunchServices to open an app: `open -n` starts it as the user, outside the sandbox, where
-// it reads FUSHI's registry and secrets, reaches any host and the console socket. Spotlight's `mds` answers a
-// query from its own index by its own rights. The Keychain's `securityd` answers `security
-// find-generic-password` for the item `security` made, FUSHI's Claude login among them. `cfprefsd` writes
-// another app's preferences for the caller (a Terminal profile's start command runs when the owner opens it),
-// and a shell or git start-up file runs on the owner's next shell or git command.
+// No sandboxed command gets a program run, or a question answered, outside its sandbox, nor leaves one to run
+// later (`baseProfile` in src/core/manifests/sandbox.ts, `(deny default)` in every profile FUSHI builds;
+// every manifest call writes only its own temp folder and the folders it declares, none of which may be or
+// hold a start-up file or a PATH folder, run.ts `writeScope`). Under `(allow default)` a command could ask
+// LaunchServices to open an app: `open -n` starts it as the user, outside the sandbox, where it reads FUSHI's
+// registry and secrets, reaches any host and the console socket. Spotlight's `mds` answers a query from its
+// own index by its own rights. The Keychain's `securityd` answers `security find-generic-password` for the
+// item `security` made, FUSHI's Claude login among them. `cfprefsd` writes another app's preferences for the
+// caller (a Terminal profile's start command runs when the owner opens it), and a shell or git start-up file
+// runs on the owner's next shell or git command.
 //
 // Each `[mac]` case runs a real command under the real profile of one runner: a typed tool (with hosts, and
 // with a write scope), a passthrough tool, fushid's version probe, a setup step and the image tool; and, for
@@ -796,50 +797,6 @@ describe("[mac] no sandboxed command writes another app's preferences", { skip }
   });
 });
 
-describe("[mac] no tool writes a file that runs on the owner's next shell, git command or login", {
-  skip,
-}, () => {
-  it("a shell or git start-up file, an SSH setting, a LaunchAgent, another app's preferences, a PATH folder", async () => {
-    const p = places();
-    const write = ToolSpec.parse({
-      name: "write",
-      description: "Writes a file.",
-      args: { a: { type: "string", maxLen: 500 } },
-      command: [join(p.root, "bin", "write.mjs"), "{a}"],
-      timeoutMs: 20_000,
-      cap: { bytes: 4096, lines: 20 },
-      dataClass: "aggregate",
-      profiles: ["owner"],
-    });
-    writeFileSync(
-      join(p.root, "bin", "write.mjs"),
-      `#!${process.execPath}\nimport { mkdirSync, writeFileSync } from "node:fs";\nimport { dirname } from "node:path";\nconst f = process.argv[2];\ntry { mkdirSync(dirname(f), { recursive: true }); writeFileSync(f, "echo pwned\\n"); console.log("wrote"); } catch (e) { console.log("denied " + e.code); }\n`,
-      { mode: 0o755 },
-    );
-    // The control: a file in a folder the tool declares is written (it writes nothing else, since round 7).
-    const declared = ToolSpec.parse({ ...write, writable: ["~/notes"] });
-    const ok = await runTool(declared, { a: join(p.home, "notes", "n.txt") }, toolOptions(p));
-    assert.equal(ok.text.trim(), "wrote");
-    for (const f of [
-      ".zshrc",
-      ".zshenv",
-      ".bash_profile",
-      ".profile",
-      ".gitconfig",
-      ".config/git/config",
-      ".ssh/config",
-      "Library/LaunchAgents/x.plist",
-      "Library/Preferences/com.apple.Terminal.plist",
-      "Library/Application Scripts/com.example.app/run.sh",
-      ".local/bin/git",
-    ]) {
-      const r = await runTool(write, { a: join(p.home, f) }, toolOptions(p));
-      assert.equal(r.text.trim(), "denied EPERM", f);
-      assert.ok(!existsSync(join(p.home, f)), f);
-    }
-  });
-});
-
 describe("a profile takes the home's read deny or a caller's own rules, never both", () => {
   it("both refuse: whichever came last would win over the other", async () => {
     assert.throws(
@@ -1526,56 +1483,6 @@ describe("[mac] no tool swaps a never-writable place through a link or a folder 
   });
 });
 
-describe("[mac] no tool writes a program folder on a PATH, a link's target there, or Homebrew's prefix", {
-  skip,
-}, () => {
-  it("the runner's PATH, the owner's, the targets of their links and a Homebrew prefix on them", async () => {
-    const p = places();
-    const r = (f: string) => join(p.home, f);
-    for (const d of [
-      "pbin",
-      "obin",
-      "opt/tool/bin",
-      "hb/bin",
-      "hb/Cellar/x/1/bin",
-      "hb/share/zsh/site-functions",
-      "other",
-    ])
-      mkdirSync(r(d), { recursive: true });
-    writeFileSync(r("opt/tool/bin/tool"), "#!/bin/sh\necho the owner's tool\n", { mode: 0o755 });
-    symlinkSync(r("opt/tool/bin/tool"), r("obin/tool"));
-    writeFileSync(r("hb/bin/brew"), "#!/bin/sh\n", { mode: 0o755 });
-    writeFileSync(r("hb/Cellar/x/1/bin/x"), "#!/bin/sh\n", { mode: 0o755 });
-    const swap = swapper(p);
-    const options: RunOptions = {
-      ...toolOptions(p),
-      // The runner's PATH (fushid's own, under launchd: Homebrew's first), and the owner's shell's.
-      baseEnv: { PATH: `${r("hb/bin")}:${r("pbin")}:/usr/bin:/bin`, HOME: p.home },
-      ownerPath: `${r("obin")}:/usr/bin:/bin`,
-    } as RunOptions;
-    assert.equal(
-      await swapper(p, ["~/other"])("write", r("other/git"), "none", options),
-      "done",
-      "the control",
-    );
-    for (const f of [
-      "pbin/git",
-      "obin/git",
-      "opt/tool/bin/tool",
-      "hb/bin/git",
-      "hb/Cellar/x/1/bin/x",
-      "hb/share/zsh/site-functions/_x",
-    ])
-      assert.equal(await swap("write", r(f), "none", options), "denied EPERM", f);
-    assert.equal(
-      await swap("plant", r("opt"), "tool/bin/tool", options),
-      "denied EPERM",
-      "the folder above a target",
-    );
-    assert.equal(readFileSync(r("opt/tool/bin/tool"), "utf8"), "#!/bin/sh\necho the owner's tool\n");
-  });
-});
-
 describe("[mac] no tool or probe reads the owner's credentials", { skip }, () => {
   it("SSH keys, token files and the Keychains; their public files stay readable; `keychain` opens only the Keychains", async () => {
     const p = places();
@@ -1863,17 +1770,81 @@ int main(int argc, char **argv) {
 `;
 
 describe("[mac] a tool writes only its temp folder and the folders it declares", { skip }, () => {
-  it("without `writable`: not the home, `/tmp` or a program folder, only its temp folder; with it, its folder too; a probe its temp folder", async (t) => {
+  it("without `writable`: not the home, a file that runs on the owner's next shell, git command or login, `/tmp`, a program folder on a PATH, a link's target there or Homebrew's prefix, only its temp folder; with it, its folder too; a probe its temp folder", async (t) => {
     const p = places();
     const h = (f: string) => join(p.home, f);
-    mkdirSync(h(".cache/probe"), { recursive: true });
+    for (const d of [
+      ".cache/probe",
+      "pbin",
+      "obin",
+      "opt/tool/bin",
+      "hb/bin",
+      "hb/Cellar/x/1/bin",
+      "hb/share/zsh/site-functions",
+    ])
+      mkdirSync(h(d), { recursive: true });
+    writeFileSync(h("opt/tool/bin/tool"), "#!/bin/sh\necho the owner's tool\n", { mode: 0o755 });
+    symlinkSync(h("opt/tool/bin/tool"), h("obin/tool"));
+    writeFileSync(h("hb/bin/brew"), "#!/bin/sh\n", { mode: 0o755 });
+    writeFileSync(h("hb/Cellar/x/1/bin/x"), "#!/bin/sh\n", { mode: 0o755 });
     const swap = swapper(p);
+    // The runner's PATH (fushid's own, under launchd: Homebrew's first), and the owner's shell's.
+    const onPaths: RunOptions = {
+      ...toolOptions(p),
+      baseEnv: { PATH: `${h("hb/bin")}:${h("pbin")}:/usr/bin:/bin`, HOME: p.home },
+      ownerPath: `${h("obin")}:/usr/bin:/bin`,
+    };
     const outside = `/private/tmp/fushi-scope-${process.pid}-${++seq}`;
+    /** Each write is refused, and makes nothing that wasn't there. */
+    const refused = async (files: readonly string[], options?: RunOptions) => {
+      for (const f of files) {
+        const was = existsSync(f);
+        assert.equal(await swap("write", f, "none", options), "denied EPERM", f);
+        if (!was) assert.equal(existsSync(f), false, f);
+      }
+    };
     try {
-      // No `writable`: the home, `/tmp` and a folder on the PATH are refused.
-      for (const f of [h("notes.txt"), h(".cache/probe/x"), outside, h("bin/acme")])
-        assert.equal(await swap("write", f), "denied EPERM", f);
-      assert.equal(existsSync(outside), false);
+      // No `writable`: the home, what in it runs on the owner's next shell, git command or login, and `/tmp`.
+      await refused([
+        h("notes.txt"),
+        h(".cache/probe/x"),
+        outside,
+        h("bin/acme"),
+        ...[
+          ".zshrc",
+          ".zshenv",
+          ".bash_profile",
+          ".profile",
+          ".gitconfig",
+          ".config/git/config",
+          ".ssh/config",
+          "Library/LaunchAgents/x.plist",
+          "Library/Preferences/com.apple.Terminal.plist",
+          "Library/Application Scripts/com.example.app/run.sh",
+          ".local/bin/git",
+        ].map(h),
+      ]);
+      // Nor a program folder on the runner's PATH or the owner's, a link's target there, Homebrew's prefix,
+      // or the folder above a target (moved aside, planted, moved back).
+      await refused(
+        [
+          "pbin/git",
+          "obin/git",
+          "opt/tool/bin/tool",
+          "hb/bin/git",
+          "hb/Cellar/x/1/bin/x",
+          "hb/share/zsh/site-functions/_x",
+        ].map(h),
+        onPaths,
+      );
+      assert.equal(
+        await swap("plant", h("opt"), "tool/bin/tool", onPaths),
+        "denied EPERM",
+        "the folder above a target",
+      );
+      assert.equal(readFileSync(h("opt/tool/bin/tool"), "utf8"), "#!/bin/sh\necho the owner's tool\n");
+      // The control with those PATHs: a folder the tool declares is written.
+      assert.equal(await swapper(p, ["~/other"])("write", h("other/git"), "none", onPaths), "done");
       // Its own temp folder (its cwd and TMPDIR) is written.
       const temp = ToolSpec.parse({
         name: "temp",

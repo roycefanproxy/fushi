@@ -366,54 +366,7 @@ describe("known links: the owner's links from before (owner decision 2026-12-15)
 
 describe("known links: what isn't known", () => {
   // A real pack tool call, through the real macOS sandbox: the mac job runs it.
-  it("[mac] a URL a successful call opened, from an argument that doesn't declare knownLink: defanged", {
-    skip: NO_REAL_SANDBOX,
-  }, async () => {
-    // A manifest with no knownLink anywhere: only a declared argument vouches for its URL.
-    const manifest = `tools:
-  - name: docs_peek
-    description: Read a doc.
-    args:
-      doc: { type: pattern, regex: '${DOC_REGEX}', maxLen: 200 }
-    command: [echo, "{doc}"]
-    timeoutMs: 5000
-    cap: { bytes: 4000, lines: 50 }
-    dataClass: docs
-    profiles: [owner]
-  - name: docs_overwrite
-    description: Overwrite a doc.
-    args:
-      doc: { type: pattern, regex: '${DOC_REGEX}', maxLen: 200 }
-    command: [echo, "{doc}"]
-    timeoutMs: 5000
-    cap: { bytes: 4000, lines: 50 }
-    dataClass: user-level
-    profiles: [owner]
-`;
-    const h = harness({ manifest });
-    const { q, sid } = await started(h, "e1", dm("read the plan doc"));
-    assert.equal((await q.tool("docs_peek", { doc: DOC })).isError, false);
-    await q.hook("PostToolUse", {
-      tool_name: mcpName("docs_overwrite"),
-      tool_input: { doc: DOC },
-      tool_use_id: "peek-o1",
-      tool_response: "ok",
-    });
-    await q.pre(mcpName("docs_peek"), { doc: DOC }, "peek-x1");
-    const next = await restarted(h, q, sid);
-    assert.equal(
-      await reply(h, next, `Done: ${DOC}`),
-      "Done: hxxps://docs[.]example[.]com/docx/AbCdEf0123456789",
-    );
-    assert.equal(
-      h.db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'session_links'").get()?.n,
-      1,
-    );
-    assert.equal(h.db.prepare("SELECT COUNT(*) AS n FROM session_links WHERE session_id = ?").get(sid)?.n, 0);
-  });
-
-  // A real pack tool call, through the real macOS sandbox: the mac job runs it.
-  it("[mac] the same with the flag-less tool beside a declared one: only the declared argument vouches", {
+  it("[mac] a URL a successful call opened, from an argument that doesn't declare knownLink: defanged; only a declared argument vouches", {
     skip: NO_REAL_SANDBOX,
   }, async () => {
     const { h, q, sid } = await markedSession("read the plan doc");
