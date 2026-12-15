@@ -4,7 +4,8 @@
 // credentials locked (the default) its process restarts once, silently, into the kept owner (credentials
 // denied, the owner's passed credential variables dropped), and with them open it isn't restarted at all.
 // Every outflow but the web stays gated (group-safe topic entries and jobs for a group refused; a post, a push,
-// a memory write and research questions it writes on the owner's card), the mark is still recorded and
+// a memory write and research questions it writes on the owner's card; the memory write's card takes the
+// session's mark, not its variant, so test/sessions-control.test.ts has it), the mark is still recorded and
 // carried, and the owner hears the kept notice once, never the restricted one. Restrict (the default) is
 // today's behaviour (taint-restart.test.ts and the goldens pin it); groups, coding sessions and job runs are
 // unaffected by `keep`. The host card's warning is in the last describe.
@@ -15,7 +16,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { PersonaConfig } from "../src/core/config/schema.ts";
 import { HOST_FROM_OUTSIDE, HostAccess } from "../src/core/network/access.ts";
-import { factMark, getSession } from "../src/core/registry/index.ts";
+import { getSession } from "../src/core/registry/index.ts";
 import { JOB_DRAFTED_OUTSIDE } from "../src/core/scheduler/scheduler.ts";
 import type { SessionManagerOptions } from "../src/core/sessions/manager-types.ts";
 import { keepWhenMarked, profileDef, variantKey } from "../src/core/sessions/profile-registry.ts";
@@ -45,30 +46,9 @@ import {
   SECRET,
   started,
 } from "./support/sessions-world.ts";
+import { allowWrite, credentials, denyRead, network, readPage } from "./support/taint.ts";
 
 const WEB = "web page (WebFetch)";
-
-/** Marks the session as the CLI's PostToolUse would after a fetched page. */
-const readPage = (q: FakeQuery, id = "w0") =>
-  q.hook("PostToolUse", {
-    tool_name: "WebFetch",
-    tool_input: { url: "https://blog.example.org/post" },
-    tool_use_id: id,
-    tool_response: "a page",
-  });
-
-const network = (q: FakeQuery) => (q.options.sandbox as { network: Record<string, unknown> }).network;
-const allowWrite = (q: FakeQuery) =>
-  (q.options.sandbox as { filesystem: { allowWrite: string[] } }).filesystem.allowWrite;
-const denyRead = (q: FakeQuery) =>
-  (q.options.sandbox as { filesystem: { denyRead: string[] } }).filesystem.denyRead;
-/** Credentials a locked session can't read: Keychains, a key, a token file. */
-const credentials = (home: string) => [
-  `${home}/Library/Keychains`,
-  "/Library/Keychains",
-  `${home}/.ssh/id_ed25519`,
-  `${home}/.config/gh/hosts.yml`,
-];
 
 type OwnerDm = { whenMarked?: string; credentialsWhenMarked?: string };
 
@@ -117,7 +97,7 @@ describe("whenMarked: keep, credentials locked (the default sub-option)", () => 
     assert.ok((q.options.tools as string[]).includes("WebFetch"));
     assert.ok(allowWrite(q).includes(notes));
     assert.equal(q.options.env?.ACME_TOKEN, "t0k3n");
-    for (const c of credentials(h.home)) assert.ok(!denyRead(q).includes(c), `clean: ${c}`);
+    for (const c of credentials(h.home)) assert.ok(!denyRead(q.options.sandbox).includes(c), `clean: ${c}`);
     await readPage(q);
     assert.equal(getSession(h.db, sid)?.outsideContent, true, "the mark is still recorded");
     // The call after the mark is refused while the process restarts to lock the credentials.
@@ -136,7 +116,8 @@ describe("whenMarked: keep, credentials locked (the default sub-option)", () => 
     assert.ok(allowWrite(next).includes(notes), "grants kept");
     // Credentials locked: the secrets row denied, the passed credential variable dropped, the rest of the
     // owner's environment kept.
-    for (const c of credentials(h.home)) assert.ok(denyRead(next).includes(c), `locked: ${c}`);
+    for (const c of credentials(h.home))
+      assert.ok(denyRead(next.options.sandbox).includes(c), `locked: ${c}`);
     assert.equal(next.options.env?.ACME_TOKEN, undefined);
     assert.equal(next.options.env?.OWNER_THING, "x", "the owner's shell, not fushid's basics");
     // The turn carries on, told what changed; the web and the internal host run with no card.
@@ -226,27 +207,6 @@ describe("whenMarked: keep, credentials locked (the default sub-option)", () => 
       h.chat.texts().join("\n"),
     );
   });
-
-  it("a memory fact the kept session writes takes the owner's tap and carries the mark", async () => {
-    const { h } = keptWorld({ whenMarked: "keep" });
-    const { q, sid } = await started(
-      h,
-      "e1",
-      dm("remember this", { quoted: { sender: ALICE, senderIsOwner: false, text: "alert text" } }),
-    );
-    assert.equal(getSession(h.db, sid)?.outsideContent, true);
-    const r = await q.tool("remember", {
-      type: "other",
-      title: "Payments oncall",
-      text: "Payments oncall handles checkout.",
-    });
-    assert.match(r.text, /waiting for the owner's confirmation/);
-    const a = h.approvals.list({ status: "pending" }, undefined, 10)[0]?.item;
-    assert.equal(a?.kind, "memory_write");
-    h.approvals.decide(a?.approvalId as string, a?.actionHash as string, "approve", "chat", "lark:owner");
-    await until(() => factMark(h.db, "persona", "payments-oncall") !== undefined);
-    assert.equal(factMark(h.db, "persona", "payments-oncall"), "a memory fact a marked session wrote");
-  });
 });
 
 describe("whenMarked: keep, credentialsWhenMarked: open", () => {
@@ -268,7 +228,7 @@ describe("whenMarked: keep, credentialsWhenMarked: open", () => {
     const [card] = h.approvals.pending();
     h.approvals.decide(card?.approvalId as string, card?.actionHash as string, "deny", "chat", "lark:owner");
     assert.equal((await key).permissionDecision, "deny");
-    for (const c of credentials(h.home)) assert.ok(!denyRead(q).includes(c), `open: ${c}`);
+    for (const c of credentials(h.home)) assert.ok(!denyRead(q.options.sandbox).includes(c), `open: ${c}`);
     await settle();
     assert.equal(q.closed, false);
     assert.equal(q.flagSettings.length, 0, "nothing narrowed live");
@@ -309,7 +269,7 @@ describe("whenMarked: keep, credentialsWhenMarked: open", () => {
       dm("look", { quoted: { sender: ALICE, senderIsOwner: false, text: "x" } }),
     );
     assert.equal(getSession(h.db, sid)?.outsideContent, true);
-    for (const c of credentials(h.home)) assert.ok(!denyRead(q).includes(c), `open: ${c}`);
+    for (const c of credentials(h.home)) assert.ok(!denyRead(q.options.sandbox).includes(c), `open: ${c}`);
     assert.equal(q.options.env?.ACME_TOKEN, "t0k3n");
     assert.ok((q.options.tools as string[]).includes("WebSearch"));
   });
@@ -406,7 +366,7 @@ describe("whenMarked: keep leaves groups, job runs and coding sessions as they a
     const tools = q.options.tools as string[];
     assert.ok(!tools.includes("WebFetch") && !tools.includes("WebSearch"), tools.join(","));
     assert.deepEqual(network(q), { allowedDomains: [], strictAllowlist: true });
-    for (const c of credentials(h.home)) assert.ok(denyRead(q).includes(c), `locked: ${c}`);
+    for (const c of credentials(h.home)) assert.ok(denyRead(q.options.sandbox).includes(c), `locked: ${c}`);
     const web = await q.pre("WebSearch", { query: "x" }, "s1");
     assert.equal(web.permissionDecision, "deny");
   });
@@ -437,7 +397,7 @@ describe("whenMarked: keep leaves groups, job runs and coding sessions as they a
       }),
     });
     const before = { tools: q.options.tools, sandbox: JSON.stringify(q.options.sandbox) };
-    for (const c of credentials(h.home)) assert.ok(denyRead(q).includes(c), `locked: ${c}`);
+    for (const c of credentials(h.home)) assert.ok(denyRead(q.options.sandbox).includes(c), `locked: ${c}`);
     await readPage(q);
     assert.equal(getSession(h.db, sid)?.outsideContent, true);
     assert.equal((await q.pre("Read", { file_path: "/etc/hosts" }, "r1")).permissionDecision, "allow");

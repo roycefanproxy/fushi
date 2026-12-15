@@ -13,7 +13,7 @@ import type { SessionManagerOptions } from "../src/core/sessions/manager-types.t
 import { mcpName } from "../src/core/sessions/profiles.ts";
 import { markLine, outflowRefusal, restartedInput, webRefusal } from "../src/core/sessions/ruleoftwo.ts";
 import { settle } from "./support/clock.ts";
-import { type FakeQuery, init, success, taskStarted, until } from "./support/fake-sdk.ts";
+import { init, success, taskStarted, until } from "./support/fake-sdk.ts";
 import {
   ALICE,
   codingStarted,
@@ -26,48 +26,9 @@ import {
   restarted,
   started,
 } from "./support/sessions-world.ts";
+import { allowWrite, credentials, denyRead, fakeTopics, network, readPage } from "./support/taint.ts";
 
 const WEB = "web page (WebFetch)";
-
-type Topics = NonNullable<SessionManagerOptions["topics"]>;
-
-/** A topic linker that records what it adds (the real one refuses a marked session's group-safe entry). */
-function fakeTopics() {
-  const added: Array<Record<string, unknown>> = [];
-  const topics = {
-    topicOf: () => ({ topicId: "T7", title: "Checkout 5xx" }),
-    read: () => ({ ok: true, text: "T7" }),
-    add: (_ctx: unknown, a: Record<string, unknown>) => {
-      added.push(a);
-      return { ok: true, text: `added e${added.length}` };
-    },
-    turnNote: () => undefined,
-    cardLine: () => undefined,
-  } as unknown as Topics;
-  return { topics, added };
-}
-
-/** Marks the session as the CLI's PostToolUse would after a fetched page. */
-const readPage = (q: FakeQuery, id = "w0") =>
-  q.hook("PostToolUse", {
-    tool_name: "WebFetch",
-    tool_input: { url: "https://blog.example.org/post" },
-    tool_use_id: id,
-    tool_response: "a page",
-  });
-
-const network = (q: FakeQuery) => (q.options.sandbox as { network: Record<string, unknown> }).network;
-const allowWrite = (q: FakeQuery) =>
-  (q.options.sandbox as { filesystem: { allowWrite: string[] } }).filesystem.allowWrite;
-const denyRead = (sandbox: unknown) =>
-  (sandbox as { filesystem: { denyRead: string[] } }).filesystem.denyRead;
-/** Credentials a tainted owner session can't read (owner decision 2026-12-05): Keychains, a key, a token file. */
-const credentials = (home: string) => [
-  `${home}/Library/Keychains`,
-  "/Library/Keychains",
-  `${home}/.ssh/id_ed25519`,
-  `${home}/.config/gh/hosts.yml`,
-];
 
 /** An owner world whose sessions were granted `~/notes`, with the network floor's internal hosts. */
 function grantedWorld(extra: Partial<SessionManagerOptions> = {}) {
@@ -358,17 +319,6 @@ describe("what taint changes: the restart at the mark (safeguards §4 step 4)", 
     );
     assert.equal((await held).permissionDecision, "deny");
     assert.equal(q.closed, false);
-  });
-
-  it("a coding session has no variant: marked, it keeps its process and its tools", async () => {
-    const { h, q, sid } = await codingStarted();
-    await readPage(q);
-    assert.equal(getSession(h.db, sid)?.outsideContent, true);
-    assert.equal((await q.pre("Read", { file_path: "/etc/hosts" }, "r1")).permissionDecision, "allow");
-    await settle();
-    assert.equal(q.closed, false);
-    assert.equal(h.sdk.queries.length, 1);
-    q.emit(success());
   });
 });
 

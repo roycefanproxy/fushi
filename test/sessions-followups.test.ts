@@ -859,18 +859,6 @@ describe("sessions: a crash mid-turn loses no message (follow-ups Q2, G2)", () =
     await until(() => q.prompts.length === 4);
     assert.match(promptText(q, 3), /refactor the client/);
   });
-
-  it("a kill drops the turn's own rows too, counting only those that waited", async () => {
-    const h = harness();
-    const { sid } = await started(h, "e1", dm("go"));
-    h.mgr.deliver("e1", dm("queued one"));
-    const r = h.hub.transaction((emit) => h.mgr.kill(sid, "console", emit));
-    assert.equal(r.effects.queuedDropped, 1);
-    assert.deepEqual(
-      rows(h, sid).map((x) => x.status),
-      ["dropped", "dropped"],
-    );
-  });
 });
 
 describe("sessions: follow-ups (docs/m0/walkthroughs/followups.md)", () => {

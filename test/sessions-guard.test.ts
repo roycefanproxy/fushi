@@ -8,13 +8,13 @@ import { basename, dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import type { EventMessage } from "../protocol/v1.ts";
 import { APPROVAL_TTL_MS } from "../src/core/approvals/index.ts";
-import type { ResolvedRepo } from "../src/core/config/schema.ts";
+import { PersonaConfig, type ResolvedRepo } from "../src/core/config/schema.ts";
 import { getSession } from "../src/core/registry/index.ts";
 import { expandPaths, fileToolRules, realPathOf } from "../src/core/sessions/fspaths.ts";
 import { FLOOR_REASON, Guard, NO_PROCESS } from "../src/core/sessions/index.ts";
-import { claudeToolHooks, GUARD_TIMEOUT_S } from "../src/runtimes/claude/index.ts";
-import { settle } from "./support/clock.ts";
+import { claudeToolHooks, GUARD_TIMEOUT_S, sessionEnv } from "../src/runtimes/claude/index.ts";
 import { init, success, until } from "./support/fake-sdk.ts";
+import { LARK_NEVER } from "./support/modules.ts";
 import { NO_REAL_SANDBOX } from "./support/sandbox.ts";
 import {
   AT,
@@ -406,42 +406,6 @@ describe("sessions: profiles", () => {
       "exactly the input the card showed",
     );
   });
-
-  it("an aggregate manifest tool's result leaves an owner session clean: no narrowing, no restart (safeguards §10)", async () => {
-    const manifest = `tools:
-  - name: acme_stats
-    description: Query a metric.
-    args:
-      metric: { type: string, maxLen: 100 }
-    command: [echo, "{metric}"]
-    timeoutMs: 1000
-    cap: { bytes: 1000, lines: 10 }
-    dataClass: aggregate
-    profiles: [owner]
-`;
-    const h = harness({ manifest });
-    const { q, sid } = await started(h, "e1", dm("p99?"));
-    assert.equal(
-      (await q.pre("mcp__fushi__acme_stats", { metric: "p99" }, "m1")).permissionDecision,
-      "allow",
-    );
-    await q.hook("PostToolUse", {
-      tool_name: "mcp__fushi__acme_stats",
-      tool_input: { metric: "p99" },
-      tool_use_id: "m1",
-      tool_response: "p99 412ms",
-    });
-    assert.equal(getSession(h.db, sid)?.outsideContent, false);
-    assert.deepEqual(getSession(h.db, sid)?.outsideSources, []);
-    // The next call runs in the same process: network and grants kept, no tainted restart.
-    assert.equal(
-      (await q.pre("mcp__fushi__acme_stats", { metric: "p50" }, "m2")).permissionDecision,
-      "allow",
-    );
-    await settle(5);
-    assert.deepEqual(q.flagSettings, [], "the sandbox isn't narrowed");
-    assert.equal(h.sdk.queries.length, 1, "no restart into the tainted owner");
-  });
 });
 
 describe("sessions: one filesystem list for Bash and the file tools (T7)", () => {
@@ -541,12 +505,90 @@ describe("sessions: the Bash time limit per profile (T10)", () => {
     assert.equal(group.options.env?.BASH_MAX_TIMEOUT_MS, undefined, "group sessions have no Bash");
   });
 
-  it("the defaults: owner 120 s, coding 600 s", async () => {
+  it("the guard caps every Bash call's timeout at the limit, background commands included", async () => {
     const h = harness();
-    const { q } = await started(h, "e1", dm("hi"));
-    assert.equal(q.options.env?.BASH_MAX_TIMEOUT_MS, "120000");
-    const d = await q.pre("Bash", { command: "ls", run_in_background: true }, "b1");
-    assert.equal((d.updatedInput as { timeout: number }).timeout, 120_000);
+    const guard = claudeToolHooks(
+      new Guard({
+        session: { sessionId: "s1", chatId: DM, profile: "owner", outside: () => false },
+        allowed: new Set(["Bash", "Read"]),
+        risk: () => ({
+          home: "/Users/owner",
+          cwd: "/Users/owner/fushi/personas/fushi",
+          scratch: "/Users/owner/fushi/personas/fushi/sessions/s1/tmp",
+          fushiHome: "/Users/owner/fushi",
+          branchPrefix: "fushi/",
+          internalHosts: ["corp.example"],
+        }),
+        approvals: h.approvals,
+        audit: h.audit,
+        bashTimeoutMs: 60_000,
+        waiting: () => {},
+        resumed: () => {},
+      }),
+    );
+    const pre = async (tool: string, input: Record<string, unknown>, id: string) => {
+      const out = (await guard.preToolUse(
+        {
+          hook_event_name: "PreToolUse",
+          tool_name: tool,
+          tool_input: input,
+          tool_use_id: id,
+          session_id: "x",
+          transcript_path: "x",
+          cwd: "/",
+        },
+        id,
+        { signal: new AbortController().signal },
+      )) as { hookSpecificOutput: { permissionDecision: string; updatedInput?: Record<string, unknown> } };
+      return out.hookSpecificOutput;
+    };
+    const cases: Array<[Record<string, unknown>, number]> = [
+      [{ command: "ls" }, 60_000],
+      [{ command: "sleep 5", timeout: 10_000 }, 10_000],
+      [{ command: "pnpm test", timeout: 600_000 }, 60_000],
+      [{ command: "make", run_in_background: true }, 60_000],
+      [{ command: "x", timeout: "lots" }, 60_000],
+      [{ command: "x", timeout: -1 }, 60_000],
+    ];
+    for (const [i, [input, want]] of cases.entries()) {
+      const out = await pre("Bash", input, `b${i}`);
+      assert.equal(out.permissionDecision, "allow");
+      const effective = out.updatedInput ?? input;
+      assert.equal(effective.timeout, want, JSON.stringify(input));
+      // The backstop allows the call with the input the model sent or the capped one, and runs the capped one.
+      const back = await guard.canUseTool("Bash", input, {
+        toolUseID: `b${i}`,
+        signal: new AbortController().signal,
+      } as never);
+      assert.equal(back?.behavior, "allow");
+      assert.equal((back as { updatedInput: Record<string, unknown> }).updatedInput.timeout, want);
+    }
+    // Other tools are left alone.
+    const read = await pre("Read", { file_path: "/tmp/x" }, "r1");
+    assert.equal(read.updatedInput, undefined);
+  });
+
+  it("Claude Code gets the same limit (BASH_DEFAULT_TIMEOUT_MS, BASH_MAX_TIMEOUT_MS); per profile, owner 120 s and coding 600 s", () => {
+    assert.deepEqual(PersonaConfig.parse({}).sessions.bashTimeoutSeconds, { owner: 120, coding: 600 });
+    assert.deepEqual(
+      PersonaConfig.parse({ sessions: { bashTimeoutSeconds: { owner: 30 } } }).sessions.bashTimeoutSeconds,
+      { owner: 30, coding: 600 },
+    );
+    assert.throws(() => PersonaConfig.parse({ sessions: { bashTimeoutSeconds: { owner: 4 } } }));
+    assert.throws(() => PersonaConfig.parse({ sessions: { bashTimeoutSeconds: { coding: 3601 } } }));
+    // Group sessions have no Bash; the old single number is gone.
+    assert.throws(() => PersonaConfig.parse({ sessions: { bashTimeoutSeconds: { group: 60 } } }));
+    assert.throws(() => PersonaConfig.parse({ sessions: { bashTimeoutSeconds: 60 } }));
+    const env = sessionEnv({
+      profile: "owner",
+      outside: false,
+      secrets: new Map(),
+      never: LARK_NEVER,
+      claudeConfigDir: "/x/claude",
+      bashTimeoutMs: 90_000,
+      baseEnv: { PATH: "/usr/bin", HOME: "/x" },
+    });
+    assert.deepEqual([env.BASH_DEFAULT_TIMEOUT_MS, env.BASH_MAX_TIMEOUT_MS], ["90000", "90000"]);
   });
 });
 

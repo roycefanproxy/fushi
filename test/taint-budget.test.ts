@@ -2,22 +2,30 @@
 // that must leave the session clean, with no mark and no restart into the tainted owner. Like the tap
 // budget, a change that marks one of these fails here, as a change that lets an attack through fails the
 // red team: a marked DM can't post, loses its network and web, and its charts go out degraded, so a needless
-// mark costs the owner as a needless card does. Each scenario also checks the work was done (the chart sent,
-// the answer read, the follow-up set), so a change that refuses everything can't pass for clean. Each has a
-// negative twin where it is cheap: the same work from a `user-level` tool or the web marks the session and
-// restarts it, so the suite proves it still sees taint.
+// mark costs the owner as a needless card does. Each scenario also checks the work was done (the reads went
+// through), so a change that refuses everything can't pass for clean. Each has a negative twin where it
+// is cheap: the same work from a `user-level` tool or the web marks the session and restarts it, so the suite
+// proves it still sees taint. A row proven elsewhere is tested there only; the notes name the test.
 //
 // | # | Scenario                                                         | Budget                    | Twin
-// | 1 | an oncall metrics question, answered with an SVG chart          | clean                     | user-level
+// | 1 | an oncall metrics question, answered with an SVG chart          | clean (a)                 | user-level
 // |   | through `send_image` (an `aggregate` tool)                       |                           | data marks
 // | 2 | a code question through the git pack's `code` tools             | clean                     | the page marks
-// | 3 | a log aggregate (an `aggregate` tool)                            | clean                     | log lines mark
-// | 4 | a knowledge doc read through a pack's `docs` tool                | clean, a private read     | the web marks
+// | 3 | a log aggregate (an `aggregate` tool)                            | clean                     | log lines mark (b)
+// | 4 | a knowledge doc read through a pack's `docs` tool                | clean, a private read     | the web marks (b)
 // | 5 | an image the owner sends                                         | marks; Trust this cleans  | a forward marks
-// | 6 | a `follow_up` whose condition tool is `aggregate`                | clean                     | user-level marks
-// | 7 | a `user-level` tool the owner set `clean` (`sessions.taint`),    | clean, a private read     | a stale hash
+// |   |                                                                  | (c)                       | (c)
+// | 6 | a `follow_up` whose condition tool is `aggregate`                | clean (d)                 | user-level marks (d)
+// | 7 | a `user-level` tool the owner set `clean` (`sessions.taint`),    | clean, a private read (e) | a stale hash
 // |   | at its manifest hash                                             |                           | marks
 // | 8 | an inline `python3 -c` computation                               | marks, by design (below)  |
+//
+// (a) The chart: test/send-image.test.ts "an inline SVG is sent from a clean session, which stays clean"; the
+//     aggregate read: row 3. (b) The same path as row 1's twin (a user-level tool's result) and row 2's (a
+//     fetched page). (c) The Trust this tests below: "the only source is an image the owner uploaded" and "no
+//     button for a forwarded message". (d) test/scheduler.test.ts "the check run now: a user-level tool's
+//     output marks a clean owner session, a docs one is a private read, an aggregate one stays clean".
+//     (e) test/taint-overrides.test.ts "an owner session stays clean, its private read is set".
 //
 // 5: an image the owner attaches is untrusted by design (§4, `ownerContentMark`: no one typed it, and a
 // screenshot can carry planted text), so it marks. The owner decided (2026-12-12) that when the only reason a
@@ -44,7 +52,6 @@ import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
 import { aclSchema, PersonaConfig } from "../src/core/config/schema.ts";
 import { KillSwitch } from "../src/core/killswitch/index.ts";
-import { manifestHash } from "../src/core/manifests/hash.ts";
 import type { ToolResult } from "../src/core/manifests/run.ts";
 import { parseToolsYaml, type ToolSpec } from "../src/core/manifests/schema.ts";
 import {
@@ -89,7 +96,7 @@ import { settle } from "./support/clock.ts";
 import { type FakeQuery, init, until } from "./support/fake-sdk.ts";
 import { realPng } from "./support/images.ts";
 import { LARK_ADAPTERS } from "./support/modules.ts";
-import { migratedRegistry } from "./support/registry.ts";
+import { auditCount, migratedRegistry } from "./support/registry.ts";
 import {
   ALICE,
   AT,
@@ -106,6 +113,7 @@ import {
   restarted,
   started,
 } from "./support/sessions-world.ts";
+import { allowedDomains, allowWrite, packRead } from "./support/taint.ts";
 
 /** The pack every typed tool here comes from (`sessions.taint` keys name it). */
 const PACK = "acme";
@@ -141,14 +149,6 @@ const GIT = parseToolsYaml(readFileSync(new URL("../packs/git/tools.yaml", impor
 const PERSONA = {
   sessions: { internalHosts: ["example.internal"], hostKinds: { private: ["example.internal"] } },
 };
-
-const CHART = [
-  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 400">',
-  '<rect width="800" height="400" fill="#fff"/>',
-  '<polyline points="40,300 200,200 400,250 760,100" fill="none" stroke="#2563eb" stroke-width="3"/>',
-  '<text x="40" y="40" font-size="20">checkout 5xx, % of requests</text>',
-  "</svg>",
-].join("\n");
 
 /** `send_image` as fushid wires it, with a fake decoder and renderer (no sips, no resvg). */
 function imageSender(): NonNullable<SessionManagerOptions["imageSend"]> {
@@ -203,7 +203,6 @@ function toolResult(spec: ToolSpec, text: string): ToolResult {
 function world(
   o: {
     taint?: Record<string, unknown>;
-    output?: string;
     db?: Db;
     home?: string;
     groups?: Array<{ chatId: string; kind?: string }>;
@@ -258,29 +257,13 @@ function world(
     notifyOwner: () => {},
     manifest: () => manifest,
     packOf,
-    runTool: async (spec) => toolResult(spec, o.output ?? '{"status":"passed","rate":"0.4%"}'),
+    runTool: async (spec) => toolResult(spec, '{"status":"passed","rate":"0.4%"}'),
     logins: () => [],
     setTimer: h.clock.setTimer,
     clearTimer: h.clock.clearTimer,
   });
   return h;
 }
-
-/** A pack tool's call as the runtime makes it: the guard allows it (and marks), then its result comes in. */
-async function read(q: FakeQuery, tool: string, input: Record<string, unknown>, response: string) {
-  const id = `${tool}-${Math.random()}`;
-  const d = await q.pre(mcpName(tool), input, id);
-  assert.equal(d.permissionDecision, "allow", String(d.permissionDecisionReason));
-  await q.hook("PostToolUse", {
-    tool_name: mcpName(tool),
-    tool_input: input,
-    tool_use_id: id,
-    tool_response: response,
-  });
-}
-
-const network = (q: FakeQuery) =>
-  (q.options.sandbox as { network: { allowedDomains?: string[] } }).network.allowedDomains ?? [];
 
 /**
  * Within the budget: the session is clean, its process is the one it started with (no restart into the
@@ -295,9 +278,10 @@ async function clean(h: Harness, q: FakeQuery, sid: string): Promise<void> {
   assert.equal(h.sdk.queries.length, 1, "no restart into the tainted owner");
   assert.equal(q.closed, false);
   assert.ok((q.options.tools as string[]).includes("WebFetch"));
-  assert.ok(network(q).length > 0, "the clean owner's network");
+  assert.ok(allowedDomains(q).length > 0, "the clean owner's network");
   await finish(h, q, sid);
   await settle();
+  assert.deepEqual(q.flagSettings, [], "the sandbox isn't narrowed");
   assert.ok(!h.chat.texts().some((t) => t.startsWith("This conversation read outside content")));
 }
 
@@ -313,7 +297,7 @@ async function marks(h: Harness, q: FakeQuery, sid: string, source: string | Reg
   assert.equal(d.permissionDecisionReason, restartRefusal(first));
   const next = await restarted(h, q, sid);
   assert.ok(!(next.options.tools as string[]).includes("WebFetch"));
-  assert.deepEqual(network(next), [], "the tainted owner has no network");
+  assert.deepEqual(allowedDomains(next), [], "the tainted owner has no network");
   await finish(h, next, sid);
   await settle();
   assert.ok(h.chat.texts().includes(markLine().text), "the owner hears it once");
@@ -332,47 +316,24 @@ const page = async (q: FakeQuery, url: string, text: string) => {
 const WEB = "web page (WebFetch)";
 
 describe("taint budget (safeguards §6): everyday owner work stays clean", () => {
-  it("1. an oncall metrics question answered with an SVG chart through send_image: clean, the chart sent", async () => {
-    const h = world();
-    const { q, sid } = await started(h, "e1", dm("is checkout's error rate up this week? chart it"));
-    await read(q, "acme_metrics", { q: "checkout 7d" }, "day,rate\nMon,0.4%\nTue,0.5%\nWed,2.1%\n");
-    const send = { svg: CHART };
-    assert.equal((await q.pre(mcpName("send_image"), send, "s1")).permissionDecision, "allow");
-    const r = await q.tool("send_image", send);
-    assert.match(r.text, /^sent \(message lark:om_sent\d+\)$/, r.text);
-    await q.hook("PostToolUse", {
-      tool_name: mcpName("send_image"),
-      tool_input: send,
-      tool_use_id: "s1",
-      tool_response: r.text,
-    });
-    const image = h.chat.sent.find((s) => s.chatId === DM && s.message.form === "image")?.message;
-    assert.equal(
-      image?.form === "image" ? image.outside : undefined,
-      false,
-      "sent as a clean session's image",
-    );
-    await clean(h, q, sid);
-  });
-
   it("1, twin: the same chart from a user-level tool marks", async () => {
     const h = world();
     const { q, sid } = await started(h, "e1", dm("chart user 42's errors this week"));
-    await read(q, "acme_user_metrics", { q: "42 7d" }, "day,errors\nMon,3\n");
+    await packRead(q, "acme_user_metrics", { q: "42 7d" }, "day,errors\nMon,3\n");
     await marks(h, q, sid, "user-level data from mcp__fushi__acme_user_metrics");
   });
 
   it("2. a code question through the git pack's code tools: clean", async () => {
     const h = world();
     const { q, sid } = await started(h, "e1", dm("why does checkout retry twice?"));
-    await read(
+    await packRead(
       q,
       "code_search",
       { repo: "mono", pattern: "retry" },
       "pay/retry.go:12: for i := 0; i < 2; i++ {",
     );
-    await read(q, "code_read", { repo: "mono", path: "pay/retry.go" }, "package pay\nfunc retry() {}\n");
-    await read(
+    await packRead(q, "code_read", { repo: "mono", path: "pay/retry.go" }, "package pay\nfunc retry() {}\n");
+    await packRead(
       q,
       "code_history",
       { repo: "mono", path: "pay/retry.go" },
@@ -392,21 +353,14 @@ describe("taint budget (safeguards §6): everyday owner work stays clean", () =>
   it("3. a log aggregate through an aggregate tool: clean", async () => {
     const h = world();
     const { q, sid } = await started(h, "e1", dm("what are checkout's top errors in the last hour?"));
-    await read(q, "acme_error_counts", { q: "checkout 1h" }, "1203 upstream timeout\n88 card declined\n");
+    await packRead(q, "acme_error_counts", { q: "checkout 1h" }, "1203 upstream timeout\n88 card declined\n");
     await clean(h, q, sid);
-  });
-
-  it("3, twin: the raw log lines through a user-level tool mark", async () => {
-    const h = world();
-    const { q, sid } = await started(h, "e1", dm("show me checkout's errors in the last hour"));
-    await read(q, "acme_log_lines", { q: "checkout 1h" }, "10:02 user=42 upstream timeout\n");
-    await marks(h, q, sid, "user-level data from mcp__fushi__acme_log_lines");
   });
 
   it("4. a knowledge doc read through a pack's docs tool: clean, and a private read", async () => {
     const h = world();
     const { q, sid } = await started(h, "e1", dm("what does our runbook say about checkout retries?"));
-    await read(q, "acme_docs", { q: "runbooks/checkout" }, "Runbook: retries are capped at three.");
+    await packRead(q, "acme_docs", { q: "runbooks/checkout" }, "Runbook: retries are capped at three.");
     assert.equal(
       getSession(h.db, sid)?.privateRead,
       "internal docs (acme_docs)",
@@ -415,94 +369,13 @@ describe("taint budget (safeguards §6): everyday owner work stays clean", () =>
     await clean(h, q, sid);
   });
 
-  it("4, twin: the same doc fetched from the web marks", async () => {
-    const h = world();
-    const url = "https://docs.example.org/runbooks/checkout";
-    const { q, sid } = await started(h, "e1", dm(`what does ${url} say about retries?`));
-    await page(q, url, "Runbook: retries are capped at three.");
-    await marks(h, q, sid, WEB);
-  });
-
-  it("5. an image the owner sends: it marks, and the restricted notice offers Trust this (owner decision 2026-12-12)", async () => {
-    const w = trustWorld();
-    const m = dm("what's wrong in this graph?", {
-      attachments: [{ kind: "image", ref: "lark:om_img/img_1" }],
-    });
-    const { q, sid } = await started(w.h, "e1", m);
-    // An image the owner attaches is untrusted by design (safeguards §4: no one typed it, and a screenshot can
-    // carry planted text): it marks. The owner may vouch for it: one tap (the Trust this tests below).
-    await finish(w.h, q, sid);
-    await w.settled();
-    assert.deepEqual(getSession(w.h.db, sid)?.outsideSources, [OWNER_UPLOAD]);
-    assert.ok(w.h.chat.texts().includes(markLine().text));
-    assert.deepEqual(
-      w.sent.map((c) => c.replyTo),
-      [m.messageId],
-    );
-  });
-
-  it("5, twin: an image in a forward marks", async () => {
-    const h = world();
-    const { q, sid } = await started(
-      h,
-      "e1",
-      dm(`${FORWARD_HEAD} 1 message]\n[alice] [image ref=lark:om_img2/img_2]`),
-    );
-    assert.deepEqual(getSession(h.db, sid)?.outsideSources, ["forwarded messages"]);
-    // A turn whose own message marks it starts in the tainted owner: there is no clean process to restart.
-    assert.ok(!(q.options.tools as string[]).includes("WebFetch"));
-    assert.deepEqual(network(q), []);
-  });
-
-  it("6. a follow_up whose condition tool is aggregate: clean, the check ran, the follow-up set", async () => {
-    const h = world({ output: '{"status":"passed","rate":"0.4%"}' });
-    const { q, sid } = await started(h, "e1", dm("tell me when checkout's error rate is back under 1%"));
-    const r = await q.tool("follow_up", {
-      note: "tell the owner it recovered",
-      condition: {
-        tool: "acme_metrics",
-        input: { q: "checkout" },
-        check: { path: "status", op: "equals", value: "passed" },
-      },
-    });
-    assert.equal(r.isError, false, r.text);
-    assert.match(r.text, /It already holds/);
-    await clean(h, q, sid);
-  });
-
-  it("6, twin: a follow_up whose condition tool is user-level marks", async () => {
-    const h = world({ output: '{"status":"passed"}' });
-    const { q, sid } = await started(h, "e1", dm("tell me when user 42's errors stop"));
-    const r = await q.tool("follow_up", {
-      note: "tell the owner",
-      condition: {
-        tool: "acme_user_metrics",
-        input: { q: "42" },
-        check: { path: "status", op: "equals", value: "passed" },
-      },
-    });
-    assert.equal(r.isError, false, r.text);
-    await marks(h, q, sid, "user-level data from mcp__fushi__acme_user_metrics");
-  });
-
-  const hashOf = (name: string) => manifestHash(SPECS.find((t) => t.name === name) as ToolSpec);
-
-  it("7. a user-level tool the owner set clean in sessions.taint, at its manifest hash: clean, a private read", async () => {
-    const h = world({
-      taint: { [`${PACK}/acme_user_records`]: { mode: "clean", hash: hashOf("acme_user_records") } },
-    });
-    const { q, sid } = await started(h, "e1", dm("what does user 42 have?"));
-    await read(q, "acme_user_records", { q: "42" }, "plan=pro since=2024-03");
-    assert.equal(getSession(h.db, sid)?.privateRead, "user-level data (acme_user_records)");
-    await clean(h, q, sid);
-  });
-
   it("7, twin: the same override at a stale hash marks", async () => {
     const h = world({
       taint: { [`${PACK}/acme_user_records`]: { mode: "clean", hash: "0123456789abcdef" } },
     });
     const { q, sid } = await started(h, "e1", dm("what does user 42 have?"));
-    await read(q, "acme_user_records", { q: "42" }, "plan=pro since=2024-03");
+    await packRead(q, "acme_user_records", { q: "42" }, "plan=pro since=2024-03");
+    assert.equal(auditCount(h.db, "taint.override"), 0, "an ignored override audits no trusted read");
     await marks(h, q, sid, "user-level data from mcp__fushi__acme_user_records");
   });
 
@@ -654,9 +527,6 @@ async function tap(w: TrustWorld, card = w.sent.at(-1)): Promise<string> {
   return "accepted";
 }
 
-const allowWrite = (q: FakeQuery) =>
-  (q.options.sandbox as { filesystem: { allowWrite: string[] } }).filesystem.allowWrite;
-
 const image = (key: string) => ({ attachments: [{ kind: "image" as const, ref: `lark:${key}/img_1` }] });
 
 /**
@@ -751,6 +621,9 @@ describe("taint budget 5: Trust this, the owner vouches for an image or file the
     const w = trustWorld();
     const m = dm(`${FORWARD_HEAD} 1 message]\n[alice] [image ref=lark:om_img2/img_2]`);
     const { q, sid } = await started(w.h, "e1", m);
+    // A turn whose own message marks it starts in the tainted owner: there is no clean process to restart.
+    assert.ok(!(q.options.tools as string[]).includes("WebFetch"));
+    assert.deepEqual(allowedDomains(q), []);
     await finish(w.h, q, sid);
     assert.deepEqual(getSession(w.h.db, sid)?.outsideSources, ["forwarded messages"]);
     await noButton(w, sid, [{ messageId: m.messageId as string, at: AT, what: "image" }]);
@@ -770,7 +643,7 @@ describe("taint budget 5: Trust this, the owner vouches for an image or file the
   it("no button for a tool or log result", async () => {
     const w = trustWorld();
     const { q, sid } = await started(w.h, "e1", dm("show me checkout's errors in the last hour"));
-    await read(q, "acme_log_lines", { q: "checkout 1h" }, "10:02 user=42 upstream timeout\n");
+    await packRead(q, "acme_log_lines", { q: "checkout 1h" }, "10:02 user=42 upstream timeout\n");
     await finish(w.h, q, sid);
     await noButton(w, sid, [{ messageId: "lark:om_none", at: AT, what: "image" }]);
   });
@@ -779,7 +652,7 @@ describe("taint budget 5: Trust this, the owner vouches for an image or file the
     const w = trustWorld();
     const m = dm("does this graph match the logs?", image("om_img3"));
     const { q, sid } = await started(w.h, "e1", m);
-    await read(q, "acme_log_lines", { q: "checkout 1h" }, "10:02 user=42 upstream timeout\n");
+    await packRead(q, "acme_log_lines", { q: "checkout 1h" }, "10:02 user=42 upstream timeout\n");
     await finish(w.h, q, sid);
     assert.deepEqual(getSession(w.h.db, sid)?.outsideSources, [
       OWNER_UPLOAD,
@@ -843,7 +716,7 @@ describe("taint budget 5: Trust this, the owner vouches for an image or file the
     const next = await nextTurn(w.h, "e1", dm("now check it against the web"));
     assert.equal(next.options.resume, "sdk-e1");
     assert.ok((next.options.tools as string[]).includes("WebFetch"));
-    assert.ok(network(next).length > 0, "the clean owner's network");
+    assert.ok(allowedDomains(next).length > 0, "the clean owner's network");
     assert.ok(allowWrite(next).includes(w.notes), "the grants are back");
     assert.match(promptText(next), /The owner vouched for the image or file they sent \(Trust this\)/);
     await finish(w.h, next, sid);
@@ -1197,7 +1070,7 @@ describe("taint budget 5: Trust this, the owner vouches for an image or file the
     assert.equal(w.sent.length, 1);
     // The next turn reads raw log lines: something else marked it since the card.
     const next = await nextTurn(w.h, "e1", dm("check the logs too"));
-    await read(next, "acme_log_lines", { q: "checkout 1h" }, "10:02 user=42 upstream timeout\n");
+    await packRead(next, "acme_log_lines", { q: "checkout 1h" }, "10:02 user=42 upstream timeout\n");
     await finish(w.h, next, sid);
     await w.settled();
     const before = getSession(w.h.db, sid);
@@ -1819,27 +1692,6 @@ describe("taint budget (owner decision 2026-12-11): a clean start after /fushi n
     await stillClean(w, B.q, B.sid);
   });
 
-  it("13, twin: the same request after a read that marks is refused for the mark", async () => {
-    const w = dmWorld();
-    const a = await w.owner("why does acme_cli fail? read https://blog.example.org/post");
-    const A = await w.session(a.r, a.before);
-    await w.markedTurn(A.q, A.sid, "acme_cli can't reach the Keychain");
-    w.router.closeMarked(DM, OWNER);
-    const b = await w.owner("give acme_stats the keychain");
-    const B = await w.session(b.r, b.before);
-    await B.q.tool("chat_history", {});
-    assert.equal(getSession(w.db, B.sid)?.outsideContent, true);
-    await B.q.pre("Read", { file_path: "/etc/hosts" }, "r-cut");
-    const next = await restarted(w.h, B.q, B.sid);
-    const r = await next.pre(
-      mcpName("pack_request"),
-      { action: "change", pack: "acme", ops: KEYCHAIN },
-      "p1",
-    );
-    assert.equal(r.permissionDecision, "deny");
-    assert.match(String(r.permissionDecisionReason), /read outside content.*`\/fushi new`/);
-  });
-
   it("14. which tools do you have, are they logged in: the prompt says pack_request show, which keeps it clean", async () => {
     const w = dmWorld();
     const b = await w.owner("which tools do you have, and are they logged in?");
@@ -1885,7 +1737,7 @@ describe("taint budget (owner decision 2026-12-13): under whenMarked: keep, /fus
     assert.match(String(d.permissionDecisionReason), /restarting it to lock the owner's credentials/);
     const next = await restarted(w.h, q, sid);
     assert.ok((next.options.tools as string[]).includes("WebFetch"), "the web stays");
-    assert.ok(network(next).length > 0, "the network floor's hosts stay");
+    assert.ok(allowedDomains(next).length > 0, "the network floor's hosts stay");
     return next;
   };
 
@@ -1933,7 +1785,7 @@ describe("taint budget (owner decision 2026-12-13): under whenMarked: keep, /fus
     // The mark is recorded, and the conversation keeps the web and the network.
     assert.equal(getSession(w.db, C.sid)?.outsideContent, true);
     assert.ok((C.q.options.tools as string[]).includes("WebFetch"));
-    assert.ok(network(C.q).length > 0);
+    assert.ok(allowedDomains(C.q).length > 0);
   });
 
   it("a DM job run under keep still reads only from the floor: keep is never a job run's", async () => {

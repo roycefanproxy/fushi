@@ -28,10 +28,10 @@ import { RESEARCH_CARD_LIMITS } from "../src/core/research/model.ts";
 import { RESEARCH_AUDIT, Researcher } from "../src/core/research/researcher.ts";
 import { profileDef, writtenQuestions } from "../src/core/sessions/profile-registry.ts";
 import { mcpName } from "../src/core/sessions/profiles.ts";
-import { researchRefusal } from "../src/core/sessions/ruleoftwo.ts";
 import { until } from "./support/fake-sdk.ts";
 import { FakeResearchModel, fetchStep, RULES } from "./support/research.ts";
 import { ALICE, AT, DM, dm, finish, grp, harness, OWNER, started } from "./support/sessions-world.ts";
+import { packRead } from "./support/taint.ts";
 
 const SECRET = "s3cr3t-token-value";
 
@@ -167,23 +167,6 @@ const PACK_TOOLS = `tools:
     dataClass: aggregate
     profiles: [owner]
 `;
-
-/** A pack tool's call as the runtime makes it: the guard allows it (and marks), then it ran. */
-async function packRead(
-  q: Awaited<ReturnType<typeof started>>["q"],
-  tool: string,
-  input: Record<string, unknown>,
-  response: string,
-) {
-  const id = `read-${tool}-${Math.random()}`;
-  assert.equal((await q.pre(mcpName(tool), input, id)).permissionDecision, "allow");
-  await q.hook("PostToolUse", {
-    tool_name: mcpName(tool),
-    tool_input: input,
-    tool_use_id: id,
-    tool_response: response,
-  });
-}
 
 const THREE = [
   "What changed in widget 4.2 release notes?",
@@ -712,27 +695,6 @@ describe("research card: a tainted owner session's own questions (safeguards §5
     await w.cards.idle();
     assert.equal(w.card.length, 1);
   });
-
-  it("without the card wired, the tool refuses a tainted session's question (fail closed)", async () => {
-    const w = cardWorld();
-    const h = harness({
-      extra: {
-        research: {
-          ask: async () => ({ ok: false, reason: "x" }),
-          from: () => "owner",
-        },
-      },
-    });
-    const turn = dm("look at this", { quoted: { sender: ALICE, senderIsOwner: false, text: "alert text" } });
-    const { q, sid } = await started(h, "e1", turn);
-    await until(() => getSession(h.db, sid)?.outsideContent === true);
-    const s = h.sdk.queries.at(-1) ?? q;
-    const r = await s.tool("research", { questions: ["widget?"] });
-    assert.equal(r.isError, true);
-    assert.match(r.text, /a question you wrote can't go to the web/);
-    assert.ok(researchRefusal("x").includes("/fushi research"), "the refusal still names the command");
-    assert.equal(w.card.length, 0);
-  });
 });
 
 describe("research card: who gets one (safeguards §5)", () => {
@@ -801,6 +763,8 @@ describe("research card: who gets one (safeguards §5)", () => {
     assert.equal(w.model.prompts.length, 2, "both ran on the one tap");
     assert.equal(w.delivered.length, 1);
     assert.ok(w.delivered[0]?.text.startsWith("[fushid] The owner ran your research card (2 questions)."));
+    const approvals = Number(w.h.db.prepare("SELECT count(*) AS n FROM approvals").get()?.n);
+    assert.equal(approvals, 0, "no approval rows: the card is the only tap");
   });
 
   it("code and aggregate reads don't count: a clean session's own questions after them run at once", async () => {

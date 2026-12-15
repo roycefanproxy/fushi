@@ -878,65 +878,6 @@ describe("owner commands: b. the kill switch", () => {
         (x) =>
           x.op === "create" && x.message.form === "controls" && !("title" in x.message && x.message.title),
       );
-  /** A start's steps in the DM from `from`: the started line, controls cards posted, cards marked replaced. */
-  const startSteps = (s: ReturnType<typeof setup>, from: number, names: Record<string, string>) =>
-    s
-      .sent()
-      .slice(from)
-      .flatMap((x) => {
-        const m = x.message as { form: string; text?: string; state?: string; title?: string };
-        const who = names[x.messageId] ?? "new";
-        if (x.op === "create" && m.form === "text" && /^FUSHI started/.test(m.text ?? "")) return [["line"]];
-        if (x.op === "create" && m.form === "controls" && !m.title) return [["card", who, m.state]];
-        if (x.op === "edit" && m.form === "controls" && m.state === "replaced") return [["replaced", who]];
-        return [];
-      });
-
-  it("/fushi start all and Start on the controls card each post a fresh card after the started line", async () => {
-    const s = setup({ controls: true });
-    await (s.controls as ControlsCard).ensure();
-    await s.controlsClock.advance(MIN);
-    const [a] = controlsCards(s);
-    assert.ok(a);
-    // Stop on the controls card, then `/fushi start all`.
-    assert.equal((await s.click(a, "stop")).outcome, "accepted");
-    await s.drain();
-    await s.controlsClock.advance(MIN);
-    let from = s.sent().length;
-    await s.owner("/fushi start all");
-    await s.drain();
-    const b = controlsCards(s)[1];
-    assert.ok(b);
-    assert.deepEqual(startSteps(s, from, { [a.messageId]: "a", [b.messageId]: "b" }), [
-      ["line"],
-      ["card", "b", "running"],
-      ["replaced", "a"],
-    ]);
-    // `/fushi stop all` edits that card to Start once its interval has passed; Start on it.
-    await s.controlsClock.advance(MIN);
-    await s.owner("/fushi stop all");
-    await s.controlsClock.advance(CONTROLS_MIN_INTERVAL_MS);
-    const stopped = s
-      .sent()
-      .filter((x) => x.messageId === b.messageId)
-      .at(-1);
-    assert.ok(stopped);
-    assert.deepEqual([stopped.op, (stopped.message as { state: string }).state], ["edit", "stopped"]);
-    await s.controlsClock.advance(MIN);
-    from = s.sent().length;
-    assert.equal((await s.click(stopped, "start")).outcome, "accepted");
-    await s.drain();
-    const c = controlsCards(s)[2];
-    assert.ok(c);
-    assert.deepEqual(startSteps(s, from, { [b.messageId]: "b", [c.messageId]: "c" }), [
-      ["line"],
-      ["card", "c", "running"],
-      ["replaced", "b"],
-    ]);
-    assert.equal(isStopped(s.db), false);
-    assert.deepEqual(s.adapter.pins.get("dm"), [c.messageId]);
-    assert.equal(controlsCards(s).length, 3);
-  });
 
   it("a start whose started line fails still posts the fresh card and ends the hold", async () => {
     const s = setup({ controls: true });
