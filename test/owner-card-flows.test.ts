@@ -11,13 +11,14 @@ import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { resolveOwnerCard, sendOwnerCard } from "../src/core/adapter/owner-card.ts";
 import { ApprovalDesk, Approvals } from "../src/core/approvals/index.ts";
 import { WriteGrants } from "../src/core/grants/index.ts";
 import { HostAccess } from "../src/core/network/index.ts";
 import { EventHub } from "../src/core/protocol/hub.ts";
 import { insertEpisode } from "../src/core/registry/index.ts";
 import { ManualClock, settle } from "./support/clock.ts";
-import { assertSnapshot, cardWorld, DM, OWNER } from "./support/owner-cards.ts";
+import { assertSnapshot, type CardWorld, cardWorld, DM, OWNER } from "./support/owner-cards.ts";
 
 describe("owner-card flows: host access", () => {
   it("sends, decides, ignores stale and unknown taps, re-checks the mark, and fails a card", async () => {
@@ -285,5 +286,122 @@ describe("owner-card flows: approval cards in the owner's DM", () => {
       notes,
       ...(w.state(["approvals"]) as object),
     });
+  });
+});
+
+describe("owner cards: a resolved card's buttons are dead at the intake", () => {
+  /** A research card sent through the helper; the feature behind it is a stub with no pending check. */
+  async function stubCard(w: CardWorld, refId: string) {
+    const r = await sendOwnerCard({
+      db: w.db,
+      owner: w.owner,
+      purpose: "research",
+      refId,
+      choices: ["run", "deny"],
+      now: () => w.clock.now,
+      render: (token) => ({
+        form: "approval",
+        title: `Card ${refId}`,
+        summary: "s",
+        action: "a",
+        reasons: [],
+        token,
+        buttons: [
+          { label: "Run all", choice: "run" },
+          { label: "No", choice: "deny" },
+        ],
+      }),
+    });
+    assert.ok(r.ok);
+    const card = w.liveCards().find((c) => c.message.token.refId === refId);
+    assert.ok(card);
+    return { card, sent: r.sent };
+  }
+  const clicks = (w: CardWorld) => {
+    const got: string[] = [];
+    // Acts on every tap it gets: only the intake can stop a stale one.
+    w.hooks.research = { click: (i) => void got.push(`${i.cardId}:${i.choice}`) };
+    return got;
+  };
+  const rejections = (w: CardWorld) =>
+    (
+      w.db
+        .prepare("SELECT reason FROM audit WHERE kind = 'chat.card_click' AND decision = 'rejected'")
+        .all() as Array<{ reason: string }>
+    ).map((r) => r.reason);
+
+  it("a tap on a superseded card's old buttons is stale at the intake: the feature never sees it", async () => {
+    const w = cardWorld();
+    const got = clicks(w);
+    await w.owner.send({ form: "text", text: "FUSHI is here." });
+    const { card, sent } = await stubCard(w, "rc_1");
+    // A newer card supersedes it: the old card is edited to its final line, buttons gone.
+    const next = await stubCard(w, "rc_2");
+    await resolveOwnerCard({
+      db: w.db,
+      out: w.out,
+      purpose: "research",
+      refId: "rc_1",
+      chatId: sent.chatId,
+      messageId: sent.messageId,
+      now: w.clock.now,
+      render: (token) => ({ ...card.message, token }),
+      resolved: "Replaced by a newer card",
+      outcome: "cancelled",
+      dmWith: OWNER,
+      log: w.log,
+    });
+    // A client still showing the old buttons taps one.
+    assert.equal(await w.tap(card, "run"), "rejected");
+    assert.deepEqual(got, [], "the feature got no tap");
+    assert.deepEqual(rejections(w), ["expired"]);
+    // A normal tap on the superseding card still works.
+    assert.equal(await w.tap(next.card, "run"), "accepted");
+    assert.deepEqual(got, ["rc_2:run"]);
+  });
+
+  it("its buttons are dead even when its final edit fails or throws; other cards' taps still go through", async () => {
+    const w = cardWorld();
+    const got = clicks(w);
+    await w.owner.send({ form: "text", text: "FUSHI is here." });
+    const refused = await stubCard(w, "rc_1");
+    const thrown = await stubCard(w, "rc_2");
+    const live = await stubCard(w, "rc_3");
+    w.adapter.failEdits.add(refused.sent.messageId);
+    await resolveOwnerCard({
+      db: w.db,
+      out: w.out,
+      purpose: "research",
+      refId: "rc_1",
+      chatId: refused.sent.chatId,
+      messageId: refused.sent.messageId,
+      now: w.clock.now,
+      render: (token) => ({ ...refused.card.message, token }),
+      resolved: "Expired",
+      outcome: "expired",
+      dmWith: OWNER,
+      log: w.log,
+    });
+    w.out.throwNextEdit = true;
+    await resolveOwnerCard({
+      db: w.db,
+      out: w.out,
+      purpose: "research",
+      refId: "rc_2",
+      chatId: thrown.sent.chatId,
+      messageId: thrown.sent.messageId,
+      now: w.clock.now,
+      render: (token) => ({ ...thrown.card.message, token }),
+      resolved: "Expired",
+      outcome: "expired",
+      dmWith: OWNER,
+      log: w.log,
+    });
+    assert.equal(await w.tap(refused.card, "deny"), "rejected");
+    assert.equal(await w.tap(thrown.card, "deny"), "rejected");
+    assert.deepEqual(got, []);
+    // Another card's tap still goes through.
+    assert.equal(await w.tap(live.card, "run"), "accepted");
+    assert.deepEqual(got, ["rc_3:run"]);
   });
 });

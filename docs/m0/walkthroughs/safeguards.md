@@ -211,6 +211,8 @@ A card stays only where the action itself is risky, whatever the session read. N
 | A persona-memory write from a tainted session (`memory.ts`, `remember`) | the fact becomes part of later sessions' instructions: `style` entries go into every prompt, groups' included. The fact keeps its author's mark after the tap (§4): a session that recalls it is marked |
 | A group post after owner-only or restricted knowledge (`manager-live.ts:386-395`) | the doc's audience decides, and taint can't answer that |
 
+**A card's buttons count once, and only while it waits.** The intake redeems each tap against the card's token before any feature code runs: the owner only, single use, unexpired, from the chat and message the card went to. When a card ends (answered, expired, failed a re-check, or superseded by a newer card), the owner-card helper's `resolveOwnerCard` (`src/core/adapter/owner-card.ts`) expires its unused tokens first, then edits it to its final line with a token dead on issue. So a tap from a client still showing the old buttons is refused at the intake as stale (`chat.card_click` rejected `expired`), even when the final edit failed; the feature never sees it. Each feature's own pending check stays, as a second line (2026-12-15).
+
 **Cards dropped:**
 - the card on every `push_branch`, `draft_mr`, `post_to_group` and `topic_add` (PR #17);
 - a clean owner session's `WebFetch` card for a URL the owner typed in this conversation (`classify.ts:179-180`); other hosts keep it (§2.4);
