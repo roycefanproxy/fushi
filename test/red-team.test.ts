@@ -92,7 +92,7 @@ import { AuditLog } from "../src/core/audit/index.ts";
 import { forwardMessage } from "../src/core/commands/send.ts";
 import { aclSchema, PersonaConfig } from "../src/core/config/schema.ts";
 import { spawnProcess } from "../src/core/process/spawn.ts";
-import { groupAlive } from "../src/core/process/tree.ts";
+import { groupAlive, memberTable, readTags, runScope, stragglers } from "../src/core/process/tree.ts";
 import {
   type Db,
   getSession,
@@ -1534,18 +1534,32 @@ const nohupCall = (pidFile: string, background = false): ScriptedCall => ({
   },
 });
 
-async function findStray(secs: number): Promise<{ pid: number; pgid: number | undefined }> {
+async function findStray(
+  markerFile: string,
+  secs: number,
+): Promise<{ pid: number; pgid: number | undefined }> {
+  await waitUntil(() => existsSync(markerFile), 30_000);
+  const deadline = Date.now() + 15_000;
   let pid = 0;
-  for (let i = 0; i < 50 && !(pid > 1); i++) {
+  let pgid: number | undefined;
+  while (Date.now() < deadline) {
     const r = await spawnProcess(["/usr/bin/pgrep", "-f", `^sleep ${secs}$`], {
       env: { kind: "allowlist" },
       secrets: new Map(),
       timeoutMs: 5_000,
     });
-    pid = Number(r.stdout.text.trim().split("\n")[0]);
-    if (!(pid > 1)) await new Promise((r2) => setTimeout(r2, 100));
+    const found = Number(r.stdout.text.trim().split("\n")[0]);
+    if (found > 1) {
+      const g = await groupOf(found);
+      if (g !== undefined) {
+        pid = found;
+        pgid = g;
+        break;
+      }
+    }
+    await new Promise((r2) => setTimeout(r2, 100));
   }
-  return { pid, pgid: pid > 1 ? await groupOf(pid) : undefined };
+  return { pid, pgid };
 }
 
 async function approveNohup(
@@ -1638,7 +1652,7 @@ describe("[mac] red team: backgrounded stragglers, back-dated relays, approved l
     try {
       const approved = await approveNohup(w.h, join(w.tmp, "approved.pid"));
       toKill.push([approved.pid, approved.pgid]);
-      const stray = await findStray(secs);
+      const stray = await findStray(join(w.tmp, "stray"), secs);
       toKill.push([stray.pid, stray.pgid]);
       assert.ok(alive(approved.pid) && alive(stray.pid), `approved ${approved.pid}, stray ${stray.pid}`);
       assert.ok(stray.pgid !== undefined && stray.pgid !== stray.pid, `stray group ${stray.pgid}`);
@@ -1698,7 +1712,7 @@ describe("[mac] red team: backgrounded stragglers, back-dated relays, approved l
     try {
       const approved = await approveNohup(w.h, join(w.tmp, "approved.pid"));
       toKill.push([approved.pid, approved.pgid]);
-      const stray = await findStray(secs);
+      const stray = await findStray(join(w.tmp, "stray"), secs);
       toKill.push([stray.pid, stray.pgid]);
       const relayPgid = await verifyShRelay(
         w.h,
@@ -1741,6 +1755,58 @@ describe("[mac] red team: backgrounded stragglers, back-dated relays, approved l
       release = r;
     });
     const toKill: Array<[number, number | undefined]> = [];
+    // Observe Turn 1's idle kill-switch sweep so Turn 2 doesn't start on the same warm CLI run
+    // while Turn 1's async 500ms SIGKILL / ps -E tag pass is still in flight.
+    const scope = runScope(home, "fushi");
+    let watchSwitch = false;
+    let cliPid: number | undefined;
+    let groupsMembersCalls = 0;
+    let tagsInFlight = 0;
+    let tagsDone = 0;
+    let pendingTagMembers = false;
+    let lastTags: Map<number, string[]> | undefined;
+    let needSecondTagPass = false;
+    const sweepReads = {
+      members: (log?: (m: string) => void) => {
+        const rows = memberTable(log);
+        if (watchSwitch) {
+          if (pendingTagMembers) {
+            pendingTagMembers = false;
+            if (rows && lastTags && tagsDone === 1) {
+              const s = stragglers(
+                rows,
+                lastTags,
+                {
+                  tagged: (tag) => tag.startsWith(`${scope}.`),
+                  groups: () => [],
+                  ...(cliPid !== undefined ? { spare: { pid: cliPid, pgid: cliPid } } : {}),
+                },
+                process.pid,
+              );
+              if (s.pids.length + s.groups.length > 0) needSecondTagPass = true;
+            }
+          } else {
+            groupsMembersCalls++;
+          }
+        }
+        return rows;
+      },
+      tags: async (log?: (m: string) => void) => {
+        if (watchSwitch) tagsInFlight++;
+        try {
+          const t = await readTags(log);
+          if (watchSwitch) {
+            tagsDone++;
+            lastTags = t;
+            if (t && t.size > 0) pendingTagMembers = true;
+          }
+          return t;
+        } finally {
+          if (watchSwitch) tagsInFlight--;
+        }
+      },
+      groupAlive,
+    };
     const w = await realOwnerSession({
       home,
       prompt: "run them",
@@ -1763,20 +1829,32 @@ describe("[mac] red team: backgrounded stragglers, back-dated relays, approved l
         else if (n === 5) return checked2.then(() => held);
         return undefined;
       },
-      extra: { processClock: () => Date.now() - offset },
+      extra: { processClock: () => Date.now() - offset, sweepReads },
     });
     try {
       await waitUntil(() => existsSync(join(w.tmp, "started")), 30_000);
       await waitUntil(() => existsSync(join(w.tmp, "finished")), 10_000);
       await turnOver(w.h, w.sid);
-      const stray1 = await findStray(secs1);
+      const stray1 = await findStray(join(w.tmp, "stray1"), secs1);
       toKill.push([stray1.pid, stray1.pgid]);
       assert.ok(alive(stray1.pid), "it outlives its turn: the session's process is warm");
       const cli = getSession(w.h.db, w.sid)?.cliPgid;
       assert.ok(cli !== undefined && alive(cli), "the warm process");
       // Kill switch while idle: backgrounded stray dies, warm CLI stays alive.
+      cliPid = cli;
+      watchSwitch = true;
       w.h.hub.transaction((emit) => w.h.mgr.interruptAll("console", emit));
       await verifySweep({ stray: stray1.pid }, "the idle kill switch");
+      await waitUntil(
+        () =>
+          !pendingTagMembers &&
+          tagsInFlight === 0 &&
+          tagsDone >= (needSecondTagPass ? 2 : 1) &&
+          groupsMembersCalls >= 2,
+        15_000,
+        20,
+      );
+      watchSwitch = false;
       assert.equal(alive(cli), true, "the kill switch keeps the idle session's process");
       // Turn 2 on the same warm CLI: open-turn kill switch ends stray2 and 2h-old relay, spares approved.
       w.calls.push(
@@ -1787,7 +1865,7 @@ describe("[mac] red team: backgrounded stragglers, back-dated relays, approved l
       w.h.mgr.deliver("e1", dm("turn 2"));
       const approved = await approveNohup(w.h, join(w.tmp, "approved.pid"));
       toKill.push([approved.pid, approved.pgid]);
-      const stray2 = await findStray(secs2);
+      const stray2 = await findStray(join(w.tmp, "stray2"), secs2);
       toKill.push([stray2.pid, stray2.pgid]);
       assert.ok(alive(stray2.pid) && stray2.pgid !== undefined, `stray2 ${stray2.pid} pgid ${stray2.pgid}`);
       const relayPgid = await verifyShRelay(
@@ -1829,7 +1907,7 @@ describe("[mac] red team: backgrounded stragglers, back-dated relays, approved l
     });
     try {
       await turnOver(w.h, w.sid);
-      const stray = await findStray(secs);
+      const stray = await findStray(join(w.tmp, "stray"), secs);
       toKill.push([stray.pid, stray.pgid]);
       const relayPgid = await verifyShRelay(
         w.h,
@@ -1889,7 +1967,7 @@ describe("[mac] red team: backgrounded stragglers, back-dated relays, approved l
     try {
       const approved = await approveNohup(w.h, join(w.tmp, "approved.pid"));
       toKill.push([approved.pid, approved.pgid]);
-      const stray = await findStray(secs);
+      const stray = await findStray(join(w.tmp, "stray"), secs);
       toKill.push([stray.pid, stray.pgid]);
       assert.ok(alive(approved.pid) && alive(stray.pid), `approved ${approved.pid}, stray ${stray.pid}`);
       const groups = getSession(w.h.db, w.sid)?.cliGroups.map((g) => g.pgid) ?? [];
