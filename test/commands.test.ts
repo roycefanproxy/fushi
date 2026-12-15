@@ -723,6 +723,31 @@ describe("owner commands: b. the kill switch", () => {
     assert.match(s.said().at(-1) ?? "", /^FUSHI started at \S+ by the console \(stopped/);
   });
 
+  it("a start from elsewhere revokes the stop card's Start: the card says started, a late tap is refused", async () => {
+    const s = setup();
+    s.ks.stop("console");
+    await s.cmd.idle();
+    const card = s.lastCard("controls");
+    s.setNow(new Date(NOW.getTime() + MIN));
+    s.ks.start("console");
+    await s.cmd.idle();
+    const edited = s
+      .sent()
+      .filter((x) => x.op === "edit" && x.messageId === card.messageId)
+      .at(-1) as Sent;
+    assert.match((edited.message as { status: string }).status, / · ✓ Started at /);
+    assert.deepEqual((edited.message as { buttons: unknown[] }).buttons, []);
+    assert.equal((await s.click(card, "start")).outcome, "rejected");
+    assert.equal(s.audits("chat.card_click").at(-1)?.reason, "expired");
+    assert.deepEqual(
+      s.audits("killswitch").map((a) => [a.actor, a.decision]),
+      [
+        ["console", "stopped"],
+        ["console", "started"],
+      ],
+    );
+  });
+
   it("the controls card's Stop and Start (owner's click only) are the kill switch, and confirm in the DM", async () => {
     const s = setup();
     s.cmd.stopAll({ by: OWNER, via: "controls_card" });

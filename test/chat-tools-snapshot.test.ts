@@ -8,10 +8,11 @@
 //   empty, refused with candidates, refused bare, throwing): the answer, the calls the tool made (with their
 //   arguments, and whether they were called on the options, on the topic tools or unbound), and what reached
 //   `toolFailed`.
+// Entries are keyed by the tool's name (with the first case that serves it, for a tool whose definition
+// differs between cases), never by a hash of its text, so a description edit is a one-entry diff.
 // A deliberate change to a tool rewrites the snapshot with `UPDATE_TOOL_SNAPSHOT=1` and is reviewed as one;
 // never regenerate it to make a refactor pass.
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -354,24 +355,49 @@ const CASES: ReadonlyArray<[string, Wiring]> = PROFILE_IDS.flatMap(
   ],
 );
 
-const hash = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex").slice(0, 8);
 /** JSON with `undefined` spelled out: an argument passed as undefined differs from one left out. */
 const json = (v: unknown) => JSON.stringify(v, (_k, x) => (x === undefined ? "<undefined>" : x));
+
+/** A served tool's definition: what the session sees of it. */
+const definitionOf = (t: ReturnType<typeof buildFushiServer>["tools"][number]) => ({
+  description: t.description,
+  inputSchema: z.toJSONSchema(z.object(t.inputSchema), { io: "input", unrepresentable: "any" }),
+  alwaysLoad: t.alwaysLoad,
+});
+
+/**
+ * Each definition's key: the tool's name, or, for a tool served with different definitions in different
+ * cases (`reply` per profile, say), its name and the first case that serves each one. No hash of the text: a
+ * description edit changes that entry's value, never a key.
+ */
+function definitionKeys(): (name: string, def: unknown) => string {
+  const variants = new Map<string, Array<{ json: string; label: string }>>();
+  for (const [label, wiring] of CASES)
+    for (const t of buildFushiServer(options(wiring, "ok", [], [])).tools) {
+      const json = JSON.stringify(definitionOf(t));
+      const seen = variants.get(t.name) ?? [];
+      if (!seen.some((v) => v.json === json)) seen.push({ json, label });
+      variants.set(t.name, seen);
+    }
+  return (name, def) => {
+    const seen = variants.get(name) ?? [];
+    if (seen.length <= 1) return name;
+    const json = JSON.stringify(def);
+    return `${name} (${seen.find((v) => v.json === json)?.label ?? "?"})`;
+  };
+}
 
 async function snapshot(): Promise<string> {
   const definitions: Record<string, unknown> = {};
   const cases: Record<string, unknown> = {};
   const answers: string[] = [];
   const seen = new Set<string>();
+  const keyOf = definitionKeys();
   for (const [label, wiring] of CASES) {
     const server = buildFushiServer(options(wiring, "ok", [], []));
     const keys = server.tools.map((t) => {
-      const def = {
-        description: t.description,
-        inputSchema: z.toJSONSchema(z.object(t.inputSchema), { io: "input", unrepresentable: "any" }),
-        alwaysLoad: t.alwaysLoad,
-      };
-      const key = `${t.name}#${hash(def)}`;
+      const def = definitionOf(t);
+      const key = keyOf(t.name, def);
       definitions[key] ??= def;
       return key;
     });

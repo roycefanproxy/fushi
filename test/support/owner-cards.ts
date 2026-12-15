@@ -1,11 +1,12 @@
-// The owner-card flows' characterisation (test/owner-card-flows*.test.ts): each feature that sends the owner
-// a card with buttons, driven through the real OwnerDm, ChatOut, fake platform and intake, its outcome
-// pinned as a snapshot: every message the platform saw (cards and edits, tokens included), every audit row,
-// the card tokens and the feature's own rows, and the feature's log lines. Nonces (random) are numbered in
-// the order the registry issued them; everything else is fixed by the world's clock and IDs, so a snapshot is
-// the same on every run. The snapshots (test/snapshots/owner-cards/) were made on `main` before the
-// owner-card helper replaced each feature's hand-written plumbing: a refactor that leaves them alone changed
-// none of that. `UPDATE_SNAPSHOTS=1` writes them instead.
+// The safety cards' characterisation (test/owner-card-flows.test.ts): each feature whose owner card gates a
+// risky action (a blocked host, a write grant, an approval), driven through the real OwnerDm, ChatOut, fake
+// platform and intake, its outcome pinned as a snapshot: every message the platform saw (cards and edits,
+// tokens included), every audit row, the card tokens and the feature's own rows (by named columns, so a
+// migration that adds a column changes no snapshot), and the feature's log lines. Nonces (random) are numbered
+// in the order the registry issued them; everything else is fixed by the world's clock, IDs and time zone, so
+// a snapshot is the same on every run and machine. The snapshots (test/snapshots/owner-cards/) were made on
+// `main` before the owner-card helper replaced each feature's hand-written plumbing: a refactor that leaves
+// them alone changed none of that. `UPDATE_SNAPSHOTS=1` writes them instead.
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,6 +24,9 @@ import type { Db } from "../../src/core/registry/index.ts";
 import { settle } from "./clock.ts";
 import { migratedRegistry } from "./registry.ts";
 
+// Cards and logs show local times: one zone, whatever runs the test (a bare `node --test` too).
+process.env.TZ = "UTC";
+
 export const SNAPSHOT_DIR = fileURLToPath(new URL("../snapshots/owner-cards", import.meta.url));
 export const UPDATE_SNAPSHOTS = process.env.UPDATE_SNAPSHOTS === "1";
 
@@ -31,6 +35,92 @@ export const HOME = "home";
 export const OWNER = f("owner");
 /** The owner's DM, as the core names it. */
 export const DM = f("dm");
+
+/**
+ * The columns a snapshot pins of each table, named (never `SELECT *`): a migration that adds a column leaves
+ * the snapshots alone. A table a flow pins must be listed here.
+ */
+const COLUMNS: Readonly<Record<string, readonly string[]>> = {
+  card_tokens: [
+    "nonce",
+    "purpose",
+    "ref_id",
+    "hash",
+    "choices",
+    "chat_id",
+    "message_id",
+    "created_at",
+    "expires_at",
+    "used_at",
+    "used_by",
+    "used_choice",
+  ],
+  host_requests: [
+    "request_id",
+    "host",
+    "session_id",
+    "source",
+    "created_at",
+    "chat_id",
+    "message_id",
+    "status",
+    "decided_at",
+    "decided_by",
+  ],
+  write_grant_requests: [
+    "request_id",
+    "session_id",
+    "folder",
+    "target",
+    "source",
+    "outside_content",
+    "status",
+    "reason",
+    "chat_id",
+    "message_id",
+    "created_at",
+    "decided_at",
+    "decided_by",
+  ],
+  write_grants: [
+    "grant_id",
+    "folder",
+    "scope",
+    "session_id",
+    "request_id",
+    "granted_at",
+    "granted_by",
+    "revoked_at",
+    "revoked_by",
+    "trusted",
+  ],
+  approvals: [
+    "approval_id",
+    "kind",
+    "session_id",
+    "chat_id",
+    "requested_by",
+    "reason",
+    "action",
+    "action_hash",
+    "risk_reasons",
+    "outside_content",
+    "brief_id",
+    "status",
+    "requested_at",
+    "expires_at",
+    "decided_at",
+    "decided_via",
+    "resolved_reason",
+  ],
+};
+
+/** `SELECT <its named columns> FROM <table> ORDER BY rowid`. */
+function selectNamed(table: string): string {
+  const columns = COLUMNS[table];
+  assert.ok(columns, `name ${table}'s columns in COLUMNS (test/support/owner-cards.ts)`);
+  return `SELECT ${columns.join(", ")} FROM ${table} ORDER BY rowid`;
+}
 
 type Hooks = Omit<IntakeOptions, "db" | "audit" | "acl" | "adapter" | "router" | "commands" | "approvals"> & {
   approvals?: IntakeOptions["approvals"];
@@ -67,7 +157,7 @@ export interface CardWorld {
     card: { chat: string; messageId: string; message: { token: CardToken } },
     choice: string,
   ): Promise<IntakeOutcome>;
-  /** Everything the snapshot pins, nonces numbered. `tables` adds the feature's rows. */
+  /** Everything the snapshot pins, nonces numbered. `tables` adds the feature's rows (columns in COLUMNS). */
   state(tables?: readonly string[]): unknown;
 }
 
@@ -217,8 +307,8 @@ export function cardWorld(): CardWorld {
             refs: JSON.parse(r.refs as string) as unknown,
           }),
         ),
-        cardTokens: rows("SELECT * FROM card_tokens ORDER BY rowid"),
-        tables: Object.fromEntries(tables.map((t) => [t, rows(`SELECT * FROM ${t} ORDER BY rowid`)])),
+        cardTokens: rows(selectNamed("card_tokens")),
+        tables: Object.fromEntries(tables.map((t) => [t, rows(selectNamed(t))])),
         logs,
       };
       let text = JSON.stringify(value, null, 2);

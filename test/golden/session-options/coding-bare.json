@@ -573,11 +573,10 @@
     "type": "preset",
     "preset": "claude_code",
     "snapshot": true,
-    "append": {
-      "sha256": "2cc4fefc49dc6dea",
-      "chars": 3928,
-      "lines": 26
-    }
+    "append": [
+      "CORE_RULES",
+      "CODING_RULES"
+    ]
   },
   "env": {
     "BASH_DEFAULT_TIMEOUT_MS": "600000",

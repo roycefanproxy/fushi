@@ -1141,6 +1141,38 @@ describe("topics (k): archive, nudge, reopen, delete; never deleted automaticall
     assert.match(rows[0]?.refs ?? "", /"topicId":"T1"/);
   });
 
+  it("delete is re-checked at the tap: a topic reopened since the card stays; a card past its expiry deletes nothing", async () => {
+    const h = harness();
+    await h.send(O, "[P2] alert ALR-1", { from: BOT });
+    await h.send(W, "ALR-1?", { from: BOB });
+    await h.send(DM, "archive T1");
+    await h.send(DM, "delete T1");
+    const card = h.owner.cards().find((c) => c.title.startsWith("Delete T1"));
+    assert.ok(card);
+    await h.send(DM, "reopen T1");
+    h.linker.click({ cardId: card.token.refId, choice: "delete", by: OWNER });
+    await h.linker.idle();
+    assert.equal(topicStore.getTopic(h.db, "T1")?.status, "open", "reopened since: not deleted");
+    assert.equal(
+      (h.owner.edits.at(-1) as { resolved?: string } | undefined)?.resolved,
+      "Not deleted: it isn't archived.",
+    );
+    // Archived again, a new card, tapped past its expiry (the token would have expired with it).
+    await h.send(DM, "archive T1");
+    await h.send(DM, "delete T1");
+    const late = h.owner
+      .cards()
+      .filter((c) => c.title.startsWith("Delete T1"))
+      .at(-1);
+    assert.ok(late && late.token.refId !== card.token.refId);
+    h.clock.advance(8 * 24 * 60);
+    h.linker.click({ cardId: late.token.refId, choice: "delete", by: OWNER });
+    await h.linker.idle();
+    assert.ok(topicStore.getTopic(h.db, "T1"), "expired: not deleted");
+    assert.equal(topicStore.getCard(h.db, late.token.refId)?.status, "expired");
+    assert.equal((h.owner.edits.at(-1) as { resolved?: string } | undefined)?.resolved, "✗ Expired.");
+  });
+
   it("a choice the card never offered decides nothing: ignored and audited, the card still waits", async () => {
     const h = harness();
     await h.send(O, "[P2] alert ALR-1", { from: BOT });

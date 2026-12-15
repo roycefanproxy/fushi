@@ -10,7 +10,7 @@ import { describe, it } from "node:test";
 import { redeemCardAction } from "../src/core/adapter/cards.ts";
 import type { CardActionEvent, OutboundMessage } from "../src/core/adapter/contract.ts";
 import { aclSchema } from "../src/core/config/schema.ts";
-import { getSession, recordChatMessage } from "../src/core/registry/index.ts";
+import { getSession, recordChatMessage, updateSession } from "../src/core/registry/index.ts";
 import {
   checkQuestions,
   nonAsciiCodePoints,
@@ -402,6 +402,26 @@ describe("research card: a tainted owner session's own questions (safeguards §5
     await w.cards.click({ cardId, choice: "run", by: OWNER });
     assert.equal(w.model.prompts.length, 0);
     assert.match(w.lines.at(-1) ?? "", /isn't waiting any more/);
+  });
+
+  it("Run after its conversation closed: nothing runs, the card says so", async () => {
+    const w = cardWorld();
+    const { s, sid } = await tainted(w);
+    await s.tool("research", { questions: ["What changed in widget 4.2?"] });
+    await w.cards.idle();
+    updateSession(w.h.db, sid, { status: "closed" });
+    await w.cards.click({ cardId: cardIdOf(w), choice: "run", by: OWNER });
+    await w.cards.idle();
+    assert.equal(w.model.prompts.length, 0);
+    assert.deepEqual(w.delivered, []);
+    const edited = w.edits.at(-1)?.message as Extract<OutboundMessage, { form: "approval" }>;
+    assert.equal(edited.outcome, "cancelled");
+    assert.equal(edited.resolved, "Not run: the conversation closed");
+    assert.deepEqual(edited.buttons, []);
+    assert.deepEqual(
+      w.audit(RESEARCH_CARD_AUDIT).map((r) => r.decision),
+      ["requested", "sent", "gone"],
+    );
   });
 
   it("expires after 30 minutes: the sweep edits it, nothing runs, the token is dead", async () => {
