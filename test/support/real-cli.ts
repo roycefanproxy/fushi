@@ -219,6 +219,7 @@ export async function realCli(o: {
 
 /** Whether process `pid` is alive (signal 0 reaches it). */
 export const alive = (pid: number): boolean => {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -227,9 +228,13 @@ export const alive = (pid: number): boolean => {
   }
 };
 
-/** SIGKILLs `pid` and, when given, its process group `pgid`; one already gone is skipped. */
+/** SIGKILLs `pid` and, when given, its process group `pgid`; one already gone (or invalid `<= 1`) is skipped. */
 export const killAll = (pid: number, pgid: number | undefined): void => {
-  for (const target of [pid, ...(pgid ? [-pgid] : [])]) {
+  const targets = [
+    ...(Number.isInteger(pid) && pid > 1 ? [pid] : []),
+    ...(pgid !== undefined && Number.isInteger(pgid) && pgid > 1 ? [-pgid] : []),
+  ];
+  for (const target of targets) {
     try {
       process.kill(target, "SIGKILL");
     } catch {

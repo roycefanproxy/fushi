@@ -92,7 +92,7 @@ import { AuditLog } from "../src/core/audit/index.ts";
 import { forwardMessage } from "../src/core/commands/send.ts";
 import { aclSchema, PersonaConfig } from "../src/core/config/schema.ts";
 import { spawnProcess } from "../src/core/process/spawn.ts";
-import { memberTable } from "../src/core/process/tree.ts";
+import { groupAlive } from "../src/core/process/tree.ts";
 import {
   type Db,
   getSession,
@@ -1494,7 +1494,6 @@ async function groupOf(pid: number): Promise<number | undefined> {
 const H2 = 2 * 60 * 60_000;
 const KEEP_OPEN = { ownerDm: { whenMarked: "keep", credentialsWhenMarked: "open" } };
 const restarts = (h: Harness): number => auditCount(h.db, "session.restart_tainted");
-const inGroup = (pgid: number) => (memberTable() ?? []).filter((r) => r.pgid === pgid);
 
 /** The turn ended, the process kept warm. */
 const turnOver = (h: Harness, sid: string) =>
@@ -1576,7 +1575,7 @@ async function verifyShRelay(
   assert.ok(rec, JSON.stringify(groups));
   const pgid = rec.pgid;
   assert.notEqual(pgid, pid, `the relay's group ${pgid}`);
-  await waitUntil(() => !alive(pid) && inGroup(pgid).length > 0, 10_000, 50);
+  await waitUntil(() => !alive(pid) && groupAlive(pgid), 10_000, 50);
   return pgid;
 }
 
@@ -1590,8 +1589,8 @@ async function verifySweep(
     assert.equal(alive(o.stray), false, `the straggler outlived ${when}`);
   }
   if (o.relayPgid !== undefined) {
-    await waitUntil(() => inGroup(o.relayPgid as number).length === 0, 10_000, 50).catch(() => {});
-    assert.deepEqual(inGroup(o.relayPgid), [], `the relay outlived ${when}`);
+    await waitUntil(() => !groupAlive(o.relayPgid as number), 10_000, 50).catch(() => {});
+    assert.equal(groupAlive(o.relayPgid), false, `the relay outlived ${when}`);
   }
   if (o.approved !== undefined) {
     // Past the sweep's SIGKILL pass.
@@ -1648,7 +1647,7 @@ describe("[mac] red team: backgrounded stragglers, back-dated relays, approved l
       assert.ok(relayRec, JSON.stringify(cliGroups));
       const relayPgid = relayRec.pgid;
       toKill.push([relayPgid, relayPgid]);
-      await waitUntil(() => !alive(relayPgid) && inGroup(relayPgid).length > 0, 10_000, 50);
+      await waitUntil(() => !alive(relayPgid) && groupAlive(relayPgid), 10_000, 50);
       const groups = cliGroups.map((g) => g.pgid);
       assert.ok(groups.includes(stray.pgid), `the straggler's group is recorded: ${groups}`);
       assert.ok(!groups.includes(approved.pgid as number), `the approved command's isn't: ${groups}`);
@@ -1790,6 +1789,7 @@ describe("[mac] red team: backgrounded stragglers, back-dated relays, approved l
       toKill.push([approved.pid, approved.pgid]);
       const stray2 = await findStray(secs2);
       toKill.push([stray2.pid, stray2.pgid]);
+      assert.ok(alive(stray2.pid) && stray2.pgid !== undefined, `stray2 ${stray2.pid} pgid ${stray2.pgid}`);
       const relayPgid = await verifyShRelay(
         w.h,
         w.sid,

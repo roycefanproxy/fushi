@@ -3,6 +3,7 @@
 // confirmation card, the setup card's suggestion, and `listGroups` (`im.v1.chat.list`, paged).
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { LARK_CAPABILITIES } from "../src/adapters/lark/adapter.ts";
 import {
   answerCard,
   CARD_MAX_BYTES,
@@ -11,6 +12,7 @@ import {
   setupListCard,
 } from "../src/adapters/lark/cards.ts";
 import { ANSWER_FIELD, type OutboundMessage } from "../src/core/adapter/contract.ts";
+import { planForm } from "../src/core/adapter/forms.ts";
 import { settle } from "./support/clock.ts";
 import { larkWorld } from "./support/lark-platform.ts";
 
@@ -138,6 +140,79 @@ describe("Lark: the kill switch's confirmation and the setup card", () => {
     );
     assert.match(c, /Suggested kind:\*\* oncall \(the name says \\"incident\\"\)/);
     assert.match(c, /Nothing was posted there and none of its messages were read\./);
+  });
+
+  it("an @mention setup card shows the mention line and escapes group name and sender as outside content", () => {
+    const rendered = renderCard({
+      form: "setup",
+      group: { ...group, name: "Ops <at id=all></at> [call](tel://123)" },
+      why: "Someone @mentioned FUSHI in this group, which FUSHI wasn't set up for.",
+      mentionedBy: "lark:on_bob",
+      mentionedByName: "Bob <at id=all></at> ![img](k)",
+      suggestedKind: "team",
+      token: { purpose: "setup", refId: "lark:oc_x", hash: HASH, nonce: NONCE },
+      buttons: [{ label: "Allow as team", choice: "allow_team" }],
+    }) as { header: { title: { content: string } }; body: { elements: unknown[] } };
+    const full = JSON.stringify(rendered);
+    const body = JSON.stringify(rendered.body);
+    assert.equal(rendered.header.title.content, "Group FUSHI isn't set up for");
+    assert.match(body, /Someone @mentioned FUSHI in this group, which FUSHI wasn't set up for\./);
+    assert.match(body, /Mentioned by:\*\* Bob &#60;at id=all>&#60;\/at> &#33;\[img]&#40;k\)/);
+    assert.ok(!full.includes("<at id=all>"), "group name and sender mentions are escaped everywhere");
+    assert.ok(!body.includes("](tel://"), "non-web markdown links are escaped in card markdown");
+    assert.ok(!full.includes("lark:on_bob"), "raw internal sender ID is not shown");
+    // Text-only fallback keeps the mention line without adding message text.
+    const flat = planForm(
+      {
+        form: "setup",
+        group,
+        why: "Someone @mentioned FUSHI in this group, which FUSHI wasn't set up for.",
+        mentionedBy: "lark:on_bob",
+        suggestedKind: "team",
+        token: { purpose: "setup", refId: "lark:oc_x", hash: HASH, nonce: NONCE },
+        buttons: [{ label: "Allow as team", choice: "allow_team" }],
+      },
+      { ...LARK_CAPABILITIES, cards: false, cardButtons: false },
+    );
+    assert.equal(flat?.form, "text");
+    assert.match(
+      (flat as Extract<OutboundMessage, { form: "text" }>).text,
+      /^Someone @mentioned FUSHI in this group, which FUSHI wasn't set up for\.\nGroup: "Checkout team" \(3 members\)\./,
+    );
+    // Without a resolved display name, falls back to "a member" (never the raw ID).
+    const anon = JSON.stringify(
+      renderCard({
+        form: "setup",
+        group,
+        why: "Someone @mentioned FUSHI in this group, which FUSHI wasn't set up for.",
+        mentionedBy: "lark:on_secret",
+        suggestedKind: "team",
+        token: { purpose: "setup", refId: "lark:oc_x", hash: HASH, nonce: NONCE },
+        buttons: [{ label: "Allow as team", choice: "allow_team" }],
+      }),
+    );
+    assert.match(anon, /Mentioned by:\*\* a member/);
+    assert.ok(!anon.includes("lark:on_secret"));
+    // Summary card row with first-contact mention line escapes sender too.
+    const list = JSON.stringify(
+      setupListCard({
+        form: "setup_list",
+        rows: [
+          {
+            group,
+            why: "Someone @mentioned FUSHI in this group, which FUSHI wasn't set up for.",
+            mentionedBy: "lark:on_bob",
+            mentionedByName: "Bob <at id=all></at>",
+            suggestedKind: "team",
+            token: { purpose: "setup", refId: "lark:oc_x", hash: HASH, nonce: NONCE },
+            buttons: [{ label: "Team", choice: "allow_team" }],
+          },
+        ],
+      }),
+    );
+    assert.match(list, /Someone @mentioned FUSHI in this group, which FUSHI wasn't set up for\./);
+    assert.match(list, /mentioned by Bob &#60;at id=all>&#60;\/at>/);
+    assert.ok(!list.includes("<at id=all>"));
   });
 });
 
