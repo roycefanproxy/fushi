@@ -689,10 +689,30 @@ export interface Sweep {
 export interface SweepReads {
   members(log?: (message: string) => void): MemberRow[] | undefined;
   tags(log?: (message: string) => void): Promise<Map<number, string[]> | undefined>;
+  /** Atomic kernel check (`kill(-pgid, 0)`); defaults to `groupAlive` when omitted. */
+  groupAlive?(pgid: number): boolean;
+}
+
+/**
+ * Whether any process we can signal still holds process group `pgid` (`kill(-pgid, 0)`). Unlike `ps`, which
+ * walks the process list unlocked and can miss a relay whose generation forks and exits mid-listing, this
+ * checks the kernel's process-group membership atomically. Returns false on ESRCH (gone) and EPERM (another
+ * user's group we couldn't signal anyway).
+ */
+export function groupAlive(pgid: number): boolean {
+  if (!Number.isInteger(pgid) || pgid <= 1) return false;
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** The real listings. Inside `sweep` its closes share them (`endStragglers`). */
-const PS_READS: SweepReads = { members: memberTable, tags: readTags };
+const PS_READS: SweepReads = { members: memberTable, tags: readTags, groupAlive };
+/** Re-reads of `ps` when `groupAlive` still sees a recorded group absent from a non-atomic listing. */
+const MISSED_GROUP_REREADS = 2;
 
 const later = (ms: number) =>
   new Promise<void>((r) => {
@@ -705,9 +725,11 @@ const later = (ms: number) =>
  * from the bounded table: SIGTERM (and SIGCONT, so a stopped one gets it) now, synchronously, and SIGKILL
  * after `graceMs`, with the table read again. The tagged processes, from the streamed `-E` listings, which
  * a machine full of long command lines makes slow: the same, counted from when they are found. A listing
- * that fails leaves the rest to run and makes the sweep incomplete. Inside `sweep`, every close in it reads
- * the same listings: the recorded groups' first table, the tagged processes' SIGTERM pass and their SIGKILL
- * pass (all its closes' tagged processes are found at once, so their graces end together).
+ * that fails (or keeps missing a recorded group that `groupAlive` still sees alive in the kernel, as a
+ * non-atomic `ps` can mid-handoff of a relay) leaves the rest to run and makes the sweep incomplete. Inside
+ * `sweep`, every close in it reads the same listings: the recorded groups' first table, the tagged
+ * processes' SIGTERM pass and their SIGKILL pass (all its closes' tagged processes are found at once, so
+ * their graces end together).
  */
 export function endStragglers(
   spec: SweepSpec,
@@ -718,21 +740,86 @@ export function endStragglers(
   // The running sweep's listings, kept: its SIGKILL passes run after it returned.
   const share = shared;
   const none = new Map<number, string[]>();
+  const isAlive = reads.groupAlive ?? groupAlive;
   let complete = true;
   const ended: Stragglers = { pids: [], groups: [] };
   const add = (s: Stragglers) => {
     for (const p of s.pids) if (!ended.pids.includes(p)) ended.pids.push(p);
     for (const g of s.groups) if (!ended.groups.includes(g)) ended.groups.push(g);
   };
-  const recorded = (sig: NodeJS.Signals, firstPass = false): Selection | undefined => {
+  /**
+   * Recorded groups absent from `members` that the kernel still reports alive (`isAlive`). A non-atomic `ps`
+   * can walk past a relay whose generation forked and exited mid-listing; re-reading catches it, and failing
+   * closed if it stays missing keeps the record for the next retry.
+   */
+  const missed = (
+    members: readonly MemberRow[],
+    candidates: readonly RecordedGroup[],
+    handled: ReadonlySet<number>,
+  ): RecordedGroup[] => {
+    const own = process.pid;
+    const ownGroup = members.find((r) => r.pid === own)?.pgid;
+    const kept = new Set(spec.spareGroups?.() ?? []);
+    const spared = (pgid: number) =>
+      pgid <= 1 || pgid === ownGroup || pgid === spec.spare?.pgid || kept.has(pgid);
+    const present = new Set<number>();
+    for (const r of members) if (r.pid !== own) present.add(r.pgid);
+    const aliveCache = new Map<number, boolean>();
+    const out: RecordedGroup[] = [];
+    for (const g of candidates) {
+      if (spared(g.pgid) || handled.has(g.pgid) || present.has(g.pgid)) continue;
+      let up = aliveCache.get(g.pgid);
+      if (up === undefined) {
+        up = isAlive(g.pgid);
+        aliveCache.set(g.pgid, up);
+      }
+      if (up) out.push(g);
+    }
+    return out;
+  };
+  const recorded = (
+    sig: NodeJS.Signals,
+    firstPass = false,
+    alreadyKilled: ReadonlySet<number> = new Set(),
+  ): Selection | undefined => {
     let members: MemberRow[] | undefined;
     if (firstPass && share) {
       share.members ??= { rows: reads.members(log) };
       members = share.members.rows;
     } else members = reads.members(log);
-    if (!members) return undefined;
+    if (!members) {
+      complete = false;
+      return undefined;
+    }
     const s = stragglers(members, none, spec, process.pid);
     signalAll(s, sig);
+    const handled = new Set<number>([...alreadyKilled, ...s.groups, ...s.ambiguous]);
+    let pending = missed(members, spec.groups?.() ?? [], handled);
+    for (let i = 0; i < MISSED_GROUP_REREADS && pending.length > 0; i++) {
+      const again = reads.members(log);
+      if (!again) {
+        complete = false;
+        return s;
+      }
+      const extra = stragglers(again, none, { ...spec, groups: () => pending }, process.pid);
+      signalAll(extra, sig);
+      for (const g of extra.groups) {
+        handled.add(g);
+        if (!s.groups.includes(g)) s.groups.push(g);
+        const idx = s.ambiguous.indexOf(g);
+        if (idx >= 0) s.ambiguous.splice(idx, 1);
+      }
+      for (const g of extra.ambiguous) {
+        handled.add(g);
+        if (!s.groups.includes(g) && !s.ambiguous.includes(g)) s.ambiguous.push(g);
+      }
+      pending = missed(again, pending, handled);
+    }
+    if (pending.length > 0) {
+      const ids = [...new Set(pending.map((g) => g.pgid))];
+      log?.(`recorded groups ${ids.join(", ")} were alive but missing from ps`);
+      complete = false;
+    }
     return s;
   };
   const listTags = async (): Promise<TagListing | undefined> => {
@@ -764,7 +851,9 @@ export function endStragglers(
     if (!first || first.groups.length === 0) return;
     await later(graceMs);
     signalAll(first, "SIGKILL");
-    if (!recorded("SIGKILL")) complete = false;
+    const k = recorded("SIGKILL", false, new Set(first.groups));
+    if (k) add(k);
+    else complete = false;
   })();
   const tagsHalf = (async () => {
     const t = await tagged("SIGTERM");
@@ -882,6 +971,8 @@ export interface GateProbe {
   /** The command lines of these pids (the stopped shells only: a few, each one command). */
   commands(pids: readonly number[]): Promise<Map<number, string> | undefined>;
   resume(pid: number): void;
+  /** Atomic kernel check (`kill(-pgid, 0)`) used to confirm a group really emptied before dropping it. */
+  groupAlive?(pgid: number): boolean;
 }
 
 /** `ps -A`: every process on macOS and under procps alike (a CI test runs it on both). */
@@ -903,6 +994,7 @@ const PS_PROBE: GateProbe = {
   resume: (pid) => {
     signal(pid, "SIGCONT");
   },
+  groupAlive,
 };
 
 /** The gate's first look after a call is allowed, its longest wait between looks, and a slower one later. */
@@ -1146,18 +1238,20 @@ export class RunProcesses {
     const table = await this.#probe.table();
     if (!table || this.#ended) return;
     // A group with no process left is gone for good: its pgid may only come back as someone else's. Those
-    // still alive were seen now.
+    // still alive were seen now. `ps` is not atomic, so a relay mid-handoff can vanish from one listing
+    // while still holding its pgid in the kernel; `groupAlive` (`kill(-pgid, 0)`) confirms before dropping.
     const now = this.#now();
     const live = new Set(table.map((r) => r.pgid));
+    const stillUp = (g: number) => live.has(g) || (this.#probe.groupAlive?.(g) ?? false);
     let changed = false;
     for (const [g, rec] of this.#groups) {
-      if (live.has(g)) rec.seen = now;
+      if (stillUp(g)) rec.seen = now;
       else {
         this.#groups.delete(g);
         changed = true;
       }
     }
-    for (const g of this.#approvedGroups) if (!live.has(g)) this.#approvedGroups.delete(g);
+    for (const g of this.#approvedGroups) if (!stillUp(g)) this.#approvedGroups.delete(g);
     if (changed || (this.#groups.size > 0 && now - this.#kept >= SEEN_KEEP_MS)) this.#keep();
     // The gate's part: only while a call waits (a session's own stopped process is otherwise its own).
     if (this.#waiting.size === 0) return;

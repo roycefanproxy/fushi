@@ -16,7 +16,7 @@ import { redactor } from "../src/core/approvals/redact.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
 import { aclSchema } from "../src/core/config/schema.ts";
 import { spawnStreaming } from "../src/core/process/spawn.ts";
-import { commandLines, type MemberRow, memberTable } from "../src/core/process/tree.ts";
+import { commandLines, groupAlive, type MemberRow, memberTable } from "../src/core/process/tree.ts";
 import {
   LEFTOVER_AUDIT,
   LEFTOVER_TTL_MS,
@@ -493,6 +493,61 @@ describe("the leftover card: the owner's answers", () => {
     assert.ok(labels().includes("End 80080"));
     assert.deepEqual(new Set(w.signals.map(([g]) => g)), new Set([80000]));
   });
+
+  it("ps missing a live group mid-handoff: offer re-reads (or retries) instead of dropping as gone, and End refuses instead of dropping", async () => {
+    // 1. Single handoff miss on offer: re-read catches it and sends the card.
+    let offerCalls = 0;
+    const liveRow = row(41240, 41234);
+    const w1 = world({
+      probe: {
+        members: () => (offerCalls++ === 0 ? [] : [liveRow]),
+        commands: async () => new Map([[41240, { line: "sleep 600", cut: false }]]),
+        signal: () => {},
+        groupAlive: (g) => g === 41234,
+      },
+    });
+    await w1.cardsMod.offer([group(41234)]);
+    assert.equal(w1.cards.length, 1, "re-read caught the missed group and sent the card");
+    assert.deepEqual(w1.dropped, [], "never dropped as gone while alive");
+    assert.equal(offerCalls, 2);
+
+    // 2. Persistent miss on offer: retries later without dropping the record, then sends once ps sees it.
+    let stillMissing = true;
+    const w2 = world({
+      probe: {
+        members: () => (stillMissing ? [] : [liveRow]),
+        commands: async () => new Map([[41240, { line: "sleep 600", cut: false }]]),
+        signal: () => {},
+        groupAlive: (g) => g === 41234,
+      },
+    });
+    await w2.cardsMod.offer([group(41234)]);
+    assert.equal(w2.cards.length, 0, "waits for retry when ps still misses the live group");
+    assert.deepEqual(w2.dropped, [], "record kept while groupAlive is true");
+    stillMissing = false;
+    await w2.clock.advance(60_000);
+    await settle();
+    assert.equal(w2.cards.length, 1, "retry sends the card once ps lists the group");
+
+    // 3. Miss on End tap: refuses instead of marking gone and dropping the record.
+    let endMissing = false;
+    const w3 = world({
+      probe: {
+        members: () => (endMissing ? [] : [liveRow]),
+        commands: async () => new Map([[41240, { line: "sleep 600", cut: false }]]),
+        signal: () => {},
+        groupAlive: (g) => g === 41234,
+      },
+    });
+    await w3.cardsMod.offer([group(41234)]);
+    assert.equal(w3.cards.length, 1);
+    endMissing = true;
+    await w3.tap("End 41234");
+    assert.deepEqual(w3.dropped, [], "End never drops a live group missed by ps");
+    assert.equal(w3.audits("refused").length, 1);
+    assert.equal(w3.audits("gone").length, 0);
+    assert.match(w3.lines[0] ?? "", /Tap End again/);
+  });
 });
 
 describe("[mac] the leftover card with real processes", {
@@ -524,6 +579,7 @@ describe("[mac] the leftover card with real processes", {
           signal: (pgid, sig) => {
             if (pgid === a.pgid || pgid === b.pgid) process.kill(-pgid, sig);
           },
+          groupAlive,
         },
       });
       w.clock.now = Date.now();
