@@ -23,6 +23,8 @@ import {
 import { denyTag, newTag, sandboxTags, seatbeltProfile, TAG_NONCE } from "../src/core/manifests/sandbox.ts";
 import { ToolSpec } from "../src/core/manifests/schema.ts";
 import { ToolHealth } from "../src/core/packs/health.ts";
+import { waitUntil } from "./support/clock.ts";
+import { alive } from "./support/real-cli.ts";
 import { migratedRegistry } from "./support/registry.ts";
 
 const SANDBOX = "/System/Library/Extensions/Sandbox.kext/Contents/MacOS/Sandbox";
@@ -175,6 +177,8 @@ describe("denials: the profile's tags", () => {
     assert.throws(() => denyTag('x") (allow default', "read"), /bad sandbox tag/);
   });
 
+  // The goldens (test/golden/seatbelt/) pin each tagged deny's message, the Keychain's denies of an undeclared
+  // tool among them, and the profile of a tool that declares `keychain`, which has none.
   it("every deny of a tagged profile names the call; an untagged profile is as before; allows are the same", () => {
     const tagged = seatbeltProfile(
       12345,
@@ -192,18 +196,6 @@ describe("denials: the profile's tags", () => {
     assert.doesNotMatch(plain, /with message|no-report/);
     const allows = (p: string) => p.split("\n").filter((l) => l.startsWith("(allow "));
     assert.deepEqual(allows(tagged), allows(plain));
-    // Undeclared, the Keychain's services and `security` get denies of their own that say so.
-    assert.match(
-      tagged,
-      /\(deny mach-lookup \(global-name "com\.apple\.SecurityServer"\).*fushi:0123456789ab keychain/,
-    );
-    assert.match(tagged, /\(deny process-exec\* \(literal "\/usr\/bin\/security"\).*keychain"\)\)/);
-    const declared = seatbeltProfile(undefined, undefined, [], undefined, undefined, {
-      keychain: true,
-      tag: "0123456789ab",
-    });
-    assert.doesNotMatch(declared, /\(deny mach-lookup/);
-    assert.doesNotMatch(declared, /usr\/bin\/security/);
   });
 
   it("tags off: no nonce", () => {
@@ -241,22 +233,6 @@ setInterval(() => {}, 1000);
   return { path, pidFile };
 }
 
-const alive = (pid: number) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
-const until = async (f: () => boolean, ms = 3000) => {
-  const end = Date.now() + ms;
-  while (!f()) {
-    if (Date.now() > end) throw new Error("timed out");
-    await new Promise((r) => setTimeout(r, 20));
-  }
-};
-
 describe("denials: a diagnosis's own stream", () => {
   it("attaches at the header, keeps only the nonces it expects, drops every other line, and stops when closed", async () => {
     const line = (nonce: string, pid = 9) =>
@@ -279,7 +255,7 @@ describe("denials: a diagnosis's own stream", () => {
     try {
       s.expect("0123456789ab");
       await new Promise((r) => setTimeout(r, 150));
-      await until(() => s.take("0123456789ab").length > 0);
+      await waitUntil(() => s.take("0123456789ab").length > 0, 3_000);
       await new Promise((r) => setTimeout(r, 200));
       assert.deepEqual(s.take("0123456789ab"), [
         { nonce: "0123456789ab", tag: "keychain", op: "mach-lookup", target: "com.apple.SecurityServer" },
@@ -288,11 +264,11 @@ describe("denials: a diagnosis's own stream", () => {
       // A nonce expected only now gets nothing of what came before.
       s.expect("cccccccccccc");
       assert.deepEqual(s.take("cccccccccccc"), []);
-      await until(() => existsSync(log.pidFile));
+      await waitUntil(() => existsSync(log.pidFile), 3_000);
       const pid = Number(readFileSync(log.pidFile, "utf8"));
       assert.ok(alive(pid));
       s.close();
-      await until(() => !alive(pid));
+      await waitUntil(() => !alive(pid), 3_000);
     } finally {
       s.close();
     }
@@ -305,9 +281,9 @@ describe("denials: a diagnosis's own stream", () => {
     assert.ok("unavailable" in s);
     assert.match(s.unavailable, /no header/);
     assert.ok(Date.now() - t0 < 6000);
-    await until(() => existsSync(log.pidFile));
+    await waitUntil(() => existsSync(log.pidFile), 3_000);
     const pid = Number(readFileSync(log.pidFile, "utf8"));
-    await until(() => !alive(pid));
+    await waitUntil(() => !alive(pid), 3_000);
     const linux = await openDenialStream({ log: log.path, platform: "linux" })();
     assert.ok("unavailable" in linux);
   });
@@ -317,10 +293,10 @@ describe("denials: a diagnosis's own stream", () => {
     const stop = new AbortController();
     const s = await openDenialStream({ log: log.path, platform: "darwin" })(stop.signal);
     assert.ok(!("unavailable" in s));
-    await until(() => existsSync(log.pidFile));
+    await waitUntil(() => existsSync(log.pidFile), 3_000);
     const pid = Number(readFileSync(log.pidFile, "utf8"));
     stop.abort();
-    await until(() => !alive(pid));
+    await waitUntil(() => !alive(pid), 3_000);
   });
 });
 
@@ -359,7 +335,7 @@ describe("denials: a watched call's own reader (tool health, owner decision 2026
     });
   };
   const pidOf = async (log: { pidFile: string }) => {
-    await until(() => existsSync(log.pidFile));
+    await waitUntil(() => existsSync(log.pidFile), 3_000);
     return Number(readFileSync(log.pidFile, "utf8"));
   };
 
@@ -413,7 +389,7 @@ describe("denials: a watched call's own reader (tool health, owner decision 2026
     assert.ok(alive(pid));
     await watch.finish("failed");
     watch.close();
-    await until(() => !alive(pid));
+    await waitUntil(() => !alive(pid), 3_000);
   });
 
   it("a stopped call (its turn's signal, as a session stop or the kill switch sends) and the kill switch's stop hook both stop it", async () => {
@@ -423,7 +399,7 @@ describe("denials: a watched call's own reader (tool health, owner decision 2026
     assert.ok(watch);
     const pid = await pidOf(log);
     stop.abort();
-    await until(() => !alive(pid));
+    await waitUntil(() => !alive(pid), 3_000);
     watch.close();
 
     const log2 = fakeLog();
@@ -432,7 +408,7 @@ describe("denials: a watched call's own reader (tool health, owner decision 2026
     assert.ok(watch2);
     const pid2 = await pidOf(log2);
     h.interrupt();
-    await until(() => !alive(pid2));
+    await waitUntil(() => !alive(pid2), 3_000);
     watch2.close();
   });
 
@@ -451,7 +427,7 @@ describe("denials: a watched call's own reader (tool health, owner decision 2026
     await new Promise((r) => setTimeout(r, 1500));
     if (existsSync(log.pidFile)) {
       const pid = Number(readFileSync(log.pidFile, "utf8"));
-      await until(() => !alive(pid));
+      await waitUntil(() => !alive(pid), 3_000);
     }
   });
 });
@@ -492,10 +468,10 @@ describe("denials: readers a hard-killed fushid left", () => {
     const log = fakeLog();
     const s = await openDenialStream({ log: log.path, platform: "darwin", record: a })();
     assert.ok(!("unavailable" in s));
-    await until(() => existsSync(log.pidFile));
+    await waitUntil(() => existsSync(log.pidFile), 3_000);
     const pid = Number(readFileSync(log.pidFile, "utf8"));
     assert.ok(a.recorded().has(pid));
     s.close();
-    await until(() => !alive(pid) && !a.recorded().has(pid));
+    await waitUntil(() => !alive(pid) && !a.recorded().has(pid), 3_000);
   });
 });

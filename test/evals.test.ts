@@ -43,7 +43,6 @@ import {
   buildCall,
   parseToolsYaml,
   RECORD_RAW_LIMIT_BYTES,
-  type RunnerSandbox,
   type RunOptions,
   type RunRecord,
   runTool,
@@ -68,6 +67,7 @@ import { init, until } from "./support/fake-sdk.ts";
 import { HOMES } from "./support/homes.ts";
 import { testIntake } from "./support/intake.ts";
 import { LARK_ADAPTERS } from "./support/modules.ts";
+import { passSandbox } from "./support/runner-sandbox.ts";
 import { harness } from "./support/sessions-world.ts";
 
 const MIN = 60_000;
@@ -77,10 +77,7 @@ const T0 = new Date("2026-11-18T06:02:00.000Z");
 const later = (ms: number) => new Date(T0.getTime() + ms);
 
 /** A pass-through runner sandbox: these tests run only `node` and `printf`, with no network. */
-const OPEN: RunnerSandbox = {
-  kind: "test",
-  prepare: async (argv) => ({ argv: [...argv], env: {}, finish: async () => ({ denied: [] }) }),
-};
+const OPEN = passSandbox();
 
 const TOOLS = `tools:
   - name: acme_stats

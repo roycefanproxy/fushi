@@ -10,12 +10,10 @@
 // a bare dotted name under .com, .net, .org, .cn, .ai or .cloud (other endings only in links: `ctx.io` is
 // code more often than a host). IP literals aren't hosts here.
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { baseUrl, sdkDomain } from "../src/adapters/lark/sdk.ts";
-import { spawnProcess } from "../src/core/process/spawn.ts";
+import { treeFiles } from "./support/tree.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -126,33 +124,13 @@ describe("public hosts (the hostname guard)", () => {
   });
 
   it("no file in the tree names a host outside the allowlist", async () => {
-    const r = await spawnProcess(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
-      env: { kind: "allowlist" },
-      secrets: new Map(),
-      cwd: ROOT,
-      timeoutMs: 30_000,
-      capture: { bytes: 64 * 1024 * 1024 },
-    });
-    assert.equal(r.exitCode, 0, "git ls-files failed");
     const found: string[] = [];
-    for (const path of new Set(r.stdout.text.split("\0").filter((p) => p !== ""))) {
-      // This file's own examples of what the guard catches.
-      if (path === "test/public-hosts.test.ts") continue;
-      const full = join(ROOT, path);
-      if (!existsSync(full)) continue;
-      let buf: Buffer;
-      try {
-        buf = readFileSync(full);
-      } catch {
-        continue;
-      }
-      if (buf.subarray(0, 8192).includes(0)) continue;
-      buf
-        .toString("utf8")
-        .split("\n")
-        .forEach((line, i) => {
-          for (const h of hostsIn(line)) if (!hostAllowed(h, path)) found.push(`${path}:${i + 1} ${h}`);
-        });
+    for (const { path, text } of await treeFiles(ROOT)) {
+      // This file's own examples of what the guard catches; a binary file names no host.
+      if (path === "test/public-hosts.test.ts" || text === undefined) continue;
+      text.split("\n").forEach((line, i) => {
+        for (const h of hostsIn(line)) if (!hostAllowed(h, path)) found.push(`${path}:${i + 1} ${h}`);
+      });
     }
     assert.deepEqual(found, [], `hosts outside the allowlist:\n${found.join("\n")}`);
   });

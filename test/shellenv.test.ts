@@ -142,14 +142,17 @@ describe("filtering", () => {
       rules: { include: ["GITHUB_TOKEN", "CHAT_*", "HAS_FUSHI"], exclude: ["EDITOR", "GO*"] },
     });
     assert.equal(passed.GITHUB_TOKEN, undefined, "include doesn't override the shape");
+    const passing = filterEnv({
+      raw: SHELL_VARS,
+      secrets: SECRETS,
+      never: NEVER,
+      rules: { include: [], exclude: [], pass: ["GITHUB_TOKEN", "CHAT_APP_SECRET"] },
+    });
+    assert.equal(passing.passed.GITHUB_TOKEN, "ghp_notreallyatoken");
     assert.equal(
-      filterEnv({
-        raw: SHELL_VARS,
-        secrets: SECRETS,
-        never: NEVER,
-        rules: { include: [], exclude: [], pass: ["GITHUB_TOKEN"] },
-      }).passed.GITHUB_TOKEN,
-      "ghp_notreallyatoken",
+      passing.dropped.find((d) => d.name === "CHAT_APP_SECRET")?.reason,
+      "bot or FUSHI credentials",
+      "pass never lets the bot's credentials through",
     );
     for (const n of ["CHAT_APP_SECRET", "CHAT_APP_ID", "HAS_FUSHI", "EDITOR", "GOPATH", "GOPROXY"])
       assert.equal(passed[n], undefined, n);

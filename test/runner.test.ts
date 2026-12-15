@@ -7,7 +7,6 @@ import { AuditLog } from "../src/core/audit/index.ts";
 import { RepoRegistry } from "../src/core/config/schema.ts";
 import {
   parseToolsYaml,
-  type RunnerSandbox,
   type RunOptions,
   type RunSignals,
   runTool,
@@ -18,6 +17,7 @@ import {
 import { spawnProcess } from "../src/core/process/spawn.ts";
 import { type Db, openRegistry } from "../src/core/registry/index.ts";
 import { HOMES } from "./support/homes.ts";
+import { passSandbox } from "./support/runner-sandbox.ts";
 import { NO_REAL_SANDBOX } from "./support/sandbox.ts";
 
 const root = resolve(dirname(new URL(import.meta.url).pathname), "..");
@@ -333,14 +333,12 @@ describe("manifest runner: what fushid saw of a call (tool health's signals)", (
   /** A pass-through sandbox named as macOS's: it records each try's tag and reports `denied` hosts. */
   const recording = (denied: string[] = []) => {
     const tags: Array<string | undefined> = [];
-    const sandbox: RunnerSandbox = {
+    const sandbox = passSandbox({
       kind: "sandbox-exec",
       writeScopes: true,
-      prepare: async (argv, _hosts, o) => {
-        tags.push(o?.tag);
-        return { argv: [...argv], env: {}, finish: async () => ({ denied }) };
-      },
-    };
+      denied,
+      seen: (_argv, _hosts, o) => tags.push(o?.tag),
+    });
     return { tags, sandbox };
   };
 
@@ -389,13 +387,7 @@ describe("manifest runner: what fushid saw of a call (tool health's signals)", (
 
   it("a sandbox that isn't macOS's gets no nonce", async () => {
     const tags: Array<string | undefined> = [];
-    const plain: RunnerSandbox = {
-      kind: "test",
-      prepare: async (argv, _h, o) => {
-        tags.push(o?.tag);
-        return { argv: [...argv], env: {}, finish: async () => ({ denied: [] }) };
-      },
-    };
+    const plain = passSandbox({ seen: (_argv, _hosts, o) => tags.push(o?.tag) });
     const heard: RunSignals[] = [];
     await call(nodeTool({}), {}, { sandbox: plain, signals: (s) => heard.push(s) });
     assert.deepEqual(tags, [undefined]);

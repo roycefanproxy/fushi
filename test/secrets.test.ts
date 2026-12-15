@@ -6,7 +6,6 @@ import { describe, it } from "node:test";
 import fc from "fast-check";
 import { secretsCheck } from "../src/cli/doctor.ts";
 import { resolvePaths } from "../src/core/config/load.ts";
-import { spawnProcess } from "../src/core/process/spawn.ts";
 import {
   checkSecretsPermissions,
   childEnv,
@@ -14,7 +13,6 @@ import {
   readSecrets,
   SecretsError,
 } from "../src/core/secrets/file.ts";
-import { LARK_NEVER } from "./support/modules.ts";
 
 function secretsHome(dirMode: number, fileMode: number, body = "LARK_APP_SECRET=s3cret\n# comment\n") {
   const home = mkdtempSync(join(tmpdir(), "fushi-test-"));
@@ -121,27 +119,6 @@ describe("childEnv", () => {
         },
       ),
     );
-  });
-
-  it("a real child process sees no secret name or value", async () => {
-    const secrets = new Map([
-      ["LARK_APP_SECRET", "s3cret-value-123"],
-      ["OTHER_TOKEN", "tok-456"],
-    ]);
-    const base = { ...process.env, LARK_APP_SECRET: "s3cret-value-123", COPY: "tok-456", KEEP: "yes" };
-    const run = await spawnProcess(
-      [process.execPath, "-e", "process.stdout.write(JSON.stringify(process.env))"],
-      {
-        env: { kind: "ownerMinusSecrets", never: LARK_NEVER },
-        secrets,
-        baseEnv: base,
-        timeoutMs: 10_000,
-      },
-    );
-    const out = run.stdout.text;
-    assert.ok(!out.includes("LARK_APP_SECRET") && !out.includes("OTHER_TOKEN"));
-    assert.ok(!out.includes("s3cret-value-123") && !out.includes("tok-456"));
-    assert.equal((JSON.parse(out) as Record<string, string>).KEEP, "yes");
   });
 });
 

@@ -26,8 +26,8 @@ import {
 import { Researcher } from "../src/core/research/researcher.ts";
 import { mcpName } from "../src/core/sessions/profiles.ts";
 import { markLine, outflowLine, outflowRefusal } from "../src/core/sessions/ruleoftwo.ts";
-import { settle } from "./support/clock.ts";
-import { approve, git, session, until as untilMs, world } from "./support/coding-world.ts";
+import { settle, waitUntil } from "./support/clock.ts";
+import { approve, git, session, world } from "./support/coding-world.ts";
 import { init, until } from "./support/fake-sdk.ts";
 import { FakeResearchModel, fetchStep, RULES } from "./support/research.ts";
 import { DM, dm, finish, GROUP, grp, harness, restarted, started } from "./support/sessions-world.ts";
@@ -151,7 +151,7 @@ describe("tap budget (safeguards §6): everyday work costs no card", () => {
       });
     const mr = await q.tool("draft_mr", { title: "fix: retry once", description: "Five steps, tests pass." });
     assert.equal(mr.isError, false, mr.text);
-    await untilMs(
+    await waitUntil(
       () => w.db.prepare("SELECT mr_url FROM worktrees WHERE mr_url IS NOT NULL").get() !== undefined,
     );
     assert.equal(approvals(w.db) - before, 0, "no card past the brief's");

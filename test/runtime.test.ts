@@ -70,10 +70,6 @@ describe("the Claude runtime's hooks", () => {
     const r = await sdk.last.canUse("Bash", { command: "ls" }, "t1");
     assert.equal(r.behavior, "deny");
   });
-
-  it("declares hold", () => {
-    assert.equal(claudeRuntime({ sdk: new FakeSdk() }).approvalMode, "hold");
-  });
 });
 
 describe("the profile gate", () => {

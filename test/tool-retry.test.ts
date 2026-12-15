@@ -19,6 +19,7 @@ import {
 import { toolLines } from "../src/core/packs/card.ts";
 import { openRegistry } from "../src/core/registry/index.ts";
 import { HOMES } from "./support/homes.ts";
+import { passSandbox } from "./support/runner-sandbox.ts";
 
 const RAW = "raw line 7301234567890123 user=alice";
 
@@ -225,14 +226,7 @@ ${o.yaml ?? ""}`).tools[0];
       audit: new AuditLog(db, { secretValues: () => [] }),
       actor: "session:t",
       baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tmpdir() },
-      sandbox: {
-        kind: "test",
-        prepare: async (argv: readonly string[]) => ({
-          argv: [...argv],
-          env: {},
-          finish: async () => ({ denied: [] }),
-        }),
-      },
+      sandbox: passSandbox(),
       clock: () => now,
       random: () => 0.5,
       sleep: async (ms) => {

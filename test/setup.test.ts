@@ -9,7 +9,6 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { RepoEntry, RepoRegistry, type SetupStep } from "../src/core/config/schema.ts";
-import { baseProfile } from "../src/core/manifests/sandbox.ts";
 import {
   gitWriteDenies,
   otherWorktreeAdmins,
@@ -124,65 +123,15 @@ describe("setup: the step's sandbox profile and environment", () => {
     checkout: "/Users/o/src/fushi",
   };
 
-  it("denies writes but the tree and the cache, re-denies the tree's git setup after its allow", () => {
-    const p = setupProfile(places, undefined, 501).split("\n");
-    const at = (re: RegExp) => p.findIndex((l) => re.test(l));
-    // Every profile's base: `(deny default)`, then what commands need (no trust services without a proxy).
-    assert.deepEqual(p.slice(0, baseProfile().length), baseProfile());
-    assert.ok(p.includes("(deny network*)"));
-    assert.ok(!p.some((l) => l.includes("network-outbound")), "no network without a proxy");
-    const denyWrites = at(/^\(deny file-write\*\)$/);
-    const allowTree = at(
-      /^\(allow file-write\* \(subpath "\/Users\/o\/\.fushi\/worktrees\/fushi\/fushi-x-1a2b"\)/,
-    );
-    const redeny = at(/^\(deny file-write\* \(literal ".*\.git\/config"\)/);
-    assert.ok(denyWrites >= 0 && denyWrites < allowTree && allowTree < redeny, p.join("\n"));
-    assert.match(p[allowTree] ?? "", /\(subpath "\/Users\/o\/\.fushi\/caches\/fushi"\)/);
-    assert.match(p[redeny] ?? "", /objects\/info\/alternates/);
-    assert.match(p[redeny] ?? "", /\.git\/hooks"\)/);
-    assert.match(p[redeny] ?? "", /\.git\/info"\)/);
-    assert.ok(p.some((l) => l.includes("pnpm-[a-z-]+-locks-501")));
-    const denyReads = at(/^\(deny file-read\*/);
-    // The base's own `(allow file-read* file-test-existence)` comes first; this is the tree's allow back.
-    const allowReads = at(/^\(allow file-read\* \(subpath/);
-    assert.ok(denyReads < allowReads);
-    for (const d of [
-      "/Users/o/.ssh",
-      "/Users/o/.fushi",
-      "/Users/o/src/fushi",
-      "/Users/o/.npmrc",
-      "/Users/o/Library/Keychains",
-    ])
-      assert.ok(p[denyReads]?.includes(`(subpath "${d}")`), d);
-    for (const a of [places.tree, places.cache, places.clone as string])
-      assert.ok(p[allowReads]?.includes(`(subpath "${a}")`), a);
-    assert.ok(!p[allowReads]?.includes('/Users/o/.fushi")'), "never the whole runtime home");
-  });
-
-  it("network: only the proxy's port, when the step has hosts", () => {
-    const p = setupProfile(places, 41234, 501);
-    assert.match(p, /\(allow network-outbound \(remote ip "localhost:41234"\)\)/);
+  // The goldens (test/golden/setup/install-step.sb and build-step.sb) pin a step's whole profile and
+  // environment: its write scope and re-denies, its read deny, its network, its package caches and variables.
+  it("refuses a proxy port out of range and a place a profile can't quote", () => {
     assert.throws(() => setupProfile(places, 70000));
     assert.throws(() => setupProfile({ ...places, tree: '/x"y' }));
   });
 
-  it("points every package cache into the repo's cache folder; scripts off unless asked", () => {
-    const off = setupEnv(places.cache, { kind: "install" }, false, 4000);
-    assert.equal(off.npm_config_ignore_scripts, "true");
-    assert.equal(off.pnpm_config_ignore_scripts, "true");
-    assert.equal(off.npm_config_store_dir, `${places.cache}/pnpm-store`);
-    assert.equal(off.pnpm_config_store_dir, `${places.cache}/pnpm-store`);
-    assert.equal(off.npm_config_cache, `${places.cache}/npm`);
-    assert.equal(off.GOMODCACHE, `${places.cache}/go-mod`);
-    assert.equal(off.TMPDIR, `${places.cache}/tmp`);
-    assert.equal(off.HTTPS_PROXY, "http://127.0.0.1:4000");
-    assert.equal(off.npm_config_https_proxy, "http://127.0.0.1:4000");
-    for (const v of Object.values(off)) assert.ok(!v.includes("/Users/o/Library"), v);
+  it("an install step that asks for its scripts runs them", () => {
     assert.equal(setupEnv(places.cache, { kind: "install" }, true).npm_config_ignore_scripts, "false");
-    const build = setupEnv(places.cache, { kind: "build" }, false);
-    assert.equal(build.npm_config_ignore_scripts, undefined);
-    assert.equal(build.HTTPS_PROXY, undefined);
-    assert.ok(!("SSH_AUTH_SOCK" in build));
   });
 });
 

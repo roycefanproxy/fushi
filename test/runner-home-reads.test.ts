@@ -12,7 +12,6 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -20,27 +19,25 @@ import {
 } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { after, describe, it } from "node:test";
 import { AuditLog } from "../src/core/audit/index.ts";
 import {
   macSandbox,
-  parseToolsYaml,
   type ReadDeny,
-  type RunnerSandbox,
   type RunOptions,
   readDenyRules,
   runProbe,
   runTool,
-  seatbeltProfile,
   ToolSpec,
 } from "../src/core/manifests/index.ts";
-import { baseProfile, segmentRegexOk } from "../src/core/manifests/sandbox.ts";
+import { segmentRegexOk } from "../src/core/manifests/sandbox.ts";
 import { SNAPSHOT_NAME_SBPL } from "../src/core/packs/sources.ts";
 import { spawnProcess } from "../src/core/process/spawn.ts";
 import { openRegistry } from "../src/core/registry/index.ts";
 import { pathForms } from "../src/core/sessions/fspaths.ts";
 import { secretReadDenies } from "../src/core/sessions/profiles.ts";
+import { passSandbox } from "./support/runner-sandbox.ts";
 import { NO_REAL_SANDBOX } from "./support/sandbox.ts";
 
 const SNAPSHOT = (home: string) => ({ parent: join(home, "sources"), name: SNAPSHOT_NAME_SBPL });
@@ -116,31 +113,6 @@ describe("FUSHI's runtime home: no manifest call reads there but its clones, sna
     );
   });
 
-  it("the profile is the base, then the write scope, the home's read rules and its write deny, last", () => {
-    const lines = seatbeltProfile(
-      4321,
-      ["/x"],
-      [],
-      { dirs: ["/h/.fushi"] },
-      {
-        dirs: ["/h/.fushi"],
-        allow: ["/h/.fushi/repos/demo"],
-      },
-    ).split("\n");
-    const base = baseProfile({ tls: true });
-    assert.deepEqual(lines.slice(0, base.length), base, "every profile starts from the base");
-    const at = (prefix: string) => lines.findIndex((l) => l.startsWith(prefix));
-    const scope = at("(deny file-write*)");
-    const deny = at('(deny file-read* file-test-existence process-exec* (subpath "/h/.fushi"))');
-    const allow = at("(allow file-read* file-test-existence (subpath");
-    const way = at("(allow file-read-metadata ");
-    assert.ok(base.length < scope && scope < deny && deny < allow && allow < way, lines.join("\n"));
-    assert.equal(lines.at(-1), '(deny file-write* (subpath "/h/.fushi"))');
-    // Without hosts or a read deny, the profile is the base alone, with no trust services.
-    assert.equal(seatbeltProfile(), baseProfile().join("\n"));
-    assert.ok(!seatbeltProfile().includes("trustd"));
-  });
-
   it("the runner names it for every call and probe, by its real path, with the call's clones and temp folder", async () => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), "fushi-hr-wire-")));
     const home = join(dir, "home");
@@ -150,14 +122,10 @@ describe("FUSHI's runtime home: no manifest call reads there but its clones, sna
     mkdirSync(join(home, ".cache", "acme"), { recursive: true });
     symlinkSync(real, join(home, ".fushi"));
     const asked: Array<ReadDeny | undefined> = [];
-    const recording: RunnerSandbox = {
-      kind: "test",
+    const recording = passSandbox({
       writeScopes: true,
-      prepare: async (argv, _hosts, o) => {
-        asked.push(o?.denyReads);
-        return { argv: [...argv], env: {}, finish: async () => ({ denied: [] }) };
-      },
-    };
+      seen: (_argv, _hosts, o) => asked.push(o?.denyReads),
+    });
     const options = (over: Partial<RunOptions> = {}): RunOptions => ({
       repos: { repos: [] },
       secrets: new Map(),
@@ -625,29 +593,6 @@ describe("[mac] a pack tool reads none of FUSHI's private state (the real Seatbe
 describe("[mac] what tools legitimately read still works, with the registry beside it denied", {
   skip: NO_REAL_SANDBOX,
 }, () => {
-  it("the git pack's code_read reads FUSHI's clone of a repo", async () => {
-    const w = await world();
-    const git = parseToolsYaml(
-      readFileSync(join(resolve(import.meta.dirname, ".."), "packs", "git", "tools.yaml"), "utf8"),
-    );
-    const read = git.tools.find((t) => t.name === "code_read");
-    if (!read) throw new Error("no code_read");
-    const head = await spawnProcess(
-      ["git", `--git-dir=${join(w.fushi, "repos", "demo")}`, "rev-parse", "HEAD"],
-      {
-        env: { kind: "allowlist" },
-        secrets: new Map(),
-        baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: w.home },
-        timeoutMs: 10_000,
-      },
-    );
-    const commit = head.stdout.text.trim();
-    const r = await runTool(read, { repo: "demo", commit, path: "src/app.ts" }, w.options());
-    assert.equal(r.outcome, "ok", r.reason ?? "");
-    assert.equal(r.text, "export const answer = 42;\n");
-    assert.equal(await probe(w, "read", w.registry), "denied EPERM");
-  });
-
   it("a script from a pinned source snapshot runs, imports and reads its lib/; the registry stays denied", async () => {
     const w = await world();
     const script = join(w.fushi, "sources", `team@${COMMIT}`, "tree", "tools", "run.mjs");

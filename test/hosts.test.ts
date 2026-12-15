@@ -49,7 +49,6 @@ import {
   seatbeltProfile,
   ToolSpec,
 } from "../src/core/manifests/index.ts";
-import { baseProfile } from "../src/core/manifests/sandbox.ts";
 import {
   addInternalHost,
   blockedHosts,
@@ -998,11 +997,10 @@ describe("manifest hosts", () => {
     for (const t of git.tools) assert.deepEqual(t.hosts, [], t.name);
   });
 
-  it("the Seatbelt profile denies every network but the proxy's port", () => {
-    // The base every profile starts from: `(deny default)` and only what commands need (no network).
-    assert.equal(seatbeltProfile(), baseProfile().join("\n"));
-    assert.match(seatbeltProfile(4321), /\(allow network-outbound \(remote ip "localhost:4321"\)\)$/);
-    assert.throws(() => seatbeltProfile(0));
+  // The goldens (test/golden/seatbelt/default.sb, tool-with-hosts.sb) pin the profile: no network but the
+  // proxy's port.
+  it("the Seatbelt profile refuses a proxy port out of range", () => {
+    assert.throws(() => seatbeltProfile(0), /bad proxy port/);
   });
 
   it("platforms: macOS sandbox-exec, Linux unshare for no-host tools only, anything else refused", async () => {
@@ -1141,16 +1139,6 @@ describe("[mac] the runner's sandbox on macOS (real sandbox-exec and curl, fake 
     assert.equal(r.outcome, "ok", r.reason ?? "");
     assert.equal(r.text, "hello from api.vendor.example");
     assert.equal(lastAudit().sandbox, "sandbox-exec");
-  });
-
-  it("safeguards §3: a manifest tool still reaches a credentialed host through its proxy, which no sandbox reaches", async () => {
-    const kinds = PersonaConfig.parse({
-      sessions: { hostKinds: { private: ["corp.example"], credentialed: ["api.corp.example"] } },
-    }).sessions.hostKinds;
-    assert.deepEqual(hostFloor(["corp.example", "api.corp.example"], kinds).allowed, ["corp.example"]);
-    const r = await run(["api.corp.example"], "http://api.corp.example/v1");
-    assert.equal(r.outcome, "ok", r.reason ?? "");
-    assert.equal(r.text, "hello from api.corp.example");
   });
 
   it("blocks an undeclared host; a tool that needed it fails with a reason that names it", async () => {

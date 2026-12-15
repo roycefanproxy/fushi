@@ -26,8 +26,9 @@ import {
   sameMembers,
   shortCommand,
 } from "../src/core/sessions/leftovers.ts";
-import { ManualClock, settle } from "./support/clock.ts";
+import { ManualClock, settle, waitUntil } from "./support/clock.ts";
 import { testIntake } from "./support/intake.ts";
+import { alive } from "./support/real-cli.ts";
 import { migratedRegistry } from "./support/registry.ts";
 
 const OWNER = "lark:owner";
@@ -503,23 +504,6 @@ describe("the leftover card: the owner's answers", () => {
   });
 });
 
-const alive = (pid: number): boolean => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
-async function until(fn: () => boolean, ms = 10_000): Promise<void> {
-  for (const end = Date.now() + ms; Date.now() < end; ) {
-    if (fn()) return;
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  throw new Error("condition never held");
-}
-
 describe("[mac] the leftover card with real processes", {
   skip: process.platform !== "darwin" && "the [mac] job runs it",
 }, () => {
@@ -530,7 +514,11 @@ describe("[mac] the leftover card with real processes", {
       secrets: new Map(),
     });
     const pgid = sh.pid as number;
-    await until(() => !alive(pgid) && (memberTable() ?? []).filter((r) => r.pgid === pgid).length === 2);
+    await waitUntil(
+      () => !alive(pgid) && (memberTable() ?? []).filter((r) => r.pgid === pgid).length === 2,
+      10_000,
+      50,
+    );
     return { pgid, pids: (memberTable() ?? []).filter((r) => r.pgid === pgid).map((r) => r.pid) };
   }
 
@@ -557,13 +545,13 @@ describe("[mac] the leftover card with real processes", {
         assert.match(card.action, new RegExp(`^ {2}${pid} {2}sleep 300$`, "m"));
       // One of b's processes ends (a relay's turn): b is no longer what the card showed.
       process.kill(b.pids[0] as number, "SIGKILL");
-      await until(() => !alive(b.pids[0] as number));
+      await waitUntil(() => !alive(b.pids[0] as number), 10_000);
       await w.tap(`End ${b.pgid}`);
       await settle();
       assert.ok(alive(b.pids[1] as number), "nothing in the changed group was killed");
       assert.match(w.lines[0] as string, new RegExp(`^Group ${b.pgid} changed`));
       await w.tap(`End ${a.pgid}`);
-      await until(() => a.pids.every((p) => !alive(p)));
+      await waitUntil(() => a.pids.every((p) => !alive(p)), 10_000);
       assert.ok(alive(b.pids[1] as number), "only the group tapped");
     } finally {
       for (const g of [a.pgid, b.pgid])

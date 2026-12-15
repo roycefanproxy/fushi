@@ -17,6 +17,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { spawnProcess } from "../src/core/process/spawn.ts";
 import { parseTerms, scanFile, scanText, type Term } from "../tools/vocab-scan.ts";
+import { treeFiles } from "./support/tree.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const FILE = process.env.FUSHI_PRIVATE_VOCAB_FILE || join(homedir(), ".config", "fushi", "private-vocab.txt");
@@ -43,21 +44,10 @@ describe("public vocabulary (local guard)", { skip: SKIP }, () => {
   it("no file in the tree names a private term", async () => {
     const terms = loadTerms();
     assert.ok(terms.length > 0, `${FILE} lists no terms`);
-    const ls = await git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
-    assert.ok(ls.ok, "git ls-files failed");
     const found: string[] = [];
-    for (const path of new Set(ls.text.split("\0").filter((p) => p !== ""))) {
-      const full = join(ROOT, path);
-      if (!existsSync(full)) continue;
-      let buf: Buffer;
-      try {
-        buf = readFileSync(full);
-      } catch {
-        continue;
-      }
-      const binary = buf.subarray(0, 8192).includes(0);
-      found.push(...scanFile(path, binary ? "" : buf.toString("utf8"), terms).map((f) => f.where));
-    }
+    // A binary file by its path only.
+    for (const { path, text } of await treeFiles(ROOT))
+      found.push(...scanFile(path, text ?? "", terms).map((f) => f.where));
     assert.deepEqual(found, [], `private vocabulary in the tree:\n${found.join("\n")}`);
   });
 

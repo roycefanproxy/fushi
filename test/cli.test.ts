@@ -9,7 +9,8 @@ import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { spawnProcess } from "../src/core/process/spawn.ts";
 import { loadSecrets } from "../src/core/secrets/file.ts";
-import { cli, ID, nowhere, SocketProxy, until, type World, world } from "./support/cli-world.ts";
+import { cli, ID, nowhere, SocketProxy, type World, world } from "./support/cli-world.ts";
+import { waitUntil } from "./support/clock.ts";
 
 const worlds: World[] = [];
 async function w0(o: Parameters<typeof world>[0] = {}): Promise<World> {
@@ -229,12 +230,12 @@ describe("c. sessions", () => {
     const { FakeIo } = await import("./support/cli-world.ts");
     const io = new FakeIo({ interactive: true });
     const run = cli(w.paths, ["sessions", "show", "7f3a", "--follow"], { io });
-    await until(() => io.outLines.some((l) => l.startsWith("[")));
+    await waitUntil(() => io.outLines.some((l) => l.startsWith("[")), 3_000);
     w.hub.publish("session.message", {
       sessionId: ID.triage,
       entry: { entryId: "e9", at: "2026-11-13T14:04:00.000Z", role: "assistant", text: "Rolled back." },
     });
-    await until(() => io.outLines.some((l) => l.includes("Rolled back.")));
+    await waitUntil(() => io.outLines.some((l) => l.includes("Rolled back.")), 3_000);
     io.interrupt();
     const r = await run;
     assert.equal(r.code, 0);

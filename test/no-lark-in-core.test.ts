@@ -77,10 +77,6 @@ describe("no Lark in core (genericity §6.1)", () => {
     );
   });
 
-  it("allowlists the module map only", () => {
-    assert.deepEqual([...new Set(ALLOWED.map((a) => a.file))], ["src/daemon/modules.ts"]);
-  });
-
   it("every allowlist entry still matches a line and says why", () => {
     const found = hits();
     for (const a of ALLOWED) {

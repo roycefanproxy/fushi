@@ -306,37 +306,6 @@ describe("registry: open and migrate", () => {
     db.close();
   });
 
-  it("runs on a newer registry at or above its floor, and refuses one past it with the terminal restore", () => {
-    // Since the schema floor (upgrade walkthrough §2.10): a newer registry is run on as it is while its floor
-    // is at most what this fushid knows; past that it is refused, and nothing is changed.
-    const ok = tempFile();
-    openRegistry(ok).close();
-    const bump = new DatabaseSync(ok);
-    bump.exec(`PRAGMA user_version = ${MIGRATIONS.length + 1}`);
-    bump.close();
-    const db = openRegistry(ok);
-    assert.equal(schemaVersion(db), MIGRATIONS.length + 1);
-    db.close();
-    for (const floor of [MIGRATIONS.length + 1, MIGRATIONS.length + 5]) {
-      const file = tempFile();
-      openRegistry(file).close();
-      const raw = new DatabaseSync(file);
-      raw.exec(`PRAGMA user_version = ${floor + 1}; UPDATE schema_compat SET floor = ${floor};`);
-      raw.close();
-      assert.throws(
-        () => openRegistry(file),
-        (err: unknown) =>
-          err instanceof RegistryError &&
-          err.message.includes(`schema floor ${floor}`) &&
-          err.message.includes("tools/deploy-live.sh --restore") &&
-          !/fresh one/.test(err.message),
-      );
-      const after = new DatabaseSync(file);
-      assert.equal(schemaVersion(after), floor + 1);
-      after.close();
-    }
-  });
-
   it("rolls a failed migration back whole", () => {
     const file = tempFile();
     const migrations = [

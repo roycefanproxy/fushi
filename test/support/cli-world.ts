@@ -695,12 +695,4 @@ export class SocketProxy {
   }
 }
 
-export async function until(pred: () => boolean, ms = 3000): Promise<void> {
-  const end = Date.now() + ms;
-  while (!pred()) {
-    if (Date.now() > end) throw new Error("condition never held");
-    await new Promise((r) => setTimeout(r, 5));
-  }
-}
-
 export type { Chat };
