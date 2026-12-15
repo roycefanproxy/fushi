@@ -18,7 +18,6 @@ import {
   openHistoryGaps,
   startBackfill,
 } from "../src/core/adapter/backfill.ts";
-import type { AdapterEvent } from "../src/core/adapter/contract.ts";
 import { Intake, type OwnerCommands, type RoutedMessage } from "../src/core/adapter/intake.ts";
 import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
@@ -35,6 +34,7 @@ import {
   setStopped,
 } from "../src/core/registry/index.ts";
 import { daemonStatus } from "../src/daemon/status.ts";
+import { drain, queuedChat } from "./support/intake.ts";
 
 const NOW = new Date("2026-11-12T10:00:00.000Z");
 const HOUR = 3_600_000;
@@ -58,12 +58,7 @@ function setup(config = { lookBackMs: 24 * HOUR, maxPerChat: 200 }, start: Start
     join(mkdtempSync(join(tmpdir(), "fushi-backfill-")), "registry", "fushi.sqlite"),
   );
   let now = NOW;
-  const events: AdapterEvent[] = [];
-  const adapter = new FakeAdapter({
-    store: new RegistryAdapterStore(db),
-    sink: (e) => events.push(e),
-    now: () => now,
-  });
+  const { adapter, events } = queuedChat(db, { now: () => now });
   adapter.addGroup("team", { members: { owner: HOME, bob: HOME } });
   adapter.addGroup("oncall", { members: { owner: HOME, bob: HOME }, otherBots: 1 });
   adapter.addGroup("unlisted", { members: { bob: HOME } });
@@ -95,11 +90,7 @@ function setup(config = { lookBackMs: 24 * HOUR, maxPerChat: 200 }, start: Start
       now: () => now,
     });
   let intake = newIntake(start);
-  const live = async () => {
-    const out = [];
-    for (const e of events.splice(0)) out.push(await intake.handle(e));
-    return out;
-  };
+  const live = () => drain(events, intake);
   const run = () =>
     backfill({ db, acl: () => acl, adapter, intake, config, until: now, audit, now: () => now });
   const down = (m: Partial<FakeMessage> & { id: string; sentAt: Date }) =>
@@ -605,36 +596,6 @@ describe("catching up after a restart", () => {
     );
     assert.deepEqual(s.queued(), [[f("dm"), "while you were down", "arrived_while_down", false]]);
     assert.equal(s.routed.length, 1, "only the owner's first message, live");
-  });
-});
-
-describe("intake: bot menu", () => {
-  const menu = (actorId: string, key: string, n: number): AdapterEvent => ({
-    type: "bot_menu",
-    dedupId: f(`menu-${n}`),
-    receivedAt: NOW.toISOString(),
-    actorId,
-    tenantId: f(HOME),
-    key,
-  });
-
-  it("never starts or stops FUSHI: every click, the owner's too, is audited and ignored", async () => {
-    const s = setup();
-    assert.equal(await s.intake.handle(menu(f("bob"), "fushi_start", 1)), "ignored");
-    assert.equal(await s.intake.handle(menu(OWNER, "fushi_start", 2)), "ignored");
-    assert.equal(await s.intake.handle(menu(OWNER, "fushi_stop", 3)), "ignored");
-    assert.deepEqual(s.calls, []);
-    const rows = s.db
-      .prepare("SELECT actor, decision, reason FROM audit WHERE kind = 'chat.bot_menu' ORDER BY audit_id")
-      .all() as Array<{ actor: string; decision: string; reason: string | null }>;
-    assert.deepEqual(
-      rows.map((r) => [r.actor, r.decision, r.reason]),
-      [
-        [f("bob"), "ignored", "no-menu"],
-        [OWNER, "ignored", "no-menu"],
-        [OWNER, "ignored", "no-menu"],
-      ],
-    );
   });
 });
 

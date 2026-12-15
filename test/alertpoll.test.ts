@@ -6,7 +6,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { FakeAdapter, type FakeMessage, fakeId as f } from "../src/adapters/fake/index.ts";
+import { type FakeMessage, fakeId as f } from "../src/adapters/fake/index.ts";
 import {
   AlertPoll,
   POLL_BACKOFF_MAX_MS,
@@ -14,10 +14,7 @@ import {
   polledChats,
 } from "../src/core/adapter/alertpoll.ts";
 import { backfill } from "../src/core/adapter/backfill.ts";
-import type { AdapterEvent } from "../src/core/adapter/contract.ts";
-import { Intake, type OwnerCommands, type RoutedMessage } from "../src/core/adapter/intake.ts";
-import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
-import { AuditLog } from "../src/core/audit/index.ts";
+import type { OwnerCommands } from "../src/core/adapter/intake.ts";
 import { type Acl, aclSchema } from "../src/core/config/schema.ts";
 import {
   alertPollCursors,
@@ -28,6 +25,7 @@ import {
   schemaVersion,
   setStopped,
 } from "../src/core/registry/index.ts";
+import { intakeWorld, ownerCommands } from "./support/intake.ts";
 
 const NOW = new Date("2026-11-12T10:00:00.000Z");
 const SEC = 1000;
@@ -56,39 +54,17 @@ function setup(
   let now = o.startedAt ?? NOW;
   let acl = ACL;
   let pollSeconds = 60;
-  const events: AdapterEvent[] = [];
-  const adapter = new FakeAdapter({
-    store: new RegistryAdapterStore(db),
-    sink: (e) => events.push(e),
+  const summaries: Parameters<OwnerCommands["arrivedWhileAway"]>[0][] = [];
+  const { adapter, events, routed, intake, run } = intakeWorld({
+    db,
+    acl: () => acl,
+    commands: ownerCommands({ arrivedWhileAway: (s) => summaries.push(s) }),
+    startedAt: o.startedAt ?? NOW,
     now: () => now,
   });
   adapter.addGroup("oncall", { name: "Payments oncall", members: { owner: HOME, bob: HOME }, otherBots: 2 });
   adapter.addGroup("team", { name: "Checkout team", members: { owner: HOME, bob: HOME } });
   adapter.addGroup("quiet", { members: { owner: HOME } });
-  const routed: RoutedMessage[] = [];
-  const summaries: Parameters<OwnerCommands["arrivedWhileAway"]>[0][] = [];
-  const nop = () => {};
-  const audit = new AuditLog(db, { now: () => now });
-  const intake = new Intake({
-    db,
-    audit,
-    acl: () => acl,
-    adapter: () => adapter,
-    router: { route: (m) => routed.push(m) },
-    commands: {
-      command: nop,
-      stopAll: nop,
-      startAll: nop,
-      cardClick: nop,
-      groupAdded: nop,
-      outsideMemberJoined: nop,
-      arrivedWhileAway: (s) => summaries.push(s),
-      nonOwnerClicks: nop,
-    },
-    approvals: { decide: nop },
-    startedAt: o.startedAt ?? NOW,
-    now: () => now,
-  });
   // The start's history read is over (fushid's poll waits for it).
   intake.historyReadDone();
   const timers: Array<{ fn: () => void; ms: number }> = [];
@@ -157,11 +133,7 @@ function setup(
     setPollSeconds: (n: number) => {
       pollSeconds = n;
     },
-    live: async () => {
-      const out = [];
-      for (const e of events.splice(0)) out.push(await intake.handle(e));
-      return out;
-    },
+    live: run,
     queued: () =>
       listInbound(db, {}, 0, 1000).map((m) => [m.chatId, m.text, m.reason, m.alert, m.payload.via]),
   };

@@ -4,9 +4,6 @@
 // older topic), and the walkthrough's added ones as properties: no sequence of messages in one chat ever
 // creates a topic, and the model alone never creates, links, merges or relates one. Nothing connects anywhere.
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, it } from "node:test";
 import fc from "fast-check";
 import type { SessionSummary } from "../protocol/v1.ts";
@@ -42,7 +39,7 @@ import {
   topicRequest,
   topicStore,
 } from "../src/core/topics/index.ts";
-import { migratedRegistry } from "./support/registry.ts";
+import { tempRegistry } from "./support/registry.ts";
 
 const T0 = new Date("2026-11-13T09:58:00.000Z");
 const OWNER = "lark:owner";
@@ -204,16 +201,10 @@ class FakeOwner {
   }
 }
 
-const registryFile = () => join(mkdtempSync(join(tmpdir(), "fushi-topics-")), "registry", "fushi.sqlite");
-/** A fresh registry of its own (test/support/registry.ts: a copy of one migrated once per process). */
-function tempDb(): Db {
-  return migratedRegistry(registryFile());
-}
-
 let n = 0;
 
 function harness(persona: Record<string, unknown> = {}, o: { incidentRooms?: string[] } = {}) {
-  const db = tempDb();
+  const db = tempRegistry("fushi-topics-");
   const clock = {
     now: T0,
     advance(min: number) {

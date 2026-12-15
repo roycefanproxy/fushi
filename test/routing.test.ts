@@ -99,7 +99,7 @@ import type { Options, Query, SDKMessage, SpareProcess } from "../src/runtimes/c
 import { ManualClock } from "./support/clock.ts";
 import { FakeSdk, init, success, until } from "./support/fake-sdk.ts";
 import { LARK_ADAPTERS, LARK_NEVER, LARK_SESSIONS } from "./support/modules.ts";
-import { migratedRegistry } from "./support/registry.ts";
+import { tempRegistry } from "./support/registry.ts";
 
 const T0 = new Date("2026-11-12T10:00:00.000Z");
 const OWNER = "lark:owner";
@@ -231,10 +231,6 @@ class FakeRouterChat {
   }
 }
 
-function tempDb(): Db {
-  return migratedRegistry(join(mkdtempSync(join(tmpdir(), "fushi-routing-")), "registry", "fushi.sqlite"));
-}
-
 interface H {
   db: Db;
   router: ChatRouter;
@@ -305,7 +301,7 @@ function harness(
     ownerDm?: ChatRouterOptions["ownerDm"];
   } = {},
 ): H {
-  const db = o.db ?? tempDb();
+  const db = o.db ?? tempRegistry("fushi-routing-");
   const clock = {
     now: T0,
     advance(min: number) {
@@ -1954,7 +1950,7 @@ const promptText = (q: { prompts: Array<{ message: { content: unknown } }> }, i:
 describe("router + session manager", () => {
   // Follow-ups are off here: these are the next-turn paths (follow-ups have their own tests in sessions).
   it("a busy session's message waits in the queue and is delivered in order when the turn ends", async () => {
-    const db = tempDb();
+    const db = tempRegistry("fushi-routing-");
     const s = realSessions(db);
     const h = harness({ db, sessions: s.mgr });
     const e1 = episodeOf(await h.send(TEAM, "checkout p99?"));
@@ -1978,7 +1974,7 @@ describe("router + session manager", () => {
   });
 
   it("busy messages left at a restart are delivered once the manager drains the queue", async () => {
-    const db = tempDb();
+    const db = tempRegistry("fushi-routing-");
     const s = realSessions(db);
     const h = harness({ db, sessions: s.mgr });
     const e1 = episodeOf(await h.send(TEAM, "checkout p99?"));
@@ -1996,7 +1992,7 @@ describe("router + session manager", () => {
   });
 
   it("a stopped session holds its episode: the message waits, no new session, no model", async () => {
-    const db = tempDb();
+    const db = tempRegistry("fushi-routing-");
     const s = realSessions(db);
     const h = harness({ db, sessions: s.mgr });
     const e1 = episodeOf(await h.send(TEAM, "checkout p99?"));
@@ -2013,7 +2009,7 @@ describe("router + session manager", () => {
   });
 
   it("a topic attach starts a session whose first turn carries the topic's summary", async () => {
-    const db = tempDb();
+    const db = tempRegistry("fushi-routing-");
     const s = realSessions(db);
     const h = harness({ db, sessions: s.mgr });
     createTopic(db, {
@@ -2034,7 +2030,7 @@ describe("router + session manager", () => {
   });
 
   it("FUSHI's replies sent through the recording chat port route a later reply back", async () => {
-    const db = tempDb();
+    const db = tempRegistry("fushi-routing-");
     const s = realSessions(db);
     const h = harness({ db, sessions: s.mgr });
     const e1 = episodeOf(await h.send(TEAM, "checkout p99?"));

@@ -1,8 +1,10 @@
 // A mocked Lark SDK for tests: a fake REST client with a little platform state (chats, members, messages)
 // and fake long connections whose events go through the SDK's real EventDispatcher (offline), so the
-// adapter's handlers see exactly what the SDK hands them. Nothing here touches the network.
+// adapter's handlers see exactly what the SDK hands them, and `larkWorld`, the Lark adapter over it. Nothing
+// here touches the network.
 import { Readable } from "node:stream";
 import * as lark from "@larksuiteoapi/node-sdk";
+import { LarkAdapter, type LarkAdapterOptions } from "../../src/adapters/lark/adapter.ts";
 import type { HistoryItem } from "../../src/adapters/lark/normalise.ts";
 import type {
   LarkClient,
@@ -10,6 +12,10 @@ import type {
   LarkHandlers,
   LarkSdk,
 } from "../../src/adapters/lark/sdk.ts";
+import type { AdapterEvent } from "../../src/core/adapter/contract.ts";
+import { RegistryAdapterStore } from "../../src/core/adapter/store.ts";
+import { ManualClock } from "./clock.ts";
+import { tempRegistry } from "./registry.ts";
 
 export interface LarkCall {
   api: string;
@@ -781,4 +787,33 @@ export class FakeLarkPlatform {
       },
     };
   }
+}
+
+/**
+ * A Lark adapter over a new FakeLarkPlatform, not started: on a fresh migrated registry, its events in
+ * `events` and its log lines in `logs`, its timers on `clock` (a new manual clock unless given), no reconnect
+ * watch, a 5 s wait for the first connection. Any other adapter option replaced.
+ */
+export function larkWorld({
+  clock = new ManualClock(),
+  ...o
+}: Partial<Omit<LarkAdapterOptions, "sdk" | "store">> & { clock?: ManualClock } = {}) {
+  const platform = new FakeLarkPlatform();
+  const events: AdapterEvent[] = [];
+  const logs: string[] = [];
+  const db = tempRegistry("fushi-lark-");
+  const store = new RegistryAdapterStore(db);
+  const adapter = new LarkAdapter({
+    appId: "cli_0123456789abcdef",
+    sdk: platform.sdk(),
+    store,
+    sink: (e) => events.push(e),
+    watch: false,
+    log: (m) => logs.push(m),
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    firstConnectTimeoutMs: 5_000,
+    ...o,
+  });
+  return { platform, events, logs, clock, db, store, adapter };
 }

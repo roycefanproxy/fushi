@@ -50,6 +50,7 @@ import { reportControls } from "../src/daemon/console.ts";
 import { type AdapterLink, Daemon } from "../src/daemon/lifecycle.ts";
 import { daemonStatus, protocolState } from "../src/daemon/status.ts";
 import { ManualClock } from "./support/clock.ts";
+import { drain, queuedChat } from "./support/intake.ts";
 
 const NOW = new Date("2026-11-12T10:00:00.000Z");
 const HOME = "home";
@@ -74,10 +75,7 @@ function setup(
     join(mkdtempSync(join(tmpdir(), "fushi-controls-")), "registry", "fushi.sqlite"),
   );
   setStopped(db, false, "console", NOW);
-  const events: AdapterEvent[] = [];
-  const adapter = new FakeAdapter({
-    store: new RegistryAdapterStore(db),
-    sink: (e) => events.push(e),
+  const { adapter, events } = queuedChat(db, {
     now: () => NOW,
     ...(o.capabilities ? { capabilities: o.capabilities } : {}),
   });
@@ -150,8 +148,7 @@ function setup(
     now: () => NOW,
   });
   const live = async () => {
-    const outcomes = [];
-    for (const e of events.splice(0)) outcomes.push(await intake.handle(e));
+    const outcomes = await drain(events, intake);
     // Let the controls card's own work (started by the intake) finish.
     await controls.refresh();
     return outcomes;

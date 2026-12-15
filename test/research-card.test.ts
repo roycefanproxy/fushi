@@ -9,7 +9,6 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { redeemCardAction } from "../src/core/adapter/cards.ts";
 import type { CardActionEvent, OutboundMessage } from "../src/core/adapter/contract.ts";
-import { Intake } from "../src/core/adapter/intake.ts";
 import { aclSchema } from "../src/core/config/schema.ts";
 import { getSession, recordChatMessage } from "../src/core/registry/index.ts";
 import {
@@ -30,6 +29,7 @@ import { profileDef, writtenQuestions } from "../src/core/sessions/profile-regis
 import { mcpName } from "../src/core/sessions/profiles.ts";
 import { researchRefusal } from "../src/core/sessions/ruleoftwo.ts";
 import { until } from "./support/fake-sdk.ts";
+import { testIntake } from "./support/intake.ts";
 import { FakeResearchModel, fetchStep, RULES } from "./support/research.ts";
 import { ALICE, AT, DM, dm, finish, grp, harness, OWNER, started } from "./support/sessions-world.ts";
 
@@ -912,23 +912,10 @@ describe("research card: who gets one (safeguards §5)", () => {
     const token = approvalOf(w).token;
     const acl = aclSchema(["lark"]).parse({ owner: { id: OWNER, tenantId: "lark:t_home" }, chats: [] });
     const clicks: Array<{ cardId: string; choice: string }> = [];
-    const intake = new Intake({
+    const intake = testIntake({
       db: w.h.db,
       audit: w.h.audit,
       acl: () => acl,
-      adapter: () => undefined,
-      router: { route: () => {} },
-      commands: {
-        command: () => {},
-        stopAll: () => {},
-        startAll: () => {},
-        cardClick: () => {},
-        groupAdded: () => {},
-        outsideMemberJoined: () => {},
-        arrivedWhileAway: () => {},
-        nonOwnerClicks: () => {},
-      } as never,
-      approvals: { decide: () => {} },
       research: { click: (i) => void clicks.push(i) },
     });
     const v = { ...token, choice: "run" };

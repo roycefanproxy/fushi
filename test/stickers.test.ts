@@ -10,7 +10,6 @@ import { describe, it } from "node:test";
 import { FakeAdapter, fakeId as f } from "../src/adapters/fake/index.ts";
 import type { CardActionEvent, OutboundMessage } from "../src/core/adapter/contract.ts";
 import { sandboxedRunner } from "../src/core/adapter/imagetool.ts";
-import { Intake, unwiredHandlers } from "../src/core/adapter/intake.ts";
 import { ChatOut } from "../src/core/adapter/membership.ts";
 import { OwnerDm } from "../src/core/adapter/owner.ts";
 import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
@@ -48,6 +47,7 @@ import { COLLEAGUE_PHOTO, STICKER_UNREADABLE, StickerLibrary } from "../src/core
 import { stickerAudience } from "../src/core/stickers/rule.ts";
 import { SdkStickerModel, STICKER_MODEL, stickerModelOptions } from "../src/runtimes/claude/index.ts";
 import { png } from "./support/images.ts";
+import { testIntake } from "./support/intake.ts";
 import { LARK_NEVER } from "./support/modules.ts";
 import { migratedRegistry } from "./support/registry.ts";
 import { cardsFor } from "./support/stickers.ts";
@@ -617,12 +617,10 @@ describe("sticker library: describing", () => {
 
   it("the intake records each sighting and starts the first one's description", async () => {
     const s = setup();
-    const intake = new Intake({
+    const intake = testIntake({
       db: s.db,
-      audit: new AuditLog(s.db),
       acl: () => acl,
       adapter: () => s.adapter,
-      ...unwiredHandlers(() => {}),
       stickers: { sighted: (x) => s.lib.sighted(x), click: () => {} },
     });
     s.adapter.stickerBytes.set("stk_cat", png(300, 300));
@@ -770,13 +768,10 @@ describe("sticker library: the owner's real-person card", () => {
 
   /** The card's click through the intake, as the platform delivers it. */
   function clickVia(s: ReturnType<typeof setup>) {
-    const handlers = unwiredHandlers(() => {});
-    const intake = new Intake({
+    const intake = testIntake({
       db: s.db,
-      audit: new AuditLog(s.db),
       acl: () => acl,
       adapter: () => s.adapter,
-      ...handlers,
       stickers: { sighted: (x) => s.lib.sighted(x), click: (i) => void s.lib.click(i) },
     });
     let n = 0;
