@@ -8,7 +8,13 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { AskFrom } from "../src/core/approvals/index.ts";
 import { KillSwitch } from "../src/core/killswitch/index.ts";
-import { getSession, listInbound, queuedForSession, updateSession } from "../src/core/registry/index.ts";
+import {
+  factMark,
+  getSession,
+  listInbound,
+  queuedForSession,
+  updateSession,
+} from "../src/core/registry/index.ts";
 import { type ComposedTurn, memoryControl, sessionStopHooks } from "../src/core/sessions/index.ts";
 import { RESTARTED_NOTE, upgradeNote } from "../src/core/sessions/manager-types.ts";
 import { daemonStatus } from "../src/daemon/status.ts";
@@ -537,6 +543,7 @@ describe("sessions: remember and recall", () => {
     );
     const w = h.db.prepare("SELECT owner_confirmed FROM memory_writes").get() as { owner_confirmed: number };
     assert.equal(w.owner_confirmed, 1);
+    assert.equal(factMark(h.db, "persona", "payments-oncall"), "a memory fact a marked session wrote");
     assert.equal(evs(h, "approval.ran").length, 1);
     // The session hears it in its next turn.
     await finish(h, q, sid);
