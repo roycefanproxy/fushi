@@ -13,9 +13,12 @@
 //            or with a choice the feature doesn't act on. Only then does the feature run its own
 //            re-checks against the state now (a mark since the card was sent, a folder that became a link),
 //            and only after those its effects.
-//   resolve  resolveOwnerCard: the card edited to its final line, with no buttons and a token dead on issue.
+//   resolve  resolveOwnerCard: the card's unused tokens expired first, so the intake refuses a late tap on
+//            its old buttons as stale before any feature sees it (a client still showing them, a newer card
+//            that superseded it, an edit that failed); then the card edited to its final line, with no
+//            buttons and a token dead on issue. The features' own pending checks stay, as a second line.
 import type { AuditLog } from "../audit/index.ts";
-import type { Db } from "../registry/index.ts";
+import { type Db, revokeTokensOf } from "../registry/index.ts";
 import { bindCardToken, issueCardToken } from "./cards.ts";
 import type { ApprovalOutcome, CardPurpose, CardToken, OutboundMessage } from "./contract.ts";
 import type { ChatOut } from "./membership.ts";
@@ -235,8 +238,13 @@ export interface ResolveOwnerCard {
   quietRefusal?: boolean;
 }
 
-/** Edits a card to its outcome, with no buttons and a token dead on issue (no tap on it counts). */
+/**
+ * Ends a card: expires its unused tokens (a tap on its old buttons is stale at the intake from here on,
+ * whether or not the edit goes through), then edits it to its outcome, with no buttons and a token dead on
+ * issue (no tap on it counts).
+ */
 export async function resolveOwnerCard(o: ResolveOwnerCard): Promise<void> {
+  revokeTokensOf(o.db, o.purpose, o.refId, o.now);
   const token = issueCardToken(o.db, {
     purpose: o.purpose,
     refId: o.refId,

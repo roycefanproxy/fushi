@@ -517,6 +517,24 @@ describe("research card: a tainted owner session's own questions (safeguards §5
       w.audit(RESEARCH_CARD_AUDIT).map((r) => r.decision),
       ["requested", "sent", "superseded", "requested", "sent"],
     );
+    // The superseded card's token was expired centrally at resolve time, while the newer card's still redeems.
+    const olderCard = w.card[0] as { chatId: string; messageId: string };
+    const newerCard = w.card[1] as { chatId: string; messageId: string };
+    assert.deepEqual(
+      redeemCardAction(
+        w.h.db,
+        click({ ...approvalOf(w, 0).token, choice: "run" }, olderCard.chatId, olderCard.messageId, OWNER),
+      ),
+      { ok: false, reason: "expired" },
+    );
+    assert.equal(
+      redeemCardAction(
+        w.h.db,
+        click({ ...approvalOf(w, 1).token, choice: "run" }, newerCard.chatId, newerCard.messageId, OWNER),
+      ).ok,
+      true,
+    );
+    // Defence in depth: the feature's own pending check also stops a late tap on the older card.
     await w.cards.click({ cardId: older, choice: "run", by: OWNER });
     assert.equal(w.model.prompts.length, 0);
     await w.cards.click({ cardId: newer, choice: "run", by: OWNER });

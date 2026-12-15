@@ -1255,8 +1255,9 @@ describe("taint budget 5: Trust this, the owner vouches for an image or file the
     assert.equal(getTrustCard(w.h.db, "tc1")?.status, "cancelled");
     assert.equal(w.edits.at(-1)?.message.resolved, FIXED_LINES.trustStopped);
     assert.deepEqual(w.edits.at(-1)?.message.buttons, []);
-    // A tap on the old card changes nothing; no new card while stopped.
-    assert.equal(await tap(w), "accepted");
+    // A tap on the old card is stale at the intake (its token expired as the card ended) and changes
+    // nothing; no new card while stopped.
+    assert.equal(await tap(w), "expired");
     assert.equal(getSession(w.h.db, sid)?.outsideContent, true);
     w.cards.offer({ sessionId: sid, uploads: [{ messageId: m.messageId as string, at: AT, what: "image" }] });
     await w.settled();
