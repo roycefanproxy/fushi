@@ -16,9 +16,9 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "d=$(mktemp -d \"${TMPDIR:-/tmp}/fushi-test.XXXXXX\") && TMPDIR=\"$d\" node --test --test-timeout=120000 ${FUSHI_TEST_SHARD:+--test-shard=\"$FUSHI_TEST_SHARD\"} ${FUSHI_TEST_JUNIT:+--test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=\"$FUSHI_TEST_JUNIT\"} \"test/**/*.test.ts\"; s=$?; chmod -R u+w \"$d\" 2>/dev/null; rm -rf \"$d\"; exit $s",
-    "test:mac": "d=$(mktemp -d \"${TMPDIR:-/tmp}/fushi-test.XXXXXX\") && TMPDIR=\"$d\" FUSHI_LIVE_LAUNCHD=1 node --test --test-timeout=120000 --test-name-pattern='\\[mac\\]' \"test/**/*.test.ts\"; s=$?; chmod -R u+w \"$d\" 2>/dev/null; rm -rf \"$d\"; exit $s",
-    "test:files": "sh -c '[ $# -gt 0 ] || { echo \"name the test files: pnpm test:files test/a.test.ts ...\" >&2; exit 2; }; d=$(mktemp -d \"${TMPDIR:-/tmp}/fushi-test.XXXXXX\") && TMPDIR=\"$d\" node --test --test-timeout=120000 \"$@\"; s=$?; chmod -R u+w \"$d\" 2>/dev/null; rm -rf \"$d\"; exit $s' test:files",
+    "test": "d=$(mktemp -d \"${TMPDIR:-/tmp}/fushi-test.XXXXXX\") && TMPDIR=\"$d\" TZ=UTC node --test --test-timeout=120000 ${FUSHI_TEST_SHARD:+--test-shard=\"$FUSHI_TEST_SHARD\"} ${FUSHI_TEST_JUNIT:+--test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=\"$FUSHI_TEST_JUNIT\"} \"test/**/*.test.ts\"; s=$?; chmod -R u+w \"$d\" 2>/dev/null; rm -rf \"$d\"; exit $s",
+    "test:mac": "d=$(mktemp -d \"${TMPDIR:-/tmp}/fushi-test.XXXXXX\") && TMPDIR=\"$d\" TZ=UTC FUSHI_LIVE_LAUNCHD=1 node --test --test-timeout=120000 --test-name-pattern='\\[mac\\]' \"test/**/*.test.ts\"; s=$?; chmod -R u+w \"$d\" 2>/dev/null; rm -rf \"$d\"; exit $s",
+    "test:files": "sh -c '[ $# -gt 0 ] || { echo \"name the test files: pnpm test:files test/a.test.ts ...\" >&2; exit 2; }; d=$(mktemp -d \"${TMPDIR:-/tmp}/fushi-test.XXXXXX\") && TMPDIR=\"$d\" TZ=UTC node --test --test-timeout=120000 \"$@\"; s=$?; chmod -R u+w \"$d\" 2>/dev/null; rm -rf \"$d\"; exit $s' test:files",
     "golden:update": "UPDATE_GOLDEN=1 pnpm test:files test/golden-*.test.ts",
     "lint": "biome check .",
     "format": "biome format --write .",

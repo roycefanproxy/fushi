@@ -28,6 +28,7 @@ import {
 import { mcpName } from "../src/core/sessions/profiles.ts";
 import { type FakeQuery, init, until } from "./support/fake-sdk.ts";
 import { HOMES } from "./support/homes.ts";
+import { NO_REAL_SANDBOX } from "./support/sandbox.ts";
 import {
   ALICE,
   AT,
@@ -179,7 +180,8 @@ async function markedSession(first: string, extra: Parameters<typeof dm>[1] = {}
 }
 
 describe("known links: the live case (owner decision 2026-12-14)", () => {
-  it("an owner-pasted doc URL, a fushid restart, a successful read, a marked reply: the exact URL stays live", async () => {
+  // A real pack tool call, through the real macOS sandbox: the mac job runs it.
+  it("[mac] an owner-pasted doc URL, a fushid restart, a successful read, a marked reply: the exact URL stays live", { skip: NO_REAL_SANDBOX }, async () => {
     const h = harness({ manifest: MANIFEST });
     const { q, sid } = await started(h, "e1", dm(`Please rewrite ${DOC} with the new plan`));
     await finish(h, q, sid);
@@ -215,7 +217,8 @@ describe("known links: the live case (owner decision 2026-12-14)", () => {
     assert.equal(await reply(h2, q2, `Here: ${DOC}`), `Here: ${DOC}`);
   });
 
-  it("a URL only a successful pack tool call opened: kept; the same URL with more after it: defanged", async () => {
+  // A real pack tool call, through the real macOS sandbox: the mac job runs it.
+  it("[mac] a URL only a successful pack tool call opened: kept; the same URL with more after it: defanged", { skip: NO_REAL_SANDBOX }, async () => {
     const { h, q } = await markedSession("rewrite the plan doc");
     assert.equal((await q.tool("docs_read", { doc: DOC })).isError, false);
     // One reply (a turn sends at most 3): the known link, then variants that would carry data.
@@ -247,7 +250,8 @@ describe("known links: the live case (owner decision 2026-12-14)", () => {
     );
   });
 
-  it("a URL a call opened with a query: the link without it is known", async () => {
+  // A real pack tool call, through the real macOS sandbox: the mac job runs it.
+  it("[mac] a URL a call opened with a query: the link without it is known", { skip: NO_REAL_SANDBOX }, async () => {
     const { h, q } = await markedSession("rewrite the plan doc");
     assert.equal((await q.tool("docs_read", { doc: `${DOC}?from=copylink` })).isError, false);
     assert.equal(await reply(h, q, `Done: ${DOC}`), `Done: ${DOC}`);
@@ -355,7 +359,8 @@ describe("known links: the owner's links from before (owner decision 2026-12-15)
 });
 
 describe("known links: what isn't known", () => {
-  it("a URL a successful call opened, from an argument that doesn't declare knownLink: defanged", async () => {
+  // A real pack tool call, through the real macOS sandbox: the mac job runs it.
+  it("[mac] a URL a successful call opened, from an argument that doesn't declare knownLink: defanged", { skip: NO_REAL_SANDBOX }, async () => {
     // A manifest with no knownLink anywhere: only a declared argument vouches for its URL.
     const manifest = `tools:
   - name: docs_peek
@@ -399,7 +404,8 @@ describe("known links: what isn't known", () => {
     assert.equal(h.db.prepare("SELECT COUNT(*) AS n FROM session_links WHERE session_id = ?").get(sid)?.n, 0);
   });
 
-  it("the same with the flag-less tool beside a declared one: only the declared argument vouches", async () => {
+  // A real pack tool call, through the real macOS sandbox: the mac job runs it.
+  it("[mac] the same with the flag-less tool beside a declared one: only the declared argument vouches", { skip: NO_REAL_SANDBOX }, async () => {
     const { h, q, sid } = await markedSession("read the plan doc");
     const other = "https://docs.example.com/docx/Peeked0123456789";
     assert.equal((await q.tool("docs_peek", { doc: other })).isError, false);
@@ -441,7 +447,8 @@ describe("known links: what isn't known", () => {
     assert.deepEqual(sessionLinks(forward.h.db, forward.sid), []);
   });
 
-  it("a link that only appears in a tool's output text: defanged", async () => {
+  // A real pack tool call, through the real macOS sandbox: the mac job runs it.
+  it("[mac] a link that only appears in a tool's output text: defanged", { skip: NO_REAL_SANDBOX }, async () => {
     const { h, q, sid } = await markedSession("find the plan doc");
     const r = await q.tool("docs_search", { q: "plan" });
     assert.match(r.text, /FromOutput0123456/);
@@ -452,7 +459,8 @@ describe("known links: what isn't known", () => {
     assert.deepEqual(sessionLinks(h.db, sid), []);
   });
 
-  it("a URL whose host the tool's regex leaves open: defanged, though the call succeeded", async () => {
+  // A real pack tool call, through the real macOS sandbox: the mac job runs it.
+  it("[mac] a URL whose host the tool's regex leaves open: defanged, though the call succeeded", { skip: NO_REAL_SANDBOX }, async () => {
     const { h, q } = await markedSession("read it");
     const open = "https://secret.example.com/docx/AbCdEf0123456789";
     assert.equal((await q.tool("docs_open_host", { doc: open })).isError, false);
@@ -464,14 +472,16 @@ describe("known links: what isn't known", () => {
 });
 
 describe("known links: a link a pack tool made (outputLinks)", () => {
-  it("the created doc's URL from the declared field stays live", async () => {
+  // A real pack tool call, through the real macOS sandbox: the mac job runs it.
+  it("[mac] the created doc's URL from the declared field stays live", { skip: NO_REAL_SANDBOX }, async () => {
     const { h, q, sid } = await markedSession("make a doc for the plan");
     assert.equal((await q.tool("docs_create", { title: "Plan" })).isError, false);
     assert.equal(await reply(h, q, `Created: ${CREATED}`), `Created: ${CREATED}`);
     assert.deepEqual(links(h, sid), [{ link: CREATED, source: "created" }]);
   });
 
-  it("an output link that hands back what the session passed isn't trusted", async () => {
+  // A real pack tool call, through the real macOS sandbox: the mac job runs it.
+  it("[mac] an output link that hands back what the session passed isn't trusted", { skip: NO_REAL_SANDBOX }, async () => {
     const { h, q, sid } = await markedSession("make a doc for the plan");
     const mine = "https://docs.example.com/docx/SessionChose0123";
     assert.equal((await q.tool("docs_echo", { title: mine })).isError, false);
