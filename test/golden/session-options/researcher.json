@@ -100,11 +100,9 @@
   "systemPrompt": {
     "type": "custom",
     "prompt": [
-      {
-        "sha256": "a41901140d2ac3d3",
-        "chars": 981,
-        "lines": 11
-      }
+      [
+        "RESEARCH_INSTRUCTIONS"
+      ]
     ]
   },
   "env": {

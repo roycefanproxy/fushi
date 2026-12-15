@@ -4,7 +4,6 @@
 // meaningful order, and compares it with the file. `UPDATE_GOLDEN=1` (`pnpm golden:update`) writes the files
 // instead; a PR whose diff touches test/golden/ needs the `golden-update` label (tools/golden-guard.sh).
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -60,10 +59,6 @@ export function tempUnderTmp(): void {
 
 /** A JSON golden: two-space indented, keys in the order given. */
 export const goldenJson = (value: unknown): string => `${JSON.stringify(value, null, 2)}\n`;
-
-/** The first 16 hex digits of a text's SHA-256: a long text's identity in a golden. */
-export const shortHash = (text: string): string =>
-  createHash("sha256").update(text).digest("hex").slice(0, 16);
 
 /** macOS's top-level links (src/core/sessions/fspaths.ts): a path under one has a `/private` twin. */
 const ALIASED = /^\/(tmp|var|etc)(\/|$)/;

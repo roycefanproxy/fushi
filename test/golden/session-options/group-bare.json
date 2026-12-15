@@ -246,16 +246,13 @@
   "systemPrompt": {
     "type": "custom",
     "prompt": [
-      {
-        "sha256": "3d925cd89757cc9b",
-        "chars": 2264,
-        "lines": 13
-      },
-      {
-        "sha256": "e2dc630227836c4b",
-        "chars": 318,
-        "lines": 2
-      }
+      [
+        "CORE_RULES",
+        "KNOWLEDGE_RULE"
+      ],
+      [
+        "GROUP_RULES"
+      ]
     ],
     "snapshot": true
   },

@@ -512,11 +512,11 @@
     "type": "preset",
     "preset": "claude_code",
     "snapshot": true,
-    "append": {
-      "sha256": "e1ef3ebd7ec26069",
-      "chars": 7942,
-      "lines": 25
-    }
+    "append": [
+      "CORE_RULES",
+      "KNOWLEDGE_RULE",
+      "OWNER_RULES"
+    ]
   },
   "env": {
     "BASH_DEFAULT_TIMEOUT_MS": "120000",

@@ -1310,6 +1310,21 @@ describe("T17 save card: an incident, recorded and saved (§1b)", () => {
     assert.equal(w.store.recordingsOf(episodeId).length, 0, "gone at 14 days, as any");
   });
 
+  it("a card the platform refused stays due, and goes at the next tick", async () => {
+    const w = cardWorld();
+    const { episodeId } = await recordedIncident(w);
+    w.setNow(later(60 * MIN));
+    w.adapter.failSends.add("approval");
+    await w.cards.tick();
+    assert.equal(w.cardsSent().length, 0);
+    assert.equal(evalCardOfEpisode(w.db, episodeId)?.status, "waiting", "still due");
+    w.adapter.failSends.delete("approval");
+    await w.cards.tick();
+    assert.equal(cardOf(w).chat, "c_dm_94");
+    assert.equal(w.cardsSent().length, 1);
+    assert.equal(evalCardOfEpisode(w.db, episodeId)?.status, "offered");
+  });
+
   it("5″: no tap in 7 days: the card is edited to Expired, and a tap after it does nothing", async () => {
     const w = cardWorld();
     const { episodeId } = await recordedIncident(w);

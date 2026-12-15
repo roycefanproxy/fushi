@@ -44,11 +44,14 @@
 #    uncommitted, untracked or ignored reaches it): `pnpm install --frozen-lockfile --offline` (else
 #    --prefer-offline), `pnpm exec node --version` = node's (the node the tests run under is the tag's),
 #    `pnpm typecheck`, `pnpm lint`, `pnpm vocab:check` (exit 0, none failed, cancelled or skipped), `pnpm test`
-#    (the shards' rules, as check holds them: exit 0, fail, cancelled and todo 0, passed + skipped = tests) and
-#    `pnpm test:mac` (the mac job's: those, none skipped, more than 0 [mac] tests). A test file with a failed or
-#    cancelled test (node's "test at <file>" list), in either suite, runs again alone, once (`pnpm test:files`;
-#    for test:mac with its name pattern and FUSHI_LIVE_LAUNCHD=1), never twice: the release goes on only if
-#    every such file passes then, and the tag and the output name them. A failing test that node places in a
+#    without the [mac] tests (FUSHI_TEST_SKIP_PATTERN; the shards' rules, as check holds them: exit 0, fail,
+#    cancelled and todo 0, passed + skipped = tests) and `pnpm test:mac` (the mac job's: those, none skipped,
+#    more than 0 [mac] tests), so each [mac] test runs once, as in CI. A test file with a failed or cancelled
+#    test (node's "test at <file>" list), in either suite, runs again alone, once (`pnpm test:files`, as its
+#    suite ran it: without the [mac] tests, or for test:mac with its name pattern and FUSHI_LIVE_LAUNCHD=1),
+#    never twice: the release goes on only if every such file passes then, and the tag and the output name
+#    them. A property test that fast-check failed is never run again: its counterexample is a real bug, never
+#    a flake, so its file, seed and path are printed and it refuses. A failing test that node places in a
 #    file that isn't a test file (a shared test in test/support/) has none to run again, and refuses. Any
 #    failure exits 1 at step "local", with no tag; the clone is removed and its logs kept, their path printed.
 #    When all pass, both go;
@@ -237,11 +240,13 @@ pr_head=$pr_headref
 
 # With --local, GitHub Actions can't run (it starts no job), so instead of the PR's CI run this commit is checked
 # here, now, as CI would: in a fresh clone of HEAD (not this checkout, so nothing uncommitted, untracked or
-# ignored reaches it), the install, typecheck, lint, the private-vocabulary check, the full suite and the [mac]
-# tests, each held to the rules of the CI job that runs it. A test file with a failed or cancelled test, in the
-# full suite or the [mac] tests, runs again alone, once: the release goes on only if every such file passes
-# then, and the tag names them. The logs are in $local_dir, the clone in $local_dir/clone; both go when the
-# checks pass, and only the clone when they fail (the logs stay, their path printed).
+# ignored reaches it), the install, typecheck, lint, the private-vocabulary check, the full suite without the
+# [mac] tests and then the [mac] tests (each [mac] test once, as CI runs it on macOS only), each held to the
+# rules of the CI job that runs it. A test file with a failed or cancelled test, in the full suite or the [mac]
+# tests, runs again alone, once: the release goes on only if every such file passes then, and the tag names
+# them. A failed property test (a fast-check counterexample) is never run again: it refuses, with its seed and
+# path. The logs are in $local_dir, the clone in $local_dir/clone; both go when the checks pass, and only the
+# clone when they fail (the logs stay, their path printed).
 if [ -n "$local_ci" ]; then
   say "PR #$pr_number landed as HEAD ${head:0:12}; --local: checking it here, as CI would, instead of its CI run"
   local_dir=$(mktemp -d "${TMPDIR:-/tmp}/fushi-release-local.XXXXXX")
@@ -334,12 +339,29 @@ if [ -n "$local_ci" ]; then
         if [[ $f == test/*.test.ts && $f != *..* ]] && [ -f "$clone/$f" ]; then echo "$f"; else echo "?$f"; fi
       done
   }
+  # property_failures <log>: each property test fast-check failed, from node's failing-tests list, a line each:
+  # "<test file>: seed <S>, path "<P>"" (fast-check's "Property failed after N tests", then its
+  # "{ seed: S, path: "P", endOnFailure: true }" line, which replays the counterexample).
+  property_failures() {
+    sed -n '/^✖ failing tests:$/,$p' "$1" | awk -v clone="$clone/" '
+      /^test at / {
+        f = substr($0, 9); sub(/:[0-9]+:[0-9]+$/, "", f); sub(/^file:\/\//, "", f)
+        if (index(f, clone) == 1) f = substr(f, length(clone) + 1)
+        p = 0; next
+      }
+      /Property failed after/ { p = 1; next }
+      p && /\{ seed: -?[0-9]+, path: "[^"]*"/ {
+        seed = $0; sub(/^.*\{ seed: /, "", seed); sub(/,.*$/, "", seed)
+        path = $0; sub(/^.*, path: "/, "", path); sub(/".*$/, "", path)
+        print (f == "" ? "?" : f) ": seed " seed ", path \"" path "\""; p = 0
+      }'
+  }
   reran=""
   # suite <label> <kind> <command…>: runs a suite once, holds it to its kind's rules (tally) and sets
   # $suite_tally. A failed or cancelled test's files run again once, alone, held to the rules of rerun-<kind>;
-  # they must all pass then, and go into $reran.
+  # they must all pass then, and go into $reran. A failed property test refuses first: nothing runs again.
   suite() {
-    local label=$1 kind=$2 files list again
+    local label=$1 kind=$2 files props p list again
     shift 2
     say "--local: $label"
     in_clone "$kind" "$@"
@@ -352,6 +374,11 @@ if [ -n "$local_ci" ]; then
       return
     fi
     sed -n '/^✖ failing tests:$/,$p' "$local_dir/$kind.log" | head -n 60 >&2
+    props=$(property_failures "$local_dir/$kind.log")
+    if [ -n "$props" ]; then
+      while IFS= read -r p; do echo "release: --local: $label: property test failed: $p" >&2; done <<<"$props"
+      local_fail "$label: a property test failed (fast-check found a counterexample): a real bug, never a flake, so nothing is run again"
+    fi
     files=$(failing_files "$local_dir/$kind.log")
     [ -n "$files" ] ||
       local_fail "$label: $n_fail failed and $n_cancelled cancelled, but node --test named no failing test's file"
@@ -366,7 +393,7 @@ if [ -n "$local_ci" ]; then
       in_clone rerun-mac env FUSHI_LIVE_LAUNCHD=1 "$pnpm" test:files '--test-name-pattern=\[mac\]' $list
     else
       # shellcheck disable=SC2086
-      in_clone rerun-test env -u FUSHI_LIVE_LAUNCHD "$pnpm" test:files $list
+      in_clone rerun-test env -u FUSHI_LIVE_LAUNCHD "$pnpm" test:files '--test-skip-pattern=\[mac\]' $list
     fi
     tally "rerun-$kind" "rerun-$kind"
     if [ -n "$why" ] || [ $((n_fail + n_cancelled)) -ne 0 ] || [ "$code" -ne 0 ]; then
@@ -412,9 +439,11 @@ if [ -n "$local_ci" ]; then
     why="exited $code, $n_fail failed and $n_cancelled cancelled"
   fi
   [ -z "$why" ] || { tail -n 40 "$local_dir/vocab.log" >&2; local_fail "pnpm vocab:check $why"; }
-  # The full suite, as the shards run it between them: unsharded, with no JUnit report, and without the real
-  # LaunchAgent test, which test:mac runs.
-  suite "pnpm test" test env -u FUSHI_TEST_SHARD -u FUSHI_TEST_JUNIT -u FUSHI_LIVE_LAUNCHD "$pnpm" test
+  # The full suite, as the shards run it between them: unsharded, with no JUnit report, and without the [mac]
+  # tests (on this Mac it would run them all, then test:mac again), which test:mac runs next, the real
+  # LaunchAgent test among them.
+  suite "pnpm test" test env -u FUSHI_TEST_SHARD -u FUSHI_TEST_JUNIT -u FUSHI_LIVE_LAUNCHD \
+    FUSHI_TEST_SKIP_PATTERN='\[mac\]' "$pnpm" test
   local_test=$suite_tally
   suite "pnpm test:mac" mac "$pnpm" test:mac
   local_note="$local_test · $suite_tally${reran:+ · re-ran: $reran}"

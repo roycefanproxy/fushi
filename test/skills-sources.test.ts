@@ -528,6 +528,31 @@ describe("skills and packs 9: updates, Pin, Not now and rollback", () => {
     assert.match(s.sources.sourceLines()[0] ?? "", /pinned .*, upstream .*, 2 snapshots kept/);
   });
 
+  it("a newer head supersedes the waiting card, which says so; that card's Pin pins nothing", async () => {
+    const s = await setup();
+    assert.deepEqual(await s.sources.ensurePinned(), []);
+    await s.repo.commit({ "skills/alpha/SKILL.md": skill("alpha", "v2") });
+    await s.sources.check("team");
+    const c3 = await s.repo.commit({ "skills/alpha/SKILL.md": skill("alpha", "v3") });
+    await s.sources.check("team");
+    assert.equal(s.fake.cards.length, 2, "a new card for the newer head");
+    assert.match(
+      (s.fake.edits.at(-1) as { resolved?: string }).resolved ?? "",
+      new RegExp(`^Superseded: team moved on to ${c3.slice(0, 12)}\\S* \\(a new card\\)\\.$`),
+    );
+    // A late Pin on the superseded card (its own check, whatever the intake let through): nothing pinned.
+    await s.sources.click({ offerId: "so_1", choice: "pin", by: "lark:owner" });
+    assert.equal(s.lock.current().pins.get("team"), s.c1);
+    assert.equal(s.changed(), 0);
+    assert.equal(
+      (s.db.prepare("SELECT count(*) AS n FROM audit WHERE kind = 'skills.pin'").get() as { n: number }).n,
+      0,
+    );
+    // The newer card's Pin pins.
+    await s.sources.click({ offerId: "so_2", choice: "pin", by: "lark:owner" });
+    assert.equal(s.lock.current().pins.get("team"), c3);
+  });
+
   it("a pin whose typed tools don't load with the new snapshot is refused; the lock stays", async () => {
     const s = await setup(() => ["tool run_alpha doesn't load"]);
     const c2 = await s.repo.commit({ "skills/alpha/scripts/run.py": null });

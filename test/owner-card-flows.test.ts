@@ -1,17 +1,23 @@
-// The owner-card flows, pinned (test/support/owner-cards.ts): for each feature that sends the owner a card
-// with buttons, the card sent (by the owner's ID first, then into the recorded DM), a valid tap through the
-// intake, the same tap again (the token is single use) and the feature's own answer to a stale tap, a tap
-// whose request is unknown or whose choice it doesn't act on, a re-check against the state now, a send the
-// platform refuses and a send that throws. The snapshots were made on `main` before the owner-card helper
-// (src/core/adapter/owner-card.ts) replaced the hand-written plumbing; they must not change.
+// The safety cards' flows, pinned (test/support/owner-cards.ts): the cards that gate a risky action (a
+// blocked host, a folder write grant, an approval in the owner's DM). For each, the card sent (by the owner's
+// ID first where the feature can send before the DM is known, then into the recorded DM), a valid tap through
+// the intake, the same tap again (the token is single use) and the feature's own answer to a stale tap, a tap
+// whose request is unknown or whose choice it doesn't act on, a re-check against the state now, a final edit
+// the platform refuses or that throws, a send the platform refuses and a send that throws. The snapshots
+// were made on `main` before the owner-card helper (src/core/adapter/owner-card.ts) replaced the hand-written
+// plumbing; a change to them is a change to a safety card, reviewed as one. The other owner cards' flows are
+// checked step by step by their features' own tests (test audit batch 1, 2026-12-15).
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { ApprovalDesk, Approvals } from "../src/core/approvals/index.ts";
 import { WriteGrants } from "../src/core/grants/index.ts";
 import { HostAccess } from "../src/core/network/index.ts";
-import { settle } from "./support/clock.ts";
-import { assertSnapshot, cardWorld, OWNER } from "./support/owner-cards.ts";
+import { EventHub } from "../src/core/protocol/hub.ts";
+import { insertEpisode } from "../src/core/registry/index.ts";
+import { ManualClock, settle } from "./support/clock.ts";
+import { assertSnapshot, cardWorld, DM, OWNER } from "./support/owner-cards.ts";
 
 describe("owner-card flows: host access", () => {
   it("sends, decides, ignores stale and unknown taps, re-checks the mark, and fails a card", async () => {
@@ -163,6 +169,121 @@ describe("owner-card flows: write grants", () => {
       outcomes,
       scope,
       ...(w.state(["write_grant_requests", "write_grants"]) as object),
+    });
+  });
+});
+
+describe("owner-card flows: approval cards in the owner's DM", () => {
+  it("sends, decides, rejects replays and stale cards, ignores unknown choices, and owes a failed card", async () => {
+    const w = cardWorld();
+    const now = () => w.clock.now;
+    const timers = new ManualClock();
+    const hub = new EventHub(w.db, { now });
+    let n = 0;
+    const approvals = new Approvals({
+      db: w.db,
+      hub,
+      audit: w.audit,
+      now,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      newId: () => `a${++n}`,
+    });
+    insertEpisode(w.db, { episodeId: "e-s1", chatId: DM, at: now() });
+    w.db
+      .prepare(
+        `INSERT INTO sessions (session_id, chat_id, episode_id, profile, created_at, last_activity_at, label)
+         VALUES ('s1', ?, 'e-s1', 'owner', ?, ?, 'tidy up')`,
+      )
+      .run(DM, now().toISOString(), now().toISOString());
+    let notified = 0;
+    const notes: Array<[string, string]> = [];
+    let b = 0;
+    const desk = new ApprovalDesk({
+      db: w.db,
+      approvals,
+      audit: w.audit,
+      owner: w.owner,
+      out: w.out,
+      ownerId: () => OWNER,
+      connected: () => true,
+      notify: () => {
+        notified++;
+      },
+      addNote: (s, note) => notes.push([s, note]),
+      repos: () => [],
+      now,
+      newId: () => `b${++b}`,
+      log: w.log,
+    });
+    w.hooks.approvals = { decide: (i) => desk.click(i) };
+    const outcomes: unknown[] = [];
+    const flush = async () => {
+      await settle();
+      await desk.idle();
+      await settle();
+    };
+    const request = async (command: string) => {
+      const { approval, outcome } = approvals.request({
+        kind: "risky_action",
+        sessionId: "s1",
+        chatId: DM,
+        reason: "deletes files",
+        action: { kind: "tool_call", tool: "Bash", input: { command } },
+        outsideContent: false,
+      });
+      void outcome.then((o) => outcomes.push({ approvalId: approval.approvalId, status: o.status }));
+      await flush();
+      return approval;
+    };
+
+    const a1 = await request("rm -rf ~/a");
+    const first = w.liveCards().at(-1);
+    assert.ok(first);
+    assert.equal(await w.tap(first, "approve"), "accepted");
+    await flush();
+    assert.equal(await w.tap(first, "approve"), "rejected");
+    // Stale and unknown taps straight at the desk; a choice it doesn't act on.
+    desk.click({ approvalId: a1.approvalId, actionHash: a1.actionHash, choice: "deny", by: OWNER });
+    desk.click({ approvalId: "a_nope", actionHash: a1.actionHash, choice: "approve", by: OWNER });
+    const a2 = await request("rm -rf ~/b");
+    desk.click({ approvalId: a2.approvalId, actionHash: a2.actionHash, choice: "bogus", by: OWNER });
+    // Decided at the console meanwhile: the card's tap is refused at the intake (no longer pending).
+    const second = w.liveCards().at(-1);
+    assert.ok(second);
+    approvals.decide(a2.approvalId, a2.actionHash, "deny", "console", "console");
+    await flush();
+    assert.equal(await w.tap(second, "approve"), "rejected");
+
+    // A final edit refused, then one that throws.
+    await request("rm -rf ~/c");
+    const third = w.liveCards().at(-1);
+    assert.ok(third);
+    w.adapter.failEdits.add(third.messageId);
+    assert.equal(await w.tap(third, "deny"), "accepted");
+    await flush();
+    w.adapter.failEdits.delete(third.messageId);
+    await request("rm -rf ~/d");
+    const fourth = w.liveCards().at(-1);
+    assert.ok(fourth);
+    w.out.throwNextEdit = true;
+    assert.equal(await w.tap(fourth, "deny"), "accepted");
+    await flush();
+
+    // The platform refuses the card; then the send throws.
+    w.adapter.failSends.add("approval");
+    await request("rm -rf ~/e");
+    w.adapter.failSends.delete("approval");
+    w.owner.throwNext = true;
+    await request("rm -rf ~/f");
+    await flush();
+    desk.close();
+
+    assertSnapshot("approval", {
+      outcomes,
+      notified,
+      notes,
+      ...(w.state(["approvals"]) as object),
     });
   });
 });

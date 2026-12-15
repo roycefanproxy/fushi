@@ -522,7 +522,7 @@ interface DmCard {
   message: Extract<OutboundMessage, { form: "approval" }>;
 }
 
-function jobWorld(o: { dmKnown?: boolean } = {}) {
+function jobWorld(o: { dmKnown?: boolean; createJob?: () => string } = {}) {
   const { db, audit } = registry();
   const clock = new ManualClock();
   const now = () => new Date(T0 + clock.now);
@@ -532,6 +532,8 @@ function jobWorld(o: { dmKnown?: boolean } = {}) {
   const edits: Array<{ messageId: string; message: OutboundMessage }> = [];
   const notes: string[] = [];
   const dm = { known: o.dmKnown !== false };
+  /** The platform refuses the cards' sends while set. */
+  const refuse = { sends: false };
   let n = 0;
   const sched = new Scheduler({
     db,
@@ -569,6 +571,7 @@ function jobWorld(o: { dmKnown?: boolean } = {}) {
         return { ok: true, sent: { chatId: DM, messageId: `lark:om_n${++n}` } };
       },
       sendCard: async (build) => {
+        if (refuse.sends) return { ok: false, reason: "failed: send timed out" };
         const message = build(DM) as DmCard["message"];
         const messageId = `lark:om_card${++n}`;
         cards.push({ messageId, message });
@@ -581,7 +584,7 @@ function jobWorld(o: { dmKnown?: boolean } = {}) {
         return { ok: true, sent: { chatId: DM, messageId } };
       },
     },
-    createJob: (j) => sched.createBuiltin(j),
+    createJob: (j) => (o.createJob ? o.createJob() : sched.createBuiltin(j)),
     hasJob: () =>
       db
         .prepare("SELECT 1 FROM jobs WHERE action = 'usage_report' AND status IN ('active', 'paused')")
@@ -594,7 +597,7 @@ function jobWorld(o: { dmKnown?: boolean } = {}) {
     const t = card.message.token;
     await reports.click({ cardId: t.refId, choice, by: OWNER });
   };
-  return { db, audit, clock, sched, reports, cards, sent, edits, notes, dm, tap };
+  return { db, audit, clock, sched, reports, cards, sent, edits, notes, dm, refuse, tap };
 }
 
 describe("T19 weekly job: offered once, created by the owner's tap, run in code", () => {
@@ -662,6 +665,62 @@ describe("T19 weekly job: offered once, created by the owner's tap, run in code"
     assert.equal(w.cards.length, 1);
     assert.equal(listJobs(w.db, {}, undefined, 10).length, 0);
     assert.match(((w.edits.at(-1)?.message ?? {}) as { resolved?: string }).resolved ?? "", /^Not now/);
+  });
+
+  it("an offer the platform refused goes at the next connection", async () => {
+    const w = jobWorld();
+    w.refuse.sends = true;
+    await w.reports.offer();
+    assert.equal(w.cards.length, 0);
+    w.refuse.sends = false;
+    await w.reports.offer();
+    assert.equal(w.cards.length, 1, "offered again");
+    assert.equal((w.cards[0] as DmCard).message.title, "Weekly usage report?");
+    await w.reports.offer();
+    assert.equal(w.cards.length, 1, "once sent, once only");
+  });
+
+  it("a Create that fails says why and leaves the offer pending: no job, nothing audited as created", async () => {
+    const w = jobWorld({ createJob: () => "Not created: the schedule store is closed." });
+    await w.reports.offer();
+    await w.tap(w.cards[0] as DmCard, "create");
+    assert.equal(listJobs(w.db, {}, undefined, 10).length, 0);
+    const edited = (w.edits.at(-1)?.message ?? {}) as { resolved?: string; outcome?: string };
+    assert.equal(edited.resolved, "Not created: the schedule store is closed.");
+    assert.equal(edited.outcome, "denied");
+    const row = w.db.prepare("SELECT status FROM metrics_cards WHERE kind = 'offer'").get() as {
+      status: string;
+    };
+    assert.equal(row.status, "pending");
+    assert.equal(
+      w.db
+        .prepare("SELECT count(*) AS n FROM audit WHERE kind = 'metrics.offer' AND decision = 'created'")
+        .get()?.n,
+      0,
+    );
+  });
+
+  it("Create when the job exists already makes no second one, and says so", async () => {
+    const w = jobWorld();
+    await w.reports.offer();
+    w.sched.createBuiltin({
+      action: "usage_report",
+      label: "Weekly usage report",
+      schedule: "0 9 * * 1",
+      timeZone: TZ,
+      destinationChatId: DM,
+      task: "the weekly report",
+      by: OWNER,
+    });
+    await w.tap(w.cards[0] as DmCard, "create");
+    assert.equal(listJobs(w.db, {}, undefined, 10).length, 1);
+    const edited = (w.edits.at(-1)?.message ?? {}) as { resolved?: string; outcome?: string };
+    assert.equal(edited.resolved, "✓ The weekly report job exists already.");
+    assert.equal(edited.outcome, "approved");
+    const row = w.db.prepare("SELECT status FROM metrics_cards WHERE kind = 'offer'").get() as {
+      status: string;
+    };
+    assert.equal(row.status, "answered");
   });
 
   it("Monday 09:00: last week's report in one message, then the time-saved card; no session, the run posted", async () => {
