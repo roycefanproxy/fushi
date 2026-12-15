@@ -219,15 +219,16 @@ jobs:
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
           HOMEBREW_NO_ENV_HINTS: "1"
           HOMEBREW_NO_AUTO_UPDATE: "1"
-        # Pinned to 0.50.x: an upgrade fails here, loudly, until the SVG tests are checked against it.
+        # Pinned to 0.50.x and 0.51.x (the runner's Homebrew moved to 0.51.0, 2026-12-15; this job's SVG tests
+        # check it): a later upgrade fails here, loudly, until the SVG tests are checked against it.
         run: |
           brew update --quiet
           brew install resvg || brew upgrade resvg
           v=$(resvg --version)
           echo "resvg $v"
           case "$v" in
-            0.50.*) ;;
-            *) echo "::error::resvg $v, not 0.50.x: check send_image's SVG tests against it, then move this pin"; exit 1 ;;
+            0.50.* | 0.51.*) ;;
+            *) echo "::error::resvg $v, not 0.50.x or 0.51.x: check send_image's SVG tests against it, then move this pin"; exit 1 ;;
           esac
       - name: pnpm test:mac
         # bash -eo pipefail: the test's own exit code, not tee's. Then every [mac] test ran and passed: `ℹ fail

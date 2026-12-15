@@ -12,7 +12,7 @@
         "form": "approval",
         "title": "Save as an eval case?",
         "summary": "Keep this conversation as an eval case: its messages (people as roles, no names or IDs), its context and the tool calls recorded live, under ~/.fushi/evals/. Nothing is kept unless you tap Save.",
-        "action": "our DM · 17:00–17:00 · 1 question · 0 tool calls recorded · DM incident",
+        "action": "our DM · 09:00–09:00 · 1 question · 0 tool calls recorded · DM incident",
         "reasons": [
           "`fushi eval list` shows the cases; `/fushi evals off` stops recording and these cards."
         ],
@@ -43,7 +43,7 @@
         "form": "approval",
         "title": "Save as an eval case?",
         "summary": "Keep this conversation as an eval case: its messages (people as roles, no names or IDs), its context and the tool calls recorded live, under ~/.fushi/evals/. Nothing is kept unless you tap Save.",
-        "action": "our DM · 17:00–17:00 · 1 question · 0 tool calls recorded · DM incident",
+        "action": "our DM · 09:00–09:00 · 1 question · 0 tool calls recorded · DM incident",
         "reasons": [
           "`fushi eval list` shows the cases; `/fushi evals off` stops recording and these cards."
         ],
@@ -74,7 +74,7 @@
         "form": "approval",
         "title": "Save as an eval case?",
         "summary": "Keep this conversation as an eval case: its messages (people as roles, no names or IDs), its context and the tool calls recorded live, under ~/.fushi/evals/. Nothing is kept unless you tap Save.",
-        "action": "our DM · 17:00–17:00 · 1 question · 0 tool calls recorded · DM incident",
+        "action": "our DM · 09:00–09:00 · 1 question · 0 tool calls recorded · DM incident",
         "reasons": [
           "`fushi eval list` shows the cases; `/fushi evals off` stops recording and these cards."
         ],
@@ -98,7 +98,7 @@
         "form": "approval",
         "title": "Save as an eval case?",
         "summary": "Keep this conversation as an eval case: its messages (people as roles, no names or IDs), its context and the tool calls recorded live, under ~/.fushi/evals/. Nothing is kept unless you tap Save.",
-        "action": "our DM · 17:00–17:00 · 1 question · 0 tool calls recorded · DM incident",
+        "action": "our DM · 09:00–09:00 · 1 question · 0 tool calls recorded · DM incident",
         "reasons": [
           "`fushi eval list` shows the cases; `/fushi evals off` stops recording and these cards."
         ],
@@ -130,7 +130,7 @@
         "form": "approval",
         "title": "Save as an eval case?",
         "summary": "Keep this conversation as an eval case: its messages (people as roles, no names or IDs), its context and the tool calls recorded live, under ~/.fushi/evals/. Nothing is kept unless you tap Save.",
-        "action": "our DM · 17:00–17:00 · 1 question · 0 tool calls recorded · DM incident",
+        "action": "our DM · 09:00–09:00 · 1 question · 0 tool calls recorded · DM incident",
         "reasons": [
           "`fushi eval list` shows the cases; `/fushi evals off` stops recording and these cards."
         ],
@@ -162,7 +162,7 @@
         "form": "approval",
         "title": "Save as an eval case?",
         "summary": "Keep this conversation as an eval case: its messages (people as roles, no names or IDs), its context and the tool calls recorded live, under ~/.fushi/evals/. Nothing is kept unless you tap Save.",
-        "action": "our DM · 17:00–17:00 · 1 question · 0 tool calls recorded · DM incident",
+        "action": "our DM · 09:00–09:00 · 1 question · 0 tool calls recorded · DM incident",
         "reasons": [
           "`fushi eval list` shows the cases; `/fushi evals off` stops recording and these cards."
         ],
@@ -193,7 +193,7 @@
         "form": "approval",
         "title": "Save as an eval case?",
         "summary": "Keep this conversation as an eval case: its messages (people as roles, no names or IDs), its context and the tool calls recorded live, under ~/.fushi/evals/. Nothing is kept unless you tap Save.",
-        "action": "our DM · 17:00–17:00 · 1 question · 0 tool calls recorded · DM incident",
+        "action": "our DM · 09:00–09:00 · 1 question · 0 tool calls recorded · DM incident",
         "reasons": [
           "`fushi eval list` shows the cases; `/fushi evals off` stops recording and these cards."
         ],
