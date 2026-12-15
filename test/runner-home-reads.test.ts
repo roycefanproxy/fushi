@@ -37,6 +37,7 @@ import { spawnProcess } from "../src/core/process/spawn.ts";
 import { openRegistry } from "../src/core/registry/index.ts";
 import { pathForms } from "../src/core/sessions/fspaths.ts";
 import { secretReadDenies } from "../src/core/sessions/profiles.ts";
+import { fakeSpawn } from "./support/fake-spawn.ts";
 import { passSandbox } from "./support/runner-sandbox.ts";
 import { NO_REAL_SANDBOX } from "./support/sandbox.ts";
 
@@ -126,6 +127,7 @@ describe("FUSHI's runtime home: no manifest call reads there but its clones, sna
       writeScopes: true,
       seen: (_argv, _hosts, o) => asked.push(o?.denyReads),
     });
+    const okSpawn = fakeSpawn(() => ({ exitCode: 0 }));
     const options = (over: Partial<RunOptions> = {}): RunOptions => ({
       repos: { repos: [] },
       secrets: new Map(),
@@ -135,6 +137,7 @@ describe("FUSHI's runtime home: no manifest call reads there but its clones, sna
       homes: { home, fushiHome: join(home, ".fushi") },
       ownerPath: undefined,
       sandbox: recording,
+      spawn: okSpawn,
       ...over,
     });
     const base = (over: Record<string, unknown> = {}) =>
@@ -227,6 +230,7 @@ describe("FUSHI's runtime home: no manifest call reads there but its clones, sna
       homes: { home, fushiHome: join(home, ".fushi") },
       ownerPath: undefined,
       sandbox: recording,
+      spawn: okSpawn,
       baseEnv: { PATH: "/usr/bin:/bin" },
     });
     const probed = asked.at(-1);
@@ -267,7 +271,7 @@ after(() => {
   if (worldRoot) rmSync(worldRoot, { recursive: true, force: true });
 });
 
-/** A probe CLI: `<op> <path>`, always exit 0, one line saying what happened. */
+/** A probe CLI: `<op> <path>` or `batch <json-pairs>`, always exit 0, one line per check. */
 const PROBE = `
 import { accessSync, linkSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -275,20 +279,27 @@ import { connect } from "node:net";
 import { join } from "node:path";
 const [op, path] = process.argv.slice(2);
 const why = (e) => e.code ?? String(e);
-const tryOut = (f) => { try { console.log(f()); } catch (e) { console.log("denied " + why(e)); } };
-if (op === "read") tryOut(() => "read " + readFileSync(path, "utf8").slice(0, 200));
-else if (op === "list") tryOut(() => "listed " + readdirSync(path).join(","));
-else if (op === "stat") tryOut(() => "size " + statSync(path).size);
-else if (op === "exists") tryOut(() => { accessSync(path); return "exists"; });
-else if (op === "run") tryOut(() => "ran " + execFileSync(path, ["-e", "console.log('program-ran')"], { encoding: "utf8" }).trim());
-else if (op === "link") tryOut(() => { const to = join(process.env.TMPDIR, "hl"); linkSync(path, to); return "linked " + readFileSync(to, "utf8"); });
-else if (op === "roundtrip") tryOut(() => { writeFileSync(path, "round"); return "roundtrip " + readFileSync(path, "utf8"); });
-else if (op === "tmp") tryOut(() => { writeFileSync(join(process.env.TMPDIR, "t"), "mine"); return "tmp " + readFileSync("t", "utf8") + " " + readdirSync(".").join(","); });
-else if (op === "connect") {
-  const c = connect(path);
-  c.setTimeout(5000, () => { console.log("timeout"); c.destroy(); });
-  c.on("data", (d) => { console.log("connected " + String(d).trim()); c.end(); });
-  c.on("error", (e) => console.log("refused " + why(e)));
+const runOne = (op, path) => new Promise((done) => {
+  const tryOut = (f) => { try { done(f()); } catch (e) { done("denied " + why(e)); } };
+  if (op === "read") tryOut(() => "read " + readFileSync(path, "utf8").slice(0, 200).trimEnd());
+  else if (op === "list") tryOut(() => "listed " + readdirSync(path).join(","));
+  else if (op === "stat") tryOut(() => "size " + statSync(path).size);
+  else if (op === "exists") tryOut(() => { accessSync(path); return "exists"; });
+  else if (op === "run") tryOut(() => "ran " + execFileSync(path, ["-e", "console.log('program-ran')"], { encoding: "utf8" }).trim());
+  else if (op === "link") tryOut(() => { const to = join(process.env.TMPDIR, "hl"); linkSync(path, to); return "linked " + readFileSync(to, "utf8"); });
+  else if (op === "roundtrip") tryOut(() => { writeFileSync(path, "round"); return "roundtrip " + readFileSync(path, "utf8"); });
+  else if (op === "tmp") tryOut(() => { writeFileSync(join(process.env.TMPDIR, "t"), "mine"); return "tmp " + readFileSync("t", "utf8") + " " + readdirSync(".").join(","); });
+  else if (op === "connect") {
+    const c = connect(path);
+    c.setTimeout(5000, () => { done("timeout"); c.destroy(); });
+    c.on("data", (d) => { done("connected " + String(d).trim()); c.end(); });
+    c.on("error", (e) => done("refused " + why(e)));
+  }
+});
+if (op === "batch") {
+  for (const [o, p] of JSON.parse(path)) console.log(await runOne(o, p));
+} else {
+  console.log(await runOne(op, path));
 }
 `;
 
@@ -440,9 +451,20 @@ function world(): Promise<World> {
           args: {
             op: {
               type: "enum",
-              values: ["read", "list", "stat", "exists", "run", "link", "roundtrip", "tmp", "connect"],
+              values: [
+                "read",
+                "list",
+                "stat",
+                "exists",
+                "run",
+                "link",
+                "roundtrip",
+                "tmp",
+                "connect",
+                "batch",
+              ],
             },
-            path: { type: "string", maxLen: 500 },
+            path: { type: "string", maxLen: 8192 },
           },
           command: [probe, "{op}", "{path}"],
           timeoutMs: 15_000,
@@ -463,33 +485,61 @@ async function probe(w: World, op: string, path: string, over: Record<string, un
   return r.text.trim();
 }
 
+/** Runs several `(op, path)` checks inside one sandboxed probe invocation. */
+async function probeMany(
+  w: World,
+  items: ReadonlyArray<readonly [string, string]>,
+  over: Record<string, unknown> = {},
+  o = {},
+): Promise<string[]> {
+  const r = await runTool(w.tool(over), { op: "batch", path: JSON.stringify(items) }, w.options(o));
+  assert.equal(r.outcome, "ok", r.reason ?? "");
+  return r.text.trim().split("\n");
+}
+
 describe("[mac] a pack tool reads none of FUSHI's private state (the real Seatbelt profile)", {
   skip: NO_REAL_SANDBOX,
 }, () => {
   it("can't read the registry, a secret, a transcript or any other private file, typed or scoped", async () => {
     const w = await world();
-    for (const over of [{}, { name: "scoped", writable: ["~/.cache/probe"] }, { hosts: ["api.example.com"] }])
-      for (const p of w.privates) {
-        const line = await probe(w, "read", p.path, over);
+    const items = w.privates.map((p) => ["read", p.path] as const);
+    for (const over of [
+      {},
+      { name: "scoped", writable: ["~/.cache/probe"] },
+      { hosts: ["api.example.com"] },
+    ]) {
+      const lines = await probeMany(w, items, over);
+      assert.equal(lines.length, w.privates.length);
+      for (const [i, p] of w.privates.entries()) {
+        const line = lines[i] ?? "";
         assert.equal(line, "denied EPERM", `${p.path} (${JSON.stringify(over)})`);
         assert.ok(!line.includes(p.marker));
       }
+    }
   });
 
   it("nor by another way in: a link from the clones, another case, a listing, a stat, a hard link", async () => {
     const w = await world();
-    assert.equal(await probe(w, "read", join(w.fushi, "repos", "sneaky", "fushi.sqlite")), "denied EPERM");
-    // APFS is case-insensitive by default: another case names the same file (or none, on a case-sensitive
-    // one), the home's own name included.
-    for (const other of [
+    const others = [
       join(w.home, ".FUSHI", "registry", "fushi.sqlite"),
       join(w.home, ".Fushi", "REGISTRY", "FUSHI.SQLITE"),
       join(w.fushi, "REGISTRY", "FUSHI.SQLITE"),
-    ])
-      assert.match(await probe(w, "read", other), /^denied (EPERM|ENOENT)$/, other);
-    assert.equal(await probe(w, "list", w.fushi), "denied EPERM");
-    assert.equal(await probe(w, "list", join(w.fushi, "secrets")), "denied EPERM");
-    assert.equal(await probe(w, "stat", w.registry), "denied EPERM");
+    ];
+    const lines = await probeMany(w, [
+      ["read", join(w.fushi, "repos", "sneaky", "fushi.sqlite")],
+      // APFS is case-insensitive by default: another case names the same file (or none, on a case-sensitive
+      // one), the home's own name included.
+      ...others.map((p) => ["read", p] as const),
+      ["list", w.fushi],
+      ["list", join(w.fushi, "secrets")],
+      ["stat", w.registry],
+    ]);
+    assert.equal(lines[0], "denied EPERM");
+    for (const [i, other] of others.entries())
+      assert.match(lines[1 + i] ?? "", /^denied (EPERM|ENOENT)$/, other);
+    assert.equal(lines[4], "denied EPERM");
+    assert.equal(lines[5], "denied EPERM");
+    assert.equal(lines[6], "denied EPERM");
     // A hard link into its own temp folder, to read it there (the home's write deny refused this already).
     const scoped = { name: "scoped", writable: ["~/.cache/probe"] };
     assert.equal(await probe(w, "link", w.registry, scoped), "denied EPERM");
@@ -512,8 +562,16 @@ describe("[mac] a pack tool reads none of FUSHI's private state (the real Seatbe
       { hosts: ["api.example.com"] },
       { name: "scoped", writable: ["~/.cache/probe"] },
     ]) {
-      assert.equal(await probe(w, "connect", w.socket, over), "refused EPERM", JSON.stringify(over));
-      assert.equal(await probe(w, "list", dirname(w.socket), over), "denied EPERM", JSON.stringify(over));
+      const [conn, listed] = await probeMany(
+        w,
+        [
+          ["connect", w.socket],
+          ["list", dirname(w.socket)],
+        ],
+        over,
+      );
+      assert.equal(conn, "refused EPERM", JSON.stringify(over));
+      assert.equal(listed, "denied EPERM", JSON.stringify(over));
     }
     assert.equal(w.connections(), before + 1, "no sandboxed connect reached the socket");
   });
@@ -521,18 +579,27 @@ describe("[mac] a pack tool reads none of FUSHI's private state (the real Seatbe
   it("can't tell whether a private file exists, nor run a program there; outside the home it can", async (t) => {
     const w = await world();
     // `access()` is its own check, apart from reading: a file there and a file not there answer alike.
-    assert.equal(await probe(w, "exists", w.registry), "denied EPERM");
-    assert.equal(await probe(w, "exists", join(w.fushi, "secrets", "no-such.env")), "denied EPERM");
-    assert.equal(await probe(w, "exists", join(w.home, "notes.txt")), "exists");
+    const items: Array<readonly [string, string]> = [
+      ["exists", w.registry],
+      ["exists", join(w.fushi, "secrets", "no-such.env")],
+      ["exists", join(w.home, "notes.txt")],
+    ];
+    if (w.programs) {
+      // A compiled program in a coding tree or a clone would run without being read: refused;
+      // from a pinned snapshot it runs, as a `{source:}` script's helper does.
+      items.push(["run", w.programs.tree], ["run", w.programs.clone], ["run", w.programs.snapshot]);
+    }
+    const lines = await probeMany(w, items);
+    assert.equal(lines[0], "denied EPERM");
+    assert.equal(lines[1], "denied EPERM");
+    assert.equal(lines[2], "exists");
     if (!w.programs) {
       t.skip("no C compiler here to make a program with");
       return;
     }
-    // A compiled program in a coding tree or a clone would run without being read: refused.
-    assert.equal(await probe(w, "run", w.programs.tree), "denied EPERM");
-    assert.equal(await probe(w, "run", w.programs.clone), "denied EPERM");
-    // From a pinned snapshot it runs, as a `{source:}` script's helper does.
-    assert.equal(await probe(w, "run", w.programs.snapshot), "ran program-ran");
+    assert.equal(lines[3], "denied EPERM");
+    assert.equal(lines[4], "denied EPERM");
+    assert.equal(lines[5], "ran program-ran");
   });
 
   it("a passthrough tool, and the home by a link, are held the same", async () => {
@@ -547,26 +614,45 @@ describe("[mac] a pack tool reads none of FUSHI's private state (the real Seatbe
           ["read", "*"],
           ["exists", "*"],
           ["list", "*"],
+          ["batch", "*"],
         ],
       },
     };
-    const passed = async (argv: string[], o: Partial<RunOptions> = {}) => {
-      const r = await runTool(w.tool(pass), { argv }, w.options(o));
-      assert.equal(r.outcome, "ok", r.reason ?? "");
-      return r.text.trim();
-    };
-    assert.equal(await passed(["read", w.registry]), "denied EPERM");
-    assert.equal(await passed(["exists", join(w.fushi, "secrets", "fushi.env")]), "denied EPERM");
-    assert.equal(await passed(["list", w.fushi]), "denied EPERM");
+    const passRes = await runTool(
+      w.tool(pass),
+      {
+        argv: [
+          "batch",
+          JSON.stringify([
+            ["read", w.registry],
+            ["exists", join(w.fushi, "secrets", "fushi.env")],
+            ["list", w.fushi],
+          ]),
+        ],
+      },
+      w.options(),
+    );
+    assert.equal(passRes.outcome, "ok", passRes.reason ?? "");
+    assert.deepEqual(passRes.text.trim().split("\n"), ["denied EPERM", "denied EPERM", "denied EPERM"]);
     // FUSHI_HOME naming a link to the home: denied by either name; its clone, named through the link, reads.
     const viaLink = {
       homes: { home: w.home, fushiHome: w.linked },
       ownerPath: undefined,
       repos: { repos: [{ id: "demo", gitDir: join(w.linked, "repos", "demo") }] },
     };
-    for (const path of [join(w.linked, "registry", "fushi.sqlite"), w.registry])
-      assert.equal(await probe(w, "read", path, {}, viaLink), "denied EPERM", path);
-    assert.match(await probe(w, "read", join(w.linked, "repos", "demo", "HEAD"), {}, viaLink), /^read ref: /);
+    const linkedLines = await probeMany(
+      w,
+      [
+        ["read", join(w.linked, "registry", "fushi.sqlite")],
+        ["read", w.registry],
+        ["read", join(w.linked, "repos", "demo", "HEAD")],
+      ],
+      {},
+      viaLink,
+    );
+    assert.equal(linkedLines[0], "denied EPERM");
+    assert.equal(linkedLines[1], "denied EPERM");
+    assert.match(linkedLines[2] ?? "", /^read ref: /);
     // A clone not among the call's repos isn't readable: only the call's own.
     const otherRepo = { repos: { repos: [{ id: "other", gitDir: join(w.fushi, "repos", "other") }] } };
     assert.equal(
@@ -615,13 +701,30 @@ describe("[mac] what tools legitimately read still works, with the registry besi
     const w = await world();
     const scoped = { name: "scoped", writable: ["~/.cache/probe"] };
     const cache = join(w.home, ".cache", "probe");
-    assert.equal(await probe(w, "read", join(cache, "kept.txt"), scoped), "read cache-kept-ok");
-    assert.equal(await probe(w, "roundtrip", join(cache, "made.txt"), scoped), "roundtrip round");
+    const [kept, round] = await probeMany(
+      w,
+      [
+        ["read", join(cache, "kept.txt")],
+        ["roundtrip", join(cache, "made.txt")],
+      ],
+      scoped,
+    );
+    assert.equal(kept, "read cache-kept-ok");
+    assert.equal(round, "roundtrip round");
     assert.ok(existsSync(join(cache, "made.txt")));
     assert.equal(await probe(w, "read", join(w.home, "notes.txt")), "read outside-ok");
     // The call's own temp folder (its cwd and TMPDIR) inside FUSHI's home: written, read and listed.
     const tmpRoot = join(w.fushi, "run", "tmp", "fushi");
-    assert.equal(await probe(w, "tmp", ".", scoped, { tmpRoot }), "tmp mine t");
-    assert.equal(await probe(w, "read", w.registry, scoped, { tmpRoot }), "denied EPERM");
+    const [tmpLine, regLine] = await probeMany(
+      w,
+      [
+        ["tmp", "."],
+        ["read", w.registry],
+      ],
+      scoped,
+      { tmpRoot },
+    );
+    assert.equal(tmpLine, "tmp mine t");
+    assert.equal(regLine, "denied EPERM");
   });
 });

@@ -16,6 +16,7 @@ import {
 } from "../src/core/manifests/index.ts";
 import { spawnProcess } from "../src/core/process/spawn.ts";
 import { type Db, openRegistry } from "../src/core/registry/index.ts";
+import { fakeSpawn } from "./support/fake-spawn.ts";
 import { HOMES } from "./support/homes.ts";
 import { audits } from "./support/registry.ts";
 import { passSandbox } from "./support/runner-sandbox.ts";
@@ -108,6 +109,11 @@ async function call(tool: ToolSpec, args: unknown, over: Partial<RunOptions> = {
 
 before(async () => {
   db = openRegistry(join(work, "registry", "fushi.sqlite"));
+  if (NO_REAL_SANDBOX) {
+    commit1 = "1".repeat(40);
+    commit2 = "2".repeat(40);
+    return;
+  }
   await git("init", "-q", "-b", "main");
   await git("config", "user.name", "Test Person");
   await git("config", "user.email", "person@example.test");
@@ -132,7 +138,7 @@ before(async () => {
 });
 
 describe("git pack, run for real against .git without a checkout", () => {
-  it("[mac] code_search finds a match at the given commit, labelled code", {
+  it("[mac] code_search and code_history read objects at a commit without a checkout", {
     skip: NO_REAL_SANDBOX,
   }, async () => {
     const r = await call(gitTool("code_search"), { repo: "demo", commit: commit1, pattern: "ErrQuota" });
@@ -140,32 +146,28 @@ describe("git pack, run for real against .git without a checkout", () => {
     assert.equal(r.dataClass, "code");
     assert.equal(r.text, `${commit1}:src/app.ts:2:  return ErrQuotaExceeded;\n`);
     assert.equal(r.truncated, false);
-  });
-
-  it("[mac] code_search reads the commit, not the latest: a later line isn't there at the first commit", {
-    skip: NO_REAL_SANDBOX,
-  }, async () => {
+    // Reads the given commit, not the latest: a later line isn't there at commit1 (git grep exits 1 = ok).
     const args = { repo: "demo", pattern: "retry budget", path: "src/*" };
     const later = await call(gitTool("code_search"), { ...args, commit: commit2 });
     assert.equal(later.text, `${commit2}:src/app.ts:4:// retry budget added\n`);
     const earlier = await call(gitTool("code_search"), { ...args, commit: commit1 });
-    assert.equal(earlier.outcome, "ok"); // no match: git grep exits 1, declared as fine
+    assert.equal(earlier.outcome, "ok");
     assert.equal(earlier.exitCode, 1);
     assert.equal(earlier.text, "");
+    // code_history lists commits touching a path, without author names.
+    const hist = await call(gitTool("code_history"), { repo: "demo", commit: commit2, path: "src/app.ts" });
+    assert.equal(hist.outcome, "ok", hist.reason ?? "");
+    const lines = hist.text.trim().split("\n");
+    assert.equal(lines.length, 2);
+    assert.match(lines[0] ?? "", new RegExp(`^${commit2} \\d{4}-\\d{2}-\\d{2} second: retry budget$`));
+    assert.match(lines[1] ?? "", new RegExp(`^${commit1} \\d{4}-\\d{2}-\\d{2} first: add handler$`));
+    assert.ok(!hist.text.includes("Test Person") && !hist.text.includes("example.test"));
+    const atFirst = await call(gitTool("code_history"), { repo: "demo", commit: commit1, path: "big.txt" });
+    assert.equal(atFirst.outcome, "ok");
+    assert.equal(atFirst.text, "");
   });
 
-  it("[mac] code_search output over the cap is truncated with a note", {
-    skip: NO_REAL_SANDBOX,
-  }, async () => {
-    const small = ToolSpec.parse({ ...gitTool("code_search"), cap: { bytes: 65536, lines: 10 } });
-    const r = await call(small, { repo: "demo", commit: commit2, pattern: "needle" });
-    assert.equal(r.outcome, "ok");
-    assert.equal(r.truncated, true);
-    assert.equal(r.text.split("\n").filter(Boolean).length, 10);
-    assert.match(r.note ?? "", /output truncated: 10 of 50 lines, at most 10 lines/);
-  });
-
-  it("[mac] code_read returns the file at a commit, with a line range", {
+  it("[mac] code_read returns a file or range at a commit, and fails on a missing path", {
     skip: NO_REAL_SANDBOX,
   }, async () => {
     const r = await call(gitTool("code_read"), {
@@ -179,49 +181,41 @@ describe("git pack, run for real against .git without a checkout", () => {
     assert.equal(r.text, "  return ErrQuotaExceeded;\n}\n// retry budget added\n");
     const old = await call(gitTool("code_read"), { repo: "demo", commit: commit1, path: "src/app.ts" });
     assert.equal(old.text, "export function handler() {\n  return ErrQuotaExceeded;\n}\n");
+    const missing = await call(gitTool("code_read"), { repo: "demo", commit: commit1, path: "big.txt" });
+    assert.equal(missing.outcome, "failed");
+    assert.equal(missing.exitCode, 128);
+    assert.match(missing.reason ?? "", /exited with code 128: .*big\.txt.*does not exist/s);
+    assert.equal(missing.text, "");
   });
 
-  it("[mac] code_read of a path that doesn't exist fails with git's reason", {
-    skip: NO_REAL_SANDBOX,
-  }, async () => {
-    const r = await call(gitTool("code_read"), { repo: "demo", commit: commit1, path: "big.txt" });
-    assert.equal(r.outcome, "failed");
-    assert.equal(r.exitCode, 128);
-    assert.match(r.reason ?? "", /exited with code 128: .*big\.txt.*does not exist/s);
-    assert.equal(r.text, "");
-  });
+  it("code_search and code_read truncate output over their cap with a note, and select a deep line range", async () => {
+    const fifty = Array.from({ length: 50 }, (_, i) => `${commit2}:big.txt:${i + 1}:needle ${i + 1}\n`).join(
+      "",
+    );
+    const small = ToolSpec.parse({ ...gitTool("code_search"), cap: { bytes: 65536, lines: 10 } });
+    const sr = await call(
+      small,
+      { repo: "demo", commit: commit2, pattern: "needle" },
+      { sandbox: passSandbox(), spawn: fakeSpawn(() => ({ stdout: fifty })) },
+    );
+    assert.equal(sr.outcome, "ok");
+    assert.equal(sr.truncated, true);
+    assert.equal(sr.text.split("\n").filter(Boolean).length, 10);
+    assert.match(sr.note ?? "", /output truncated: 10 of 50 lines, at most 10 lines/);
 
-  it("[mac] code_read over the cap is truncated with a note; a range deep in the file still works", {
-    skip: NO_REAL_SANDBOX,
-  }, async () => {
-    const r = await call(gitTool("code_read"), { repo: "demo", commit: commit2, path: "big.txt" });
-    assert.equal(r.truncated, true);
-    assert.equal(r.text.split("\n").filter(Boolean).length, 400);
-    assert.match(r.note ?? "", /output truncated: 400 of 1000 lines/);
-    const deep = await call(gitTool("code_read"), {
-      repo: "demo",
-      commit: commit2,
-      path: "big.txt",
-      startLine: 900,
-      endLine: 901,
-    });
+    const thousand = Array.from({ length: 1000 }, (_, i) => `needle ${i + 1}\n`).join("");
+    const readOpts = { sandbox: passSandbox(), spawn: fakeSpawn(() => ({ stdout: thousand })) };
+    const cr = await call(gitTool("code_read"), { repo: "demo", commit: commit2, path: "big.txt" }, readOpts);
+    assert.equal(cr.truncated, true);
+    assert.equal(cr.text.split("\n").filter(Boolean).length, 400);
+    assert.match(cr.note ?? "", /output truncated: 400 of 1000 lines/);
+    const deep = await call(
+      gitTool("code_read"),
+      { repo: "demo", commit: commit2, path: "big.txt", startLine: 900, endLine: 901 },
+      readOpts,
+    );
     assert.equal(deep.text, "needle 900\nneedle 901\n");
     assert.equal(deep.truncated, false);
-  });
-
-  it("[mac] code_history lists commits touching a path, without author names", {
-    skip: NO_REAL_SANDBOX,
-  }, async () => {
-    const r = await call(gitTool("code_history"), { repo: "demo", commit: commit2, path: "src/app.ts" });
-    assert.equal(r.outcome, "ok", r.reason ?? "");
-    const lines = r.text.trim().split("\n");
-    assert.equal(lines.length, 2);
-    assert.match(lines[0] ?? "", new RegExp(`^${commit2} \\d{4}-\\d{2}-\\d{2} second: retry budget$`));
-    assert.match(lines[1] ?? "", new RegExp(`^${commit1} \\d{4}-\\d{2}-\\d{2} first: add handler$`));
-    assert.ok(!r.text.includes("Test Person") && !r.text.includes("example.test"));
-    const atFirst = await call(gitTool("code_history"), { repo: "demo", commit: commit1, path: "big.txt" });
-    assert.equal(atFirst.outcome, "ok");
-    assert.equal(atFirst.text, "");
   });
 
   it("an unregistered repo is refused, nothing runs, and the refusal is audited", async () => {
@@ -315,9 +309,10 @@ describe("manifest runner", () => {
   });
 
   it("never writes a secret value to the audit log", async () => {
-    await call(gitTool("code_search"), { repo: "demo", commit: commit1, pattern: SECRET_VALUE });
-    await call(gitTool("code_search"), { repo: "demo", commit: commit1, pattern: `${SECRET_VALUE}\n` });
-    await call(gitTool("code_search"), { repo: "demo", commit: commit1, [SECRET_VALUE]: 1 });
+    const fake = { sandbox: passSandbox(), spawn: fakeSpawn(() => ({ stdout: "", exitCode: 1 })) };
+    await call(gitTool("code_search"), { repo: "demo", commit: commit1, pattern: SECRET_VALUE }, fake);
+    await call(gitTool("code_search"), { repo: "demo", commit: commit1, pattern: `${SECRET_VALUE}\n` }, fake);
+    await call(gitTool("code_search"), { repo: "demo", commit: commit1, [SECRET_VALUE]: 1 }, fake);
     const all = JSON.stringify(db.prepare("SELECT * FROM audit").all());
     assert.ok(!all.includes(SECRET_VALUE));
   });
@@ -335,6 +330,7 @@ describe("manifest runner: what fushid saw of a call (tool health's signals)", (
     });
     return { tags, sandbox };
   };
+  const okSpawn = fakeSpawn(() => ({ exitCode: 0 }));
 
   it("each try's profile gets its own nonce; the hook hears them, the refused hosts and the outcome, once", async () => {
     const r = recording(["evil.example"]);
@@ -342,7 +338,7 @@ describe("manifest runner: what fushid saw of a call (tool health's signals)", (
     const res = await call(
       nodeTool({ command: [process.execPath, "-e", "process.exit(3)"], hosts: ["api.example.com"] }),
       {},
-      { sandbox: r.sandbox, signals: (s) => heard.push(s) },
+      { sandbox: r.sandbox, spawn: fakeSpawn(() => ({ exitCode: 3 })), signals: (s) => heard.push(s) },
     );
     assert.equal(res.outcome, "failed");
     assert.equal(heard.length, 1);
@@ -359,7 +355,7 @@ describe("manifest runner: what fushid saw of a call (tool health's signals)", (
     // The call as it ran, for a re-run of exactly it.
     assert.deepEqual(built?.argv, [process.execPath, "-e", "process.exit(3)"]);
     // A second call gets a new nonce.
-    await call(nodeTool({}), {}, { sandbox: r.sandbox, signals: (s) => heard.push(s) });
+    await call(nodeTool({}), {}, { sandbox: r.sandbox, spawn: okSpawn, signals: (s) => heard.push(s) });
     assert.notEqual(r.tags[1], r.tags[0]);
     assert.equal(heard[1]?.outcome, "ok");
   });
@@ -371,6 +367,7 @@ describe("manifest runner: what fushid saw of a call (tool health's signals)", (
       {},
       {
         sandbox: r.sandbox,
+        spawn: okSpawn,
         signals: () => {
           throw new Error("boom");
         },
@@ -383,7 +380,7 @@ describe("manifest runner: what fushid saw of a call (tool health's signals)", (
     const tags: Array<string | undefined> = [];
     const plain = passSandbox({ seen: (_argv, _hosts, o) => tags.push(o?.tag) });
     const heard: RunSignals[] = [];
-    await call(nodeTool({}), {}, { sandbox: plain, signals: (s) => heard.push(s) });
+    await call(nodeTool({}), {}, { sandbox: plain, spawn: okSpawn, signals: (s) => heard.push(s) });
     assert.deepEqual(tags, [undefined]);
     assert.deepEqual(heard[0]?.nonces, []);
   });
@@ -391,14 +388,15 @@ describe("manifest runner: what fushid saw of a call (tool health's signals)", (
   it("a re-run runs the call exactly as it ran: its built argv, not one rebuilt from the arguments", async () => {
     const r = recording();
     const heard: RunSignals[] = [];
+    const echoLast = fakeSpawn(({ argv }) => ({ stdout: argv.at(-1) ?? "" }));
     const tool = nodeTool({
       args: { n: { type: "string", maxLen: 10 } },
-      command: [process.execPath, "-e", "process.stdout.write(process.argv.at(-1))", "{n}"],
+      command: ["fake-echo", "{n}"],
     });
-    await call(tool, { n: "first" }, { sandbox: r.sandbox, signals: (x) => heard.push(x) });
+    await call(tool, { n: "first" }, { sandbox: r.sandbox, spawn: echoLast, signals: (x) => heard.push(x) });
     const built = heard[0]?.built;
     assert.ok(built);
-    const again = await call(tool, { n: "other" }, { sandbox: r.sandbox, built });
+    const again = await call(tool, { n: "other" }, { sandbox: r.sandbox, spawn: echoLast, built });
     assert.equal(again.text, "first");
   });
 
@@ -407,28 +405,24 @@ describe("manifest runner: what fushid saw of a call (tool health's signals)", (
     const heard: RunSignals[] = [];
     const fake = "sandbox-exec: execvp() of '/x' failed: Operation not permitted";
     const lying = await call(
-      nodeTool({
-        command: [
-          process.execPath,
-          "-e",
-          `console.error("hi");console.error(${JSON.stringify(fake)});process.exit(71)`,
-        ],
-      }),
+      nodeTool({ command: ["fake-lying"] }),
       {},
-      { sandbox: r.sandbox, signals: (x) => heard.push(x) },
+      {
+        sandbox: r.sandbox,
+        spawn: fakeSpawn(() => ({ stderr: `hi\n${fake}\n`, exitCode: 71 })),
+        signals: (x) => heard.push(x),
+      },
     );
     assert.match(lying.reason ?? "", /^exited with code 71/);
     assert.equal(heard[0]?.startDenied, undefined);
     const withOutput = await call(
-      nodeTool({
-        command: [
-          process.execPath,
-          "-e",
-          `console.log("out");console.error(${JSON.stringify(fake)});process.exit(71)`,
-        ],
-      }),
+      nodeTool({ command: ["fake-with-output"] }),
       {},
-      { sandbox: r.sandbox, signals: (x) => heard.push(x) },
+      {
+        sandbox: r.sandbox,
+        spawn: fakeSpawn(() => ({ stdout: "out\n", stderr: `${fake}\n`, exitCode: 71 })),
+        signals: (x) => heard.push(x),
+      },
     );
     assert.match(withOutput.reason ?? "", /^exited with code 71/);
     assert.equal(heard[1]?.startDenied, undefined);

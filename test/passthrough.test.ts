@@ -37,7 +37,9 @@ import {
   writeDenyRules,
   writeScopeRules,
 } from "../src/core/manifests/index.ts";
-import { getSession, openRegistry } from "../src/core/registry/index.ts";
+import { type Db, getSession } from "../src/core/registry/index.ts";
+import { fakeSpawn } from "./support/fake-spawn.ts";
+import { migratedRegistry } from "./support/registry.ts";
 import { passSandbox } from "./support/runner-sandbox.ts";
 import { NO_REAL_SANDBOX } from "./support/sandbox.ts";
 import { dm, finish, grp, harness, started } from "./support/sessions-world.ts";
@@ -274,7 +276,7 @@ describe("passthrough argv checks", () => {
   it("the session's shape and the runner's refusal reason", async () => {
     const t = ToolSpec.parse(tool());
     const dir = mkdtempSync(join(tmpdir(), "fushi-pt-"));
-    const db = openRegistry(join(dir, "r.sqlite"));
+    const db = migratedRegistry(join(dir, "r.sqlite"));
     const r = await runTool(t, { argv: ["tickets", "close", "1"] }, runOptions(db, dir));
     assert.equal(r.outcome, "refused");
     assert.match(r.reason ?? "", /isn't an allowed subcommand/);
@@ -504,11 +506,7 @@ describe("passthrough limited global options, exact allows and values", () => {
 });
 
 /** Options for a runner call: a fake home, FUSHI's home inside it. */
-function runOptions(
-  db: ReturnType<typeof openRegistry>,
-  dir: string,
-  over: Partial<RunOptions> = {},
-): RunOptions {
+function runOptions(db: Db, dir: string, over: Partial<RunOptions> = {}): RunOptions {
   return {
     repos: { repos: [] },
     secrets: new Map(),
@@ -541,7 +539,7 @@ describe("the passthrough write scope", () => {
     const r = await runTool(
       ToolSpec.parse(tool()),
       { argv: ["logs", "search"] },
-      runOptions(openRegistry(join(dir, "r.sqlite")), dir, { sandbox: open }),
+      runOptions(migratedRegistry(join(dir, "r.sqlite")), dir, { sandbox: open }),
     );
     assert.equal(r.outcome, "refused");
     assert.match(r.reason ?? "", /writes only in its own folders, which the test sandbox can't enforce/);
@@ -554,14 +552,20 @@ describe("the passthrough write scope", () => {
       mkdirSync(join(home, d), { recursive: true });
     symlinkSync(join(home, ".ssh"), join(home, ".cache", "sneaky"));
     symlinkSync(join(home, ".cache", "real"), join(home, ".cache", "via"));
-    const db = openRegistry(join(dir, "r.sqlite"));
+    const db = migratedRegistry(join(dir, "r.sqlite"));
     const scoped = passSandbox({ writeScopes: true });
+    const okSpawn = fakeSpawn(() => ({ exitCode: 0 }));
     const logged: string[] = [];
     const run = (w: string) =>
       runTool(
         ToolSpec.parse(tool({ writable: [w] })),
         { argv: ["logs", "search"] },
-        runOptions(db, dir, { sandbox: scoped, ownerPath: join(home, "obin"), log: (m) => logged.push(m) }),
+        runOptions(db, dir, {
+          sandbox: scoped,
+          spawn: okSpawn,
+          ownerPath: join(home, "obin"),
+          log: (m) => logged.push(m),
+        }),
       );
     for (const [w, re] of [
       ["~/.ssh", /SSH keys/],
@@ -645,7 +649,7 @@ describe("FUSHI's runtime home: no manifest call writes there", () => {
     mkdirSync(join(dir, "real-fushi", "run", "tmp", "p"), { recursive: true });
     mkdirSync(join(home, ".cache", "acme"), { recursive: true });
     symlinkSync(join(dir, "real-fushi"), join(home, ".fushi"));
-    const db = openRegistry(join(dir, "r.sqlite"));
+    const db = migratedRegistry(join(dir, "r.sqlite"));
     const asked: Array<{ writes?: readonly string[]; deny?: WriteDeny }> = [];
     const recording = passSandbox({
       writeScopes: true,
@@ -666,19 +670,28 @@ describe("FUSHI's runtime home: no manifest call writes there", () => {
       dataClass: "aggregate",
       profiles: ["owner"],
     });
-    await runTool(typed, {}, runOptions(db, dir, { sandbox: recording }));
+    const okSpawn = fakeSpawn(() => ({ exitCode: 0 }));
+    await runTool(typed, {}, runOptions(db, dir, { sandbox: recording, spawn: okSpawn }));
     const plain = asked.at(-1);
     assert.equal(plain?.writes?.length, 1);
     assert.match(plain?.writes?.[0] ?? "", /\/fushi-call-[A-Za-z0-9]{6}$/);
     assert.deepEqual(plain?.deny, { dirs: homeDirs, keep: [plain?.writes?.[0]] });
     // A passthrough tool with `writable`, its temp folder outside the home and then inside it.
     const scoped = ToolSpec.parse(tool({ writable: ["~/.cache/acme"] }));
-    await runTool(scoped, { argv: ["logs", "search"] }, runOptions(db, dir, { sandbox: recording }));
+    await runTool(
+      scoped,
+      { argv: ["logs", "search"] },
+      runOptions(db, dir, { sandbox: recording, spawn: okSpawn }),
+    );
     const outside = asked.at(-1);
     assert.equal(outside?.writes?.[1], join(home, ".cache", "acme"));
     assert.deepEqual(outside?.deny, { dirs: homeDirs, keep: [outside?.writes?.[0]] });
     const tmpRoot = join(home, ".fushi", "run", "tmp", "p");
-    await runTool(scoped, { argv: ["logs", "search"] }, runOptions(db, dir, { sandbox: recording, tmpRoot }));
+    await runTool(
+      scoped,
+      { argv: ["logs", "search"] },
+      runOptions(db, dir, { sandbox: recording, spawn: okSpawn, tmpRoot }),
+    );
     const inside = asked.at(-1);
     assert.match(inside?.writes?.[0] ?? "", /\/real-fushi\/run\/tmp\/p\/fushi-call-/);
     assert.deepEqual(inside?.deny, { dirs: homeDirs, keep: [inside?.writes?.[0]] });
@@ -689,7 +702,7 @@ describe("FUSHI's runtime home: no manifest call writes there", () => {
     const home = join(dir, "home");
     mkdirSync(join(home, ".ssh"), { recursive: true });
     writeFileSync(join(home, ".ssh", 'odd"key'), "x");
-    const db = openRegistry(join(dir, "r.sqlite"));
+    const db = migratedRegistry(join(dir, "r.sqlite"));
     const real = macSandbox();
     // The real profile is built (it refuses a path it can't name), then nothing runs.
     const recording: RunnerSandbox = {
@@ -711,7 +724,11 @@ describe("FUSHI's runtime home: no manifest call writes there", () => {
       dataClass: "aggregate",
       profiles: ["owner"],
     });
-    const o = runOptions(db, dir, { sandbox: recording, log: (m) => logged.push(m) });
+    const o = runOptions(db, dir, {
+      sandbox: recording,
+      spawn: fakeSpawn(() => ({ exitCode: 0 })),
+      log: (m) => logged.push(m),
+    });
     for (let i = 0; i < 2; i++) {
       const r = await runTool(typed, {}, o);
       assert.equal(r.outcome, "ok", r.reason ?? "");
@@ -724,7 +741,8 @@ describe("FUSHI's runtime home: no manifest call writes there", () => {
 describe("[mac] a passthrough command under the real Seatbelt profile (a tiny fake CLI)", {
   skip: NO_REAL_SANDBOX,
 }, () => {
-  // `cli [--region R] get <target>`: writes "x" to the target (`tmp` is $TMPDIR/f, `cwd` is ./f) and says so.
+  // `cli [--region R] get <target...>` (or `getlist a,b,c`): writes "x" to each target (`tmp` is $TMPDIR/f,
+  // `cwd` is ./f) and prints one line per target saying whether the sandbox allowed or refused it.
   const setup = () => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), "fushi-pt-mac-")));
     const home = join(dir, "home");
@@ -736,14 +754,18 @@ describe("[mac] a passthrough command under the real Seatbelt profile (a tiny fa
       [
         "#!/bin/sh",
         'while [ "$1" = "--region" ]; do shift 2; done',
-        't="$2"',
-        'case "$t" in tmp) t="$TMPDIR/f";; cwd) t="./f";; esac',
-        `if printf x > "$t" 2>/dev/null; then echo "wrote $2"; else echo "refused $2"; fi`,
+        'cmd="$1"; shift',
+        'if [ "$cmd" = "getlist" ]; then IFS=,; set -- $1; IFS=" "; fi',
+        'for arg in "$@"; do',
+        '  t="$arg"',
+        '  case "$t" in tmp) t="$TMPDIR/f";; cwd) t="./f";; esac',
+        '  if printf x > "$t" 2>/dev/null; then echo "wrote $arg"; else echo "refused $arg"; fi',
+        "done",
         "",
       ].join("\n"),
     );
     chmodSync(cli, 0o755);
-    const db = openRegistry(join(dir, "r.sqlite"));
+    const db = migratedRegistry(join(dir, "r.sqlite"));
     const opts = runOptions(db, dir, { sandbox: macSandbox() });
     const spec = ToolSpec.parse(
       tool({
@@ -756,30 +778,8 @@ describe("[mac] a passthrough command under the real Seatbelt profile (a tiny fa
     return { dir, home, cli, opts, spec };
   };
 
-  it("writes only in its per-call temp folder (its cwd and TMPDIR) and its declared folders", async () => {
+  it("writes only in its per-call temp folder and declared folders, never .git or bare <name>.git at any depth", async () => {
     const { dir, home, opts, spec } = setup();
-    const run = async (target: string) =>
-      await runTool(spec, { argv: ["--region", "eu", "get", target] }, opts);
-    for (const t of ["tmp", "cwd", join(home, ".cache", "fakecli", "f")]) {
-      const r = await run(t);
-      assert.equal(r.outcome, "ok", r.reason ?? "");
-      assert.equal(r.text, `wrote ${t}\n`);
-    }
-    assert.ok(existsSync(join(home, ".cache", "fakecli", "f")));
-    for (const t of [
-      join(home, "elsewhere"),
-      join(home, ".zshrc"),
-      join(dir, "outside"),
-      join(tmpdir(), "fushi-pt-x"),
-    ]) {
-      const r = await run(t);
-      assert.equal(r.text, `refused ${t}\n`, t);
-      assert.equal(existsSync(t), false, t);
-    }
-  });
-
-  it("writes no .git nor bare <name>.git inside its declared folders, at any depth, existing or not; the rest stays writable", async () => {
-    const { home, opts, spec } = setup();
     const base = join(home, ".cache", "fakecli");
     const repo = join(base, "repo");
     mkdirSync(join(repo, ".git", "hooks"), { recursive: true });
@@ -791,8 +791,21 @@ describe("[mac] a passthrough command under the real Seatbelt profile (a tiny fa
     writeFileSync(join(bare, "config"), "[core]\n\tbare = true\n");
     writeFileSync(join(bare, "HEAD"), "ref: refs/heads/main\n");
     mkdirSync(join(base, "a", "b", "new"), { recursive: true });
-    const run = async (target: string) => (await runTool(spec, { argv: ["get", target] }, opts)).text;
-    for (const t of [
+    const allowed = [
+      "tmp",
+      "cwd",
+      join(base, "f"),
+      join(repo, "README"),
+      join(base, "a", "b", "new", "x.gitx"),
+      join(base, "mirrors", "list"),
+    ];
+    const outside = [
+      join(home, "elsewhere"),
+      join(home, ".zshrc"),
+      join(dir, "outside"),
+      join(tmpdir(), "fushi-pt-x"),
+    ];
+    const gitDenied = [
       join(repo, ".git", "config"),
       join(repo, ".git", "hooks", "post-checkout"),
       join(repo, ".git", "commondir"),
@@ -805,8 +818,17 @@ describe("[mac] a passthrough command under the real Seatbelt profile (a tiny fa
       join(bare, "refs", "heads", "main"),
       join(bare, "objects", "info", "alternates"),
       join(base, "a", "b", "new.git"),
-    ])
-      assert.equal(await run(t), `refused ${t}\n`, t);
+    ];
+    const targets = [...allowed, ...outside, ...gitDenied];
+    const r = await runTool(spec, { argv: ["--region", "eu", "get", ...targets] }, opts);
+    assert.equal(r.outcome, "ok", r.reason ?? "");
+    assert.deepEqual(r.text.trim().split("\n"), [
+      ...allowed.map((t) => `wrote ${t}`),
+      ...outside.map((t) => `refused ${t}`),
+      ...gitDenied.map((t) => `refused ${t}`),
+    ]);
+    assert.ok(existsSync(join(base, "f")));
+    for (const t of outside) assert.equal(existsSync(t), false, t);
     assert.equal(readFileSync(join(repo, ".git", "config"), "utf8"), "[core]\n");
     assert.equal(readFileSync(join(bare, "config"), "utf8"), "[core]\n\tbare = true\n");
     assert.equal(readFileSync(join(bare, "HEAD"), "utf8"), "ref: refs/heads/main\n");
@@ -817,12 +839,6 @@ describe("[mac] a passthrough command under the real Seatbelt profile (a tiny fa
       join(base, "a", "b", "new.git"),
     ])
       assert.ok(!existsSync(p), p);
-    for (const t of [
-      join(repo, "README"),
-      join(base, "a", "b", "new", "x.gitx"),
-      join(base, "mirrors", "list"),
-    ])
-      assert.equal(await run(t), `wrote ${t}\n`, t);
   });
 
   it("writes nothing in FUSHI's runtime home, typed or passthrough, scoped or not: only its own temp folder there", async () => {
@@ -853,8 +869,8 @@ describe("[mac] a passthrough command under the real Seatbelt profile (a tiny fa
       ToolSpec.parse({
         name: "typed",
         description: "A typed tool.",
-        args: { target: { type: "string", maxLen: 500 } },
-        command: [cli, "get", "{target}"],
+        args: { targets: { type: "string", maxLen: 4000 } },
+        command: [cli, "getlist", "{targets}"],
         timeoutMs: 10_000,
         cap: { bytes: 4096, lines: 50 },
         dataClass: "aggregate",
@@ -863,21 +879,33 @@ describe("[mac] a passthrough command under the real Seatbelt profile (a tiny fa
       });
     // A typed tool with no `writable`: its temp folder only, never FUSHI's home.
     const plain = typed();
-    for (const t of [...inHome, join(dir, "outside")])
-      assert.equal((await runTool(plain, { target: t }, opts)).text, `refused ${t}\n`, t);
+    const plainTargets = [...inHome, join(dir, "outside")];
+    const plainRes = await runTool(plain, { targets: plainTargets.join(",") }, opts);
+    assert.deepEqual(
+      plainRes.text.trim().split("\n"),
+      plainTargets.map((t) => `refused ${t}`),
+    );
     unchanged();
     // A typed tool and a passthrough tool declaring `writable`, their temp folder under FUSHI's home.
     const inside = { ...opts, tmpRoot };
     const scopedTyped = typed({ writable: ["~/.cache/fakecli"] });
-    const runs: Array<[string, (t: string) => Promise<string>]> = [
-      ["typed", async (t) => (await runTool(scopedTyped, { target: t }, inside)).text],
-      ["passthrough", async (t) => (await runTool(spec, { argv: ["get", t] }, inside)).text],
+    const runs: Array<[string, (ts: string[]) => Promise<string[]>]> = [
+      [
+        "typed",
+        async (ts) => (await runTool(scopedTyped, { targets: ts.join(",") }, inside)).text.trim().split("\n"),
+      ],
+      [
+        "passthrough",
+        async (ts) => (await runTool(spec, { argv: ["get", ...ts] }, inside)).text.trim().split("\n"),
+      ],
     ];
     for (const [kind, run] of runs) {
-      for (const t of ["tmp", "cwd", join(home, ".cache", "fakecli", kind)])
-        assert.equal(await run(t), `wrote ${t}\n`, `${kind} ${t}`);
-      for (const t of [...inHome, join(tmpRoot, "beside-the-call")])
-        assert.equal(await run(t), `refused ${t}\n`, `${kind} ${t}`);
+      const ok = ["tmp", "cwd", join(home, ".cache", "fakecli", kind)];
+      const denied = [...inHome, join(tmpRoot, "beside-the-call")];
+      assert.deepEqual(await run([...ok, ...denied]), [
+        ...ok.map((t) => `wrote ${t}`),
+        ...denied.map((t) => `refused ${t}`),
+      ]);
     }
     unchanged();
     assert.equal(existsSync(join(tmpRoot, "beside-the-call")), false);

@@ -14,7 +14,7 @@ import { describe, it } from "node:test";
 import type { OutboundMessage } from "../src/core/adapter/contract.ts";
 import { CHANGE_FROM_OUTSIDE } from "../src/core/approvals/desk.ts";
 import type { AuditLog } from "../src/core/audit/index.ts";
-import { GitError, realSourceGit } from "../src/core/packs/git.ts";
+import { GitError, type SourceGit } from "../src/core/packs/git.ts";
 import { LockSource } from "../src/core/packs/lock.ts";
 import { catalogueLines, SkillManager, showLines } from "../src/core/packs/manage.ts";
 import {
@@ -33,7 +33,7 @@ import type { Live } from "../src/core/sessions/manager-types.ts";
 import { JOB_RUN_EXCLUDED } from "../src/core/sessions/profiles.ts";
 import { TOOL_FAILED } from "../src/core/sessions/tools.ts";
 import { success, until } from "./support/fake-sdk.ts";
-import { git, TempRepo } from "./support/gitrepo.ts";
+import { type FakeRepo, FakeSourceGit } from "./support/fake-source-git.ts";
 import { audits } from "./support/registry.ts";
 import {
   ALICE,
@@ -48,12 +48,16 @@ import {
   withDesk,
 } from "./support/sessions-world.ts";
 
-const sgit = realSourceGit({ secrets: () => new Map() });
-const readGit = realSourceGit({ secrets: () => new Map(), readOnly: true });
 const TOOL = "mcp__fushi__skills_request";
 const sk = (name: string, desc: string) => `---\nname: ${name}\ndescription: ${desc}\n---\nbody\n`;
 
-async function pin(sourcesDir: string, repo: TempRepo, id: string, commit: string): Promise<void> {
+async function pin(
+  sgit: SourceGit,
+  sourcesDir: string,
+  repo: FakeRepo,
+  id: string,
+  commit: string,
+): Promise<void> {
   await sgit.fetch(mirrorDir(sourcesDir, id), repo.dir, "main");
   await materialise({
     git: sgit,
@@ -74,22 +78,23 @@ async function source() {
   const sourcesDir = join(root, "sources");
   mkdirSync(sourcesDir, { recursive: true });
   const lockFile = join(root, "lock.yaml");
+  const sgit = new FakeSourceGit();
   const pins: Record<string, string> = {};
   for (const id of ["aaa", "bbb"]) {
-    const r = await TempRepo.create();
-    pins[id] = await r.commit({
+    const r = sgit.createRepo(id);
+    pins[id] = r.commit({
       "skills/knowledge/SKILL.md": sk("knowledge", `SOURCE ${id} knowledge description`),
       "skills/dup/SKILL.md": sk("dup", `SOURCE ${id} dup`),
     });
-    await pin(sourcesDir, r, id, pins[id] as string);
+    await pin(sgit, sourcesDir, r, id, pins[id] as string);
   }
-  const team = await TempRepo.create();
-  const t1 = await team.commit({
+  const team = sgit.createRepo("team");
+  const t1 = team.commit({
     "skills/alpha/SKILL.md": sk("alpha", "The alpha skill."),
     "skills/beta/SKILL.md": sk("beta", "The beta skill."),
     "skills/gamma/SKILL.md": sk("gamma", "The gamma skill."),
   });
-  await pin(sourcesDir, team, "team", t1);
+  await pin(sgit, sourcesDir, team, "team", t1);
   const packDir = join(root, "packs", "kp", "skills", "knowledge");
   mkdirSync(packDir, { recursive: true });
   writeFileSync(join(packDir, "SKILL.md"), sk("knowledge", "PACK knowledge description"));
@@ -100,6 +105,7 @@ async function source() {
     root,
     sourcesDir,
     lockFile,
+    sgit,
     team,
     t1,
     lockText,
@@ -108,7 +114,7 @@ async function source() {
 }
 
 /** The requests over that source, the manager's audit rows going to `audit`. */
-function requestsOver(w: Awaited<ReturnType<typeof source>>, audit: Pick<AuditLog, "write">, web?: TempRepo) {
+function requestsOver(w: Awaited<ReturnType<typeof source>>, audit: Pick<AuditLog, "write">, web?: FakeRepo) {
   const lock = new LockSource({ file: w.lockFile });
   const sets = new SkillSets({
     lock: () => lock.current(),
@@ -122,7 +128,7 @@ function requestsOver(w: Awaited<ReturnType<typeof source>>, audit: Pick<AuditLo
     configured: () => ["aaa", "bbb", "team"],
     packSkills: () => w.packSkills,
     repos: () => (web ? [{ id: "web", skillsDir: "skills", gitDir: web.gitDir, defaultBranch: "main" }] : []),
-    repoGit: readGit,
+    repoGit: w.sgit,
     audit,
     now: () => new Date("2026-12-02T10:00:00Z"),
   });
@@ -263,8 +269,8 @@ describe("skills requests: the plan, before any card", () => {
       text: "Not applied: this request isn't the one its card showed.",
     });
     // The source moves on after the card: team is pinned at a new commit.
-    const t2 = await w.team.commit({ "skills/beta/SKILL.md": sk("beta", "The beta skill, v2.") });
-    await pin(w.sourcesDir, w.team, "team", t2);
+    const t2 = w.team.commit({ "skills/beta/SKILL.md": sk("beta", "The beta skill, v2.") });
+    await pin(w.sgit, w.sourcesDir, w.team, "team", t2);
     writeFileSync(w.lockFile, w.lockText(t2));
     const moved = await requests.run(p.plan.input, "owner (a1)");
     assert.equal(moved.ok, false);
@@ -284,8 +290,8 @@ describe("skills requests: the plan, before any card", () => {
     const { requests } = requestsOver(w, { write: () => 0 });
     const p = await requests.plan({ action: "disable", kind: "owner", skills: ["team:alpha"] });
     assert.ok(p.ok && p.plan);
-    const t2 = await w.team.commit({ "skills/alpha/SKILL.md": sk("alpha", "The alpha skill, v2.") });
-    await pin(w.sourcesDir, w.team, "team", t2);
+    const t2 = w.team.commit({ "skills/alpha/SKILL.md": sk("alpha", "The alpha skill, v2.") });
+    await pin(w.sgit, w.sourcesDir, w.team, "team", t2);
     writeFileSync(w.lockFile, w.lockText(t2));
     const ran = await requests.run(p.plan.input, "owner (a1)");
     assert.equal(ran.ok, true, ran.text);
@@ -311,10 +317,9 @@ describe("skills requests: the plan, before any card", () => {
 
   it("a repo's own skill is pinned by its folder's content: an unrelated fetch keeps the card, a change to the skill stops it", async () => {
     const w = await source();
-    const web = await TempRepo.create();
-    await web.commit({ "skills/lint/SKILL.md": sk("lint", "The lint skill."), "README.md": "web\n" });
-    const fetched = () => git(["update-ref", "refs/remotes/origin/main", "HEAD"], web.dir);
-    await fetched();
+    const web = w.sgit.createRepo("web");
+    const c1 = web.commit({ "skills/lint/SKILL.md": sk("lint", "The lint skill."), "README.md": "web\n" });
+    web.updateRef("refs/remotes/origin/main", c1);
     const { requests } = requestsOver(w, { write: () => 0 }, web);
     const first = await requests.plan({ action: "enable", kind: "coding/web", skills: ["lint"] });
     assert.ok(first.ok && first.plan);
@@ -324,16 +329,20 @@ describe("skills requests: the plan, before any card", () => {
       /- `lint` · web's own \(read at each session's base commit\) · The lint skill\.$/,
     );
     // The skill itself changes after the card: the tap refuses.
-    await web.commit({ "skills/lint/SKILL.md": sk("lint", "The lint skill, now running everything.") });
-    await fetched();
+    web.updateRef(
+      "refs/remotes/origin/main",
+      web.commit({ "skills/lint/SKILL.md": sk("lint", "The lint skill, now running everything.") }),
+    );
     const stale = await requests.run(first.plan.input, "owner (a1)");
     assert.equal(stale.ok, false);
     assert.match(stale.text, /`lint` no longer resolves where the card said/);
     // A fresh card, then a fetch that touches only other files: the tap applies it.
     const second = await requests.plan({ action: "enable", kind: "coding/web", skills: ["lint"] });
     assert.ok(second.ok && second.plan);
-    await web.commit({ "README.md": "web, again\n", "src/app.ts": "export {};\n" });
-    await fetched();
+    web.updateRef(
+      "refs/remotes/origin/main",
+      web.commit({ "README.md": "web, again\n", "src/app.ts": "export {};\n" }),
+    );
     const ran = await requests.run(second.plan.input, "owner (a2)");
     assert.equal(ran.ok, true, ran.text);
     assert.match(readFileSync(w.lockFile, "utf8"), /coding\/web:[\s\S]*lint/);

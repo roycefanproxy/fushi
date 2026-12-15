@@ -988,7 +988,7 @@ describe("write grants: the real sandbox [mac]", () => {
     assert.match(out[2] ?? "", /three=1/);
   });
 
-  it("[mac] safeguards §3: the CLI's per-command files live in the owner session's own short $TMPDIR, and /tmp/claude-<uid> isn't writable", {
+  it("[mac] safeguards §3: short $TMPDIR for CLI and tools; no shared /tmp, /tmp/claude-<uid>, or user temp folder", {
     skip: NO_REAL_SANDBOX,
   }, async () => {
     const home = realpathSync(dirname(testHome()));
@@ -1005,52 +1005,40 @@ describe("write grants: the real sandbox [mac]", () => {
     assert.equal(root, own, "the session's own shell $TMPDIR, not its long scratch");
     const uid = process.getuid?.() ?? 0;
     const planted = `/tmp/claude-${uid}/fushi-planted-${process.pid}`;
+    const tag = `fushi-tmp-${process.pid}`;
     after(() => rmSync(planted, { force: true }));
     const out = await sandboxedBash({
       sandbox: sessionOptions(input, home).sandbox,
       cwd: scratch,
       env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: home, CLAUDE_CODE_TMPDIR: root },
-      commands: ["echo hi", `echo x > ${planted}; echo shared=$?`],
+      // As the guard runs every command: the session's own $TMPDIR set first (guard.ts `withTmpdir`).
+      commands: [
+        "echo hi",
+        [
+          `echo x > ${planted}; echo "shared=$?"`,
+          `touch /tmp/${tag}; echo "tmp=$?"`,
+          `touch /private/tmp/${tag}; echo "private=$?"`,
+          // A bare mktemp on macOS ignores $TMPDIR for the user's own temp folder, which no session writes.
+          `export TMPDIR='${own}'; mktemp >/dev/null 2>&1; echo "bare=$?"`,
+        ].join("; "),
+        [
+          `export TMPDIR='${own}'`,
+          `f=$(mktemp "$TMPDIR/x.XXXXXX") && echo "mktemp=$? $f"`,
+          `g=$(mktemp -p "$TMPDIR") && echo "mktemp-p=$? $g"`,
+          `python3 -c 'import tempfile; print("py=" + tempfile.mkstemp()[1])'`,
+          `printf 'b\\na\\n' | sort -S 1K -T "$TMPDIR" | tr -d '\\n'; echo " sort=$?"`,
+        ].join("; "),
+      ],
     });
     assert.equal(out[0], "hi", "the command, and the CLI's own cwd file, ran cleanly");
     assert.match(out[1] ?? "", /shared=1/);
     assert.ok(!existsSync(planted), "nothing written in the shared /tmp/claude-<uid>");
-  });
-
-  it("[mac] safeguards §3: no shared /tmp or user temp folder; tools write the session's own $TMPDIR", {
-    skip: NO_REAL_SANDBOX,
-  }, async () => {
-    const home = realpathSync(dirname(testHome()));
-    const paths = resolvePaths(join(home, ".fushi"));
-    const scratch = join(paths.sessionsDir, "s1", "tmp");
-    mkdirSync(scratch, { recursive: true });
-    const own = bashTmpdir(paths, scratch);
-    mkdirSync(own, { recursive: true, mode: 0o700 });
-    const sandbox = sessionOptions(
-      ownerInput(paths, scratch, join(home, "cwd"), { tmpdir: tmpdir() }),
-      home,
-    ).sandbox;
-    const tag = `fushi-tmp-${process.pid}`;
-    const out = await sandboxedBash({
-      sandbox,
-      cwd: scratch,
-      env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: home },
-      // As the guard runs every command: the session's own $TMPDIR set first (guard.ts `withTmpdir`).
-      commands: [
-        `export TMPDIR='${own}'; f=$(mktemp "$TMPDIR/x.XXXXXX") && echo "mktemp=$? $f"; g=$(mktemp -p "$TMPDIR") && echo "mktemp-p=$? $g"`,
-        `export TMPDIR='${own}'; python3 -c 'import tempfile; print("py=" + tempfile.mkstemp()[1])'`,
-        `export TMPDIR='${own}'; printf 'b\\na\\n' | sort -S 1K -T "$TMPDIR" | tr -d '\\n'; echo " sort=$?"`,
-        `touch /tmp/${tag}; echo "tmp=$?"; touch /private/tmp/${tag}; echo "private=$?"`,
-        // A bare mktemp on macOS ignores $TMPDIR for the user's own temp folder, which no session writes.
-        `export TMPDIR='${own}'; mktemp >/dev/null 2>&1; echo "bare=$?"`,
-      ],
-    });
-    assert.match(out[0] ?? "", new RegExp(`mktemp=0 ${own}/x\\.`));
-    assert.match(out[0] ?? "", new RegExp(`mktemp-p=0 ${own}/`));
-    assert.match(out[4] ?? "", /bare=1/);
-    assert.match(out[1] ?? "", new RegExp(`py=${own}/`));
+    assert.match(out[1] ?? "", /tmp=1/);
+    assert.match(out[1] ?? "", /private=1/);
+    assert.match(out[1] ?? "", /bare=1/);
+    assert.match(out[2] ?? "", new RegExp(`mktemp=0 ${own}/x\\.`));
+    assert.match(out[2] ?? "", new RegExp(`mktemp-p=0 ${own}/`));
+    assert.match(out[2] ?? "", new RegExp(`py=${own}/`));
     assert.match(out[2] ?? "", /ab sort=0/);
-    assert.match(out[3] ?? "", /tmp=1/);
-    assert.match(out[3] ?? "", /private=1/);
   });
 });
