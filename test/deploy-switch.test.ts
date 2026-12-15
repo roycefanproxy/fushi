@@ -3,14 +3,16 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 import {
+  copyOrigin,
   DEPLOY_TEST_MS,
   exists,
   FAKE_CLI,
   liveOn,
   makeOrigin,
   makeWorld,
+  type Origin,
   SQLITE,
   sha12,
 } from "./support/deploy-world.ts";
@@ -20,10 +22,18 @@ describe("tools/deploy-live.sh: the switch", {
   skip: !existsSync(SQLITE) && "needs sqlite3",
   concurrency: true,
 }, () => {
+  let origin: Origin;
+  before(
+    async () => {
+      origin = await makeOrigin();
+    },
+    { timeout: DEPLOY_TEST_MS },
+  );
+  after(() => origin.gh.close());
+
   it("the switch, not installed: current points at the slot, no next, nothing started", {
     timeout: DEPLOY_TEST_MS,
-  }, async (t) => {
-    const origin = await makeOrigin(t);
+  }, async () => {
     const w = await makeWorld(origin);
     const r = await w.run(["v9.0.0"]);
     assert.equal(r.code, 0, r.err);
@@ -42,8 +52,7 @@ describe("tools/deploy-live.sh: the switch", {
 
   it("the switch refuses what a failed trial couldn't fall back from, and the one-time rollout's cases", {
     timeout: DEPLOY_TEST_MS,
-  }, async (t) => {
-    const origin = await makeOrigin(t);
+  }, async () => {
     const w = await makeWorld(origin);
     await liveOn(w, "v9.0.0");
     // A tag whose floor is above what current knows (§2.3 rule 7): refused, nothing written.
@@ -82,13 +91,13 @@ describe("tools/deploy-live.sh: the switch", {
   it("the switch with fushid down: GitHub scanned here, next, kickstart; a moved tag refused", {
     timeout: DEPLOY_TEST_MS,
   }, async (t) => {
-    const origin = await makeOrigin(t);
-    const w = await makeWorld(origin);
+    const own = await copyOrigin(origin, t);
+    const w = await makeWorld(own);
     await liveOn(w, "v9.0.0");
     rmSync(join(w.state, "running"));
     // Released after the last scan.
-    const o = origin.repo.dir;
-    const v905 = await origin.repo.commit({ "README.md": "five\n" }, "five");
+    const o = own.repo.dir;
+    const v905 = await own.repo.commit({ "README.md": "five\n" }, "five");
     await git(["tag", "-a", "v9.0.5", "-m", "v9.0.5"], o);
 
     let r = await w.run(["v9.0.5"]);
@@ -102,7 +111,7 @@ describe("tools/deploy-live.sh: the switch", {
     // v9.0.4 re-pointed on GitHub after the last scan saw it: the registry's ledger keeps the first commit,
     // and the deploy refuses it.
     rmSync(join(w.state, "running"));
-    const head = origin.c.head as string;
+    const head = own.c.head as string;
     await git(["tag", "-f", "-a", "v9.0.4", "-m", "moved", head], o);
     r = await w.run(["v9.0.4"]);
     assert.equal(r.code, 1);
@@ -110,7 +119,7 @@ describe("tools/deploy-live.sh: the switch", {
       r.err,
       /deploy: v9\.0\.4 moved on GitHub \(was [0-9a-f]{7}, now [0-9a-f]{7}\): refused for good/,
     );
-    const was = (origin.c.v901 as string).slice(0, 7);
+    const was = (own.c.v901 as string).slice(0, 7);
     assert.match(
       r.err,
       new RegExp(`FAILED at tag: v9\\.0\\.4 moved \\(was ${was}, now ${head.slice(0, 7)}\\)`),

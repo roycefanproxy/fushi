@@ -5,9 +5,11 @@
 // tree or reads only the tree's own `.git`, and never runs what the planted config names.
 import assert from "node:assert/strict";
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -33,12 +35,78 @@ import { codeHostGitconfig, codeHostRemote, git } from "./support/gitrepo.ts";
 
 const BRANCH = "fushi/fix";
 
+interface TreeGitTemplate {
+  dir: string;
+  origin: string;
+  remote: string;
+  clone: string;
+  tree: string;
+  evil: string;
+  commit: string;
+}
+
+let cachedTemplate: Promise<TreeGitTemplate> | undefined;
+
+/** Built once per file and copied per test, so every test gets its own repos without repeating 12 git spawns. */
+function treeGitTemplate(): Promise<TreeGitTemplate> {
+  if (cachedTemplate) return cachedTemplate;
+  cachedTemplate = (async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "fushi-treegit-tpl-")));
+    process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
+    const home = join(dir, "home");
+    mkdirSync(home);
+    codeHostGitconfig(home);
+    const origin = join(dir, "origin.git");
+    const remote = codeHostRemote(origin);
+    await git(["init", "-q", "--bare", "-b", "main", origin]);
+    const seed = join(dir, "seed");
+    await git(["init", "-q", "-b", "main", seed]);
+    writeFileSync(join(seed, "app.ts"), "one\n");
+    writeFileSync(join(seed, "package.json"), "{}\n");
+    await git(["-C", seed, "add", "."]);
+    await git(["-C", seed, "commit", "-qm", "init"]);
+    await git(["-C", seed, "push", "-q", origin, "main"]);
+    const clone = join(dir, "clone.git");
+    await git(["clone", "-q", "--bare", origin, clone]);
+    const commit = await git(["--git-dir", clone, "rev-parse", "main"]);
+    const root = join(dir, "worktrees");
+    mkdirSync(root);
+    const tree = join(root, "t1");
+    const real = spawnGit({
+      secrets: () => new Map(),
+      baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home },
+    });
+    const trees = new Trees({ git: real });
+    assert.deepEqual(await trees.createTree({ clone, tree, root, remote, branch: BRANCH, commit }), {
+      ok: true,
+    });
+    writeFileSync(join(tree, "app.ts"), "two\n");
+    await git(["-C", tree, "-c", "core.hooksPath=/dev/null", "commit", "-qam", "work"]);
+    const evil = join(dir, "evil.git");
+    await git(["clone", "-q", "--bare", origin, evil]);
+    await git(["-C", tree, "push", "-q", evil, `${BRANCH}:${BRANCH}`]);
+    const mark = (name: string) => join(dir, `MARK-${name}`);
+    await git(["--git-dir", evil, "config", "filter.mark.clean", `sh -c 'touch ${mark("status")}; cat'`]);
+    await git([
+      "--git-dir",
+      evil,
+      "config",
+      "remote.origin.receivepack",
+      `touch ${mark("push")}; git-receive-pack`,
+    ]);
+    rmSync(seed, { recursive: true, force: true });
+    return { dir, origin, remote, clone, tree, evil, commit };
+  })();
+  return cachedTemplate;
+}
+
 /**
  * A clone-layout tree made by fushid (`createTree`) from FUSHI's clone of `origin`, with one commit on its
  * branch; and `evil`, a repo a session could make, holding the same history and the branch, whose config
  * runs a marker on `status` (a clean filter the tree's `.gitattributes` names) and on `push` (receivepack).
  */
 async function world(o: { localRemote?: boolean } = {}) {
+  const tpl = await treeGitTemplate();
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "fushi-treegit-")));
   const home = join(dir, "home");
   mkdirSync(home);
@@ -46,20 +114,22 @@ async function world(o: { localRemote?: boolean } = {}) {
   const origin = join(dir, "origin.git");
   // The registered remote: the code host (the bare `origin` through `insteadOf`), or the folder itself.
   const remote = o.localRemote ? origin : codeHostRemote(origin);
-  await git(["init", "-q", "--bare", "-b", "main", origin]);
-  const seed = join(dir, "seed");
-  await git(["init", "-q", "-b", "main", seed]);
-  writeFileSync(join(seed, "app.ts"), "one\n");
-  writeFileSync(join(seed, "package.json"), "{}\n");
-  await git(["-C", seed, "add", "."]);
-  await git(["-C", seed, "commit", "-qm", "init"]);
-  await git(["-C", seed, "push", "-q", origin, "main"]);
   const clone = join(dir, "clone.git");
-  await git(["clone", "-q", "--bare", origin, clone]);
-  const commit = await git(["--git-dir", clone, "rev-parse", "main"]);
   const root = join(dir, "worktrees");
   mkdirSync(root);
   const tree = join(root, "t1");
+  const evil = join(dir, "evil.git");
+  cpSync(tpl.origin, origin, { recursive: true });
+  cpSync(tpl.clone, clone, { recursive: true });
+  cpSync(tpl.tree, tree, { recursive: true });
+  cpSync(tpl.evil, evil, { recursive: true });
+  const rewrite = (file: string, from: string, to: string) =>
+    writeFileSync(file, readFileSync(file, "utf8").replaceAll(from, to));
+  rewrite(join(clone, "config"), tpl.origin, origin);
+  rewrite(join(tree, ".git", "objects", "info", "alternates"), tpl.clone, clone);
+  rewrite(join(tree, ".git", "config"), tpl.remote, remote);
+  rewrite(join(evil, "config"), tpl.dir, dir);
+  const commit = tpl.commit;
   const refusals: Array<[string, string]> = [];
   const calls: Array<{ args: readonly string[]; run: GitRun }> = [];
   const real = spawnGit({
@@ -71,23 +141,7 @@ async function world(o: { localRemote?: boolean } = {}) {
     return real(args, run);
   };
   const trees = new Trees({ git: exec, refused: (t, r) => refusals.push([t, r]) });
-  assert.deepEqual(await trees.createTree({ clone, tree, root, remote, branch: BRANCH, commit }), {
-    ok: true,
-  });
-  writeFileSync(join(tree, "app.ts"), "two\n");
-  await git(["-C", tree, "-c", "core.hooksPath=/dev/null", "commit", "-qam", "work"]);
-  const evil = join(dir, "evil.git");
-  await git(["clone", "-q", "--bare", origin, evil]);
-  await git(["-C", tree, "push", "-q", evil, `${BRANCH}:${BRANCH}`]);
   const mark = (name: string) => join(dir, `MARK-${name}`);
-  await git(["--git-dir", evil, "config", "filter.mark.clean", `sh -c 'touch ${mark("status")}; cat'`]);
-  await git([
-    "--git-dir",
-    evil,
-    "config",
-    "remote.origin.receivepack",
-    `touch ${mark("push")}; git-receive-pack`,
-  ]);
   const marked = () => ["status", "push"].filter((n) => existsSync(mark(n)));
   const onOrigin = () =>
     git(["--git-dir", origin, "rev-parse", "--verify", "--quiet", `refs/heads/${BRANCH}`]).then(

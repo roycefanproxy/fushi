@@ -250,11 +250,14 @@ export async function realOwnerSession(o: {
   prompt: string;
   calls: (tmp: string) => readonly ScriptedCall[];
   before?: (next: number) => Promise<void> | undefined;
+  /** Additional fields merged under `persona.sessions` (e.g. `ownerDm`). */
+  sessions?: Record<string, unknown>;
   extra?: Partial<SessionManagerOptions>;
 }): Promise<{
   h: Harness;
   sid: string;
   tmp: string;
+  calls: ScriptedCall[];
   api: Awaited<ReturnType<typeof scriptedApi>>;
   persona: Record<string, unknown>;
   extra: Partial<SessionManagerOptions>;
@@ -262,7 +265,7 @@ export async function realOwnerSession(o: {
   const calls: ScriptedCall[] = [];
   const api = await scriptedApi(calls, o.before ? { before: o.before } : {});
   try {
-    const persona = { sessions: { env: { pass: ["ANTHROPIC_API_KEY"] } } };
+    const persona = { sessions: { ...(o.sessions ?? {}), env: { pass: ["ANTHROPIC_API_KEY"] } } };
     const extra: Partial<SessionManagerOptions> = {
       runtime: claudeRuntime(),
       ...o.extra,
@@ -273,7 +276,7 @@ export async function realOwnerSession(o: {
     const sid = h.mgr.sessionOf("e1")?.sessionId as string;
     const tmp = bashTmpdir(h.paths, join(h.paths.sessionsDir, sid, "tmp"));
     calls.push(...o.calls(tmp));
-    return { h, sid, tmp, api, persona, extra };
+    return { h, sid, tmp, calls, api, persona, extra };
   } catch (err) {
     api.server.close();
     throw err;

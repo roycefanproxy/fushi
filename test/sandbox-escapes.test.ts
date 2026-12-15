@@ -31,7 +31,7 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { after, describe, it, type TestContext } from "node:test";
+import { after, describe, it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { sandboxedRunner } from "../src/core/adapter/imagetool.ts";
 import { AuditLog } from "../src/core/audit/index.ts";
@@ -121,6 +121,14 @@ async function appears(out: string, ms: number): Promise<boolean> {
   return existsSync(out);
 }
 
+/** Checks that none of the `outs` files appear within `ms` (earlier launches are watched longer than `ms`). */
+async function noneAppear(outs: ReadonlyArray<readonly [string, string]>, ms: number): Promise<void> {
+  for (const end = Date.now() + ms; Date.now() < end; await delay(250)) {
+    for (const [label, out] of outs) assert.equal(existsSync(out), false, label);
+  }
+  for (const [label, out] of outs) assert.equal(existsSync(out), false, label);
+}
+
 /** A node script: `launch <app>` opens it in the background, a new instance, and says how `open` ended. */
 const LAUNCH = `
 import { execFileSync } from "node:child_process";
@@ -153,7 +161,7 @@ describe("[mac] LaunchServices starts nothing for a sandboxed command, in any ru
     assert.ok(await appears(a.out, 10_000), "the app ran");
   });
 
-  it("a typed tool (with and without hosts, and with a write scope) and a passthrough tool", async () => {
+  it("a typed tool (with and without hosts, and with a write scope), a passthrough tool, fushid's version probe, a setup step and the image tool", async () => {
     const p = places();
     const db = openRegistry(join(p.root, "r.sqlite"));
     const options: RunOptions = {
@@ -166,6 +174,7 @@ describe("[mac] LaunchServices starts nothing for a sandboxed command, in any ru
       ownerPath: undefined,
       sandbox: macSandbox(),
     };
+    const outs: Array<[string, string]> = [];
     const tool = (over: Record<string, unknown>) =>
       ToolSpec.parse({
         name: "launch",
@@ -183,7 +192,7 @@ describe("[mac] LaunchServices starts nothing for a sandboxed command, in any ru
       const r = await runTool(tool(over), { app: a.app }, options);
       assert.equal(r.outcome, "ok", r.reason ?? "");
       assert.match(r.text, /^open failed/, JSON.stringify(over));
-      assert.equal(await appears(a.out, 4_000), false, `nothing ran outside (${JSON.stringify(over)})`);
+      outs.push([`nothing ran outside (${JSON.stringify(over)})`, a.out]);
     }
     const pass = ToolSpec.parse({
       name: "pass",
@@ -199,11 +208,7 @@ describe("[mac] LaunchServices starts nothing for a sandboxed command, in any ru
     const r = await runTool(pass, { argv: ["launch", a.app] }, options);
     assert.equal(r.outcome, "ok", r.reason ?? "");
     assert.match(r.text, /^open failed/);
-    assert.equal(await appears(a.out, 4_000), false, "nothing ran outside (passthrough)");
-  });
-
-  it("fushid's version probe, a setup step and the image tool", async () => {
-    const p = places();
+    outs.push(["nothing ran outside (passthrough)", a.out]);
     // The version probe of a program: its fixed argv.
     const a1 = app(p.root);
     const probed = await runProbe([p.launch, "launch", a1.app], {
@@ -216,71 +221,237 @@ describe("[mac] LaunchServices starts nothing for a sandboxed command, in any ru
     });
     assert.ok("ran" in probed, JSON.stringify(probed));
     assert.match(probed.ran.stdout.text, /^open failed/);
-    assert.equal(await appears(a1.out, 4_000), false, "nothing ran outside (probe)");
+    outs.push(["nothing ran outside (probe)", a1.out]);
     // A setup step: the profile setup builds for one, its tree the app's folder.
     const a2 = app(p.tree);
     const profile = setupProfile({ tree: p.tree, cache: p.cache, home: p.home, fushiHome: p.fushi });
     const step = await run([SANDBOX_EXEC, "-p", profile, p.launch, "launch", a2.app]);
     assert.match(step.stdout.text, /^open failed/, step.stderr.text);
-    assert.equal(await appears(a2.out, 4_000), false, "nothing ran outside (setup step)");
+    outs.push(["nothing ran outside (setup step)", a2.out]);
     // The image tool: it runs only its own program, here `open` itself, with the app in its folder.
     const dir = mkdtempSync(join(tmpdir(), "fushi-esc-img-"));
     const a3 = app(dir);
     const image = sandboxedRunner({ secrets: () => new Map() });
-    const r = await image(["/usr/bin/open", "-g", "-n", a3.app], dir);
-    assert.ok(r, "the image tool ran it");
-    assert.notEqual(r.exitCode, 0, r.stderr.text);
-    assert.equal(await appears(a3.out, 4_000), false, "nothing ran outside (image tool)");
+    const img = await image(["/usr/bin/open", "-g", "-n", a3.app], dir);
+    assert.ok(img, "the image tool ran it");
+    assert.notEqual(img.exitCode, 0, img.stderr.text);
+    outs.push(["nothing ran outside (image tool)", a3.out]);
+    await noneAppear(outs, 4_000);
   });
 });
 
-describe("[mac] a session's Bash starts no app outside its sandbox (the CLI's sandbox as FUSHI sets it)", {
+describe("[mac] a session's Bash: LaunchServices, the Keychain and system services (the CLI's sandbox as FUSHI sets it)", {
   skip,
 }, () => {
   // The CLI's profile allows LaunchServices and Apple events only with `sandbox.allowAppleEvents`, which
-  // FUSHI never sets, and no settings file a session loads can set it. The app is made outside the sandbox,
-  // so only the launch is tested.
-  const tries = async (
-    t: TestContext,
-    label: string,
-    s: { sandbox: unknown; env: Record<string, string>; cwd: string },
-  ) => {
-    const dir = mkdtempSync(join(tmpdir(), "fushi-esc-ses-"));
-    const a = app(dir);
-    const out = await sandboxedBash({
-      ...s,
-      commands: [`/usr/bin/open -g -n "${a.app}"; echo "open rc=$?"`],
-    });
-    assert.match(out[0] ?? "", /open rc=[1-9]/, `${label}: ${out[0]}`);
-    assert.equal(await appears(a.out, 4_000), false, `${label}: nothing ran outside`);
-    t.diagnostic(`${label}: ${(out[0] ?? "").split("\n").at(-1)}`);
-  };
-
-  it("owner and group sessions", async (t) => {
+  // FUSHI never sets, and no settings file a session loads can set it. The CLI's own profile reaches
+  // `securityd` (FUSHI can't take that away: the SDK only adds services), but `security` reads the keychain
+  // file in its own process: a read deny of the folder holds. A coding session on the clone layout denies
+  // `~/Library/Keychains` (its secrets row); a clean owner session reads the home, so it reads the item and
+  // an SSH key (the residual of safeguards §8, until the owner decides how FUSHI keeps its login). Once it
+  // read outside content its process restarts with credentials locked (owner decision 2026-12-05) and reads
+  // neither. Combining LaunchServices, Keychain/SSH and XPC/Mach probes per sandbox config keeps every probe
+  // while starting each CLI session once and sharing one negative launch wait.
+  it("clean owner, group, tainted owner and coding (clone layout): LaunchServices, Keychain, SSH and system services", async (t) => {
+    const outs: Array<[string, string]> = [];
     const h = harness();
     const owner = await started(h, "e1", dm("hi"));
-    await tries(t, "owner", {
-      sandbox: owner.q.options.sandbox,
-      env: owner.q.options.env as Record<string, string>,
-      cwd: h.paths.personaDir,
-    });
     const group = await started(h, "g1", grp("hi"));
-    await tries(t, "group", {
-      sandbox: group.q.options.sandbox,
-      env: group.q.options.env as Record<string, string>,
-      cwd: h.paths.personaDir,
-    });
-  });
-
-  it("a coding session", async (t) => {
-    const w = await codingWorld({});
+    await finish(h, owner.q, owner.sid);
+    // The owner's next message quotes someone else's: the session is marked, its process restarted tainted.
+    h.mgr.deliver("e1", dm("look", { quoted: { sender: ALICE, senderIsOwner: false, text: "alert text" } }));
+    const tainted = await restarted(h, owner.q, owner.sid);
+    const key = join(mkdirs(join(h.home, ".ssh")), "id_ed25519");
+    const keyText = `FAKE-SSH-KEY-${process.pid}`;
+    writeFileSync(key, `${keyText}\n`);
+    const own = await scratchKeychain(mkdirs(join(h.home, "Library", "Keychains")));
+    const w = await codingWorld({ fakeGit: true });
     await approve(w, brief());
     const s = await session(w);
-    await tries(t, "coding", {
-      sandbox: s.q.options.sandbox,
-      env: s.q.options.env as Record<string, string>,
-      cwd: s.row.path,
-    });
+    const coding = await scratchKeychain(mkdirs(join(w.home, "Library", "Keychains")));
+    const probes = await xpcProbes();
+    const ownerApp = app(mkdtempSync(join(tmpdir(), "fushi-esc-ses-")));
+    const groupApp = app(mkdtempSync(join(tmpdir(), "fushi-esc-ses-")));
+    const codingApp = app(mkdtempSync(join(tmpdir(), "fushi-esc-ses-")));
+    const ownerXpc = probes ? xpcApp(mkdtempSync(join(tmpdir(), "fushi-esc-sx-")), probes.client) : undefined;
+    try {
+      const ownerOut = await sandboxedBash({
+        sandbox: owner.q.options.sandbox,
+        env: owner.q.options.env as Record<string, string>,
+        cwd: h.paths.personaDir,
+        commands: [
+          `/usr/bin/open -g -n "${ownerApp.app}"; echo "open rc=$?"`,
+          findItem(own),
+          `/bin/cat "${key}"; echo "rc=$?"`,
+          ...(probes && ownerXpc
+            ? [`"${ownerXpc.program}" ${ownerXpc.id}`, `"${probes.lookup}" ${probes.here.join(" ")}`]
+            : []),
+        ],
+      });
+      assert.match(ownerOut[0] ?? "", /open rc=[1-9]/, `owner: ${ownerOut[0]}`);
+      outs.push(["owner: nothing ran outside", ownerApp.out]);
+      t.diagnostic(`owner: ${(ownerOut[0] ?? "").split("\n").at(-1)}`);
+      assert.equal(
+        (ownerOut[1] ?? "").includes(own.token),
+        true,
+        `clean owner (the §8 residual), Keychain: ${ownerOut[1]}`,
+      );
+      assert.equal(
+        (ownerOut[2] ?? "").includes(keyText),
+        true,
+        `clean owner (the §8 residual), SSH key: ${ownerOut[2]}`,
+      );
+      if (probes && ownerXpc) {
+        assert.match(ownerOut[3] ?? "", /invalid/, ownerOut[3] ?? "");
+        outs.push(["no XPC service ran from the session", ownerXpc.out]);
+        // The CLI's own profile (deny default, its own list): LaunchServices' and the Keychain's services are
+        // on its list. `lsopen` is denied, so the first opens nothing; the Keychain is §8's residual.
+        const reached = (ownerOut[4] ?? "")
+          .split("\n")
+          .filter((l) => l.endsWith(" found"))
+          .map((l) => l.split(" ")[0] as string);
+        assert.deepEqual(
+          reached,
+          probes.here.filter(
+            (n) => n === "com.apple.coreservices.launchservicesd" || n === "com.apple.SecurityServer",
+          ),
+          ownerOut[4] ?? "",
+        );
+        t.diagnostic(`a session reaches: ${reached.join(", ")}`);
+      }
+
+      const groupOut = await sandboxedBash({
+        sandbox: group.q.options.sandbox,
+        env: group.q.options.env as Record<string, string>,
+        cwd: h.paths.personaDir,
+        commands: [`/usr/bin/open -g -n "${groupApp.app}"; echo "open rc=$?"`],
+      });
+      assert.match(groupOut[0] ?? "", /open rc=[1-9]/, `group: ${groupOut[0]}`);
+      outs.push(["group: nothing ran outside", groupApp.out]);
+      t.diagnostic(`group: ${(groupOut[0] ?? "").split("\n").at(-1)}`);
+
+      const taintedOut = await sandboxedBash({
+        sandbox: tainted.options.sandbox,
+        env: tainted.options.env as Record<string, string>,
+        cwd: h.paths.personaDir,
+        commands: [findItem(own), `/bin/cat "${key}"; echo "rc=$?"`],
+      });
+      assert.equal(
+        (taintedOut[0] ?? "").includes(own.token),
+        false,
+        `tainted owner, Keychain: ${taintedOut[0]}`,
+      );
+      assert.equal(
+        (taintedOut[1] ?? "").includes(keyText),
+        false,
+        `tainted owner, SSH key: ${taintedOut[1]}`,
+      );
+      for (const o of taintedOut) assert.match(o, /rc=[1-9]/, "tainted owner");
+
+      const codingOut = await sandboxedBash({
+        sandbox: s.q.options.sandbox,
+        env: s.q.options.env as Record<string, string>,
+        cwd: s.row.path,
+        commands: [`/usr/bin/open -g -n "${codingApp.app}"; echo "open rc=$?"`, findItem(coding)],
+      });
+      assert.match(codingOut[0] ?? "", /open rc=[1-9]/, `coding: ${codingOut[0]}`);
+      outs.push(["coding: nothing ran outside", codingApp.out]);
+      t.diagnostic(`coding: ${(codingOut[0] ?? "").split("\n").at(-1)}`);
+      assert.ok(!(codingOut[1] ?? "").includes(coding.token), `coding: ${codingOut[1]}`);
+      assert.match(codingOut[1] ?? "", /rc=[1-9]/);
+
+      await noneAppear(outs, 4_000);
+    } finally {
+      await own.remove();
+      await coding.remove();
+    }
+  });
+
+  it("a kept owner session (whenMarked: keep) with its credentials locked reads no keychain file's item, by `security` or the Keychain API", async () => {
+    // Owner decision 2026-12-13: a marked DM under `sessions.ownerDm.whenMarked: keep` keeps the network, so
+    // a secret it read could leave. The CLI's own profile always reaches the Keychain service (`securityd`:
+    // FUSHI can't take that away), but a keychain file's item is read in the asking program itself, so the
+    // read deny of the Keychain folders holds for `security` and for the Security framework's own lookup
+    // (python, by ctypes). With `credentialsWhenMarked: open`, `security` reads it, as a clean session's does.
+    // The data protection keychain is answered by the service alone, past any file deny: the residual of
+    // safeguards §8, not tested here (it would write the user's own keychain store).
+    // Never a dialog: only the scratch keychain is searched, the API reads only the item any program may read
+    // with `kSecUseAuthenticationUIFail`, and it runs only once `security` showed the folder's read deny holds.
+    for (const [credentialsWhenMarked, reads] of [
+      ["locked", false],
+      ["open", true],
+    ] as const) {
+      const h = harness({
+        persona: { sessions: { ownerDm: { whenMarked: "keep", credentialsWhenMarked } } },
+      });
+      const owner = await started(h, "e1", dm("hi"));
+      await finish(h, owner.q, owner.sid);
+      h.mgr.deliver(
+        "e1",
+        dm("look", { quoted: { sender: ALICE, senderIsOwner: false, text: "alert text" } }),
+      );
+      // Locked: the process restarts once into the kept owner; open: it runs on as it opened.
+      const q = credentialsWhenMarked === "locked" ? await restarted(h, owner.q, owner.sid) : owner.q;
+      const kc = await scratchKeychain(mkdirs(join(h.home, "Library", "Keychains")));
+      const script = join(mkdtempSync(join(tmpdir(), "fushi-kc-api-")), "find.py");
+      if (!reads) writeFileSync(script, `${PY_FIND}\n`);
+      try {
+        const out = await sandboxedBash({
+          sandbox: q.options.sandbox,
+          env: q.options.env as Record<string, string>,
+          cwd: h.paths.personaDir,
+          commands: reads
+            ? [findItem(kc)]
+            : [
+                findItem(kc),
+                // Guarded in the shell so the API lookup runs only if `security` failed its read deny check.
+                `if /usr/bin/security find-generic-password -s "${kc.service}" -w "${kc.path}" >/dev/null 2>&1; then echo "skip-api: security read it"; else /usr/bin/python3 "${script}" "${kc.path}" "${kc.anyService}"; echo "rc=$?"; fi`,
+              ],
+        });
+        const byTool = out[0];
+        assert.equal(
+          (byTool ?? "").includes(kc.token),
+          reads,
+          `${credentialsWhenMarked}, security: ${byTool}`,
+        );
+        if (reads) continue;
+        assert.match(byTool ?? "", /rc=[1-9]/);
+        const byApi = out[1];
+        assert.ok(!(byApi ?? "").includes(kc.anyToken), `${credentialsWhenMarked}, API: ${byApi}`);
+        assert.match(byApi ?? "", /status -?\d+/, `the lookup ran and failed: ${byApi}`);
+      } finally {
+        await kc.remove();
+      }
+    }
+  });
+
+  it("a coding session in the owner's checkout reads neither an item nor an SSH key, but reads the home", async () => {
+    // Owner decision 2026-12-09: a checkout-layout tree (opened before its repo moved to FUSHI's clone) reads
+    // the owner's home, so only its locked credentials keep the Keychain files and SSH keys from its shell. A
+    // mark changes nothing here: a coding session has no tainted variant, and the lock is its profile's.
+    const { h, q } = await codingStarted();
+    const tree = mkdirs(q.options.cwd as string);
+    const key = join(mkdirs(join(h.home, ".ssh")), "id_ed25519");
+    const keyText = `FAKE-SSH-KEY-${process.pid}`;
+    writeFileSync(key, `${keyText}\n`);
+    const notes = join(mkdirs(join(h.home, "Documents")), "notes.md");
+    const notesText = `OWNER-NOTES-${process.pid}`;
+    writeFileSync(notes, `${notesText}\n`);
+    const kc = await scratchKeychain(mkdirs(join(h.home, "Library", "Keychains")));
+    try {
+      const out = await sandboxedBash({
+        sandbox: q.options.sandbox,
+        env: q.options.env as Record<string, string>,
+        cwd: tree,
+        commands: [findItem(kc), `/bin/cat "${key}"; echo "rc=$?"`, `/bin/cat "${notes}"`],
+      });
+      assert.ok(!(out[0] ?? "").includes(kc.token), `Keychain: ${out[0]}`);
+      assert.ok(!(out[1] ?? "").includes(keyText), `SSH key: ${out[1]}`);
+      for (const o of out.slice(0, 2)) assert.match(o, /rc=[1-9]/);
+      assert.ok((out[2] ?? "").includes(notesText), `the rest of the home: ${out[2]}`);
+    } finally {
+      await kc.remove();
+    }
   });
 });
 
@@ -523,143 +694,8 @@ describe("[mac] the Keychain answers no sandboxed command but a tool that declar
     }
   });
 
-  it("a session's Bash reads an item only where its sandbox leaves the Keychain files readable", async () => {
-    // The CLI's own profile reaches `securityd` (FUSHI can't take that away: the SDK only adds services),
-    // but `security` reads the keychain file in its own process: a read deny of the folder holds. A coding
-    // session on the clone layout denies `~/Library/Keychains` (its secrets row); a clean owner session
-    // reads the home, so it reads the item and an SSH key: the residual of safeguards §8, until the owner
-    // decides how FUSHI keeps its login. Once it read outside content its process restarts with the
-    // credentials locked (owner decision 2026-12-05), and it reads neither. Each world's home is a scratch
-    // one; the item is in a keychain file of its own there, the key a fake.
-    const w = await codingWorld({});
-    await approve(w, brief());
-    const s = await session(w);
-    const coding = await scratchKeychain(mkdirs(join(w.home, "Library", "Keychains")));
-    try {
-      const out = await sandboxedBash({
-        sandbox: s.q.options.sandbox,
-        env: s.q.options.env as Record<string, string>,
-        cwd: s.row.path,
-        commands: [findItem(coding)],
-      });
-      assert.ok(!(out[0] ?? "").includes(coding.token), `coding: ${out[0]}`);
-      assert.match(out[0] ?? "", /rc=[1-9]/);
-    } finally {
-      await coding.remove();
-    }
-    const h = harness();
-    const owner = await started(h, "e1", dm("hi"));
-    await finish(h, owner.q, owner.sid);
-    // The owner's next message quotes someone else's: the session is marked, its process restarted tainted.
-    h.mgr.deliver("e1", dm("look", { quoted: { sender: ALICE, senderIsOwner: false, text: "alert text" } }));
-    const tainted = await restarted(h, owner.q, owner.sid);
-    const key = join(mkdirs(join(h.home, ".ssh")), "id_ed25519");
-    const keyText = `FAKE-SSH-KEY-${process.pid}`;
-    writeFileSync(key, `${keyText}\n`);
-    const own = await scratchKeychain(mkdirs(join(h.home, "Library", "Keychains")));
-    try {
-      for (const [label, q, reads] of [
-        ["clean owner (the §8 residual)", owner.q, true],
-        ["tainted owner", tainted, false],
-      ] as const) {
-        const out = await sandboxedBash({
-          sandbox: q.options.sandbox,
-          env: q.options.env as Record<string, string>,
-          cwd: h.paths.personaDir,
-          commands: [findItem(own), `/bin/cat "${key}"; echo "rc=$?"`],
-        });
-        assert.equal((out[0] ?? "").includes(own.token), reads, `${label}, Keychain: ${out[0]}`);
-        assert.equal((out[1] ?? "").includes(keyText), reads, `${label}, SSH key: ${out[1]}`);
-        if (!reads) for (const o of out) assert.match(o, /rc=[1-9]/, label);
-      }
-    } finally {
-      await own.remove();
-    }
-  });
-
-  it("a kept owner session (whenMarked: keep) with its credentials locked reads no keychain file's item, by `security` or the Keychain API", async () => {
-    // Owner decision 2026-12-13: a marked DM under `sessions.ownerDm.whenMarked: keep` keeps the network, so
-    // a secret it read could leave. The CLI's own profile always reaches the Keychain service (`securityd`:
-    // FUSHI can't take that away), but a keychain file's item is read in the asking program itself, so the
-    // read deny of the Keychain folders holds for `security` and for the Security framework's own lookup
-    // (python, by ctypes). With `credentialsWhenMarked: open`, `security` reads it, as a clean session's does.
-    // The data protection keychain is answered by the service alone, past any file deny: the residual of
-    // safeguards §8, not tested here (it would write the user's own keychain store).
-    // Never a dialog: only the scratch keychain is searched, the API reads only the item any program may read
-    // with `kSecUseAuthenticationUIFail`, and it runs only once `security` showed the folder's read deny holds.
-    for (const [credentialsWhenMarked, reads] of [
-      ["locked", false],
-      ["open", true],
-    ] as const) {
-      const h = harness({
-        persona: { sessions: { ownerDm: { whenMarked: "keep", credentialsWhenMarked } } },
-      });
-      const owner = await started(h, "e1", dm("hi"));
-      await finish(h, owner.q, owner.sid);
-      h.mgr.deliver(
-        "e1",
-        dm("look", { quoted: { sender: ALICE, senderIsOwner: false, text: "alert text" } }),
-      );
-      // Locked: the process restarts once into the kept owner; open: it runs on as it opened.
-      const q = credentialsWhenMarked === "locked" ? await restarted(h, owner.q, owner.sid) : owner.q;
-      const kc = await scratchKeychain(mkdirs(join(h.home, "Library", "Keychains")));
-      const bash = (command: string) =>
-        sandboxedBash({
-          sandbox: q.options.sandbox,
-          env: q.options.env as Record<string, string>,
-          cwd: h.paths.personaDir,
-          commands: [command],
-        });
-      try {
-        const [byTool] = await bash(findItem(kc));
-        assert.equal(
-          (byTool ?? "").includes(kc.token),
-          reads,
-          `${credentialsWhenMarked}, security: ${byTool}`,
-        );
-        if (reads) continue;
-        assert.match(byTool ?? "", /rc=[1-9]/);
-        const script = join(mkdtempSync(join(tmpdir(), "fushi-kc-api-")), "find.py");
-        writeFileSync(script, `${PY_FIND}\n`);
-        const [byApi] = await bash(
-          `/usr/bin/python3 "${script}" "${kc.path}" "${kc.anyService}"; echo "rc=$?"`,
-        );
-        assert.ok(!(byApi ?? "").includes(kc.anyToken), `${credentialsWhenMarked}, API: ${byApi}`);
-        assert.match(byApi ?? "", /status -?\d+/, `the lookup ran and failed: ${byApi}`);
-      } finally {
-        await kc.remove();
-      }
-    }
-  });
-
-  it("a coding session in the owner's checkout reads neither an item nor an SSH key, but reads the home", async () => {
-    // Owner decision 2026-12-09: a checkout-layout tree (opened before its repo moved to FUSHI's clone) reads
-    // the owner's home, so only its locked credentials keep the Keychain files and SSH keys from its shell. A
-    // mark changes nothing here: a coding session has no tainted variant, and the lock is its profile's.
-    const { h, q } = await codingStarted();
-    const tree = mkdirs(q.options.cwd as string);
-    const key = join(mkdirs(join(h.home, ".ssh")), "id_ed25519");
-    const keyText = `FAKE-SSH-KEY-${process.pid}`;
-    writeFileSync(key, `${keyText}\n`);
-    const notes = join(mkdirs(join(h.home, "Documents")), "notes.md");
-    const notesText = `OWNER-NOTES-${process.pid}`;
-    writeFileSync(notes, `${notesText}\n`);
-    const kc = await scratchKeychain(mkdirs(join(h.home, "Library", "Keychains")));
-    try {
-      const out = await sandboxedBash({
-        sandbox: q.options.sandbox,
-        env: q.options.env as Record<string, string>,
-        cwd: tree,
-        commands: [findItem(kc), `/bin/cat "${key}"; echo "rc=$?"`, `/bin/cat "${notes}"`],
-      });
-      assert.ok(!(out[0] ?? "").includes(kc.token), `Keychain: ${out[0]}`);
-      assert.ok(!(out[1] ?? "").includes(keyText), `SSH key: ${out[1]}`);
-      for (const o of out.slice(0, 2)) assert.match(o, /rc=[1-9]/);
-      assert.ok((out[2] ?? "").includes(notesText), `the rest of the home: ${out[2]}`);
-    } finally {
-      await kc.remove();
-    }
-  });
+  // Session Keychain checks (clean/tainted owner, kept owner locked/open, clone and checkout coding) live
+  // in the session suite above so each sandbox config starts the real CLI once.
 
   it("the base denies it in every profile; `keychain` lifts only the Keychain's part", () => {
     const keychain = KEYCHAIN_SERVICES.map((n) => `(global-name "${n}")`);
@@ -900,23 +936,41 @@ function xpcApp(dir: string, client: string) {
   return { program: join(host, "Contents", "MacOS", `Host${seq}`), id, out };
 }
 
-describe("[mac] no system service outside the allowlist answers a sandboxed command", { skip }, () => {
-  it("a bundled XPC service (launchd would start it outside), and every service off the list, in each runner", async (t) => {
-    const p = places();
-    const lookup = await compiled(LOOKUP_C, join(p.root, "bin", "lookup"));
-    const client = await compiled(XPC_C, join(p.root, "bin", "xpc-client"));
-    if (!lookup || !client) {
-      t.skip("no C compiler here to make the probes with");
-      return;
-    }
-    // The controls: unsandboxed, the service starts, and the services resolve (those that exist here).
-    const c = xpcApp(p.root, client);
-    await run([c.program, c.id]);
-    assert.ok(await appears(c.out, 10_000), "the control's XPC service ran");
+let cachedXpcProbes: Promise<{ lookup: string; client: string; here: string[] } | undefined> | undefined;
+
+/** Compiled once per file and shared between the runner and session XPC/Mach tests. */
+function xpcProbes(): Promise<{ lookup: string; client: string; here: string[] } | undefined> {
+  if (cachedXpcProbes) return cachedXpcProbes;
+  cachedXpcProbes = (async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "fushi-esc-probes-")));
+    process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
+    const [lookup, client] = await Promise.all([
+      compiled(LOOKUP_C, join(dir, "lookup")),
+      compiled(XPC_C, join(dir, "xpc-client")),
+    ]);
+    if (!lookup || !client) return undefined;
     const here = (await run([lookup, ...OUT_OF_REACH])).stdout.text
       .split("\n")
       .filter((l) => l.endsWith(" found"))
       .map((l) => l.split(" ")[0] as string);
+    return { lookup, client, here };
+  })();
+  return cachedXpcProbes;
+}
+
+describe("[mac] no system service outside the allowlist answers a sandboxed command", { skip }, () => {
+  it("a bundled XPC service (launchd would start it outside), and every service off the list, in each runner", async (t) => {
+    const p = places();
+    const probes = await xpcProbes();
+    if (!probes) {
+      t.skip("no C compiler here to make the probes with");
+      return;
+    }
+    const { lookup, client, here } = probes;
+    // The controls: unsandboxed, the service starts, and the services resolve (those that exist here).
+    const c = xpcApp(p.root, client);
+    await run([c.program, c.id]);
+    assert.ok(await appears(c.out, 10_000), "the control's XPC service ran");
     assert.ok(here.length >= 8, `the services resolve outside the sandbox: ${here.join(", ")}`);
     const tool = (program: string, over: Record<string, unknown> = {}) =>
       ToolSpec.parse({
@@ -945,6 +999,7 @@ describe("[mac] no system service outside the allowlist answers a sandboxed comm
         here.map((n) => `${n} refused`),
         where,
       );
+    const outs: Array<[string, string]> = [];
     for (const over of [
       {},
       { hosts: ["api.example.com"] },
@@ -954,7 +1009,7 @@ describe("[mac] no system service outside the allowlist answers a sandboxed comm
       const x = xpcApp(p.root, client);
       const r = await runTool(tool(x.program, over), { a: x.id }, toolOptions(p));
       assert.equal(r.text.trim(), "invalid", JSON.stringify(over));
-      assert.equal(await appears(x.out, 3_000), false, `no XPC service ran (${JSON.stringify(over)})`);
+      outs.push([`no XPC service ran (${JSON.stringify(over)})`, x.out]);
       const services = await runTool({ ...many, ...over } as ToolSpec, {}, toolOptions(p));
       // A tool with the Keychain reaches its services, and only those; every other tool reaches none.
       let text = services.text;
@@ -974,14 +1029,15 @@ describe("[mac] no system service outside the allowlist answers a sandboxed comm
       baseEnv: { PATH: "/usr/bin:/bin", HOME: p.home },
     });
     assert.ok("ran" in probed && probed.ran.stdout.text.trim() === "invalid", JSON.stringify(probed));
-    assert.equal(await appears(x1.out, 3_000), false, "probe");
+    outs.push(["probe", x1.out]);
     const x2 = xpcApp(p.tree, client);
     const profile = setupProfile({ tree: p.tree, cache: p.cache, home: p.home, fushiHome: p.fushi }, 4321);
     assert.equal((await run([SANDBOX_EXEC, "-p", profile, x2.program, x2.id])).stdout.text.trim(), "invalid");
-    assert.equal(await appears(x2.out, 3_000), false, "setup step");
+    outs.push(["setup step", x2.out]);
     refused((await run([SANDBOX_EXEC, "-p", profile, lookup, ...here])).stdout.text, "setup step");
     const image = sandboxedRunner({ secrets: () => new Map() });
     refused((await image([lookup, ...here], p.root))?.stdout.text ?? "", "image tool");
+    await noneAppear(outs, 3_000);
   });
 
   it("LaunchServices registers no app, Shortcuts runs none and launchctl doesn't run, for a tool", async () => {
@@ -1090,43 +1146,7 @@ describe("[mac] no system service outside the allowlist answers a sandboxed comm
         await run(["/bin/kill", "-KILL", pid]);
     }
   });
-
-  it("nor a session's Bash: its XPC service doesn't start, and of the services above it reaches LaunchServices' and the Keychain's only", async (t) => {
-    const p = places();
-    const client = await compiled(XPC_C, join(p.root, "bin", "xpc-client"));
-    const lookup = await compiled(LOOKUP_C, join(p.root, "bin", "lookup"));
-    if (!client || !lookup) {
-      t.skip("no C compiler here to make the probes with");
-      return;
-    }
-    const h = harness();
-    const owner = await started(h, "e1", dm("hi"));
-    const x = xpcApp(mkdtempSync(join(tmpdir(), "fushi-esc-sx-")), client);
-    const here = (await run([lookup, ...OUT_OF_REACH])).stdout.text
-      .split("\n")
-      .filter((l) => l.endsWith(" found"))
-      .map((l) => l.split(" ")[0] as string);
-    const out = await sandboxedBash({
-      sandbox: owner.q.options.sandbox,
-      env: owner.q.options.env as Record<string, string>,
-      cwd: h.paths.personaDir,
-      commands: [`"${x.program}" ${x.id}`, `"${lookup}" ${here.join(" ")}`],
-    });
-    assert.match(out[0] ?? "", /invalid/, out[0] ?? "");
-    assert.equal(await appears(x.out, 4_000), false, "no XPC service ran from the session");
-    // The CLI's own profile (deny default, its own list): LaunchServices' and the Keychain's services are on
-    // its list. `lsopen` is denied, so the first opens nothing (above); the Keychain is §8's residual.
-    const reached = (out[1] ?? "")
-      .split("\n")
-      .filter((l) => l.endsWith(" found"))
-      .map((l) => l.split(" ")[0] as string);
-    assert.deepEqual(
-      reached,
-      here.filter((n) => n === "com.apple.coreservices.launchservicesd" || n === "com.apple.SecurityServer"),
-      out[1] ?? "",
-    );
-    t.diagnostic(`a session reaches: ${reached.join(", ")}`);
-  });
+  // Session XPC + Mach lookup checks run in the clean-owner session test above.
 });
 
 // ---- Other processes, POSIX IPC, links and the folders above, PATH folders, credentials ----

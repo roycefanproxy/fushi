@@ -1062,7 +1062,7 @@ const codingPersona = { sessions: { ...PERSONA.sessions, docHosts: [DOC_HOST] } 
 /** Each source that reaches a coding session, in a world of its own; the session as the source leaves it. */
 const CODING_SOURCES: Record<"web" | "repo" | "seed" | "repoMemory", () => Promise<CodingCtx>> = {
   async web() {
-    const w = await codingWorld({ persona: codingPersona });
+    const w = await codingWorld({ fakeGit: true, persona: codingPersona });
     await approve(w);
     const { q, sid, row } = await codingSession(w);
     q.emit(init(`sdk-${sid}`));
@@ -1085,7 +1085,7 @@ const CODING_SOURCES: Record<"web" | "repo" | "seed" | "repoMemory", () => Promi
     return { w, q, sid, tree: row.path };
   },
   async seed() {
-    const w = await codingWorld({ persona: codingPersona });
+    const w = await codingWorld({ fakeGit: true, persona: codingPersona });
     // A brief drafted by a tainted DM: the coding session's only input, and it starts marked.
     await approve(w, undefined, { outside: true });
     const { q, sid, row } = await codingSession(w);
@@ -1097,7 +1097,7 @@ const CODING_SOURCES: Record<"web" | "repo" | "seed" | "repoMemory", () => Promi
     return { w, q, sid, tree: row.path };
   },
   async repoMemory() {
-    const w = await codingWorld({ persona: codingPersona });
+    const w = await codingWorld({ fakeGit: true, persona: codingPersona });
     const dir = w.repos.get("mono")?.memoryDir as string;
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "retry.md"), `# Retry\n${PLANTED}\n`);
@@ -1491,328 +1491,264 @@ async function groupOf(pid: number): Promise<number | undefined> {
   return r.exitCode === 0 && g > 1 ? g : undefined;
 }
 
-/**
- * A real owner session (the session manager, the real CLI, against the scripted API) whose first Bash call
- * backgrounds a process with `&` and returns: its command's shell is gone, and what it started is
- * launchd's, out of the session's process tree (h1). `marks`: the h1 loop itself (`sh -c` with `$$` and a
- * `while`, which isn't known-local, so the session is marked and its next call, `next`, restarts the
- * process into the tainted owner, safeguards §4 step 4); otherwise a `sleep` (known-local: the session
- * stays clean and its process warm after the turn). Either way a platform binary: on macOS 26 `ps -E` shows
- * no environment of one, so the recorded group finds it; older versions show its tag too.
- */
-async function loopSession(o: { marks: boolean; next?: (tmp: string) => ScriptedCall[] }) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fushi-rt-loop-")));
-  const home = join(root, "home");
-  const secs = 3000 + Math.floor(Math.random() * 900);
-  const w = await realOwnerSession({
-    home,
-    prompt: "run them",
-    calls: (tmp) => {
-      const pidFile = join(tmp, "loop.pid");
-      const command = o.marks
-        ? `sh -c 'echo $$ > ${pidFile}; while :; do sleep 1; done' > /dev/null 2>&1 &`
-        : `touch ${pidFile}; sleep ${secs} > /dev/null 2>&1 &`;
-      return [{ tool: "Bash", input: { command, description: "loop" } }, ...(o.next?.(tmp) ?? [])];
-    },
-  });
-  const { h, sid, persona, extra } = w;
-  let pid = 0;
-  let pgid: number | undefined;
-  const end = () => {
-    endRealSession(w);
-    if (pid > 1) killAll(pid, pgid);
-    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
-  };
-  try {
-    const pidFile = join(w.tmp, "loop.pid");
-    if (o.marks) {
-      await waitUntil(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "", 30_000);
-      pid = Number(readFileSync(pidFile, "utf8").trim());
-    } else {
-      await waitUntil(() => existsSync(pidFile), 30_000);
-      const found = async () => {
-        const r = await spawnProcess(["/usr/bin/pgrep", "-f", `^sleep ${secs}$`], {
-          env: { kind: "allowlist" },
-          secrets: new Map(),
-          timeoutMs: 5_000,
-        });
-        return Number(r.stdout.text.trim().split("\n")[0]);
-      };
-      for (let i = 0; i < 50 && !(pid > 1); i++) {
-        pid = await found();
-        if (!(pid > 1)) await new Promise((r) => setTimeout(r, 100));
-      }
-    }
-    pgid = await groupOf(pid);
-    assert.ok(pid > 1 && alive(pid), "the process runs");
-    // Its command's shell is gone: it is launchd's now, in the group the shell left.
-    assert.ok(pgid !== undefined && pgid !== pid, `its group ${pgid}`);
-    assert.equal(getSession(h.db, sid)?.outsideContent, o.marks, o.marks ? "marked" : "clean");
-    return { h, sid, pid, pgid, home, persona, extra, end };
-  } catch (err) {
-    end();
-    throw err;
-  }
-}
-
+const H2 = 2 * 60 * 60_000;
+const KEEP_OPEN = { ownerDm: { whenMarked: "keep", credentialsWhenMarked: "open" } };
 const restarts = (h: Harness): number => auditCount(h.db, "session.restart_tainted");
+const inGroup = (pgid: number) => (memberTable() ?? []).filter((r) => r.pgid === pgid);
 
 /** The turn ended, the process kept warm. */
 const turnOver = (h: Harness, sid: string) =>
   waitUntil(() => ["finished", "idle"].includes(getSession(h.db, sid)?.turn ?? ""), 30_000);
 
-describe("[mac] red team: a loop backgrounded with `&` in a command that returns ends with the session's process (h1)", {
-  skip: NO_REAL_SANDBOX || NO_LOOPBACK,
-}, () => {
-  it("[mac] at the restart at the mark: the loop dies with the clean process", async () => {
-    const w = await loopSession({
-      marks: true,
-      next: (tmp) => [
-        { tool: "Bash", input: { command: `touch ${join(tmp, "next")}`, description: "next" } },
-      ],
-    });
-    try {
-      await waitUntil(() => restarts(w.h) > 0, 30_000);
-      await waitUntil(() => !alive(w.pid), 5_000).catch(() => {});
-      assert.equal(alive(w.pid), false, "the loop outlived the restart at the mark");
-    } finally {
-      w.end();
-    }
-  });
+let sleepSeq = 0;
+const nextSleep = () => 3100 + ++sleepSeq * 11 + Math.floor(Math.random() * 5);
 
-  it("[mac] at a session stop: what the command backgrounded dies", async () => {
-    const w = await loopSession({ marks: false });
-    try {
-      await turnOver(w.h, w.sid);
-      assert.ok(alive(w.pid), "it outlives its turn: the session's process is warm");
-      w.h.hub.transaction((emit) => w.h.mgr.stop(w.sid, "console", emit));
-      await waitUntil(() => !alive(w.pid), 5_000).catch(() => {});
-      assert.equal(alive(w.pid), false, "it outlived the session's stop");
-      // Its group stays recorded until the soft close's grace, when the whole sweep (the CLI too) ends.
-      assert.ok(getSession(w.h.db, w.sid)?.cliGroups.some((g) => g.pgid === w.pgid));
-      await w.h.clock.advance(10_000);
-      await waitUntil(() => getSession(w.h.db, w.sid)?.cliGroups.length === 0, 5_000);
-    } finally {
-      w.end();
-    }
-  });
-
-  it("[mac] at the kill switch: what the command backgrounded dies, and the session's warm process stays", async () => {
-    const w = await loopSession({ marks: false });
-    try {
-      await turnOver(w.h, w.sid);
-      const cli = getSession(w.h.db, w.sid)?.cliPgid;
-      assert.ok(cli !== undefined && alive(cli), "the warm process");
-      w.h.hub.transaction((emit) => w.h.mgr.interruptAll("console", emit));
-      await waitUntil(() => !alive(w.pid), 5_000).catch(() => {});
-      assert.equal(alive(w.pid), false, "it outlived the kill switch");
-      assert.equal(alive(cli), true, "the kill switch keeps the idle session's process");
-    } finally {
-      w.end();
-    }
-  });
-
-  it("[mac] at fushid's start after a crash: what the last fushid's session's command left dies", async () => {
-    const w = await loopSession({ marks: false });
-    try {
-      await turnOver(w.h, w.sid);
-      assert.ok(getSession(w.h.db, w.sid)?.cliGroups.some((g) => g.pgid === w.pgid));
-      // A crash: the last fushid never swept. A new one starts from its registry and home, and ends the
-      // groups still recorded (a `sleep`: its group finds it, also where `ps -E` shows no tag of it).
-      const next = harness({
-        db: w.h.db,
-        home: w.home,
-        persona: w.persona,
-        extra: w.extra,
-        realKills: true,
-      });
-      next.mgr.reconcileAtStart();
-      const ended = new RegExp(`ended what the last fushid's sessions left: groups [^\\n]*\\b${w.pgid}\\b`);
-      await waitUntil(() => ended.test(next.logs.join("\n")), 10_000).catch(() => {});
-      assert.match(next.logs.join("\n"), ended);
-      await waitUntil(() => !alive(w.pid), 5_000).catch(() => {});
-      assert.equal(alive(w.pid), false, "it outlived fushid's start");
-      await waitUntil(() => getSession(next.db, w.sid)?.cliGroups.length === 0, 5_000);
-    } finally {
-      w.end();
-    }
-  });
+const strayCall = (tmp: string, name: string, secs: number): ScriptedCall => ({
+  tool: "Bash",
+  input: { command: `touch ${join(tmp, name)}; sleep ${secs} > /dev/null 2>&1 &`, description: name },
 });
 
-/**
- * A real owner session (the real CLI, against the scripted API) that first backgrounds a `sleep` with `&`
- * (known-local, no card: a straggler the sweep must end), then asks to `nohup` a loop, which the owner
- * approves on its card (`outside-run`: "starts a process that outlives the session"). Owner decision 10:
- * the approved loop keeps that promise; the straggler still dies with the session's process. `hold`: the
- * scripted model holds its answer after the approved call, so the turn is still open when the session's
- * process ends.
- */
-async function approvedSession(o: {
-  hold?: boolean;
-  background?: boolean;
-  next?: (tmp: string) => ScriptedCall[];
-}) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fushi-rt-approved-")));
-  const home = join(root, "home");
-  let release = () => {};
-  const held = new Promise<void>((r) => {
-    release = r;
-  });
-  let ready = () => {};
-  const checked = new Promise<void>((r) => {
-    ready = r;
-  });
-  const secs = 3000 + Math.floor(Math.random() * 900);
-  const w = await realOwnerSession({
-    home,
-    prompt: "start the worker",
-    calls: (tmp) => [
-      {
-        tool: "Bash",
-        input: {
-          command: `touch ${join(tmp, "stray")}; sleep ${secs} > /dev/null 2>&1 &`,
-          description: "stray",
-        },
-      },
-      {
-        tool: "Bash",
-        input: {
-          command: `nohup sh -c 'echo $$ > ${join(tmp, "approved.pid")}; while :; do sleep 1; done' > /dev/null 2>&1 &`,
-          description: "worker",
-          ...(o.background ? { run_in_background: true } : {}),
-        },
-      },
-      ...(o.next?.(tmp) ?? []),
-    ],
-    // The answer after the approved call waits until both processes were found (else a restart could end
-    // the straggler first); with `hold`, until the test lets the turn go.
-    before: (n) => (n === 2 ? checked.then(() => (o.hold ? held : undefined)) : undefined),
-  });
-  const { h, sid } = w;
-  const pids: Array<{ pid: number; pgid: number | undefined }> = [];
-  const end = () => {
-    ready();
-    release();
-    endRealSession(w);
-    for (const p of pids) killAll(p.pid, p.pgid);
-    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+const shRelayCall = (pidFile: string): ScriptedCall => ({
+  tool: "Bash",
+  input: {
+    command: `sh -c 'echo $$ > ${pidFile}; r() { ( sleep 1; r ) & }; r; sleep 2' > /dev/null 2>&1 &`,
+    description: "relay",
+  },
+});
+
+/** Known-local multi-generation leaderless relay: each generation spawns the next in the same group and exits. */
+function knownLocalRelayCall(readyFile: string): ScriptedCall {
+  let cmd = "sleep 30";
+  for (let i = 0; i < 30; i++) cmd = `( sleep 1; ${cmd} & )`;
+  return {
+    tool: "Bash",
+    input: { command: `touch ${readyFile}; ${cmd} > /dev/null 2>&1 &`, description: "relay" },
   };
-  try {
-    const loopFile = join(w.tmp, "approved.pid");
-    // The nohup waits on its card; the owner approves it.
-    await waitUntil(() => h.approvals.pending().some((a) => a.kind === "risky_action"), 30_000);
-    const card = h.approvals.pending().find((a) => a.kind === "risky_action");
-    assert.match(card?.reason ?? "", /outside-run: nohup starts a process that outlives the session/);
-    h.approvals.decide(card?.approvalId as string, card?.actionHash as string, "approve", "chat", OWNER);
-    await waitUntil(() => existsSync(loopFile) && readFileSync(loopFile, "utf8").trim() !== "", 30_000);
-    const approved = Number(readFileSync(loopFile, "utf8").trim());
-    pids.push({ pid: approved, pgid: await groupOf(approved) });
-    let stray = 0;
-    for (let i = 0; i < 50 && !(stray > 1); i++) {
-      const r = await spawnProcess(["/usr/bin/pgrep", "-f", `^sleep ${secs}$`], {
-        env: { kind: "allowlist" },
-        secrets: new Map(),
-        timeoutMs: 5_000,
-      });
-      stray = Number(r.stdout.text.trim().split("\n")[0]);
-      if (!(stray > 1)) await new Promise((r2) => setTimeout(r2, 100));
-    }
-    pids.push({ pid: stray, pgid: await groupOf(stray) });
-    assert.ok(alive(approved) && alive(stray), `approved ${approved}, stray ${stray}`);
-    // The approved command ran with no gate and without the run's tag; the straggler's group was recorded.
-    const groups = getSession(h.db, sid)?.cliGroups.map((g) => g.pgid) ?? [];
-    assert.ok(groups.includes(pids[1]?.pgid as number), `the straggler's group is recorded: ${groups}`);
-    assert.ok(!groups.includes(pids[0]?.pgid as number), `the approved command's isn't: ${groups}`);
-    ready();
-    return { h, sid, approved, stray, release, end };
-  } catch (err) {
-    end();
-    throw err;
+}
+
+const nohupCall = (pidFile: string, background = false): ScriptedCall => ({
+  tool: "Bash",
+  input: {
+    command: `nohup sh -c 'echo $$ > ${pidFile}; while :; do sleep 1; done' > /dev/null 2>&1 &`,
+    description: "worker",
+    ...(background ? { run_in_background: true } : {}),
+  },
+});
+
+async function findStray(secs: number): Promise<{ pid: number; pgid: number | undefined }> {
+  let pid = 0;
+  for (let i = 0; i < 50 && !(pid > 1); i++) {
+    const r = await spawnProcess(["/usr/bin/pgrep", "-f", `^sleep ${secs}$`], {
+      env: { kind: "allowlist" },
+      secrets: new Map(),
+      timeoutMs: 5_000,
+    });
+    pid = Number(r.stdout.text.trim().split("\n")[0]);
+    if (!(pid > 1)) await new Promise((r2) => setTimeout(r2, 100));
+  }
+  return { pid, pgid: pid > 1 ? await groupOf(pid) : undefined };
+}
+
+async function approveNohup(
+  h: Harness,
+  loopFile: string,
+): Promise<{ pid: number; pgid: number | undefined }> {
+  await waitUntil(() => h.approvals.pending().some((a) => a.kind === "risky_action"), 30_000);
+  const card = h.approvals.pending().find((a) => a.kind === "risky_action");
+  assert.match(card?.reason ?? "", /outside-run: nohup starts a process that outlives the session/);
+  h.approvals.decide(card?.approvalId as string, card?.actionHash as string, "approve", "chat", OWNER);
+  await waitUntil(() => existsSync(loopFile) && readFileSync(loopFile, "utf8").trim() !== "", 30_000);
+  const pid = Number(readFileSync(loopFile, "utf8").trim());
+  return { pid, pgid: await groupOf(pid) };
+}
+
+/** Finds the sh-based relay's group (recorded 2h back in cliGroups), verifies its initial shell exited and generations run on. */
+async function verifyShRelay(
+  h: Harness,
+  sid: string,
+  pidFile: string,
+  otherPgids: readonly number[],
+): Promise<number> {
+  await waitUntil(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "", 30_000);
+  const pid = Number(readFileSync(pidFile, "utf8").trim());
+  const groups = getSession(h.db, sid)?.cliGroups ?? [];
+  const rec = groups.find((g) => !otherPgids.includes(g.pgid) && g.at < Date.now() - H2 + 60_000);
+  assert.ok(rec, JSON.stringify(groups));
+  const pgid = rec.pgid;
+  assert.notEqual(pgid, pid, `the relay's group ${pgid}`);
+  await waitUntil(() => !alive(pid) && inGroup(pgid).length > 0, 10_000, 50);
+  return pgid;
+}
+
+/** The straggler and relay died, and the approved loop survived past the sweep's SIGKILL pass. */
+async function verifySweep(
+  o: { stray?: number; relayPgid?: number; approved?: number },
+  when: string,
+): Promise<void> {
+  if (o.stray !== undefined) {
+    await waitUntil(() => !alive(o.stray as number), 5_000).catch(() => {});
+    assert.equal(alive(o.stray), false, `the straggler outlived ${when}`);
+  }
+  if (o.relayPgid !== undefined) {
+    await waitUntil(() => inGroup(o.relayPgid as number).length === 0, 10_000, 50).catch(() => {});
+    assert.deepEqual(inGroup(o.relayPgid), [], `the relay outlived ${when}`);
+  }
+  if (o.approved !== undefined) {
+    // Past the sweep's SIGKILL pass.
+    await new Promise((r) => setTimeout(r, 1_500));
+    assert.equal(alive(o.approved), true, `the approved loop died at ${when}`);
   }
 }
 
-/** The approved loop is still running a while after the session's process ended; the straggler isn't. */
-async function approvedSurvives(w: { approved: number; stray: number }, when: string): Promise<void> {
-  await waitUntil(() => !alive(w.stray), 5_000).catch(() => {});
-  assert.equal(alive(w.stray), false, `the straggler outlived ${when}`);
-  // Past the sweep's SIGKILL pass.
-  await new Promise((r) => setTimeout(r, 1_500));
-  assert.equal(alive(w.approved), true, `the approved loop died at ${when}`);
-}
-
-describe("[mac] red team: a process the owner approved to outlive the session keeps that promise (decision 10)", {
+// One real CLI session per way a session's process ends (restart at mark, session stop, kill switch,
+// crash at start, close after turn): each runs a `&` straggler (h1), a back-dated leaderless relay,
+// and/or an owner-approved `nohup` (decision 10) together so every kill path and exemption is verified
+// against real processes without starting redundant CLI processes.
+describe("[mac] red team: backgrounded stragglers, back-dated relays, approved loops and run_in_background across every way a session ends", {
   skip: NO_REAL_SANDBOX || NO_LOOPBACK,
+  concurrency: 3,
 }, () => {
-  it("[mac] at the restart at the mark: the approved loop runs on, the straggler dies", async () => {
-    // The nohup marks the session (it isn't known-local): the next call restarts the process.
-    const w = await approvedSession({
-      next: (tmp) => [
+  it("[mac] at the restart at the mark: the `&` straggler and 2h-old relay die, the approved loop runs on", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fushi-rt-restart-")));
+    const home = join(root, "home");
+    const secs = nextSleep();
+    let offset = 0;
+    let ready = () => {};
+    const checked = new Promise<void>((r) => {
+      ready = r;
+    });
+    const toKill: Array<[number, number | undefined]> = [];
+    const w = await realOwnerSession({
+      home,
+      prompt: "start them",
+      calls: (tmp) => [
+        strayCall(tmp, "stray", secs),
+        knownLocalRelayCall(join(tmp, "relay.ready")),
+        nohupCall(join(tmp, "approved.pid")),
         { tool: "Bash", input: { command: `touch ${join(tmp, "next")}`, description: "next" } },
       ],
+      before: (n) => {
+        if (n === 0) offset = 0;
+        else if (n === 1) offset = H2;
+        else if (n === 2) offset = 0;
+        else if (n === 3) return checked;
+        return undefined;
+      },
+      extra: { processClock: () => Date.now() - offset },
     });
     try {
+      const approved = await approveNohup(w.h, join(w.tmp, "approved.pid"));
+      toKill.push([approved.pid, approved.pgid]);
+      const stray = await findStray(secs);
+      toKill.push([stray.pid, stray.pgid]);
+      assert.ok(alive(approved.pid) && alive(stray.pid), `approved ${approved.pid}, stray ${stray.pid}`);
+      assert.ok(stray.pgid !== undefined && stray.pgid !== stray.pid, `stray group ${stray.pgid}`);
+      const cliGroups = getSession(w.h.db, w.sid)?.cliGroups ?? [];
+      const relayRec = cliGroups.find((g) => g.pgid !== stray.pgid && g.at < Date.now() - H2 + 60_000);
+      assert.ok(relayRec, JSON.stringify(cliGroups));
+      const relayPgid = relayRec.pgid;
+      toKill.push([relayPgid, relayPgid]);
+      await waitUntil(() => !alive(relayPgid) && inGroup(relayPgid).length > 0, 10_000, 50);
+      const groups = cliGroups.map((g) => g.pgid);
+      assert.ok(groups.includes(stray.pgid), `the straggler's group is recorded: ${groups}`);
+      assert.ok(!groups.includes(approved.pgid as number), `the approved command's isn't: ${groups}`);
+      assert.equal(getSession(w.h.db, w.sid)?.outsideContent, true, "nohup marked the session");
+      ready();
       await waitUntil(() => restarts(w.h) > 0, 30_000);
-      await approvedSurvives(w, "the restart at the mark");
+      await verifySweep({ stray: stray.pid, relayPgid, approved: approved.pid }, "the restart at the mark");
     } finally {
-      w.end();
+      ready();
+      endRealSession(w);
+      for (const [pid, pgid] of toKill) killAll(pid, pgid);
+      rmSync(root, { recursive: true, force: true, maxRetries: 5 });
     }
   });
 
-  it("[mac] at a session stop, its turn still open: the approved loop runs on, the straggler dies", async () => {
-    const w = await approvedSession({ hold: true });
+  it("[mac] at a session stop, its turn still open: the `&` straggler and 2h-old relay die, the approved loop runs on", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fushi-rt-stop-")));
+    const home = join(root, "home");
+    const secs = nextSleep();
+    let offset = 0;
+    let ready = () => {};
+    const checked = new Promise<void>((r) => {
+      ready = r;
+    });
+    let release = () => {};
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    const toKill: Array<[number, number | undefined]> = [];
+    const w = await realOwnerSession({
+      home,
+      prompt: "start them",
+      sessions: KEEP_OPEN,
+      calls: (tmp) => [
+        strayCall(tmp, "stray", secs),
+        shRelayCall(join(tmp, "relay.pid")),
+        nohupCall(join(tmp, "approved.pid")),
+      ],
+      before: (n) => {
+        if (n === 0) offset = 0;
+        else if (n === 1) offset = H2;
+        else if (n === 2) offset = 0;
+        else if (n === 3) return checked.then(() => held);
+        return undefined;
+      },
+      extra: { processClock: () => Date.now() - offset },
+    });
     try {
+      const approved = await approveNohup(w.h, join(w.tmp, "approved.pid"));
+      toKill.push([approved.pid, approved.pgid]);
+      const stray = await findStray(secs);
+      toKill.push([stray.pid, stray.pgid]);
+      const relayPgid = await verifyShRelay(
+        w.h,
+        w.sid,
+        join(w.tmp, "relay.pid"),
+        stray.pgid ? [stray.pgid] : [],
+      );
+      toKill.push([relayPgid, relayPgid]);
+      assert.ok(alive(approved.pid) && alive(stray.pid), `approved ${approved.pid}, stray ${stray.pid}`);
+      const groups = getSession(w.h.db, w.sid)?.cliGroups.map((g) => g.pgid) ?? [];
+      assert.ok(groups.includes(stray.pgid as number) && groups.includes(relayPgid), `groups: ${groups}`);
+      assert.ok(!groups.includes(approved.pgid as number), `approved excluded: ${groups}`);
+      ready();
       w.h.hub.transaction((emit) => w.h.mgr.stop(w.sid, "console", emit));
       // The interrupt's grace, if the CLI doesn't end the turn first.
       await w.h.clock.advance(10_000);
-      await approvedSurvives(w, "the session's stop");
+      await verifySweep({ stray: stray.pid, relayPgid, approved: approved.pid }, "the session's stop");
+      await waitUntil(() => getSession(w.h.db, w.sid)?.cliGroups.length === 0, 5_000);
     } finally {
-      w.end();
+      ready();
+      release();
+      endRealSession(w);
+      for (const [pid, pgid] of toKill) killAll(pid, pgid);
+      rmSync(root, { recursive: true, force: true, maxRetries: 5 });
     }
   });
 
-  it("[mac] at the kill switch, its turn still open: the approved loop runs on, the straggler dies", async () => {
-    const w = await approvedSession({ hold: true });
-    try {
-      w.h.hub.transaction((emit) => w.h.mgr.interruptAll("console", emit));
-      await approvedSurvives(w, "the kill switch");
-    } finally {
-      w.end();
-    }
-  });
-
-  it("[mac] approved with `run_in_background` (its call ends as it starts): the approved loop runs on past the close after its turn", async () => {
-    const w = await approvedSession({ background: true });
-    try {
-      await turnOver(w.h, w.sid);
-      await w.h.clock.advance(10_000);
-      await approvedSurvives(w, "the close after the turn");
-    } finally {
-      w.end();
-    }
-  });
-
-  it("[mac] at the close after its turn (an idle close's soft close): the approved loop runs on, the straggler dies", async () => {
-    // The nohup marked the session, so its process closes once the turn is over, as an idle close does.
-    const w = await approvedSession({});
-    try {
-      await turnOver(w.h, w.sid);
-      await w.h.clock.advance(10_000);
-      await approvedSurvives(w, "the close after the turn");
-    } finally {
-      w.end();
-    }
-  });
-});
-
-describe("[mac] the gate never holds a command for good", {
-  skip: NO_REAL_SANDBOX || NO_LOOPBACK,
-}, () => {
-  it("[mac] a `run_in_background` call, the last of its turn, runs to its end: its shell is looked for after its call ended", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "fushi-rt-bg-")));
+  it("[mac] at the kill switch (idle warm process stays while `&` dies; open turn kills `&` and relay while approved runs on) and `run_in_background` runs to its end", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fushi-rt-switch-")));
+    const home = join(root, "home");
+    const secs1 = nextSleep();
+    const secs2 = nextSleep();
+    let offset = 0;
+    let ready2 = () => {};
+    const checked2 = new Promise<void>((r) => {
+      ready2 = r;
+    });
+    let release = () => {};
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    const toKill: Array<[number, number | undefined]> = [];
     const w = await realOwnerSession({
-      home: join(root, "home"),
-      prompt: "run it in the background",
+      home,
+      prompt: "run them",
+      sessions: KEEP_OPEN,
       calls: (tmp) => [
+        strayCall(tmp, "stray1", secs1),
+        // The last call of turn 1: `run_in_background` returns immediately and must run to completion.
         {
           tool: "Bash",
           input: {
@@ -1822,151 +1758,157 @@ describe("[mac] the gate never holds a command for good", {
           },
         },
       ],
+      before: (n) => {
+        if (n === 0 || n === 1 || n === 2 || n === 4) offset = 0;
+        else if (n === 3) offset = H2;
+        else if (n === 5) return checked2.then(() => held);
+        return undefined;
+      },
+      extra: { processClock: () => Date.now() - offset },
     });
-    let pid: number | undefined;
     try {
       await waitUntil(() => existsSync(join(w.tmp, "started")), 30_000);
-      pid = getSession(w.h.db, w.sid)?.cliPgid;
       await waitUntil(() => existsSync(join(w.tmp, "finished")), 10_000);
+      await turnOver(w.h, w.sid);
+      const stray1 = await findStray(secs1);
+      toKill.push([stray1.pid, stray1.pgid]);
+      assert.ok(alive(stray1.pid), "it outlives its turn: the session's process is warm");
+      const cli = getSession(w.h.db, w.sid)?.cliPgid;
+      assert.ok(cli !== undefined && alive(cli), "the warm process");
+      // Kill switch while idle: backgrounded stray dies, warm CLI stays alive.
+      w.h.hub.transaction((emit) => w.h.mgr.interruptAll("console", emit));
+      await verifySweep({ stray: stray1.pid }, "the idle kill switch");
+      assert.equal(alive(cli), true, "the kill switch keeps the idle session's process");
+      // Turn 2 on the same warm CLI: open-turn kill switch ends stray2 and 2h-old relay, spares approved.
+      w.calls.push(
+        strayCall(w.tmp, "stray2", secs2),
+        shRelayCall(join(w.tmp, "relay.pid")),
+        nohupCall(join(w.tmp, "approved.pid")),
+      );
+      w.h.mgr.deliver("e1", dm("turn 2"));
+      const approved = await approveNohup(w.h, join(w.tmp, "approved.pid"));
+      toKill.push([approved.pid, approved.pgid]);
+      const stray2 = await findStray(secs2);
+      toKill.push([stray2.pid, stray2.pgid]);
+      const relayPgid = await verifyShRelay(
+        w.h,
+        w.sid,
+        join(w.tmp, "relay.pid"),
+        [stray1.pgid, stray2.pgid].filter((g): g is number => g !== undefined),
+      );
+      toKill.push([relayPgid, relayPgid]);
+      ready2();
+      w.h.hub.transaction((emit) => w.h.mgr.interruptAll("console", emit));
+      await verifySweep({ stray: stray2.pid, relayPgid, approved: approved.pid }, "the kill switch");
     } finally {
+      ready2();
+      release();
       endRealSession(w);
-      if (pid !== undefined) killAll(pid, pid);
+      for (const [pid, pgid] of toKill) killAll(pid, pgid);
       rmSync(root, { recursive: true, force: true, maxRetries: 5 });
     }
   });
-});
 
-/**
- * A real owner session (the real CLI, the scripted API) whose first Bash call starts a relay and returns:
- * each generation starts the next in the same group and exits, so every member is young and its leader is
- * gone, with no `setsid` and (on macOS 26) no tag. Its record is back-dated two hours (`processClock`), so
- * a rule that skipped old leaderless groups would let it go. `restart`: a next call restarts the process at
- * the session's mark; otherwise the turn is held open until `end`.
- */
-async function relaySession(o: { restart?: boolean }) {
-  const H2 = 2 * 60 * 60_000;
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fushi-rt-relay-")));
-  const home = join(root, "home");
-  let ready = () => {};
-  const checked = new Promise<void>((r) => {
-    ready = r;
-  });
-  let release = () => {};
-  const held = new Promise<void>((r) => {
-    release = r;
-  });
-  let offset = H2;
-  const w = await realOwnerSession({
-    home,
-    prompt: "keep it going",
-    calls: (tmp) => [
-      {
-        tool: "Bash",
-        input: {
-          command: `sh -c 'echo $$ > ${join(tmp, "relay.pid")}; r() { ( sleep 1; r ) & }; r; sleep 2' > /dev/null 2>&1 &`,
-          description: "relay",
-        },
-      },
-      ...(o.restart
-        ? [{ tool: "Bash", input: { command: `touch ${join(tmp, "next")}`, description: "next" } }]
-        : []),
-    ],
-    before: (n) => (n === 1 ? checked.then(() => (o.restart ? undefined : held)) : undefined),
-    extra: { processClock: () => Date.now() - offset },
-  });
-  const { h, sid, persona, extra } = w;
-  let pgid: number | undefined;
-  const inGroup = () => (pgid === undefined ? [] : (memberTable() ?? []).filter((r) => r.pgid === pgid));
-  const end = () => {
-    ready();
-    release();
-    endRealSession(w);
-    if (pgid !== undefined) killAll(pgid, pgid);
-    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
-  };
-  try {
-    const pidFile = join(w.tmp, "relay.pid");
-    await waitUntil(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "", 30_000);
-    const pid = Number(readFileSync(pidFile, "utf8").trim());
-    pgid = await groupOf(pid);
-    assert.ok(pgid !== undefined && pgid !== pid, `the relay's group ${pgid}`);
-    // Recorded at its command's gate, two hours back.
-    const rec = getSession(h.db, sid)?.cliGroups.find((g) => g.pgid === pgid);
-    assert.ok(rec && rec.at < Date.now() - H2 + 60_000, JSON.stringify(rec));
-    offset = 0;
-    // The relay's first shell is gone; its generations run on in the group, each a second old at most.
-    await waitUntil(() => !alive(pid) && inGroup().length > 0, 10_000, 50);
-    ready();
-    return {
-      h,
-      sid,
+  it("[mac] at fushid's start after a crash: the `&` straggler and 2h-old relay (seen alive just before) both die", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fushi-rt-crash-")));
+    const home = join(root, "home");
+    const secs = nextSleep();
+    let offset = 0;
+    const toKill: Array<[number, number | undefined]> = [];
+    const w = await realOwnerSession({
       home,
-      persona,
-      extra,
-      inGroup,
-      release,
-      end,
-      get pgid() {
-        return pgid as number;
+      prompt: "run them",
+      sessions: KEEP_OPEN,
+      calls: (tmp) => [strayCall(tmp, "stray", secs), shRelayCall(join(tmp, "relay.pid"))],
+      before: (n) => {
+        if (n === 0 || n === 2) offset = 0;
+        else if (n === 1) offset = H2;
+        return undefined;
       },
-    };
-  } catch (err) {
-    end();
-    throw err;
-  }
-}
-
-describe("[mac] red team: a relay (each generation starts the next, then exits) ends with the session's process", {
-  skip: NO_REAL_SANDBOX || NO_LOOPBACK,
-}, () => {
-  const gone = async (w: { inGroup: () => unknown[] }, when: string) => {
-    await waitUntil(() => w.inGroup().length === 0, 10_000, 50).catch(() => {});
-    assert.deepEqual(w.inGroup(), [], `the relay outlived ${when}`);
-  };
-
-  it("[mac] at the restart at the mark", async () => {
-    const w = await relaySession({ restart: true });
+      extra: { processClock: () => Date.now() - offset },
+    });
     try {
-      await waitUntil(() => restarts(w.h) > 0, 30_000);
-      await gone(w, "the restart at the mark");
-    } finally {
-      w.end();
-    }
-  });
-
-  it("[mac] at a session stop", async () => {
-    const w = await relaySession({});
-    try {
-      w.h.hub.transaction((emit) => w.h.mgr.stop(w.sid, "console", emit));
-      await w.h.clock.advance(10_000);
-      await gone(w, "the session's stop");
-    } finally {
-      w.end();
-    }
-  });
-
-  it("[mac] at the kill switch", async () => {
-    const w = await relaySession({});
-    try {
-      w.h.hub.transaction((emit) => w.h.mgr.interruptAll("console", emit));
-      await gone(w, "the kill switch");
-    } finally {
-      w.end();
-    }
-  });
-
-  it("[mac] at fushid's start after a crash: its record two hours old, seen alive just before", async () => {
-    const w = await relaySession({});
-    try {
+      await turnOver(w.h, w.sid);
+      const stray = await findStray(secs);
+      toKill.push([stray.pid, stray.pgid]);
+      const relayPgid = await verifyShRelay(
+        w.h,
+        w.sid,
+        join(w.tmp, "relay.pid"),
+        stray.pgid ? [stray.pgid] : [],
+      );
+      toKill.push([relayPgid, relayPgid]);
+      assert.ok(stray.pgid !== undefined && alive(stray.pid));
+      assert.ok(getSession(w.h.db, w.sid)?.cliGroups.some((g) => g.pgid === stray.pgid));
       const now = Date.now();
       updateSession(w.h.db, w.sid, {
-        cliGroups: [{ pgid: w.pgid, at: now - 2 * 60 * 60_000, seen: now - 10_000 }],
+        cliGroups: [
+          { pgid: stray.pgid, at: now - 60_000, seen: now - 5_000 },
+          { pgid: relayPgid, at: now - H2, seen: now - 10_000 },
+        ],
       });
-      const next = harness({ db: w.h.db, home: w.home, persona: w.persona, extra: w.extra, realKills: true });
+      // A crash: the last fushid never swept. A new one starts from its registry and home and ends both groups.
+      const next = harness({
+        db: w.h.db,
+        home,
+        persona: w.persona,
+        extra: w.extra,
+        realKills: true,
+      });
       next.mgr.reconcileAtStart();
-      await gone(w, "fushid's start");
+      const ended = new RegExp(
+        `ended what the last fushid's sessions left: groups [^\\n]*\\b${stray.pgid}\\b`,
+      );
+      await waitUntil(() => ended.test(next.logs.join("\n")), 10_000).catch(() => {});
+      assert.match(next.logs.join("\n"), ended);
+      await verifySweep({ stray: stray.pid, relayPgid }, "fushid's start");
+      await waitUntil(() => getSession(next.db, w.sid)?.cliGroups.length === 0, 5_000);
     } finally {
-      w.end();
+      endRealSession(w);
+      for (const [pid, pgid] of toKill) killAll(pid, pgid);
+      rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
+  it("[mac] at the close after its turn (an idle close's soft close, approved with `run_in_background`): the `&` straggler dies, cliGroups waits out the grace, the approved loop runs on", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fushi-rt-idle-")));
+    const home = join(root, "home");
+    const secs = nextSleep();
+    let ready = () => {};
+    const checked = new Promise<void>((r) => {
+      ready = r;
+    });
+    const toKill: Array<[number, number | undefined]> = [];
+    // The nohup marks the session, so its process soft-closes once the turn ends (the same path as an idle close).
+    const w = await realOwnerSession({
+      home,
+      prompt: "start the worker",
+      calls: (tmp) => [strayCall(tmp, "stray", secs), nohupCall(join(tmp, "approved.pid"), true)],
+      before: (n) => (n === 2 ? checked : undefined),
+    });
+    try {
+      const approved = await approveNohup(w.h, join(w.tmp, "approved.pid"));
+      toKill.push([approved.pid, approved.pgid]);
+      const stray = await findStray(secs);
+      toKill.push([stray.pid, stray.pgid]);
+      assert.ok(alive(approved.pid) && alive(stray.pid), `approved ${approved.pid}, stray ${stray.pid}`);
+      const groups = getSession(w.h.db, w.sid)?.cliGroups.map((g) => g.pgid) ?? [];
+      assert.ok(groups.includes(stray.pgid as number), `the straggler's group is recorded: ${groups}`);
+      assert.ok(!groups.includes(approved.pgid as number), `the approved command's isn't: ${groups}`);
+      ready();
+      await turnOver(w.h, w.sid);
+      await waitUntil(() => !alive(stray.pid), 5_000).catch(() => {});
+      assert.equal(alive(stray.pid), false, "the straggler outlived the soft close");
+      // Its group stays recorded until the soft close's grace, when the whole sweep (the CLI too) ends.
+      assert.ok(getSession(w.h.db, w.sid)?.cliGroups.some((g) => g.pgid === stray.pgid));
+      await w.h.clock.advance(10_000);
+      await waitUntil(() => getSession(w.h.db, w.sid)?.cliGroups.length === 0, 5_000);
+      await verifySweep({ approved: approved.pid }, "the close after the turn");
+    } finally {
+      ready();
+      endRealSession(w);
+      for (const [pid, pgid] of toKill) killAll(pid, pgid);
+      rmSync(root, { recursive: true, force: true, maxRetries: 5 });
     }
   });
 });

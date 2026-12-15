@@ -30,7 +30,8 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
         kind: build
         command: [pnpm, gen:protocol]
 `;
-  const setupWorld = () => world({ monoExtra: SETUP });
+  const setupWorld = (o?: { realGit?: boolean }) =>
+    world({ monoExtra: SETUP, ...(o?.realGit ? {} : { fakeGit: true }) });
   /** The newest worktree row. */
   const latest = (w: World) => {
     const r = w.db
@@ -111,7 +112,7 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
       ],
     );
     // A repo with no setup starts at once.
-    const plain = await world();
+    const plain = await world({ fakeGit: true });
     const r = await approve(plain);
     assert.match(r.line, /^Coding session started/);
     assert.equal(latest(plain).setupStatus, "none");
@@ -164,7 +165,7 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
     );
     assert.equal(w.runner.calls.length, 1, "gen never ran");
 
-    const d = await setupWorld();
+    const d = await setupWorld({ realGit: true });
     d.runner.script("install", { ok: false, exitCode: 1 });
     await approve(d);
     await waitUntil(() => latest(d).setupStatus === "waiting");
@@ -331,7 +332,7 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
   });
 
   it("request_setup: a [Run setup] card bound to the changed dependency files; a changed file voids the tap", async () => {
-    const w = await setupWorld();
+    const w = await setupWorld({ realGit: true });
     await approve(w);
     await waitUntil(() => latest(w).state === "active");
     const { row, q, sid } = await session(w);
@@ -371,7 +372,7 @@ describe("coding: fushid runs the repo's setup before the session starts (coordi
   });
 
   it("no race: a close during a re-run cancels it, and nothing it reports afterwards counts", async () => {
-    const w = await setupWorld();
+    const w = await setupWorld({ realGit: true });
     await approve(w);
     await waitUntil(() => latest(w).state === "active");
     const { row, q, sid } = await session(w);

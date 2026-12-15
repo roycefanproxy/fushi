@@ -9,6 +9,7 @@
 // giving up write state.json and `current` through the real helpers.
 import assert from "node:assert/strict";
 import {
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -20,11 +21,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
 import { spawnProcess } from "../../src/core/process/spawn.ts";
 import { FakeGitHub } from "./fake-github.ts";
-import { git, TempRepo } from "./gitrepo.ts";
+import { git, type RepoFile, TempRepo } from "./gitrepo.ts";
 
 export const ROOT = resolve(import.meta.dirname, "..", "..");
 export const SCRIPT = join(ROOT, "tools", "deploy-live.sh");
@@ -193,17 +195,20 @@ export const exists = (p: string) => {
   }
 };
 
+export interface OriginRepo {
+  readonly dir: string;
+  commit(files: Record<string, RepoFile>, message?: string): Promise<string>;
+}
+
 export interface Origin {
-  repo: TempRepo;
+  repo: OriginRepo;
   gh: FakeGitHub;
   /** By release: v900, v901 (also the lightweight v9.0.3, v2-test and v9.0.4), v902 (no tools/schema.ts),
    * v910 (engines >=99), head (main's tip), side (v9.2.0, off main). */
   c: Record<string, string>;
 }
 
-/** A fresh origin and its fake GitHub, closed after the test `t`. Each test makes its own: tests change the
- * origin (new commits and tags, a moved tag) and its GitHub's switches, so the deploy files' tests run
- * concurrently, sharing nothing. */
+/** A fresh origin and its fake GitHub, closed after the test `t` (or in `after(() => origin.gh.close())`). */
 export async function makeOrigin(t?: Pick<TestContext, "after" | "signal">): Promise<Origin> {
   const repo = await TempRepo.create("fdep-origin-");
   const d = repo.dir;
@@ -233,6 +238,36 @@ export async function makeOrigin(t?: Pick<TestContext, "after" | "signal">): Pro
   await git(["checkout", "--quiet", "main"], d);
   const gh = await FakeGitHub.start(d, "owner/fushi", t);
   return { repo, c, gh };
+}
+
+/** A dedicated FakeGitHub over a shared read-only origin repo (0 git spawns): for tests that mutate `gh` or count `gh.requests`. */
+export async function originView(base: Origin, t?: Pick<TestContext, "after" | "signal">): Promise<Origin> {
+  const gh = await FakeGitHub.start(base.repo.dir, "owner/fushi", t);
+  return { repo: base.repo, c: base.c, gh };
+}
+
+/** A copied origin repo and dedicated FakeGitHub (0 git spawns to build): for tests that add or move tags. */
+export async function copyOrigin(base: Origin, t?: Pick<TestContext, "after" | "signal">): Promise<Origin> {
+  const dir = join(mkdtempSync(join(tmpdir(), "fdep-origin-copy-")), "repo");
+  cpSync(base.repo.dir, dir, { recursive: true });
+  const repo: OriginRepo = {
+    dir,
+    async commit(files, message = "change") {
+      for (const [path, f] of Object.entries(files)) {
+        const abs = join(dir, path);
+        rmSync(abs, { force: true, recursive: true });
+        if (f === null) continue;
+        mkdirSync(dirname(abs), { recursive: true });
+        if (typeof f === "string") writeFileSync(abs, f);
+        else if ("exec" in f) writeFileSync(abs, f.exec, { mode: 0o755 });
+      }
+      await git(["add", "-A"], dir);
+      await git(["commit", "--quiet", "--allow-empty", "-m", message], dir);
+      return git(["rev-parse", "HEAD"], dir);
+    },
+  };
+  const gh = await FakeGitHub.start(dir, "owner/fushi", t);
+  return { repo, c: base.c, gh };
 }
 
 export interface Run {
@@ -318,9 +353,11 @@ export async function makeWorld(origin: Origin): Promise<World> {
     },
   };
   // fushid's registry, with the release_tags ledger (migration 19) a scan sights tags into.
-  await w.sql(
+  const initDb = new DatabaseSync(registry);
+  initDb.exec(
     "CREATE TABLE release_tags (tag TEXT PRIMARY KEY, commit_sha TEXT NOT NULL, first_seen_at TEXT NOT NULL, moved_to TEXT, moved_seen_at TEXT);",
   );
+  initDb.close();
   return w;
 }
 

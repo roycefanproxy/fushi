@@ -11,7 +11,17 @@
 // (repo-clones.md), `mono` names its `remote` and `checkout`: FUSHI's clone is made at setup, and every tree
 // is a per-session clone of it under ~/.fushi/worktrees/mono/.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -46,6 +56,7 @@ import {
   CodingDesk,
   type CodingDeskOptions,
   DiskGuard,
+  dirBytes,
   GIB,
   type GitExec,
   RepoSource,
@@ -218,6 +229,185 @@ export interface WorldOptions {
   extraYaml?: (p: { root: string; home: string; mono: string; origin: string }) => string | Promise<string>;
   /** Wire the workspace tools (src/core/workspace/workspace.ts) into the session manager. */
   workspace?: boolean;
+  /**
+   * Answer fushid's git calls in memory instead of spawning `git`: for tests of cards, caps, sandbox options
+   * and lifecycle that never run test-side `git` in the created tree.
+   */
+  fakeGit?: boolean;
+}
+
+interface WorldTemplate {
+  origin: string;
+  remote: string;
+  mono: string;
+  clone: string;
+  head: string;
+  cloneBytes: number;
+}
+
+let cachedTemplate: Promise<WorldTemplate> | undefined;
+
+/** Builds `origin.git`, `mono` and FUSHI's bare clone once per process, then copies them per `world()`. */
+function worldTemplate(): Promise<WorldTemplate> {
+  if (cachedTemplate) return cachedTemplate;
+  cachedTemplate = (async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "fushi-coding-tpl-")));
+    process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
+    const origin = join(dir, "origin.git");
+    const remote = codeHostRemote(origin);
+    const mono = join(dir, "mono");
+    const clone = join(dir, "clone");
+    await git(["init", "-q", "--bare", "-b", "master", origin]);
+    await git(["init", "-q", "-b", "master", mono]);
+    writeFileSync(join(mono, ".gitignore"), ".worktrees/\n");
+    mkdirSync(join(mono, "pay"), { recursive: true });
+    writeFileSync(join(mono, "pay", "retry.go"), "package pay\n");
+    await git(["-C", mono, "add", "."]);
+    await git(["-C", mono, "commit", "-qm", "init"]);
+    await git(["-C", mono, "remote", "add", "origin", origin]);
+    await git(["-C", mono, "push", "-q", "origin", "master"]);
+    const head = await git(["-C", mono, "rev-parse", "HEAD"]);
+    await git(["init", "--bare", "--quiet", clone]);
+    writeFileSync(
+      join(clone, "config"),
+      `${readFileSync(join(clone, "config"), "utf8")}` +
+        `[core]\n\thooksPath = /dev/null\n\tfsmonitor = false\n` +
+        `[protocol "ext"]\n\tallow = never\n` +
+        `[remote "origin"]\n\turl = ${remote}\n\ttagOpt = --no-tags\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n` +
+        `[fetch]\n\tprune = true\n\trecurseSubmodules = false\n` +
+        `[gc]\n\tauto = 0\n\tpruneExpire = 2.weeks.ago\n`,
+    );
+    await git([
+      `--git-dir=${clone}`,
+      "fetch",
+      "--quiet",
+      "--no-tags",
+      "--no-write-fetch-head",
+      origin,
+      "+refs/heads/*:refs/remotes/origin/*",
+    ]);
+    await git([`--git-dir=${clone}`, "commit-graph", "write", "--reachable"]);
+    return { origin, remote, mono, clone, head, cloneBytes: dirBytes(clone) };
+  })();
+  return cachedTemplate;
+}
+
+/** In-memory GitExec for worlds that test cards, caps and sandbox options without running real git in trees. */
+function makeFakeGit(head: string): GitExec {
+  const keepRefs = new Set<string>();
+  const trees = new Map<string, { branches: Map<string, string>; baseFiles: Map<string, string> }>();
+  const walk = (dir: string, prefix = ""): Map<string, string> => {
+    const out = new Map<string, string>();
+    if (!existsSync(dir)) return out;
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      if (ent.name === ".git") continue;
+      const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
+      const abs = join(dir, ent.name);
+      if (ent.isDirectory()) for (const [k, v] of walk(abs, rel)) out.set(k, v);
+      else if (ent.isFile()) out.set(rel, readFileSync(abs, "utf8"));
+    }
+    return out;
+  };
+  const subcommand = (args: readonly string[]): [string, string[]] => {
+    let i = 0;
+    while (i < args.length) {
+      if (args[i] === "-c") {
+        i += 2;
+        continue;
+      }
+      if (args[i] === "--no-pager" || args[i]?.startsWith("--git-dir=")) {
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    return [args[i] ?? "", args.slice(i + 1)];
+  };
+  return async (args, r) => {
+    const [cmd, rest] = subcommand(args);
+    switch (cmd) {
+      case "clone": {
+        const cloneSrc = rest.at(-2) ?? "";
+        const tree = rest.at(-1) ?? "";
+        mkdirSync(join(tree, ".git", "objects", "info"), { recursive: true });
+        writeFileSync(join(tree, ".git", "objects", "info", "alternates"), `${join(cloneSrc, "objects")}\n`);
+        mkdirSync(join(tree, "pay"), { recursive: true });
+        writeFileSync(join(tree, "pay", "retry.go"), "package pay\n");
+        trees.set(tree, {
+          branches: new Map(),
+          baseFiles: new Map([["pay/retry.go", "package pay\n"]]),
+        });
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      case "config":
+      case "fetch":
+      case "merge-base":
+        return { code: 0, stdout: "", stderr: "" };
+      case "switch": {
+        const ci = rest.indexOf("-c");
+        const branch = ci >= 0 ? rest[ci + 1] : undefined;
+        const commit = ci >= 0 ? rest[ci + 2] : undefined;
+        if (r.cwd && branch && commit) {
+          trees.get(r.cwd)?.branches.set(branch, commit);
+          writeFileSync(join(r.cwd, ".git", "HEAD"), `ref: refs/heads/${branch}\n`);
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      case "rev-parse": {
+        const spec = rest.at(-1) ?? "";
+        const local = /^refs\/heads\/(.+)\^\{commit\}$/.exec(spec);
+        if (local?.[1]) {
+          const tip = r.cwd ? trees.get(r.cwd)?.branches.get(local[1]) : undefined;
+          return tip
+            ? { code: 0, stdout: `${tip}\n`, stderr: "" }
+            : { code: 128, stdout: "", stderr: "unknown revision" };
+        }
+        const rem = /^refs\/remotes\/origin\/(.+)\^\{commit\}$/.exec(spec);
+        if (rem?.[1]) {
+          return rem[1] === "master"
+            ? { code: 0, stdout: `${head}\n`, stderr: "" }
+            : { code: 128, stdout: "", stderr: "unknown revision" };
+        }
+        if (
+          spec === `${head}^{commit}` ||
+          spec === "master^{commit}" ||
+          spec === "origin/master^{commit}" ||
+          spec === "HEAD"
+        )
+          return { code: 0, stdout: `${head}\n`, stderr: "" };
+        return { code: 128, stdout: "", stderr: "unknown revision" };
+      }
+      case "update-ref": {
+        if (rest[0] === "-d" && rest[1]) keepRefs.delete(rest[1]);
+        else if (rest[0]) keepRefs.add(rest[0]);
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      case "for-each-ref": {
+        const prefix = rest.at(-1) ?? "";
+        if (prefix === "refs/remotes/origin/")
+          return { code: 0, stdout: `${head} refs/remotes/origin/master\n`, stderr: "" };
+        const matched = [...keepRefs].filter((k) => k.startsWith(prefix));
+        return { code: 0, stdout: matched.length ? `${matched.join("\n")}\n` : "", stderr: "" };
+      }
+      case "status": {
+        const state = r.cwd ? trees.get(r.cwd) : undefined;
+        if (!r.cwd || !state) return { code: 0, stdout: "", stderr: "" };
+        const cur = walk(r.cwd);
+        const lines: string[] = [];
+        for (const [k, v] of cur) {
+          const base = state.baseFiles.get(k);
+          if (base === undefined) lines.push(`?? ${k}`);
+          else if (base !== v) lines.push(` M ${k}`);
+        }
+        for (const k of state.baseFiles.keys()) if (!cur.has(k)) lines.push(` D ${k}`);
+        return { code: 0, stdout: lines.length ? `${lines.join("\n")}\n` : "", stderr: "" };
+      }
+      case "rev-list":
+        return { code: 0, stdout: "0\n", stderr: "" };
+      default:
+        throw new Error(`fakeGit: unexpected git command: ${args.join(" ")}`);
+    }
+  };
 }
 
 let seq = 0;
@@ -225,6 +415,7 @@ let seq = 0;
 export const nextSeq = (): number => ++seq;
 
 export async function world(o: WorldOptions = {}) {
+  const tpl = await worldTemplate();
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fushi-coding-")));
   const home = join(root, "home");
   mkdirSync(home, { recursive: true });
@@ -233,16 +424,14 @@ export async function world(o: WorldOptions = {}) {
   const remote = o.localRemote ? origin : codeHostRemote(origin);
   codeHostGitconfig(home);
   const mono = join(root, "mono");
-  await git(["init", "-q", "--bare", "-b", "master", origin]);
-  await git(["init", "-q", "-b", "master", mono]);
-  writeFileSync(join(mono, ".gitignore"), o.ignore === false ? "node_modules/\n" : ".worktrees/\n");
-  mkdirSync(join(mono, "pay"), { recursive: true });
-  writeFileSync(join(mono, "pay", "retry.go"), "package pay\n");
-  await git(["-C", mono, "add", "."]);
-  await git(["-C", mono, "commit", "-qm", "init"]);
-  await git(["-C", mono, "remote", "add", "origin", origin]);
-  await git(["-C", mono, "push", "-q", "origin", "master"]);
-  const head = await git(["-C", mono, "rev-parse", "HEAD"]);
+  cpSync(tpl.origin, origin, { recursive: true });
+  cpSync(tpl.mono, mono, { recursive: true });
+  writeFileSync(
+    join(mono, ".git", "config"),
+    readFileSync(join(mono, ".git", "config"), "utf8").replaceAll(tpl.origin, origin),
+  );
+  if (o.ignore === false) writeFileSync(join(mono, ".gitignore"), "node_modules/\n");
+  const head = tpl.head;
   const paths = resolvePaths(join(home, "fushi"));
   if (o.shortShellTmp) {
     const short = mkdtempSync("/tmp/fsh-");
@@ -273,14 +462,16 @@ export async function world(o: WorldOptions = {}) {
     clones: book,
   });
   const calls: Array<{ args: readonly string[]; cwd?: string; env?: Readonly<Record<string, string>> }> = [];
-  const realGit = spawnGit({
-    secrets: () => new Map(),
-    baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home },
-  });
+  const baseGit: GitExec = o.fakeGit
+    ? makeFakeGit(head)
+    : spawnGit({
+        secrets: () => new Map(),
+        baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home },
+      });
   const trees = new Trees({
     git: (args, r) => {
       calls.push({ args, ...(r.cwd ? { cwd: r.cwd } : {}), ...(r.env ? { env: r.env } : {}) });
-      return realGit(args, r);
+      return baseGit(args, r);
     },
     sleep: async () => {},
   });
@@ -326,7 +517,7 @@ export async function world(o: WorldOptions = {}) {
   const owner = new OwnerDmLog();
   const recorded: GitExec = async (args, r) => {
     calls.push({ args, ...(r.cwd ? { cwd: r.cwd } : {}), ...(r.env ? { env: r.env } : {}) });
-    return realGit(args, r);
+    return baseGit(args, r);
   };
   const clones = new Clones({
     db,
@@ -342,10 +533,34 @@ export async function world(o: WorldOptions = {}) {
     ownerId: () => OWNER,
     now,
   });
-  // FUSHI's clone of mono, made at setup (journey a); its lines aren't what these tests read.
-  await clones.tick();
-  await clones.idle();
-  owner.sent.length = 0;
+  if (o.localRemote) {
+    // Tests exercising local-remote seeding and first clone run the real tick.
+    await clones.tick();
+    await clones.idle();
+    owner.sent.length = 0;
+  } else {
+    // Seed FUSHI's clone from the per-process template instead of running ~14 git spawns per world().
+    mkdirSync(paths.reposDir, { recursive: true, mode: 0o700 });
+    const cloneDir = join(paths.reposDir, "mono");
+    cpSync(tpl.clone, cloneDir, { recursive: true });
+    writeFileSync(
+      join(cloneDir, "config"),
+      readFileSync(join(cloneDir, "config"), "utf8").replaceAll(tpl.remote, remote),
+    );
+    const at = new Date(T0);
+    book.insert({ repoId: "mono", remote, path: cloneDir, at });
+    book.update("mono", {
+      state: "ready",
+      waitReason: null,
+      sizeBytes: tpl.cloneBytes,
+      lastFetchAt: at.toISOString(),
+      lastFetchOkAt: at.toISOString(),
+      lastFetchError: null,
+      failCount: 0,
+      reportedAt: null,
+      lastGcAt: at.toISOString(),
+    });
+  }
   const sdk = new FakeSdk();
   const chat = new Chat(o.progress === true);
   let mgr: SessionManager;
@@ -453,7 +668,7 @@ export async function world(o: WorldOptions = {}) {
     ownerId: () => OWNER,
     config: () => ({ maxCodingSessions: persona.sessions.maxCodingSessions, coding: persona.coding }),
     personaPrefix: "fushi/",
-    setup: { runner, git: realGit, cachesDir: paths.cachesDir, home, fushiHome: paths.home },
+    setup: { runner, git: baseGit, cachesDir: paths.cachesDir, home, fushiHome: paths.home },
     now,
     newId: (p) => `${p}${String(++seq).padStart(5, "0")}`,
   };

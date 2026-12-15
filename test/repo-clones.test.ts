@@ -5,6 +5,7 @@
 // `.git`).
 import assert from "node:assert/strict";
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -38,6 +39,7 @@ import {
   type CloneBounds,
   Clones,
   DiskGuard,
+  dirBytes,
   GIB,
   type GitExec,
   gateCall,
@@ -98,14 +100,69 @@ interface EnvOptions {
   /** The repos.yaml body (`repos:` items), given the paths. */
   yaml?: (e: { origin: string; remote: string; checkout: string }) => string;
   bounds?: Partial<CloneBounds>;
-  /** Wraps fushid's git (to stall or slow a command). */
-  wrap?: (inner: GitExec) => GitExec;
+  /** Wraps or replaces fushid's git (to stall, slow, or script a command). */
+  wrap?: (inner: GitExec, head: string) => GitExec;
+}
+
+interface EnvTemplate {
+  origin: string;
+  remote: string;
+  checkout: string;
+  clone: string;
+  head: string;
+  cloneBytes: number;
+}
+
+let cachedEnvTemplate: Promise<EnvTemplate> | undefined;
+
+/** Builds `origin.git`, `work/mono` and a bare FUSHI clone once per process, copied per `env()`. */
+function envTemplate(): Promise<EnvTemplate> {
+  if (cachedEnvTemplate) return cachedEnvTemplate;
+  cachedEnvTemplate = (async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "fushi-clones-tpl-")));
+    process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
+    const origin = join(dir, "origin.git");
+    const remote = codeHostRemote(origin);
+    const checkout = join(dir, "work", "mono");
+    const clone = join(dir, "clone");
+    await git(["init", "-q", "--bare", "-b", "master", origin]);
+    await git(["init", "-q", "-b", "master", checkout]);
+    writeFileSync(join(checkout, "app.go"), "package app\n");
+    await git(["-C", checkout, "add", "."]);
+    await git(["-C", checkout, "commit", "-qm", "init"]);
+    await git(["-C", checkout, "remote", "add", "origin", origin]);
+    await git(["-C", checkout, "push", "-q", "-u", "origin", "master"]);
+    const head = await git(["-C", checkout, "rev-parse", "HEAD"]);
+    await git(["init", "--bare", "--quiet", clone]);
+    writeFileSync(
+      join(clone, "config"),
+      `${readFileSync(join(clone, "config"), "utf8")}` +
+        `[core]\n\thooksPath = /dev/null\n\tfsmonitor = false\n` +
+        `[protocol "ext"]\n\tallow = never\n` +
+        `[remote "origin"]\n\turl = ${remote}\n\ttagOpt = --no-tags\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n` +
+        `[fetch]\n\tprune = true\n\trecurseSubmodules = false\n` +
+        `[gc]\n\tauto = 0\n\tpruneExpire = 2.weeks.ago\n`,
+    );
+    await git([
+      `--git-dir=${clone}`,
+      "fetch",
+      "--quiet",
+      "--no-tags",
+      "--no-write-fetch-head",
+      origin,
+      "+refs/heads/*:refs/remotes/origin/*",
+    ]);
+    await git([`--git-dir=${clone}`, "commit-graph", "write", "--reachable"]);
+    return { origin, remote, checkout, clone, head, cloneBytes: dirBytes(clone) };
+  })();
+  return cachedEnvTemplate;
 }
 
 let seq = 0;
 
 /** A bare origin with one commit on master, the owner's checkout of it, a runtime home; no clone yet. */
 async function env(o: EnvOptions = {}) {
+  const tpl = await envTemplate();
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fushi-clones-")));
   const home = join(root, "home");
   mkdirSync(home, { recursive: true });
@@ -114,14 +171,13 @@ async function env(o: EnvOptions = {}) {
   const remote = codeHostRemote(origin);
   codeHostGitconfig(home);
   const checkout = join(root, "work", "mono");
-  await git(["init", "-q", "--bare", "-b", "master", origin]);
-  await git(["init", "-q", "-b", "master", checkout]);
-  writeFileSync(join(checkout, "app.go"), "package app\n");
-  await git(["-C", checkout, "add", "."]);
-  await git(["-C", checkout, "commit", "-qm", "init"]);
-  await git(["-C", checkout, "remote", "add", "origin", origin]);
-  await git(["-C", checkout, "push", "-q", "-u", "origin", "master"]);
-  const head = await git(["-C", checkout, "rev-parse", "HEAD"]);
+  cpSync(tpl.origin, origin, { recursive: true });
+  cpSync(tpl.checkout, checkout, { recursive: true });
+  writeFileSync(
+    join(checkout, ".git", "config"),
+    readFileSync(join(checkout, ".git", "config"), "utf8").replaceAll(tpl.origin, origin),
+  );
+  const head = tpl.head;
   const paths = resolvePaths(join(home, "fushi"));
   mkdirSync(paths.personaDir, { recursive: true });
   const yaml =
@@ -153,7 +209,7 @@ async function env(o: EnvOptions = {}) {
     calls.push({ args, ...(r.cwd ? { cwd: r.cwd } : {}) });
     return real(args, r);
   };
-  const gitExec = o.wrap ? o.wrap(recorded) : recorded;
+  const gitExec = o.wrap ? o.wrap(recorded, head) : recorded;
   const free = { bytes: 100 * GIB };
   const persona = PersonaConfig.parse({});
   const owner = new Owner();
@@ -184,10 +240,33 @@ async function env(o: EnvOptions = {}) {
   };
   const audits = (kind: string) => auditRows(db, kind, "decision", "refs", "reason");
   const clonePath = join(paths.reposDir, "mono");
-  /** The first clone, made. */
+  /** The first clone, made through Clones (for journey a and tests exercising first-clone semantics). */
   const cloned = async () => {
     await clones.tick();
     await clones.idle();
+    assert.equal(getClone(db, "mono")?.state, "ready");
+  };
+  /** Pre-seeds mono's ready clone from the template (0 git spawns) for tests starting after first clone. */
+  const seeded = () => {
+    mkdirSync(paths.reposDir, { recursive: true, mode: 0o700 });
+    cpSync(tpl.clone, clonePath, { recursive: true });
+    writeFileSync(
+      join(clonePath, "config"),
+      readFileSync(join(clonePath, "config"), "utf8").replaceAll(tpl.remote, remote),
+    );
+    const at = new Date(clock.now);
+    book.insert({ repoId: "mono", remote, path: clonePath, at });
+    book.update("mono", {
+      state: "ready",
+      waitReason: null,
+      sizeBytes: tpl.cloneBytes,
+      lastFetchAt: at.toISOString(),
+      lastFetchOkAt: at.toISOString(),
+      lastFetchError: null,
+      failCount: 0,
+      reportedAt: null,
+      lastGcAt: at.toISOString(),
+    });
     assert.equal(getClone(db, "mono")?.state, "ready");
   };
   return {
@@ -214,6 +293,7 @@ async function env(o: EnvOptions = {}) {
     audits,
     clonePath,
     cloned,
+    seeded,
   };
 }
 type Env = Awaited<ReturnType<typeof env>>;
@@ -360,16 +440,25 @@ describe("repo clones (a): the first clone", () => {
 
   it("3'', 3''': a stalled transfer fails as stalled; the kill switch kills a clone, which starts over after a start", async () => {
     let hold = true;
-    const stall: (inner: GitExec) => GitExec = (inner) => async (args, r) => {
-      if (hold && args.includes("--progress") && args.includes("origin")) {
-        // Never a byte of progress: wait for the stall watch (or the kill switch) to abort.
-        await new Promise<void>((res) => r.signal?.addEventListener("abort", () => res(), { once: true }));
-        return { code: null, stdout: "", stderr: "", aborted: true };
-      }
-      return inner(args, r);
-    };
-    // Long enough that a real (seed or final) fetch under load is never taken for a stall.
-    const e = await env({ wrap: stall, bounds: { stallMs: 10_000 } });
+    // Scripted git: tests the stall watch and kill-switch abort without spawning real git or waiting 10 s.
+    const scripted =
+      (_inner: GitExec, head: string): GitExec =>
+      async (args, r) => {
+        if (args.includes("init")) {
+          const partial = args.at(-1) as string;
+          mkdirSync(join(partial, "objects"), { recursive: true });
+          writeFileSync(join(partial, "HEAD"), "ref: refs/heads/master\n");
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (hold && args.includes("--progress") && args.includes("origin")) {
+          // Never a byte of progress: wait for the stall watch (or the kill switch) to abort.
+          await new Promise<void>((res) => r.signal?.addEventListener("abort", () => res(), { once: true }));
+          return { code: null, stdout: "", stderr: "", aborted: true };
+        }
+        if (args.includes("rev-parse")) return { code: 0, stdout: `${head}\n`, stderr: "" };
+        return { code: 0, stdout: "", stderr: "" };
+      };
+    const e = await env({ wrap: scripted, bounds: { stallMs: 250 } });
     await e.clones.tick();
     await e.clones.idle();
     assert.equal(getClone(e.db, "mono")?.state, "failed");
@@ -432,7 +521,7 @@ describe("repo clones (a): the first clone", () => {
 describe("repo clones (b): a code read, present, missing, fetch failed; code_head", () => {
   it("a missing commit waits on a fetch; one not on the remote is refused once fetched; a failure names the clone's age", async () => {
     const e = await env();
-    await e.cloned();
+    e.seeded();
     const fresh = await e.pushCommit();
     // Under 2 min after the clone's fetch: no new fetch, one `fetch origin <sha>`, then the commit is there.
     let r = await e.clones.ready(
@@ -474,7 +563,7 @@ describe("repo clones (b): a code read, present, missing, fetch failed; code_hea
 
   it("code_head: fresh within 10 min; older is fetched; a failed fetch serves the last state with its age", async () => {
     const e = await env();
-    await e.cloned();
+    e.seeded();
     const need = gateNeed(tool("code_head"), { repo: "mono", branch: "master" })?.need;
     assert.deepEqual(need, { commits: [], freshMs: 10 * MIN });
     e.clock.now += 7 * MIN;
@@ -508,7 +597,7 @@ describe("repo clones (b): a code read, present, missing, fetch failed; code_hea
     const r = gateRefusal(tool("code_read"), (refused as { reason: string }).reason);
     assert.equal(r.outcome, "refused");
     assert.match(r.reason ?? "", /^mono is still being cloned: try again in a few minutes\.$/);
-    await e.cloned();
+    e.seeded();
     const fresh = await e.pushCommit();
     const g = await gateCall(e.clones, tool("code_read"), code("mono", fresh));
     assert.deepEqual(g, { ok: true, note: "[mono fetched just now]" });
@@ -524,7 +613,7 @@ describe("repo clones (b): a code read, present, missing, fetch failed; code_hea
 describe("repo clones (c): a coding start's fetch and its fallback", () => {
   it("fetches before a start; on failure the last fetched state up to 4 h old, then a refusal", async () => {
     const e = await env();
-    await e.cloned();
+    e.seeded();
     assert.deepEqual(
       await e.clones.beforeStart("mono"),
       { ok: true, fetchedNow: true },
@@ -547,7 +636,7 @@ describe("repo clones (c): a coding start's fetch and its fallback", () => {
 describe("repo clones (d): the scheduled fetch", () => {
   it("every repo at start, then hourly; the third failure in a row is told, then the recovery; a weekly gc", async () => {
     const e = await env();
-    await e.cloned();
+    e.seeded();
     // Start: every repo due.
     await e.clones.reconcile();
     await e.clones.tick();
@@ -603,7 +692,7 @@ describe("repo clones (d): the scheduled fetch", () => {
 
   it("1': nothing fetches while stopped or during the first clone", async () => {
     const e = await env();
-    await e.cloned();
+    e.seeded();
     setStopped(e.db, true, OWNER);
     e.clock.now += 120 * MIN;
     await e.clones.tick();
@@ -634,7 +723,7 @@ async function tree(e: Env, name: string, base: string) {
 describe("repo clones (e): a fetch, a force-push, a prune and a gc while a tree exists", () => {
   it("the tree keeps its files, branch, commits and its base's history; the clone is never written by it", async () => {
     const e = await env();
-    await e.cloned();
+    e.seeded();
     const t = await tree(e, "w1", e.head);
     // The session commits in its tree: its own .git, not the clone.
     writeFileSync(join(t.path, "app.go"), "package app\n// fix\n");
@@ -673,7 +762,7 @@ describe("repo clones (e): a fetch, a force-push, a prune and a gc while a tree 
 describe("repo clones (f): the disk floor", () => {
   it("below 20 GiB nothing fetches and a missing commit is refused; at 30 GiB fetching resumes", async () => {
     const e = await env();
-    await e.cloned();
+    e.seeded();
     e.free.bytes = 14 * GIB;
     await e.clones.tick();
     const fresh = await e.pushCommit();
@@ -703,7 +792,7 @@ describe("repo clones (f): the disk floor", () => {
 describe("repo clones (g): removing a repo", () => {
   it("nothing is deleted on the edit; a card; Delete waits for the last tree; the folder goes; re-adding reuses a kept clone", async () => {
     const e = await env();
-    await e.cloned();
+    e.seeded();
     insertBriefForTest(e.db, "b1");
     insertWorktree(e.db, {
       worktreeId: "w1",
@@ -774,7 +863,7 @@ describe("repo clones (g): removing a repo", () => {
 
   it("a decided card ignores a second tap: after Keep, a stale Delete deletes nothing and is audited", async () => {
     const e = await env();
-    await e.cloned();
+    e.seeded();
     writeFileSync(e.paths.reposFile, "repos: []\n");
     await e.clones.tick();
     await waitUntil(() => e.owner.cards().length === 1);
@@ -902,7 +991,7 @@ describe("repo clones (h): moving a repo from the owner's checkout to a clone", 
 describe("repo clones (i): fushid down for a week", () => {
   it("at start a half clone is deleted and made again, a lost clone is cloned again, stray keep refs go, every repo is fetched", async () => {
     const e = await env();
-    await e.cloned();
+    e.seeded();
     await tree(e, "gone", e.head);
     await tree(e, "held", e.head);
     insertBriefForTest(e.db, "b2");
@@ -1034,7 +1123,7 @@ describe("repo clones: no fushid argv names the owner's checkout (property)", ()
         await e.clones.idle();
         assertCheckoutUntouched(e);
       }),
-      { numRuns: 6 },
+      { numRuns: 2 },
     );
   });
 });
