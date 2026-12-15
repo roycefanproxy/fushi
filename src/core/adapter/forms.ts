@@ -78,6 +78,8 @@ function textOfCard(message: Extract<OutboundMessage, { form: "approval" | "setu
   if (message.form === "setup") {
     if (message.answer)
       return `Whom FUSHI answers in "${message.group.name}": reply \`/fushi allow <chat> everyone\` or name the people.`;
+    if (message.why)
+      return `${message.why}\nGroup: "${message.group.name}" (${message.group.memberCount} members). Decide with \`/fushi groups\`.`;
     return `FUSHI was added to "${message.group.name}" (${message.group.memberCount} members). Decide with \`/fushi groups\`.`;
   }
   return message.text;

@@ -33,7 +33,12 @@ import {
   type SetupListRow,
 } from "../adapter/contract.ts";
 import type { ControlsCard, ControlsHold } from "../adapter/controls.ts";
-import { isRunningQuestion, OWNER_COMMAND, type OwnerCommands } from "../adapter/intake.ts";
+import {
+  type GroupFirstContact,
+  isRunningQuestion,
+  OWNER_COMMAND,
+  type OwnerCommands,
+} from "../adapter/intake.ts";
 import type { ChatOut, SendOutcome } from "../adapter/membership.ts";
 import { outsideMembers } from "../adapter/membership.ts";
 import type { OwnerDm } from "../adapter/owner.ts";
@@ -288,10 +293,25 @@ export interface OwnerCommandsOptions {
   log?: (message: string) => void;
 }
 
-type GroupAdded = { event: BotAddedEvent; metadata?: GroupMetadata; error?: string };
+/** Shown on the setup card when first contact in an unknown group was an @mention of FUSHI. */
+export const MENTION_SETUP_WHY = "Someone @mentioned FUSHI in this group, which FUSHI wasn't set up for.";
+
+type GroupAdded = {
+  event: BotAddedEvent;
+  metadata?: GroupMetadata;
+  error?: string;
+  firstContact?: GroupFirstContact;
+};
+
+/** Optional first-contact fields carried onto the setup card or summary row. */
+interface SetupContext {
+  why?: string;
+  mentionedBy?: string;
+  mentionedByName?: string;
+}
 
 /** A group waiting for the owner's setup decision, as its card (or summary row) shows it. */
-interface SetupItem {
+interface SetupItem extends SetupContext {
   chatId: string;
   meta: GroupMetadata;
   addedBy?: string;
@@ -1623,18 +1643,26 @@ export class OwnerCommandHandler implements OwnerCommands {
     const at = this.#now();
     const chatId = i.event.chatId;
     const allowed = this.#o.acl().chats.some((c) => c.id === chatId);
+    if (i.firstContact) {
+      if (allowed || getGroup(this.#o.db, chatId) !== undefined) return undefined;
+    }
     upsertGroup(this.#o.db, {
       chatId,
       status: allowed ? "allowed" : "undecided",
-      reset: true,
+      reset: !i.firstContact,
       ...(i.metadata ? { name: i.metadata.name, outsideMembers: i.metadata.outsideMembers } : {}),
       ...(i.event.addedBy ? { addedBy: i.event.addedBy } : {}),
       at,
     });
     this.#o.groupChanged?.(chatId, "added");
     if (!i.metadata) {
+      const lead = i.firstContact
+        ? i.firstContact.mentionsBot
+          ? "Someone @mentioned FUSHI in a group it wasn't set up for"
+          : "FUSHI saw activity in a group it wasn't set up for"
+        : "FUSHI was added to a group";
       await this.#say(
-        `FUSHI was added to a group, but its details couldn't be read${i.error ? ` (${i.error.slice(0, 200)})` : ""}. Nothing was posted there. \`/fushi groups\` brings its card once they can be read.`,
+        `${lead}, but its details couldn't be read${i.error ? ` (${i.error.slice(0, 200)})` : ""}. Nothing was posted there. \`/fushi groups\` brings its card once they can be read.`,
       );
       this.#o.audit.write({
         actor: "fushid",
@@ -1645,16 +1673,24 @@ export class OwnerCommandHandler implements OwnerCommands {
       });
       return undefined;
     }
-    return { chatId, meta: i.metadata, ...(i.event.addedBy ? { addedBy: i.event.addedBy } : {}) };
+    const why = i.firstContact?.mentionsBot ? MENTION_SETUP_WHY : undefined;
+    const mentionedBy = i.firstContact?.mentionsBot ? i.firstContact.senderId : undefined;
+    return {
+      chatId,
+      meta: i.metadata,
+      ...(i.event.addedBy ? { addedBy: i.event.addedBy } : {}),
+      ...(why ? { why } : {}),
+      ...(mentionedBy ? { mentionedBy } : {}),
+    };
   }
 
   /** A card each, or one summary card (split as needed) when SETUP_LIST_MIN or more wait at once. */
   async #sendSetups(items: readonly SetupItem[]): Promise<void> {
     if (items.length < SETUP_LIST_MIN) {
-      for (const it of items) await this.#sendSetupCard(it.chatId, it.meta, it.addedBy);
+      for (const it of items) await this.#sendSetupCard(it.chatId, it.meta, it.addedBy, this.#setupCtx(it));
       return;
     }
-    const filled = await Promise.all(items.map(async (it) => ({ ...it, meta: await this.#withAdder(it) })));
+    const filled = await Promise.all(items.map((it) => this.#withNames(it)));
     const parts = this.#setupParts(filled);
     for (const [n, part] of parts.entries()) {
       const at = this.#now();
@@ -1664,7 +1700,7 @@ export class OwnerCommandHandler implements OwnerCommands {
       const r = await this.#o.owner.sendCard((target) => {
         built = {
           form: "setup_list",
-          rows: part.map((it) => this.#setupRow(it.chatId, it.meta, target)),
+          rows: part.map((it) => this.#setupRow(it.chatId, it.meta, target, this.#setupCtx(it))),
           ...(where ? { part: where } : {}),
         };
         return built;
@@ -1700,7 +1736,7 @@ export class OwnerCommandHandler implements OwnerCommands {
       adapter === undefined ||
       adapter.fits({
         form: "setup_list",
-        rows: part.map((it) => this.#setupRowWith(it.meta, probeToken(it.chatId))),
+        rows: part.map((it) => this.#setupRowWith(it.meta, probeToken(it.chatId), this.#setupCtx(it))),
         part: widest,
       }).ok;
     const parts: SetupItem[][] = [];
@@ -1713,10 +1749,26 @@ export class OwnerCommandHandler implements OwnerCommands {
     return parts;
   }
 
-  async #withAdder(it: SetupItem): Promise<GroupMetadata> {
-    if (it.meta.addedByName || !it.addedBy) return it.meta;
-    const n = await this.#personName(it.addedBy);
-    return n ? { ...it.meta, addedByName: n } : it.meta;
+  #setupCtx(it: SetupContext): SetupContext | undefined {
+    if (!it.why && !it.mentionedBy && !it.mentionedByName) return undefined;
+    return {
+      ...(it.why ? { why: it.why } : {}),
+      ...(it.mentionedBy ? { mentionedBy: it.mentionedBy } : {}),
+      ...(it.mentionedByName ? { mentionedByName: it.mentionedByName } : {}),
+    };
+  }
+
+  async #withNames(it: SetupItem): Promise<SetupItem> {
+    let meta = it.meta;
+    if (!meta.addedByName && it.addedBy) {
+      const n = await this.#personName(it.addedBy, it.chatId);
+      if (n) meta = { ...meta, addedByName: n };
+    }
+    let mentionedByName = it.mentionedByName;
+    if (!mentionedByName && it.mentionedBy) {
+      mentionedByName = await this.#personName(it.mentionedBy, it.chatId);
+    }
+    return { ...it, meta, ...(mentionedByName ? { mentionedByName } : {}) };
   }
 
   #setupButtons(kind: "team" | "oncall", outside: number, short: boolean, chatId?: string): CardButton[] {
@@ -1753,7 +1805,7 @@ export class OwnerCommandHandler implements OwnerCommands {
   }
 
   /** One summary row with its own token (a click decides only that group). */
-  #setupRow(chatId: string, meta: GroupMetadata, target: string): SetupListRow {
+  #setupRow(chatId: string, meta: GroupMetadata, target: string, ctx?: SetupContext): SetupListRow {
     return this.#setupRowWith(
       meta,
       issueCardToken(this.#o.db, {
@@ -1764,15 +1816,19 @@ export class OwnerCommandHandler implements OwnerCommands {
         ttlMs: SETUP_TOKEN_TTL_MS,
         now: this.#now(),
       }),
+      ctx,
     );
   }
 
   /** A setup list's row for `meta` with `token` on its buttons. */
-  #setupRowWith(meta: GroupMetadata, token: CardToken): SetupListRow {
+  #setupRowWith(meta: GroupMetadata, token: CardToken, ctx?: SetupContext): SetupListRow {
     const s = this.#suggest(meta);
     const warning = this.#outsideWarning(meta);
     return {
       group: meta,
+      ...(ctx?.why ? { why: ctx.why } : {}),
+      ...(ctx?.mentionedBy ? { mentionedBy: ctx.mentionedBy } : {}),
+      ...(ctx?.mentionedByName ? { mentionedByName: ctx.mentionedByName } : {}),
       suggestedKind: s.kind,
       ...(s.why ? { suggestedWhy: s.why } : {}),
       ...(warning ? { warning } : {}),
@@ -1796,6 +1852,7 @@ export class OwnerCommandHandler implements OwnerCommands {
     meta: GroupMetadata,
     addedBy: string | undefined,
     target: string,
+    ctx?: SetupContext,
   ): OutboundMessage {
     const s = this.#suggest(meta);
     const token = issueCardToken(this.#o.db, {
@@ -1811,6 +1868,9 @@ export class OwnerCommandHandler implements OwnerCommands {
       form: "setup",
       group: meta,
       ...(addedBy ? { addedBy } : {}),
+      ...(ctx?.why ? { why: ctx.why } : {}),
+      ...(ctx?.mentionedBy ? { mentionedBy: ctx.mentionedBy } : {}),
+      ...(ctx?.mentionedByName ? { mentionedByName: ctx.mentionedByName } : {}),
       suggestedKind: s.kind,
       ...(s.why ? { suggestedWhy: s.why } : {}),
       ...(warning ? { warning } : {}),
@@ -1819,16 +1879,26 @@ export class OwnerCommandHandler implements OwnerCommands {
     };
   }
 
-  async #sendSetupCard(chatId: string, meta: GroupMetadata, addedBy: string | undefined): Promise<void> {
+  async #sendSetupCard(
+    chatId: string,
+    meta: GroupMetadata,
+    addedBy: string | undefined,
+    ctx?: SetupContext,
+  ): Promise<void> {
     const at = this.#now();
     revokeTokensOf(this.#o.db, "setup", chatId, at);
     if (!meta.addedByName && addedBy) {
-      const n = await this.#personName(addedBy);
+      const n = await this.#personName(addedBy, chatId);
       if (n) meta = { ...meta, addedByName: n };
+    }
+    let resolvedCtx = ctx;
+    if (ctx?.mentionedBy && !ctx.mentionedByName) {
+      const n = await this.#personName(ctx.mentionedBy, chatId);
+      if (n) resolvedCtx = { ...ctx, mentionedByName: n };
     }
     let built: OutboundMessage | undefined;
     const r = await this.#o.owner.sendCard((target) => {
-      built = this.#setupMessage(chatId, meta, addedBy, target);
+      built = this.#setupMessage(chatId, meta, addedBy, target, resolvedCtx);
       return built;
     });
     if (!r.ok || !built || !("token" in built)) {
@@ -1860,8 +1930,9 @@ export class OwnerCommandHandler implements OwnerCommands {
     const at = this.#now();
     const fresh: string[] = [];
     const ready: SetupItem[] = [];
+    const pending = new Set(this.#added.map((i) => i.event.chatId));
     for (const g of listed) {
-      if (getGroup(this.#o.db, g.chatId)) continue;
+      if (pending.has(g.chatId) || getGroup(this.#o.db, g.chatId)) continue;
       const allowed = acl.chats.some((c) => c.id === g.chatId);
       upsertGroup(this.#o.db, {
         chatId: g.chatId,
@@ -2859,9 +2930,10 @@ export class OwnerCommandHandler implements OwnerCommands {
       if ("token" in card) bindCardToken(this.#o.db, card.token, i.messageId);
       return;
     }
-    const row = this.#setupRow(chatId, meta, i.chatId);
-    bindCardToken(this.#o.db, row.token, i.messageId);
     const k = list.rows.findIndex((r) => r.token.refId === chatId);
+    const prev = k >= 0 ? list.rows[k] : undefined;
+    const row = this.#setupRow(chatId, meta, i.chatId, prev ? this.#setupCtx(prev) : undefined);
+    bindCardToken(this.#o.db, row.token, i.messageId);
     if (k >= 0) list.rows[k] = row;
     await this.#resolve(i, {
       form: "setup_list",
@@ -3513,11 +3585,11 @@ export class OwnerCommandHandler implements OwnerCommands {
     return chatId;
   }
 
-  async #personName(personId: string): Promise<string | undefined> {
+  async #personName(personId: string, chatId?: string): Promise<string | undefined> {
     const noted = this.#o.people?.get(personId)?.name;
     const adapter = this.#o.adapter();
     try {
-      const n = await adapter?.personName?.(personId);
+      const n = await adapter?.personName?.(personId, chatId === undefined ? {} : { chatId });
       if (n) {
         this.#o.people?.refreshName(personId, n);
         return n;
