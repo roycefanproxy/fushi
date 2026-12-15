@@ -4,13 +4,14 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 import { satisfies } from "../tools/engines.ts";
 import {
   DEPLOY_TEST_MS,
   exists,
   makeOrigin,
   makeWorld,
+  type Origin,
   SQLITE,
   sha12,
   slots,
@@ -42,10 +43,18 @@ describe("tools/deploy-live.sh: prepare", {
   skip: !existsSync(SQLITE) && "needs sqlite3",
   concurrency: true,
 }, () => {
+  let origin: Origin;
+  before(
+    async () => {
+      origin = await makeOrigin();
+    },
+    { timeout: DEPLOY_TEST_MS },
+  );
+  after(() => origin.gh.close());
+
   it("prepare: a plain export, deps, the release file and the check; then reused", {
     timeout: DEPLOY_TEST_MS,
-  }, async (t) => {
-    const origin = await makeOrigin(t);
+  }, async () => {
     const w = await makeWorld(origin);
     const sha = origin.c.v900 as string;
     const r = await w.prepareJson("v9.0.0");
@@ -104,8 +113,7 @@ describe("tools/deploy-live.sh: prepare", {
 
   it("prepare: an old release without tools/schema.ts takes schema and floor from its tag message", {
     timeout: DEPLOY_TEST_MS,
-  }, async (t) => {
-    const origin = await makeOrigin(t);
+  }, async () => {
     const w = await makeWorld(origin);
     const r = await w.prepareJson("v9.0.2");
     assert.equal(r.code, 0, r.err);
@@ -133,8 +141,7 @@ describe("tools/deploy-live.sh: prepare", {
   // 20 to 40 s, and one test of all 13 ran past 120 s).
   it("prepare: refusals name the step: the tag, and the registry's ledger of tags", {
     timeout: DEPLOY_TEST_MS,
-  }, async (t) => {
-    const origin = await makeOrigin(t);
+  }, async () => {
     const w = await makeWorld(origin);
     await refused(w, "v2-test", "tag", /^v2-test isn't a release tag\. Only release tags can be installed/);
     await refused(w, "main", "tag", /isn't a release tag/);
@@ -174,8 +181,7 @@ describe("tools/deploy-live.sh: prepare", {
 
   it("prepare: refusals name the step: Node's version, the disk, the packages", {
     timeout: DEPLOY_TEST_MS,
-  }, async (t) => {
-    const origin = await makeOrigin(t);
+  }, async () => {
     const w = await makeWorld(origin);
     const node = process.versions.node.replaceAll(".", "\\.");
     await refused(
@@ -205,8 +211,7 @@ describe("tools/deploy-live.sh: prepare", {
 
   it("prepare: a refused check puts nothing in place; then the online retry: offline fails, --prefer-offline works", {
     timeout: DEPLOY_TEST_MS,
-  }, async (t) => {
-    const origin = await makeOrigin(t);
+  }, async () => {
     const w = await makeWorld(origin);
     const v901 = origin.c.v901 as string;
     writeFileSync(join(w.home, "CHECK_FAIL"), "sessions.maxCodingTurns: at most 3\n");

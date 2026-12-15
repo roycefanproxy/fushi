@@ -42,6 +42,7 @@ describe("credentialed hosts in session sandboxes (safeguards §3)", () => {
 
   it("coding sessions: never allowed, as an internal, doc or repo host", async () => {
     const w = await world({
+      fakeGit: true,
       monoExtra: `    hosts: [${CRED}]\n`,
       persona: { sessions: { ...sessions, docHosts: [CRED] } },
     });

@@ -4,6 +4,7 @@
 // import checks; and an eval-like replay of the DM questions that showed FUSHI guessing.
 import assert from "node:assert/strict";
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -40,17 +41,49 @@ function outsideTmp(): string {
   return r;
 }
 
-/** A repo with a commit and an `origin` (a bare repo next to it). */
-async function repoWithOrigin(dir: string, name: string): Promise<{ work: string; origin: string }> {
+/** Minimal `.git` files read by `repos.ts` (`HEAD`, `objects/`, `refs/heads/main`, `config`): no git spawns. */
+function fakeRepoWithOrigin(dir: string, name: string): { work: string; origin: string } {
   const origin = join(dir, `${name}-origin.git`);
   const work = join(dir, name);
-  await git(["init", "-q", "--bare", "-b", "main", origin]);
-  await git(["init", "-q", "-b", "main", work]);
+  mkdirSync(origin, { recursive: true });
+  mkdirSync(join(work, ".git", "objects"), { recursive: true });
+  mkdirSync(join(work, ".git", "refs", "heads"), { recursive: true });
+  writeFileSync(join(work, ".git", "HEAD"), "ref: refs/heads/main\n");
+  writeFileSync(join(work, ".git", "refs", "heads", "main"), `${"0".repeat(40)}\n`);
+  writeFileSync(join(work, ".git", "config"), `[remote "origin"]\n\turl = ${origin}\n`);
   writeFileSync(join(work, "README"), `${name}\n`);
-  await git(["-C", work, "add", "."]);
-  await git(["-C", work, "commit", "-qm", "init"]);
-  await git(["-C", work, "remote", "add", "origin", origin]);
-  await git(["-C", work, "push", "-q", "origin", "main"]);
+  return { work, origin };
+}
+
+let sideTemplate: Promise<{ work: string; origin: string }> | undefined;
+
+/** A real git repo with a commit and bare `origin`, built once per file and copied per test. */
+async function repoWithOrigin(dir: string, name: string): Promise<{ work: string; origin: string }> {
+  if (!sideTemplate) {
+    sideTemplate = (async () => {
+      const base = outsideTmp();
+      const origin = join(base, "tpl-origin.git");
+      const work = join(base, "tpl");
+      await git(["init", "-q", "--bare", "-b", "main", origin]);
+      await git(["init", "-q", "-b", "main", work]);
+      writeFileSync(join(work, "README"), "side\n");
+      await git(["-C", work, "add", "."]);
+      await git(["-C", work, "commit", "-qm", "init"]);
+      await git(["-C", work, "remote", "add", "origin", origin]);
+      await git(["-C", work, "push", "-q", "origin", "main"]);
+      return { work, origin };
+    })();
+  }
+  const tpl = await sideTemplate;
+  const origin = join(dir, `${name}-origin.git`);
+  const work = join(dir, name);
+  cpSync(tpl.origin, origin, { recursive: true });
+  cpSync(tpl.work, work, { recursive: true });
+  writeFileSync(
+    join(work, ".git", "config"),
+    readFileSync(join(work, ".git", "config"), "utf8").replaceAll(tpl.origin, origin),
+  );
+  if (name !== "side") writeFileSync(join(work, "README"), `${name}\n`);
   return { work, origin };
 }
 
@@ -198,7 +231,7 @@ describe("workspace_request import: the checks", () => {
 
   it("takes a real repo: its real path and git dir, origin marked unverified; the entry is owner-only and read", async () => {
     const dir = outsideTmp();
-    const { work, origin } = await repoWithOrigin(dir, "lib");
+    const { work, origin } = fakeRepoWithOrigin(dir, "lib");
     const w = ws(dir);
     const p = w.plan({ action: "import", path: work });
     assert.ok(p.ok, p.ok ? "" : p.reason);
@@ -224,7 +257,7 @@ describe("workspace_request import: the checks", () => {
 
   it("refuses a symlink anywhere on the path, a gitdir redirect into a session-writable folder, and a duplicate by real path", async () => {
     const dir = outsideTmp();
-    const { work } = await repoWithOrigin(dir, "lib");
+    const { work } = fakeRepoWithOrigin(dir, "lib");
     symlinkSync(dir, join(dir, "link"));
     const w = ws(dir, [join(dir, "scratch")]);
     const viaLink = w.plan({ action: "import", path: join(dir, "link", "lib") });
@@ -239,12 +272,12 @@ describe("workspace_request import: the checks", () => {
       /real\.git is inside .*scratch, which FUSHI or a session can write/,
     );
     // A `commondir` redirect is followed too.
-    const { work: two } = await repoWithOrigin(dir, "two");
+    const { work: two } = fakeRepoWithOrigin(dir, "two");
     writeFileSync(join(two, ".git", "commondir"), `${join(dir, "scratch", "real.git")}\n`);
     const common = w.plan({ action: "import", path: two });
     assert.match(common.ok ? "" : common.reason, /scratch, which FUSHI or a session can write/);
     // Duplicates by real path, whatever the origin says.
-    const { work: three } = await repoWithOrigin(dir, "three");
+    const { work: three } = fakeRepoWithOrigin(dir, "three");
     const dup = ws(
       dir,
       [],
@@ -261,7 +294,7 @@ describe("workspace_request import: the checks", () => {
 
   it("the folder's device and inode are checked again at every registry load", async () => {
     const dir = outsideTmp();
-    const { work } = await repoWithOrigin(dir, "lib");
+    const { work } = fakeRepoWithOrigin(dir, "lib");
     const gitDir = join(work, ".git");
     const inode = folderInode(gitDir) as string;
     const raw = RepoRegistry.parse({
@@ -278,9 +311,9 @@ describe("workspace_request import: the checks", () => {
 });
 
 describe("repos.yaml: a legacy read-only entry's worktreeDir", () => {
-  const legacy = async () => {
+  const legacy = () => {
     const dir = outsideTmp();
-    const { work } = await repoWithOrigin(dir, "mono");
+    const { work } = fakeRepoWithOrigin(dir, "mono");
     const gitDir = join(work, ".git");
     const paths = resolvePaths(join(dir, "home", ".fushi"));
     const entry = (extra: Record<string, unknown> = {}) =>
@@ -291,8 +324,8 @@ describe("repos.yaml: a legacy read-only entry's worktreeDir", () => {
   };
   const NOTE = "mono: `worktreeDir` is no longer used (a read-only entry has no coding trees); remove it.";
 
-  it("isn't needed: the entry loads without it and still reads the owner's checkout", async () => {
-    const t = await legacy();
+  it("isn't needed: the entry loads without it and still reads the owner's checkout", () => {
+    const t = legacy();
     const r = checkRegistry(t.entry(), t.paths, t.home);
     assert.deepEqual(r.refused, []);
     assert.deepEqual(r.notes, []);
@@ -301,8 +334,8 @@ describe("repos.yaml: a legacy read-only entry's worktreeDir", () => {
     assert.equal(r.repos[0]?.worktreeDir, join(t.paths.home, "worktrees", "mono"));
   });
 
-  it("still set: it loads as before, and the owner is told once to remove it", async () => {
-    const t = await legacy();
+  it("still set: it loads as before, and the owner is told once to remove it", () => {
+    const t = legacy();
     const stale = t.entry({ worktreeDir: join(t.work, ".worktrees") });
     const r = checkRegistry(stale, t.paths, t.home);
     assert.deepEqual(r.refused, []);
@@ -342,13 +375,16 @@ describe("repos.yaml: a legacy read-only entry's worktreeDir", () => {
 
 describe("workspace: an imported folder can't be `allow: code`", () => {
   /** An imported `lib` at `allow: code` with FUSHI's clone of it ready: only its remote keeps it `read`. */
-  const imported = async () => {
+  const imported = () => {
     const dir = outsideTmp();
-    const { work } = await repoWithOrigin(dir, "lib");
+    const { work } = fakeRepoWithOrigin(dir, "lib");
     const gitDir = join(work, ".git");
     const paths = resolvePaths(join(dir, "home", ".fushi"));
-    mkdirSync(paths.reposDir, { recursive: true });
-    await git(["clone", "-q", "--bare", gitDir, join(paths.reposDir, "lib")]);
+    const cloneDir = join(paths.reposDir, "lib");
+    mkdirSync(join(cloneDir, "objects"), { recursive: true });
+    mkdirSync(join(cloneDir, "refs", "remotes", "origin"), { recursive: true });
+    writeFileSync(join(cloneDir, "HEAD"), "ref: refs/heads/main\n");
+    writeFileSync(join(cloneDir, "refs", "remotes", "origin", "main"), `${"0".repeat(40)}\n`);
     const entry = (remote: string) =>
       RepoRegistry.parse({
         repos: [
@@ -375,9 +411,9 @@ describe("workspace: an imported folder can't be `allow: code`", () => {
     return { dir, work, gitDir, paths, entry, ready };
   };
 
-  it("its folder remote loads as read, the owner told why and how to fix it; the code host's remote codes", async () => {
-    const t = await imported();
-    await git(["-C", t.work, "remote", "set-url", "origin", "git@github.com:acme/lib.git"]);
+  it("its folder remote loads as read, the owner told why and how to fix it; the code host's remote codes", () => {
+    const t = imported();
+    writeFileSync(join(t.gitDir, "config"), '[remote "origin"]\n\turl = git@github.com:acme/lib.git\n');
     const home = join(t.dir, "home");
     const local = checkRegistry(t.entry(t.gitDir), t.paths, home, t.ready(t.gitDir));
     assert.equal(local.repos[0]?.allow, "read");
@@ -394,8 +430,8 @@ describe("workspace: an imported folder can't be `allow: code`", () => {
     assert.equal(fixed.repos[0]?.allow, "code");
   });
 
-  it("a folder whose origin is a folder too: the note names no origin", async () => {
-    const t = await imported();
+  it("a folder whose origin is a folder too: the note names no origin", () => {
+    const t = imported();
     const r = checkRegistry(t.entry(t.gitDir), t.paths, join(t.dir, "home"), t.ready(t.gitDir));
     assert.equal(r.repos[0]?.allow, "read");
     assert.deepEqual(r.notes, [
@@ -409,6 +445,7 @@ describe("workspace: the live view, scoped", () => {
     const dir = outsideTmp();
     const side = await repoWithOrigin(dir, "side");
     const w = await world({
+      fakeGit: true,
       workspace: true,
       extraYaml: () =>
         `  - id: acme_app\n    gitDir: ${join(side.work, ".git")}\n    worktreeDir: ${join(side.work, ".worktrees")}\n    defaultBranch: main\n    allow: read\n    purpose: the main backend\n`,
@@ -456,7 +493,7 @@ describe("workspace: the live view, scoped", () => {
   });
 
   it("an owner-only repo is hidden from groups, and group sessions' code tools can't read it", async () => {
-    const w = await world({ workspace: true, monoExtra: "    groupRead: false\n" });
+    const w = await world({ fakeGit: true, workspace: true, monoExtra: "    groupRead: false\n" });
     assert.equal(await w.workspace.view({ profile: "group" }), "No repos are open to this group.");
     assert.equal(w.repos.get("mono")?.groupRead, false);
     // A group session's code tool: the repo isn't there for it.
@@ -511,7 +548,7 @@ describe("workspace_fetch: FUSHI's clone now, once a minute; never the owner's c
 
 describe("workspace_request: each action's card and result", () => {
   it("clone: an internal or known code host only; a new owner-only read entry with a generated id", async () => {
-    const w = await world({ workspace: true });
+    const w = await world({ fakeGit: true, workspace: true });
     const dir = outsideTmp();
     const fake = {
       list: () => w.clones.list(),
@@ -615,7 +652,7 @@ describe("workspace_request: each action's card and result", () => {
   });
 
   it("close: the coding desk's own close (a dirty tree keeps its card)", async () => {
-    const w = await world({ workspace: true });
+    const w = await world({ fakeGit: true, workspace: true });
     await approve(w);
     const s = await session(w);
     const input = { action: "close", tree: s.row.branch };
@@ -631,7 +668,7 @@ describe("workspace_request: each action's card and result", () => {
   });
 
   it("the guard: only on the owner's own words (no card otherwise); held for the tap; runs once after it", async () => {
-    const w = await world({ workspace: true });
+    const w = await world({ fakeGit: true, workspace: true });
     const q = await ownerSession(w, "rename mono to Monorepo");
     const tool = "mcp__fushi__workspace_request";
     const input = { action: "rename", repo: "mono", name: "Monorepo" };

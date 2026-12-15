@@ -141,6 +141,7 @@ describe("goldens: the manifest runner's Seatbelt profiles", () => {
 describe("goldens: a setup step's Seatbelt profile (a registered repo's tree)", () => {
   it("install (the proxy's port) and build (no network) steps, with their variables", async () => {
     const w = await world({
+      fakeGit: true,
       monoExtra: `    setup:
       - name: install
         kind: install

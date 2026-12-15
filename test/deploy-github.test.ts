@@ -13,13 +13,15 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 import {
   BASE,
   DEPLOY_TEST_MS,
   exists,
   makeOrigin,
   makeWorld,
+  type Origin,
+  originView,
   SQLITE,
   sh,
   sha12,
@@ -29,10 +31,18 @@ describe("tools/deploy-live.sh: the lock, the repo, the download and offline", {
   skip: !existsSync(SQLITE) && "needs sqlite3",
   concurrency: true,
 }, () => {
+  let origin: Origin;
+  before(
+    async () => {
+      origin = await makeOrigin();
+    },
+    { timeout: DEPLOY_TEST_MS },
+  );
+  after(() => origin.gh.close());
+
   it("one deploy at a time: the lock, shared with fushid's own prepare", {
     timeout: DEPLOY_TEST_MS,
-  }, async (t) => {
-    const origin = await makeOrigin(t);
+  }, async () => {
     const w = await makeWorld(origin);
     mkdirSync(join(w.app, ".deploy.lock"), { recursive: true });
     writeFileSync(join(w.app, ".deploy.lock", "pid"), String(process.pid));
@@ -49,8 +59,7 @@ describe("tools/deploy-live.sh: the lock, the repo, the download and offline", {
 
   it("the repo named by config.yaml's upgrade.github; an old upgrade.repo gets a one-line note", {
     timeout: DEPLOY_TEST_MS,
-  }, async (t) => {
-    const origin = await makeOrigin(t);
+  }, async () => {
     const w = await makeWorld(origin);
     mkdirSync(join(w.home, "personas", "fushi"), { recursive: true });
     const config = join(w.home, "personas", "fushi", "config.yaml");
@@ -75,10 +84,10 @@ describe("tools/deploy-live.sh: the lock, the repo, the download and offline", {
   it("the tag's GitHub Release: withdrawn or none refuses resolve and get; --allow-prerelease lets that one tag's pre-release through", {
     timeout: DEPLOY_TEST_MS,
   }, async (t) => {
-    const origin = await makeOrigin(t);
-    const w = await makeWorld(origin);
-    origin.gh.releases.set("v9.0.1", { prerelease: true });
-    origin.gh.releases.set("v9.0.0", null);
+    const own = await originView(origin, t);
+    const w = await makeWorld(own);
+    own.gh.releases.set("v9.0.1", { prerelease: true });
+    own.gh.releases.set("v9.0.0", null);
     const json = (r: { out: string }) => JSON.parse(r.out.trim().split("\n").at(-1) as string);
     const withdrawn =
       "v9.0.1 was withdrawn on GitHub (marked pre-release). It isn't installed while it's marked.";
@@ -93,7 +102,7 @@ describe("tools/deploy-live.sh: the lock, the repo, the download and offline", {
     r = await w.tool(["get", "v9.0.1", dir, "--allow-prerelease", "v9.0.1"]);
     assert.equal(r.code, 0, r.err + r.out);
     const got = json(r);
-    assert.deepEqual([got.ok, got.commit, got.from], [true, origin.c.v901, "github"]);
+    assert.deepEqual([got.ok, got.commit, got.from], [true, own.c.v901, "github"]);
     assert.ok(Number.isInteger(got.bytes) && got.bytes > 0, `bytes: ${got.bytes}`);
     assert.equal(readFileSync(join(dir, "README.md"), "utf8"), "two\n");
     r = await w.tool(["get", "v9.0.0", join(w.t, "c2"), "--allow-prerelease", "v9.0.0"]);
@@ -109,17 +118,16 @@ describe("tools/deploy-live.sh: the lock, the repo, the download and offline", {
     r = await w.tool(["get", "v9.0.1", join(w.t, "c6"), "--only", "v9.0.1"], { FUSHI_HOME: fresh });
     assert.deepEqual(json(r), { ok: false, step: "tag", reason: withdrawn }, "--only alone still refuses it");
     // Published again (the flag cleared): installable once a scan sees it.
-    origin.gh.releases.set("v9.0.1", {});
+    own.gh.releases.set("v9.0.1", {});
     assert.equal((await w.tool(["refresh"])).code, 0);
     r = await w.tool(["resolve", "v9.0.1"]);
     assert.equal(r.code, 0, r.out);
-    assert.equal(json(r).commit, origin.c.v901);
+    assert.equal(json(r).commit, own.c.v901);
   });
 
   it("no git on the upgrade path: prepare and the switch run with no git binary on PATH", {
     timeout: DEPLOY_TEST_MS,
-  }, async (t) => {
-    const origin = await makeOrigin(t);
+  }, async () => {
     const w = await makeWorld(origin);
     // Every program of the system folders but git's, as links in one folder.
     const bin = join(w.t, "nogit");
@@ -148,8 +156,8 @@ describe("tools/deploy-live.sh: the lock, the repo, the download and offline", {
   it("offline (journey l): a download kept installs without GitHub; nothing kept refuses", {
     timeout: DEPLOY_TEST_MS,
   }, async (t) => {
-    const origin = await makeOrigin(t);
-    const w = await makeWorld(origin);
+    const own = await originView(origin, t);
+    const w = await makeWorld(own);
     const away = { FUSHI_GITHUB_API: "http://127.0.0.1:1", FUSHI_GITHUB_CODELOAD: "http://127.0.0.1:1" };
     // Never scanned: nothing to go on.
     let r = await w.prepareJson("v9.0.1", away);
@@ -165,11 +173,11 @@ describe("tools/deploy-live.sh: the lock, the repo, the download and offline", {
     assert.match(String(r.j.reason), /^couldn't download v9\.0\.1: couldn't reach GitHub/);
     // Downloaded once (the slot then pruned by hand): the kept copy, its sha256 checked.
     assert.equal((await w.prepareJson("v9.0.1")).code, 0);
-    rmSync(join(w.app, sha12(origin.c.v901 as string)), { recursive: true });
-    const before = origin.gh.requests.length;
+    rmSync(join(w.app, sha12(own.c.v901 as string)), { recursive: true });
+    const before = own.gh.requests.length;
     r = await w.prepareJson("v9.0.1", away);
     assert.equal(r.code, 0, r.err);
     assert.match(r.err, /v9\.0\.1: the download kept since .* \(sha256 [0-9a-f]{12} matches\)/);
-    assert.equal(origin.gh.requests.length, before, "no request");
+    assert.equal(own.gh.requests.length, before, "no request");
   });
 });

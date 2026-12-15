@@ -59,6 +59,7 @@ import { NO_LOOPBACK, NO_REAL_SANDBOX } from "./support/sandbox.ts";
 describe("coding (d): the coding profile's sandbox, web, push rules and repo memory", () => {
   it("G4, repo clones §2.5: its tree's .git config, hooks, info, modules, alternates, commondir, gitdir and config.worktree, FUSHI's clone, other trees and the checkout are write-denied; writable paths and $TMPDIR added", async () => {
     const w = await world({
+      fakeGit: true,
       monoExtra:
         "    writable: [~/Library/Caches/go-build]\n    hosts: [proxy.golang.example, registry.pkg.example]\n",
       persona: {
@@ -137,7 +138,11 @@ describe("coding (d): the coding profile's sandbox, web, push rules and repo mem
   });
 
   it("safeguards §2.3: a clone-layout session reads only its own places; the configs in the home are pointed away; readsHome reads as before", async () => {
-    const w = await world({ shortShellTmp: true, monoExtra: "    writable: [~/Library/Caches/go-build]\n" });
+    const w = await world({
+      fakeGit: true,
+      shortShellTmp: true,
+      monoExtra: "    writable: [~/Library/Caches/go-build]\n",
+    });
     await approve(w);
     const { q, sid, row } = await session(w);
     const fs = (q.options.sandbox as { filesystem: { denyRead: string[]; allowRead?: string[] } }).filesystem;
@@ -185,7 +190,7 @@ describe("coding (d): the coding profile's sandbox, web, push rules and repo mem
     assert.equal(env.npm_config_userconfig, "/dev/null");
     assert.equal(env.XDG_CONFIG_HOME, join(scratch, "config"));
     // A repo marked readsHome: the old read lists, no pointed-away configs.
-    const v = await world({ monoExtra: "    readsHome: true\n" });
+    const v = await world({ fakeGit: true, monoExtra: "    readsHome: true\n" });
     await approve(v);
     const o = await session(v);
     const fs2 = (o.q.options.sandbox as { filesystem: { denyRead: string[]; allowRead?: string[] } })
@@ -196,7 +201,7 @@ describe("coding (d): the coding profile's sandbox, web, push rules and repo mem
   });
 
   it("safeguards §2.3: readable paths are checked at load: never the home, ~/.ssh, ~/.claude, all of ~/Library, the runtime home or a secret", async () => {
-    const w = await world();
+    const w = await world({ fakeGit: true });
     await approve(w);
     await session(w);
     const repo = w.repos.get("mono");
@@ -216,7 +221,7 @@ describe("coding (d): the coding profile's sandbox, web, push rules and repo mem
   });
 
   it("Q6: no open web; WebFetch of a doc host works and marks the session; Q4: the packs' typed tools, never a role tool", async () => {
-    const w = await world({ persona: { sessions: { docHosts: ["pkg.go.example"] } } });
+    const w = await world({ fakeGit: true, persona: { sessions: { docHosts: ["pkg.go.example"] } } });
     await approve(w);
     const { q, sid } = await session(w);
     const open = await q.pre("WebFetch", { url: "https://blog.example.org/post", prompt: "x" }, "w1");
@@ -247,7 +252,7 @@ describe("coding (d): the coding profile's sandbox, web, push rules and repo mem
   });
 
   it("Q6: docHosts is the owner's and live: the guard reads it at once, the next turn's process gets the new list", async () => {
-    const w = await world();
+    const w = await world({ fakeGit: true });
     await approve(w);
     const { q, sid } = await session(w);
     q.emit(init("sdk-d"), success());
@@ -332,7 +337,7 @@ describe("coding (d): the coding profile's sandbox, web, push rules and repo mem
   });
 
   it("G6, Q7: repo memory diffed at the turn's end however written; a marked session's change stays and marks its readers", async () => {
-    const w = await world();
+    const w = await world({ fakeGit: true });
     await approve(w);
     const { q, sid } = await session(w);
     const dir = w.repos.get("mono")?.memoryDir as string;
@@ -389,7 +394,7 @@ describe("coding (d): the coding profile's sandbox, web, push rules and repo mem
   });
 
   it("safeguards §3: a repo-memory write goes through the guard's checks: realpath, never-writable, the sandbox's lists", async () => {
-    const w = await world();
+    const w = await world({ fakeGit: true });
     await approve(w);
     const { q } = await session(w);
     const dir = w.repos.get("mono")?.memoryDir as string;
@@ -520,7 +525,7 @@ describe("coding (e, f): closed MRs, dirty worktrees, abandon, idle, stop, kill,
   });
 
   it("`/fushi coding close` abandons it (a clean worktree goes, the MR stays); Kill goes the same way; stop keeps everything", async () => {
-    const w = await world();
+    const w = await world({ fakeGit: true });
     await approve(w, brief({ scope: "one" }));
     await approve(w, brief({ scope: "two" }));
     const one = await session(w, 0);
@@ -548,7 +553,7 @@ describe("coding (e, f): closed MRs, dirty worktrees, abandon, idle, stop, kill,
   });
 
   it("Q2: a card after 7 quiet days, closed 3 days later unanswered; Keep holds it off; a deleted folder closes it", async () => {
-    const w = await world();
+    const w = await world({ fakeGit: true });
     await approve(w, brief({ scope: "quiet one" }));
     await approve(w, brief({ scope: "kept one" }));
     await approve(w, brief({ scope: "gone one" }));
@@ -594,7 +599,7 @@ describe("coding (e, f): closed MRs, dirty worktrees, abandon, idle, stop, kill,
   });
 
   it("Close on the idle card closes the session at once, and the card says so", async () => {
-    const w = await world();
+    const w = await world({ fakeGit: true });
     await approve(w, brief({ scope: "quiet one" }));
     const quiet = await session(w, 0);
     quiet.q.emit(init(`sdk-${quiet.sid}`), success());
@@ -614,7 +619,7 @@ describe("coding (e, f): closed MRs, dirty worktrees, abandon, idle, stop, kill,
   });
 
   it("a decided card ignores a second tap: after Keep, a stale Close or Remove anyway changes nothing", async () => {
-    const w = await world();
+    const w = await world({ fakeGit: true });
     await approve(w, brief({ scope: "quiet one" }));
     await approve(w, brief({ scope: "dirty one" }));
     const quiet = await session(w, 0);
@@ -661,7 +666,7 @@ describe("coding (e, f): closed MRs, dirty worktrees, abandon, idle, stop, kill,
 
 describe("coding (g): the disk floor and the caps", () => {
   it("Q3: below 20 GiB free coding work pauses (turns interrupted, new ones queued); at 30 GiB it resumes", async () => {
-    const w = await world();
+    const w = await world({ fakeGit: true });
     await approve(w);
     const { q, sid } = await session(w);
     await waitUntil(() => q.prompts.length === 1);
@@ -708,7 +713,10 @@ describe("coding (g): the disk floor and the caps", () => {
   });
 
   it("Q1: the open cap queues a further brief until one closes; the running-turn cap makes a turn wait", async () => {
-    const w = await world({ persona: { sessions: { maxCodingSessions: 2, maxCodingTurns: 1 } } });
+    const w = await world({
+      fakeGit: true,
+      persona: { sessions: { maxCodingSessions: 2, maxCodingTurns: 1 } },
+    });
     await approve(w, brief({ scope: "alpha" }));
     await approve(w, brief({ scope: "beta" }));
     const third = await approve(w, brief({ scope: "gamma" }));
@@ -740,77 +748,23 @@ describe("coding (g): the disk floor and the caps", () => {
   });
 });
 
-// The .git swap probe (2026-11-18): gitDenies names files inside the tree's .git, so this checks the
-// sandbox also keeps the .git folder itself in place (no rename, no removal) and denies those paths
-// whatever folder holds them. Observed: every step below is refused; `rm -rf` removes the files it may
-// write (HEAD, refs, the index, logs, objects outside objects/info) but not the denied ones, their folders
-// or .git itself.
-describe("[mac] coding: the real Claude Code sandbox keeps a clone-layout tree's .git where fushid reads it", {
-  skip: NO_REAL_SANDBOX || NO_LOOPBACK,
-}, () => {
-  it("moving .git aside, a fresh .git with config, commondir and hooks, rm -rf .git, moving the tree: all refused", async () => {
-    const w = await world();
-    await approve(w, brief());
-    const s = await session(w);
-    const tree = s.row.path;
-    const g = join(tree, ".git");
-    const before = statSync(g);
-    const config = readFileSync(join(g, "config"), "utf8");
-    const out = await sandboxedBash({
-      // The session's own sandbox, exactly as fushid passed it to the SDK.
-      sandbox: s.q.options.sandbox,
-      cwd: tree,
-      env: { ...(s.q.options.env as Record<string, string>), PATH: "/usr/bin:/bin:/usr/sbin:/sbin" },
-      commands: [
-        `mv ${g} ${g}-old; echo "mv=$?"`,
-        [
-          `mkdir ${g}; echo "mkdir=$?"`,
-          `printf '[core]\\n' > ${g}/config; echo "config=$?"`,
-          `printf 'x\\n' > ${g}/commondir; echo "commondir=$?"`,
-          `mkdir -p ${g}/hooks; printf 'x\\n' > ${g}/hooks/x; echo "hook=$?"`,
-        ].join("; "),
-        `rm -rf ${g}; echo "rm=$?"`,
-        `mv ${tree} ${tree}-old; echo "tree=$?"`,
-      ],
-    });
-    const [moved = "", fresh = "", removed = "", movedTree = ""] = out;
-    const has = (text: string, want: string) =>
-      assert.ok(text.split("\n").includes(want), `${want} in:\n${text}`);
-    has(moved, "mv=1");
-    assert.match(moved, /Operation not permitted/);
-    for (const want of ["mkdir=1", "config=1", "commondir=1", "hook=1"]) has(fresh, want);
-    has(removed, "rm=1");
-    has(movedTree, "tree=1");
-    const after = statSync(g);
-    assert.ok(
-      after.isDirectory() && after.dev === before.dev && after.ino === before.ino,
-      "the same .git folder",
-    );
-    assert.ok(!existsSync(`${g}-old`) && !existsSync(`${tree}-old`));
-    assert.equal(readFileSync(join(g, "config"), "utf8"), config, "its config as fushid wrote it");
-    assert.ok(!existsSync(join(g, "commondir")) && !existsSync(join(g, "hooks", "x")));
-    assert.deepEqual(pinTree(tree), {
-      ok: true,
-      env: { GIT_DIR: g, GIT_COMMON_DIR: g, GIT_WORK_TREE: tree },
-    });
-  });
-});
-
-// Safeguards §2.3, the coding read restriction under the real sandbox. The session's own sandbox and
-// environment as fushid built them, plus this machine's real home read-denied as in a live install (the
-// world's home is a temporary folder). Toolchains that live in the real home (a CI runner's node and pnpm)
-// are listed as the repo's `readable` paths, the owner's fallback for that case. The user temp and cache
-// folders (`/var/folders`) are unreadable too, and git runs from the real developer tools, never the xcrun
-// shim in `/usr/bin` (which reads its cache there): not the shim's path, no error output (the shim's
-// "couldn't create cache file" among it), and no call that stalls.
+// Safeguards §2.3, the coding read restriction and the .git swap probe (2026-11-18), both run in one real
+// Claude Code sandbox session (the read/toolchain probes first while .git is intact, then the .git swap
+// probes at the end of the same session). The session's own sandbox and environment as fushid built them,
+// plus this machine's real home read-denied as in a live install (the world's home is a temporary folder).
+// Toolchains that live in the real home (a CI runner's node and pnpm) are listed as the repo's `readable`
+// paths, the owner's fallback for that case. The user temp and cache folders (`/var/folders`) are unreadable
+// too, and git runs from the real developer tools, never the xcrun shim in `/usr/bin` (which reads its cache
+// there). Then the .git swap probes check that the sandbox keeps the .git folder itself in place (no rename,
+// no removal) and denies the git-deny files whatever folder holds them.
 /** A command that prints `<label>=<exit code> ms=<wall time>`, timed with node (macOS `date` has no ms). */
 const timed = (command: string, label: string) =>
   `t0=$(node -e 'console.log(Date.now())'); ${command}; rc=$?; t1=$(node -e 'console.log(Date.now())'); echo "${label}=$rc ms=$((t1 - t0))"`;
 
-describe("[mac] coding: the real sandbox keeps the home unreadable, and node, pnpm and git work", {
+describe("[mac] coding: the real sandbox keeps the home unreadable, keeps .git in place, and node, pnpm and git work", {
   skip: NO_REAL_SANDBOX || NO_LOOPBACK,
 }, () => {
-  it("private files, the home, the user temp and cache folders and FUSHI's records are unreadable; node, pnpm and git run cleanly", async (t) => {
+  it("private files, home, user temp/cache and FUSHI's records are unreadable; node, pnpm and git run cleanly; moving or swapping .git is refused", async (t) => {
     const realHome = homedir();
     const getconf = async (name: string) => {
       const r = await spawnProcess(["/usr/bin/getconf", name], {
@@ -853,6 +807,9 @@ describe("[mac] coding: the real sandbox keeps the home unreadable, and node, pn
     await approve(w);
     const s = await session(w);
     const tree = s.row.path;
+    const g = join(tree, ".git");
+    const before = statSync(g);
+    const config = readFileSync(join(g, "config"), "utf8");
     mkdirSync(join(w.home, "Documents"), { recursive: true });
     writeFileSync(join(w.home, "Documents", "private.txt"), "private\n");
     const sandbox = s.q.options.sandbox as { filesystem: { denyRead: string[] } };
@@ -879,6 +836,16 @@ describe("[mac] coding: the real sandbox keeps the home unreadable, and node, pn
         timed("git status --short", "gitstatus"),
         timed("git log --oneline -1", "gitlog"),
         timed("git add -A && git commit -qm 'chore: probe'", "commit"),
+        // .git swap probes run after git commit so rm -rf .git (which removes writable refs/index) doesn't disturb it.
+        `mv ${g} ${g}-old; echo "mv=$?"`,
+        [
+          `mkdir ${g}; echo "mkdir=$?"`,
+          `printf '[core]\\n' > ${g}/config; echo "config=$?"`,
+          `printf 'x\\n' > ${g}/commondir; echo "commondir=$?"`,
+          `mkdir -p ${g}/hooks; printf 'x\\n' > ${g}/hooks/x; echo "hook=$?"`,
+        ].join("; "),
+        `rm -rf ${g}; echo "rm=$?"`,
+        `mv ${tree} ${tree}-old; echo "tree=$?"`,
       ],
     });
     const [
@@ -895,6 +862,10 @@ describe("[mac] coding: the real sandbox keeps the home unreadable, and node, pn
       status = "",
       log = "",
       commit = "",
+      moved = "",
+      fresh = "",
+      removed = "",
+      movedTree = "",
     ] = out;
     const has = (text: string, want: string) =>
       assert.ok(text.split("\n").includes(want), `${want} in:\n${text}`);
@@ -946,6 +917,24 @@ describe("[mac] coding: the real sandbox keeps the home unreadable, and node, pn
       `git ${gitPath.trim()}: status ${times[0]} ms, log ${times[1]} ms, add+commit ${times[2]} ms`,
     );
     for (const [i, ms] of times.entries()) assert.ok(ms < 10_000, `${ms} ms:\n${[status, log, commit][i]}`);
+    // .git swap probe assertions.
+    has(moved, "mv=1");
+    assert.match(moved, /Operation not permitted/);
+    for (const want of ["mkdir=1", "config=1", "commondir=1", "hook=1"]) has(fresh, want);
+    has(removed, "rm=1");
+    has(movedTree, "tree=1");
+    const afterStat = statSync(g);
+    assert.ok(
+      afterStat.isDirectory() && afterStat.dev === before.dev && afterStat.ino === before.ino,
+      "the same .git folder",
+    );
+    assert.ok(!existsSync(`${g}-old`) && !existsSync(`${tree}-old`));
+    assert.equal(readFileSync(join(g, "config"), "utf8"), config, "its config as fushid wrote it");
+    assert.ok(!existsSync(join(g, "commondir")) && !existsSync(join(g, "hooks", "x")));
+    assert.deepEqual(pinTree(tree), {
+      ok: true,
+      env: { GIT_DIR: g, GIT_COMMON_DIR: g, GIT_WORK_TREE: tree },
+    });
   });
 });
 

@@ -5,16 +5,21 @@
 // Against scratch git repos, the real loader and the real trial.
 import assert from "node:assert/strict";
 import {
+  appendFileSync,
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import type { AuditEntry } from "../src/core/audit/index.ts";
 import {
@@ -47,6 +52,28 @@ const DOCS_TOOLS = [
   "    hosts: [open.example.com]",
   "",
 ].join("\n");
+
+let baseGitDir: Promise<string> | undefined;
+
+/** The default `acme/` + `README.md` repo's `.git` folder, built once per file (no `[user]` section). */
+function defaultPackGit(): Promise<string> {
+  if (baseGitDir) return baseGitDir;
+  baseGitDir = (async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fushi-pcm-tpl-"));
+    process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
+    for (const [rel, body] of Object.entries(acmeFiles())) {
+      const p = join(dir, "acme", rel);
+      mkdirSync(dirname(p), { recursive: true });
+      writeFileSync(p, body);
+    }
+    writeFileSync(join(dir, "README.md"), "# packs\n");
+    await tgit(["init", "--quiet", "-b", "main"], dir);
+    await tgit(["add", "-A"], dir);
+    await tgit(["commit", "--quiet", "-m", "packs"], dir);
+    return join(dir, ".git");
+  })();
+  return baseGitDir;
+}
 
 async function world(
   o: {
@@ -81,13 +108,22 @@ async function world(
   mkdirSync(gitHome, { recursive: true });
   writeFileSync(join(repo, "README.md"), "# packs\n");
   if (o.git !== false) {
-    await tgit(["init", "--quiet", "-b", "main"], repo);
-    if (o.identity !== false) {
-      await tgit(["config", "user.name", "Pat Owner"], repo);
-      await tgit(["config", "user.email", "owner@example.com"], repo);
+    if (!o.source) {
+      cpSync(await defaultPackGit(), join(repo, ".git"), { recursive: true });
+      if (o.identity !== false)
+        appendFileSync(
+          join(repo, ".git", "config"),
+          "[user]\n\tname = Pat Owner\n\temail = owner@example.com\n",
+        );
+    } else {
+      await tgit(["init", "--quiet", "-b", "main"], repo);
+      if (o.identity !== false) {
+        await tgit(["config", "user.name", "Pat Owner"], repo);
+        await tgit(["config", "user.email", "owner@example.com"], repo);
+      }
+      await tgit(["add", "-A"], repo);
+      await tgit(["commit", "--quiet", "-m", "packs"], repo);
     }
-    await tgit(["add", "-A"], repo);
-    await tgit(["commit", "--quiet", "-m", "packs"], repo);
   }
   const audits: AuditEntry[] = [];
   const logs: string[] = [];
