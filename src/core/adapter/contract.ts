@@ -222,6 +222,12 @@ export interface MessageEvent extends EventBase {
 /** One group's row on the `setup_list` card. */
 export interface SetupListRow {
   group: GroupMetadata;
+  /** Why this group got a setup card when it wasn't from a bot-added event (e.g. an @mention). */
+  why?: string;
+  /** Internal ID of who @mentioned FUSHI on first contact, when known. */
+  mentionedBy?: string;
+  /** Display name of who @mentioned FUSHI (outside content: always escaped when rendered). */
+  mentionedByName?: string;
   suggestedKind: "team" | "oncall";
   suggestedWhy?: string;
   warning?: string;
@@ -529,6 +535,12 @@ export type OutboundMessage =
       form: "setup";
       group: GroupMetadata;
       addedBy?: string;
+      /** Why this group got a setup card when it wasn't from a bot-added event (e.g. an @mention). */
+      why?: string;
+      /** Internal ID of who @mentioned FUSHI on first contact, when known. */
+      mentionedBy?: string;
+      /** Display name of who @mentioned FUSHI (outside content: always escaped when rendered). */
+      mentionedByName?: string;
       suggestedKind: "team" | "oncall";
       /** Why that kind is suggested ("the name says incident"). */
       suggestedWhy?: string;

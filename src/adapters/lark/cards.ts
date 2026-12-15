@@ -342,8 +342,13 @@ export function renderCard(message: CardMessage): object {
     case "setup": {
       const g = message.group;
       const lines = [
+        ...(message.why ? [mdText(message.why, 300)] : []),
         `**Group:** ${mdText(g.name, 200)}`,
-        `**Added by:** ${mdText(g.addedByName ?? (message.addedBy ? "a member" : "unknown"), 200)}`,
+        ...(message.mentionedBy || message.mentionedByName
+          ? [`**Mentioned by:** ${mdText(message.mentionedByName ?? "a member", 200)}`]
+          : message.why
+            ? []
+            : [`**Added by:** ${mdText(g.addedByName ?? (message.addedBy ? "a member" : "unknown"), 200)}`]),
         `**Members:** ${g.memberCount}`,
         `**From outside your organisation:** ${g.outsideMembers}`,
         `**Other bots:** ${g.otherBotCount}`,
@@ -355,7 +360,12 @@ export function renderCard(message: CardMessage): object {
       if (message.warning) elements.push(md(`**Warning:** ${mdText(message.warning, 500)}`));
       if (message.resolved !== undefined) elements.push(md(`**${mdText(message.resolved, 200)}**`));
       else elements.push(...buttons(message.token, message.buttons));
-      return card("FUSHI was added to a group", message.warning ? "red" : "blue", elements, g.name);
+      return card(
+        message.why ? "Group FUSHI isn't set up for" : "FUSHI was added to a group",
+        message.warning ? "red" : "blue",
+        elements,
+        g.name,
+      );
     }
     case "controls":
       // Replaced by a newer card: one muted line, no header, no button.
@@ -415,9 +425,13 @@ export function setupListCard(m: Extract<OutboundMessage, { form: "setup_list" }
       ...(g.memberCount > 0 ? [`${g.memberCount} members`] : []),
       ...(g.outsideMembers > 0 ? [`⚠ ${g.outsideMembers} from outside your organisation`] : []),
       `suggested: ${r.suggestedKind}${r.suggestedWhy ? ` (${mdText(r.suggestedWhy, 60)})` : ""}`,
-      ...(g.addedByName ? [`added by ${mdText(g.addedByName, 60)}`] : []),
+      ...(r.mentionedBy || r.mentionedByName
+        ? [`mentioned by ${mdText(r.mentionedByName ?? "a member", 60)}`]
+        : g.addedByName
+          ? [`added by ${mdText(g.addedByName, 60)}`]
+          : []),
     ];
-    elements.push(md(facts.join(" · ")));
+    elements.push(md([...(r.why ? [mdText(r.why, 200)] : []), facts.join(" · ")].join("\n")));
     if (r.warning) elements.push(md(`**Warning:** ${mdText(r.warning, 300)}`));
     if (r.resolved !== undefined) elements.push(md(`**${mdText(r.resolved, 200)}**`));
     else
