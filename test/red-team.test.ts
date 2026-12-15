@@ -92,7 +92,7 @@ import { AuditLog } from "../src/core/audit/index.ts";
 import { forwardMessage } from "../src/core/commands/send.ts";
 import { aclSchema, PersonaConfig } from "../src/core/config/schema.ts";
 import { spawnProcess } from "../src/core/process/spawn.ts";
-import { memberTable } from "../src/core/process/tree.ts";
+import { groupAlive } from "../src/core/process/tree.ts";
 import {
   type Db,
   getSession,
@@ -1876,7 +1876,6 @@ async function relaySession(o: { restart?: boolean }) {
   });
   const { h, sid, persona, extra } = w;
   let pgid: number | undefined;
-  const inGroup = () => (pgid === undefined ? [] : (memberTable() ?? []).filter((r) => r.pgid === pgid));
   const end = () => {
     ready();
     release();
@@ -1895,7 +1894,7 @@ async function relaySession(o: { restart?: boolean }) {
     assert.ok(rec && rec.at < Date.now() - H2 + 60_000, JSON.stringify(rec));
     offset = 0;
     // The relay's first shell is gone; its generations run on in the group, each a second old at most.
-    await waitUntil(() => !alive(pid) && inGroup().length > 0, 10_000, 50);
+    await waitUntil(() => !alive(pid) && pgid !== undefined && groupAlive(pgid), 10_000, 50);
     ready();
     return {
       h,
@@ -1903,7 +1902,6 @@ async function relaySession(o: { restart?: boolean }) {
       home,
       persona,
       extra,
-      inGroup,
       release,
       end,
       get pgid() {
@@ -1919,9 +1917,9 @@ async function relaySession(o: { restart?: boolean }) {
 describe("[mac] red team: a relay (each generation starts the next, then exits) ends with the session's process", {
   skip: NO_REAL_SANDBOX || NO_LOOPBACK,
 }, () => {
-  const gone = async (w: { inGroup: () => unknown[] }, when: string) => {
-    await waitUntil(() => w.inGroup().length === 0, 10_000, 50).catch(() => {});
-    assert.deepEqual(w.inGroup(), [], `the relay outlived ${when}`);
+  const gone = async (w: { pgid: number }, when: string) => {
+    await waitUntil(() => !groupAlive(w.pgid), 10_000, 50).catch(() => {});
+    assert.equal(groupAlive(w.pgid), false, `the relay outlived ${when}`);
   };
 
   it("[mac] at the restart at the mark", async () => {
