@@ -35,13 +35,14 @@ const NODE_VERSION = process.versions.node;
 // prints $FAKE_STATE/node-version, or FUSHI_NODE's; and any other command prints $FAKE_STATE/<name>.log and exits
 // with $FAKE_STATE/<name>-exit (default 0), its name: mac for `test:mac`, vocab for `vocab:check`, rerun-mac for
 // `test:files` with a name pattern (test:mac's re-run), rerun-test for one without, else the script's
-// (typecheck, lint, test). Each of those also appends where it ran to $FAKE_STATE/where (see `where` in setup).
+// (typecheck, lint, test). Each of those also appends where it ran, and with which test switches, to
+// $FAKE_STATE/where (see `where` in setup).
 const FAKE_PNPM = `#!/bin/bash
 echo "$*" >> "$FAKE_STATE/log"
 out() {
   # A hung step: its output, then a child that never ends (a test's CLI that never exits).
   if [ -e "$FAKE_STATE/$1-hang" ]; then cat "$FAKE_STATE/$1.log" 2>/dev/null; sleep 7317 & wait; fi
-  echo "$PWD $(git rev-parse HEAD 2>/dev/null) $(git status --porcelain 2>/dev/null | wc -l | tr -d ' ') $([ -e leak.txt ] && echo leak || echo -) \${FUSHI_TEST_SHARD:--} \${FUSHI_LIVE_LAUNCHD:--} \${FUSHI_PRIVATE_VOCAB_FILE:--}" >> "$FAKE_STATE/where"
+  echo "$PWD $(git rev-parse HEAD 2>/dev/null) $(git status --porcelain 2>/dev/null | wc -l | tr -d ' ') $([ -e leak.txt ] && echo leak || echo -) \${FUSHI_TEST_SHARD:--} \${FUSHI_LIVE_LAUNCHD:--} \${FUSHI_PRIVATE_VOCAB_FILE:--} \${FUSHI_TEST_SKIP_PATTERN:--}" >> "$FAKE_STATE/where"
   cat "$FAKE_STATE/$1.log" 2>/dev/null
   exit "$(cat "$FAKE_STATE/$1-exit" 2>/dev/null || echo 0)"
 }
@@ -82,15 +83,17 @@ function macLog(mac: number, skipped = 0) {
 
 /**
  * What node --test prints (its spec reporter) for `pass` passing tests, `skipped` skipped and `todo` todo ones,
- * a failed test placed at each of `failed` and a cancelled one at each of `cancelled` (the list it ends with
- * names their places, "test at <file>:L:C"), and `files` files none of whose tests matched the name pattern
- * (one passing test each, to node).
+ * a failed test placed at each of `failed`, a property test that fast-check failed (its counterexample's seed
+ * and path, as fast-check prints them) at each of `property`, and a cancelled one at each of `cancelled` (the
+ * list it ends with names their places, "test at <file>:L:C"), and `files` files none of whose tests matched
+ * the name pattern (one passing test each, to node).
  */
 function nodeTestLog({
   pass = 0,
   skipped = 0,
   todo = 0,
   failed = [] as string[],
+  property = [] as Array<{ at: string; seed: number; path: string }>,
   cancelled = [] as string[],
   files = 0,
 } = {}) {
@@ -102,6 +105,10 @@ function nodeTestLog({
   for (let i = 0; i < todo; i++) lines.push(`  ✔ [mac] todo ${i} (0.1ms) # TODO`);
   const bad = [
     ...failed.map((at) => ({ at, why: "AssertionError [ERR_ASSERTION]: 1 !== 2" })),
+    ...property.map(({ at, seed, path }) => ({
+      at,
+      why: `Error: Property failed after 332 tests\n  { seed: ${seed}, path: "${path}", endOnFailure: true }\n  Counterexample: [["www.IP4","a:///p"]]\n  Shrunk 4 time(s)`,
+    })),
     ...cancelled.map((at) => ({ at, why: "'test timed out after 120000ms'" })),
   ];
   bad.forEach((_, i) => {
@@ -112,7 +119,7 @@ function nodeTestLog({
     tests: files + pass + skipped + todo + bad.length,
     suites: 1,
     pass: files + pass,
-    fail: failed.length,
+    fail: failed.length + property.length,
     cancelled: cancelled.length,
     skipped,
     todo,
@@ -508,8 +515,8 @@ async function setup(
     return release(version, "", more, flags);
   };
   /** Where each pnpm check ran, a line each: its folder, that folder's HEAD, `git status --porcelain`'s
-   * line count, "leak" if leak.txt was there, and FUSHI_TEST_SHARD, FUSHI_LIVE_LAUNCHD and
-   * FUSHI_PRIVATE_VOCAB_FILE ("-" when unset). */
+   * line count, "leak" if leak.txt was there, and FUSHI_TEST_SHARD, FUSHI_LIVE_LAUNCHD,
+   * FUSHI_PRIVATE_VOCAB_FILE and FUSHI_TEST_SKIP_PATTERN ("-" when unset). */
   const where = () => {
     try {
       return readFileSync(join(state, "where"), "utf8")
@@ -517,9 +524,17 @@ async function setup(
         .split("\n")
         .filter(Boolean)
         .map((l) => {
-          const [dir = "", head = "", dirty = "", leak = "", shard = "", launchd = "", vocab = ""] =
-            l.split(" ");
-          return { dir, head, dirty, leak, shard, launchd, vocab };
+          const [
+            dir = "",
+            head = "",
+            dirty = "",
+            leak = "",
+            shard = "",
+            launchd = "",
+            vocab = "",
+            skip = "",
+          ] = l.split(" ");
+          return { dir, head, dirty, leak, shard, launchd, vocab, skip };
         });
     } catch {
       return [];
@@ -1520,6 +1535,12 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
       ],
     );
     assert.equal(ran[2]?.vocab, join(s.t, ".config", "fushi", "private-vocab.txt"));
+    // Each [mac] test runs once: the full suite skips them (on a Mac it would run them all), and test:mac, held
+    // to the mac job's rules, runs them.
+    assert.deepEqual(
+      ran.map((w) => w.skip),
+      ["-", "-", "-", "\\[mac\\]", "-"],
+    );
     // The clone and its logs are gone.
     assert.deepEqual(s.localDirs(), []);
     assert.ok(!existsSync(ran[0]?.dir ?? ""));
@@ -1620,6 +1641,36 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
         /pnpm test:mac ran 0 \[mac\] tests\n/,
         "mac",
       ],
+      // A property test's counterexample is a real bug, never a flake (v0.3.36 passed one as a flake on its
+      // re-run): refused at once, its seed and path printed, nothing run again, beside a plain failure too.
+      [
+        "a property test's counterexample in the full suite",
+        (d) => {
+          writeFileSync(
+            join(d, "test.log"),
+            nodeTestLog({
+              pass: 8,
+              failed: ["test/b.test.ts"],
+              property: [{ at: "test/a.test.ts", seed: 1632275904, path: "331:8:10:10:10" }],
+            }),
+          );
+          writeFileSync(join(d, "test-exit"), "1\n");
+        },
+        /release: --local: pnpm test: property test failed: test\/a\.test\.ts: seed 1632275904, path "331:8:10:10:10"\n[\s\S]*FAILED at local: pnpm test: a property test failed \(fast-check found a counterexample\): a real bug, never a flake, so nothing is run again\n/,
+        "test",
+      ],
+      [
+        "a property test's counterexample in the [mac] tests",
+        (d) => {
+          writeFileSync(
+            join(d, "mac.log"),
+            nodeTestLog({ pass: 2, files: 1, property: [{ at: "test/m.test.ts", seed: -7, path: "0:1" }] }),
+          );
+          writeFileSync(join(d, "mac-exit"), "1\n");
+        },
+        /release: --local: pnpm test:mac: property test failed: test\/m\.test\.ts: seed -7, path "0:1"\n[\s\S]*FAILED at local: pnpm test:mac: a property test failed/,
+        "mac",
+      ],
     ];
     await Promise.all(
       cases.map(async ([what, make, reason, log]) => {
@@ -1694,7 +1745,7 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
         "lint",
         "vocab:check",
         "test",
-        "test:files test/a.test.ts test/b.test.ts",
+        "test:files --test-skip-pattern=\\[mac\\] test/a.test.ts test/b.test.ts",
         "test:mac",
         "test:files --test-name-pattern=\\[mac\\] test/m.test.ts",
         "",
@@ -1703,6 +1754,11 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
     assert.deepEqual(
       s.where().map((w) => w.launchd),
       ["-", "-", "-", "-", "-", "-", "1"],
+    );
+    // The full suite's files run again as it ran them, without their [mac] tests (test:mac's job).
+    assert.deepEqual(
+      s.where().map((w) => w.skip),
+      ["-", "-", "-", "\\[mac\\]", "-", "-", "-"],
     );
     const line = `ci: local (PR #12) · test 7/10 · mac 2/3 · re-ran: test/a.test.ts test/b.test.ts (test 5/5); test/m.test.ts (mac 2/2) · node ${NODE_VERSION} · schema 7 · floor 5`;
     assert.equal(await git(s.remote, "tag", "-l", "--format=%(contents)", "v0.1.0"), `v0.1.0\n\n${line}`);

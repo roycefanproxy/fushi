@@ -590,6 +590,32 @@ describe("coding (e, f): closed MRs, dirty worktrees, abandon, idle, stop, kill,
     assert.notEqual(getSession(w.db, kept.sid)?.status, "closed", "kept for 7 more days");
   });
 
+  it("Close on the idle card closes the session at once, and the card says so", async () => {
+    const w = await world();
+    await approve(w, brief({ scope: "quiet one" }));
+    const quiet = await session(w, 0);
+    quiet.q.emit(init(`sdk-${quiet.sid}`), success());
+    await until(() => getSession(w.db, quiet.sid)?.turn === "finished");
+    w.clock.now += 7 * DAY + MIN;
+    await w.coding.sweep();
+    await w.coding.idle();
+    w.coding.click({ cardId: `idle:${quiet.row.worktreeId}`, choice: "close", by: OWNER });
+    await w.coding.idle();
+    await until(() => getSession(w.db, quiet.sid)?.status === "closed");
+    assert.equal(closeReasonOf(w.db, quiet.sid), "idle");
+    assert.equal((w.owner.edits.at(-1) as { resolved?: string } | undefined)?.resolved, "✓ Closed.");
+    assert.deepEqual(
+      (
+        w.db
+          .prepare("SELECT decision FROM audit WHERE kind = 'coding.card' ORDER BY audit_id")
+          .all() as Array<{
+          decision: string;
+        }>
+      ).map((r) => r.decision),
+      ["close"],
+    );
+  });
+
   it("a decided card ignores a second tap: after Keep, a stale Close or Remove anyway changes nothing", async () => {
     const w = await world();
     await approve(w, brief({ scope: "quiet one" }));

@@ -8,8 +8,9 @@
 // coding sessions restricted (with repo hosts, `writable` and `readable`), `readsHome`, with a short shell
 // `$TMPDIR` as a live install has, and in the owner's checkout (the checkout layout, from before the move).
 // Pinned: the sandbox, permissions, tools, agents, settings, the hooks by event, name and order, the
-// environment (secret values and PATH masked), the model and effort, and the system prompt's shape (its
-// parts' hashes and sizes: the text lives in src/core/sessions/prompt.ts).
+// environment (secret values and PATH masked), the model and effort, and the system prompt's shape: each
+// part as the rule sets it is made of, by name (the text lives in src/core/sessions/prompt.ts, whose diff
+// shows a wording change, and test/session-prompt.test.ts checks each rule).
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,20 +19,22 @@ import { describe, it } from "node:test";
 import { HostAccess } from "../src/core/network/access.ts";
 import { RUN_VAR } from "../src/core/process/tree.ts";
 import { decideHostRequest, getSession, insertHostRequest } from "../src/core/registry/index.ts";
+import { RESEARCH_INSTRUCTIONS } from "../src/core/research/model.ts";
 import type { SessionManagerOptions } from "../src/core/sessions/manager.ts";
 import { keepWhenMarked } from "../src/core/sessions/profile-registry.ts";
+import {
+  CODING_RULES,
+  CORE_RULES,
+  KNOWLEDGE_RULE,
+  OWNER_RULES,
+  OWNER_RULES_KEPT,
+  systemPrompt,
+} from "../src/core/sessions/prompt.ts";
 import { researchHooks, researchOptions } from "../src/runtimes/claude/research-model.ts";
 import type { Options } from "../src/runtimes/claude/sdk.ts";
 import { approve, checkoutSession, session, world } from "./support/coding-world.ts";
 import { type FakeQuery, until } from "./support/fake-sdk.ts";
-import {
-  assertGolden,
-  goldenJson,
-  MACHINE_KRB5,
-  Normaliser,
-  shortHash,
-  tempUnderTmp,
-} from "./support/golden.ts";
+import { assertGolden, goldenJson, MACHINE_KRB5, Normaliser, tempUnderTmp } from "./support/golden.ts";
 import { ALICE, current, dm, finish, grp, harness, SECRET, started } from "./support/sessions-world.ts";
 
 tempUnderTmp();
@@ -113,22 +116,48 @@ const hooksShape = (hooks: Options["hooks"]) =>
     ]),
   );
 
-/** A prompt text by identity and size: a change shows here, the text itself in prompt.ts's diff. */
-const textShape = (t: string, n: Normaliser) => {
-  const s = n.text(t);
-  return { sha256: shortHash(s), chars: s.length, lines: s.split("\n").length };
+/** The group rules: a group session's last prompt part with no voice seed or style entries (not exported alone). */
+const GROUP_RULES = (() => {
+  const p = systemPrompt("group", { voiceSeed: "", styleEntries: [] });
+  return p.type === "custom" ? (p.prompt.at(-1) ?? "") : "";
+})();
+
+/** The rule sets a session's prompt is made of, each by its name in src/core/sessions/prompt.ts. */
+const RULE_SETS: ReadonlyArray<readonly [name: string, text: string]> = [
+  ["CORE_RULES", CORE_RULES],
+  ["KNOWLEDGE_RULE", KNOWLEDGE_RULE],
+  ["OWNER_RULES", OWNER_RULES],
+  ["OWNER_RULES_KEPT", OWNER_RULES_KEPT],
+  ["GROUP_RULES", GROUP_RULES],
+  ["CODING_RULES", CODING_RULES],
+  ["RESEARCH_INSTRUCTIONS", RESEARCH_INSTRUCTIONS],
+];
+
+/**
+ * A prompt text as the rule sets it holds, by name, in order, and "<other text>" for anything else in it (a
+ * voice seed, style entries, a repo's instructions). No hash or size: a wording change shows in prompt.ts's
+ * diff and leaves the goldens alone; a session given another rule set, or one more, changes its golden.
+ */
+const textShape = (t: string): string[] => {
+  const found = RULE_SETS.flatMap(([name, text]) => {
+    const at = t.indexOf(text);
+    return text === "" || at < 0 ? [] : [{ name, at, text }];
+  }).sort((a, b) => a.at - b.at);
+  let rest = t;
+  for (const f of found) rest = rest.replace(f.text, "");
+  return [...found.map((f) => f.name), ...(rest.trim() === "" ? [] : ["<other text>"])];
 };
 
-function promptShape(p: Options["systemPrompt"], n: Normaliser): unknown {
-  if (typeof p === "string") return { text: textShape(p, n) };
-  if (Array.isArray(p)) return { parts: p.map((t) => textShape(t, n)) };
+function promptShape(p: Options["systemPrompt"]): unknown {
+  if (typeof p === "string") return { text: textShape(p) };
+  if (Array.isArray(p)) return { parts: p.map((t) => textShape(t)) };
   if (p && p.type === "preset") {
     const { append, ...rest } = p as { append?: string } & Record<string, unknown>;
-    return { ...rest, ...(append !== undefined ? { append: textShape(append, n) } : {}) };
+    return { ...rest, ...(append !== undefined ? { append: textShape(append) } : {}) };
   }
   const custom = p as { prompt: string | string[] } & Record<string, unknown>;
   const parts = Array.isArray(custom.prompt) ? custom.prompt : [custom.prompt];
-  return { ...custom, prompt: parts.map((t) => textShape(t, n)) };
+  return { ...custom, prompt: parts.map((t) => textShape(t)) };
 }
 
 /** A run's tag as the golden shows it: random, so its shape only (src/core/process/tree.ts `newRunTag`). */
@@ -148,7 +177,7 @@ const envShape = (env: Record<string, string | undefined> | undefined, n: Normal
 
 /** One session's options as the golden pins them. */
 function optionsGolden(q: FakeQuery, n: Normaliser): string {
-  const { hooks, systemPrompt, env, mcpServers, ...rest } = q.options;
+  const { hooks, systemPrompt: prompt, env, mcpServers, ...rest } = q.options;
   const servers = Object.fromEntries(
     Object.entries(mcpServers ?? {}).map(([name, s]) => {
       const sdk = s as { type?: string; name?: string; instance?: { tools?: Array<{ name: string }> } };
@@ -174,7 +203,7 @@ function optionsGolden(q: FakeQuery, n: Normaliser): string {
     ...shaped,
     mcpServers: servers,
     hooks: hooksShape(hooks),
-    systemPrompt: promptShape(systemPrompt, n),
+    systemPrompt: promptShape(prompt),
     env: envShape(env, n),
   });
 }
@@ -358,7 +387,7 @@ describe("goldens: owner session options", () => {
     });
     assertGolden("session-options/owner-kept-open.json", kept);
     // Nothing to restart into at the mark: the same options as the clean session's, but for the owner rules'
-    // line on what a mark changes for a session under `keep` (the system prompt's shape).
+    // line on what a mark changes for a session under `keep` (the system prompt: OWNER_RULES_KEPT).
     const withoutPrompt = (g: string) => {
       const { systemPrompt: _p, ...rest } = JSON.parse(g) as Record<string, unknown>;
       return rest;
