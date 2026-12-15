@@ -252,11 +252,38 @@ if [ -n "$local_ci" ]; then
     fail "local" "$1"
   }
   # in_clone <log> <command…>: runs it in the clone, its output to $local_dir/<log>.log, its exit code in $code.
+  # A step that prints nothing for $quiet_max seconds is hung (a test's child that never exits keeps node --test
+  # waiting for its file forever): it is killed with everything under it, and the release fails. Every test has
+  # at most 10 minutes, so 20 minutes of silence is never a slow run.
+  quiet_max=${FUSHI_RELEASE_QUIET_MAX:-1200}
+  kill_tree() {
+    local c
+    for c in $(pgrep -P "$1" || true); do kill_tree "$c"; done
+    kill -KILL "$1" 2>/dev/null || true
+  }
   in_clone() {
-    local log=$local_dir/$1.log
+    local name=$1 log=$local_dir/$1.log pid size last="" quiet=0
     shift
     code=0
-    (cd "$clone" && "$@") >"$log" 2>&1 || code=$?
+    (cd "$clone" && "$@") >"$log" 2>&1 &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+      sleep 1
+      size=$(wc -c <"$log" 2>/dev/null || echo 0)
+      if [ "$size" != "$last" ]; then
+        last=$size
+        quiet=0
+      else
+        quiet=$((quiet + 1))
+      fi
+      if [ "$quiet" -ge "$quiet_max" ]; then
+        kill_tree "$pid"
+        wait "$pid" 2>/dev/null || true
+        tail -n 20 "$log" >&2
+        local_fail "$name printed nothing for ${quiet_max}s, so it's hung: killed it and everything under it"
+      fi
+    done
+    wait "$pid" || code=$?
   }
   # tally <log> <kind>: the counts node --test printed last in $local_dir/<log>.log, into n_tests, n_pass,
   # n_fail, n_cancelled, n_skipped and n_todo, and n_files: the files none of whose tests match a

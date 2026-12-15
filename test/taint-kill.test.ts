@@ -210,6 +210,7 @@ async function realSession(end: (h: ReturnType<typeof harness>, sid: string) => 
   // known, before the CLI's first request.
   const calls: ScriptedCall[] = [];
   const api = await scriptedApi(calls);
+  let live: ReturnType<typeof harness> | undefined;
   try {
     const h = harness({
       home: join(home, "home"),
@@ -225,6 +226,7 @@ async function realSession(end: (h: ReturnType<typeof harness>, sid: string) => 
         },
       },
     });
+    live = h;
     h.mgr.deliver("e1", dm("run them"));
     const sid = h.mgr.sessionOf("e1")?.sessionId as string;
     const tmp = bashTmpdir(h.paths, join(h.paths.sessionsDir, sid, "tmp"));
@@ -262,6 +264,9 @@ async function realSession(end: (h: ReturnType<typeof harness>, sid: string) => 
     await until(() => pids.every((p) => !alive(p)), 10_000).catch(() => {});
     return pids;
   } finally {
+    // Whatever happened above (a failure, the test's timeout), the CLI and its commands end here: a CLI left
+    // running keeps this file's process, and so the whole test run, waiting forever.
+    await live?.mgr.shutdown(new Date(Date.now() + 10_000)).catch(() => {});
     api.server.close();
   }
 }

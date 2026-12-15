@@ -39,6 +39,8 @@ const NODE_VERSION = process.versions.node;
 const FAKE_PNPM = `#!/bin/bash
 echo "$*" >> "$FAKE_STATE/log"
 out() {
+  # A hung step: its output, then a child that never ends (a test's CLI that never exits).
+  if [ -e "$FAKE_STATE/$1-hang" ]; then cat "$FAKE_STATE/$1.log" 2>/dev/null; sleep 7317 & wait; fi
   echo "$PWD $(git rev-parse HEAD 2>/dev/null) $(git status --porcelain 2>/dev/null | wc -l | tr -d ' ') $([ -e leak.txt ] && echo leak || echo -) \${FUSHI_TEST_SHARD:--} \${FUSHI_LIVE_LAUNCHD:--} \${FUSHI_PRIVATE_VOCAB_FILE:--}" >> "$FAKE_STATE/where"
   cat "$FAKE_STATE/$1.log" 2>/dev/null
   exit "$(cat "$FAKE_STATE/$1-exit" 2>/dev/null || echo 0)"
@@ -1631,6 +1633,26 @@ describe("tools/release.sh", { concurrency: 8 }, () => {
         assert.doesNotMatch(s.ran(), /test:files/, `${what}: nothing run again`);
       }),
     );
+  });
+
+  it("--local: a step that prints nothing for FUSHI_RELEASE_QUIET_MAX seconds is hung: it and everything under it is killed, and the release fails", {
+    timeout: TEST_MS,
+  }, async (t) => {
+    const s = await setup(t, { squash: true, local: true });
+    writeFileSync(join(s.state, "test.log"), "✔ test/a.test.ts (1.5ms)\n");
+    writeFileSync(join(s.state, "test-hang"), "");
+    const r = await s.releaseLocal("0.1.0", { more: { FUSHI_RELEASE_QUIET_MAX: "3" } });
+    assert.notEqual(r.code, 0, r.out);
+    assert.match(
+      r.err,
+      /release: FAILED at local: test printed nothing for 3s, so it's hung: killed it and everything under it/,
+    );
+    const left = await spawnProcess(["/usr/bin/pgrep", "-f", "^sleep 7317$"], {
+      env: { kind: "allowlist" },
+      secrets: new Map(),
+      timeoutMs: 5_000,
+    });
+    assert.equal(left.stdout.text.trim(), "", "the hung step's child is gone");
   });
 
   it("--local runs the files of a failed or cancelled test again, once, alone, and goes on when they pass, recording them", {
