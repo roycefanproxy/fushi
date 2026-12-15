@@ -3,7 +3,7 @@
 // its read commit (tracked files only, refreshed when the commit moves), the runner's note and the session's
 // tool schema.
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -25,12 +25,11 @@ import {
   runTool,
   ToolSpec,
 } from "../src/core/manifests/index.ts";
-import { realSourceGit } from "../src/core/packs/index.ts";
-import { openRegistry } from "../src/core/registry/index.ts";
 import { buildFushiServer, type FushiToolsOptions } from "../src/core/sessions/tools.ts";
-import { git, TempRepo } from "./support/gitrepo.ts";
+import { type FakeRepo, FakeSourceGit } from "./support/fake-source-git.ts";
+import { fakeSpawn } from "./support/fake-spawn.ts";
 import { HOMES } from "./support/homes.ts";
-import { audits } from "./support/registry.ts";
+import { audits, migratedRegistry } from "./support/registry.ts";
 import { passSandbox } from "./support/runner-sandbox.ts";
 
 const VALUES = ["region-a", "region-b", "region-c"];
@@ -401,15 +400,13 @@ describe("resolving at call time", () => {
   });
 });
 
-// ---- The alias index, over a real repo ----
+// ---- The alias index, over an in-memory SourceGit ----
 
-const gitPort = realSourceGit({ secrets: () => new Map(), readOnly: true });
-
-async function pushed(r: TempRepo, commit: string): Promise<void> {
-  await git(["update-ref", "refs/remotes/origin/main", commit], r.dir);
+function pushed(r: FakeRepo, commit: string): void {
+  r.updateRef("refs/remotes/origin/main", commit);
 }
 
-function repoOf(r: TempRepo): ResolvedRepo {
+function repoOf(r: FakeRepo): ResolvedRepo {
   const entry = RepoEntry.parse({
     id: "acme_app",
     gitDir: r.gitDir,
@@ -421,12 +418,13 @@ function repoOf(r: TempRepo): ResolvedRepo {
 }
 
 async function world(o: { files?: Record<string, string>; ttl?: number; tools?: ToolSpec[] } = {}) {
-  const repo = await TempRepo.create("fushi-aliases-");
-  await pushed(repo, await repo.commit(o.files ?? { [MAPPING]: MAPPING_YAML }));
+  const sgit = new FakeSourceGit();
+  const repo = sgit.createRepo("aliases");
+  pushed(repo, repo.commit(o.files ?? { [MAPPING]: MAPPING_YAML }));
   const repos: ResolvedRepo[] = [repoOf(repo)];
   const told: string[] = [];
   const index = new AliasIndex({
-    git: gitPort,
+    git: sgit,
     repos: () => repos,
     tools: () => o.tools ?? [toolOf()],
     notify: (l) => told.push(l),
@@ -437,7 +435,7 @@ async function world(o: { files?: Record<string, string>; ttl?: number; tools?: 
     const b = buildCall(toolOf(), { region: v }, { repos: REPOS, now: NOW, aliases: index });
     return b.ok ? (b.args.region as string) : `refused: ${b.reason}`;
   };
-  return { repo, repos, told, index, resolve };
+  return { sgit, repo, repos, told, index, resolve };
 }
 
 describe("the alias index (§4c)", () => {
@@ -460,15 +458,17 @@ describe("the alias index (§4c)", () => {
 
   it("uses tracked files only, never the working tree", async () => {
     const w = await world();
-    w.repo.write({ [MAPPING]: MAPPING_YAML.replace("zone-a1", "zone-a9") });
-    writeFileSync(join(w.repo.dir, "mapping", "untracked.yaml"), "x: 1\n");
+    w.repo.write({
+      [MAPPING]: MAPPING_YAML.replace("zone-a1", "zone-a9"),
+      "mapping/untracked.yaml": "x: 1\n",
+    });
     assert.equal(await w.resolve("zone-a1"), "region-a");
     assert.match(await w.resolve("zone-a9"), /is neither/);
     // A file that exists only in the working tree isn't read either.
     const u = await world({
       tools: [toolOf({ aliases: aliasesOf({ from: { repo: "acme_app", path: "mapping/untracked.yaml" } }) })],
     });
-    writeFileSync(join(u.repo.dir, "mapping", "untracked.yaml"), MAPPING_YAML);
+    u.repo.write({ "mapping/untracked.yaml": MAPPING_YAML });
     await u.index.refresh();
     const t = u.index.table(argOf({ from: { repo: "acme_app", path: "mapping/untracked.yaml" } }));
     assert.ok("unavailable" in t && /isn't a file/.test(t.unavailable));
@@ -536,9 +536,9 @@ describe("the alias index (§4c)", () => {
     const registry = join(mkdtempSync(join(tmpdir(), "fushi-aliases-once-")), "r.sqlite");
     // One fushid start: a fresh index on the same registry, refreshed as the daemon's start tick does.
     const start = async () => {
-      const db = openRegistry(registry);
+      const db = migratedRegistry(registry);
       const index = new AliasIndex({
-        git: gitPort,
+        git: w.sgit,
         repos: () => w.repos,
         tools: () => [toolOf()],
         notify: (l) => w.told.push(l),
@@ -582,7 +582,7 @@ describe("the alias index (§4c)", () => {
     const logs: string[] = [];
     const tools = [skipping(["staging", "qa"])];
     const index = new AliasIndex({
-      git: gitPort,
+      git: w.sgit,
       repos: () => w.repos,
       tools: () => tools,
       notify: (l) => w.told.push(l),
@@ -610,9 +610,9 @@ describe("the alias index (§4c)", () => {
     const w = await world({ files: { "README.md": "x\n" } });
     const registry = join(mkdtempSync(join(tmpdir(), "fushi-aliases-once-")), "r.sqlite");
     const restart = async () => {
-      const db = openRegistry(registry);
+      const db = migratedRegistry(registry);
       await new AliasIndex({
-        git: gitPort,
+        git: w.sgit,
         repos: () => w.repos,
         tools: () => [toolOf()],
         notify: (l) => w.told.push(l),
@@ -640,7 +640,7 @@ describe("the runner and the session's schema", () => {
   const OPEN = passSandbox();
 
   it("refreshes before the call, runs the canonical value and notes the alias", async () => {
-    const db = openRegistry(join(mkdtempSync(join(tmpdir(), "fushi-aliases-db-")), "r.sqlite"));
+    const db = migratedRegistry(join(mkdtempSync(join(tmpdir(), "fushi-aliases-db-")), "r.sqlite"));
     let refreshed = 0;
     const lookup = lookupOf(parsedMapping());
     const aliases: ArgAliases = {
@@ -657,6 +657,7 @@ describe("the runner and the session's schema", () => {
       audit: new AuditLog(db),
       actor: "session:test",
       sandbox: OPEN,
+      spawn: fakeSpawn(({ argv }) => ({ stdout: `${argv.slice(1).join(" ")}\n` })),
       aliases,
     };
     const r = await runTool(toolOf(), { region: "zone-a2" }, opts);

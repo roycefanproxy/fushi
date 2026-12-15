@@ -7,14 +7,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { loadConfig, resolvePaths } from "../src/core/config/load.ts";
-import { openRegistry } from "../src/core/registry/index.ts";
+import type { SourceGit } from "../src/core/packs/git.ts";
 import { compose } from "../src/daemon/compose.ts";
 import { BUILT_IN } from "../src/daemon/modules.ts";
 import { daemonNotices } from "../src/daemon/notices.ts";
-import { git, TempRepo } from "./support/gitrepo.ts";
+import { settle } from "./support/clock.ts";
+import { FakeSourceGit } from "./support/fake-source-git.ts";
 import { LARK_ADAPTERS } from "./support/modules.ts";
 import { acmeFiles, writePack } from "./support/packs.ts";
-import { auditCount, audits } from "./support/registry.ts";
+import { auditCount, audits, migratedRegistry } from "./support/registry.ts";
 
 const ACL = [
   "owner: { id: 'lark:owner', tenantId: 'lark:t1' }",
@@ -25,7 +26,13 @@ const ACL = [
 function build(
   packs: string,
   edit: (f: Record<string, string>) => void = () => {},
-  o: { config?: string; log?: (line: string) => void; root?: string; repos?: string } = {},
+  o: {
+    config?: string;
+    log?: (line: string) => void;
+    root?: string;
+    repos?: string;
+    sourceGit?: SourceGit;
+  } = {},
 ) {
   // A given `root` is the next start of the same fushid: its registry and files as they were.
   const root = o.root ?? mkdtempSync(join(tmpdir(), "fushi-pd-"));
@@ -37,7 +44,7 @@ function build(
   const files = acmeFiles();
   edit(files);
   writePack(join(root, "packs"), "acme", files);
-  const db = openRegistry(paths.registryFile);
+  const db = migratedRegistry(paths.registryFile);
   const fushid = compose({
     modules: BUILT_IN,
     paths,
@@ -46,6 +53,8 @@ function build(
     notices: daemonNotices(),
     startedAt: new Date(),
     log: o.log ?? (() => {}),
+    killGroup: () => true,
+    ...(o.sourceGit ? { sourceGit: o.sourceGit } : {}),
   });
   const notices = () =>
     (
@@ -62,7 +71,7 @@ function build(
 describe("fushid loads its packs at start", () => {
   it("status reports them, skills are linked, the owner is told, the audit has the hash", async () => {
     const b = build("[git, knowledge, acme]");
-    await new Promise((r) => setTimeout(r, 50));
+    await settle();
     const st = b.fushid.console.status();
     assert.deepEqual(
       st.packs?.map((p) => [p.name, p.tools, p.skills, p.docs, p.alertSources]),
@@ -92,7 +101,7 @@ describe("fushid loads its packs at start", () => {
     const b = build("[git, knowledge, acme]", (f) => {
       f["pack.yaml"] = "name: acme\nversion: nope\ndescription: x\n";
     });
-    await new Promise((r) => setTimeout(r, 50));
+    await settle();
     const st = b.fushid.console.status();
     assert.deepEqual(
       st.packs?.map((p) => p.name),
@@ -120,7 +129,7 @@ describe("fushid loads its packs at start", () => {
 
   it("11: packs reload live: a broken pack is refused, fixed it loads again, the list is read again; no restart", async () => {
     const b = build("[git, knowledge, acme]");
-    await new Promise((r) => setTimeout(r, 50));
+    await settle();
     const dir = join(b.paths.home, "packs", "acme");
     const good = readFileSync(join(dir, "pack.yaml"), "utf8");
     writeFileSync(join(dir, "pack.yaml"), "name: acme\nversion: nope\ndescription: x\n");
@@ -129,7 +138,7 @@ describe("fushid loads its packs at start", () => {
       b.fushid.console.status().packs?.map((p) => p.name),
       ["git", "knowledge"],
     );
-    await new Promise((r) => setTimeout(r, 50));
+    await settle();
     const refused = b.notices().find((t) => t.startsWith("Packs reloaded."));
     assert.match(refused ?? "", /Pack acme not loaded: .*it loads by itself\./);
     assert.doesNotMatch(b.notices().join("\n"), /restart/);
@@ -163,7 +172,7 @@ describe("old names load as the new ones, said once", () => {
       },
       { config: "sessions:\n  companyHosts: [corp.example]\n", log: (l) => lines.push(l) },
     );
-    await new Promise((r) => setTimeout(r, 50));
+    await settle();
     const st = b.fushid.console.status();
     assert.deepEqual(st.packsRefused, []);
     assert.deepEqual(st.configRenamed, [{ old: "sessions.companyHosts", now: "sessions.internalHosts" }]);
@@ -192,7 +201,7 @@ describe("old names load as the new ones, said once", () => {
       config: "sessions:\n  internalHosts: [corp.example]\n",
       log: (l) => lines.push(l),
     });
-    await new Promise((r) => setTimeout(r, 50));
+    await settle();
     assert.equal(b.fushid.console.status().configRenamed, undefined);
     assert.deepEqual(
       lines.filter((l) => /old name/.test(l)),
@@ -205,7 +214,7 @@ describe("old names load as the new ones, said once", () => {
 describe("sessions.taint against the loaded packs (safeguards §4)", () => {
   const taintConfig = (lines: string[]) =>
     ["sessions:", "  taint:", "    tools:", ...lines.map((l) => `      ${l}`)].join("\n");
-  const tick = () => new Promise((r) => setTimeout(r, 50));
+  const tick = () => settle();
   const taintDms = (b: ReturnType<typeof build>) =>
     b.notices().filter((t) => t.startsWith("config.yaml `sessions.taint`: some overrides don't apply"));
   const toolsFile = (b: ReturnType<typeof build>) =>
@@ -337,7 +346,7 @@ function lstatOrUndefined(p: string) {
 }
 
 describe("the packs' start report is told once per distinct content, across restarts", () => {
-  const tick = () => new Promise((r) => setTimeout(r, 50));
+  const tick = () => settle();
   const reports = (b: ReturnType<typeof build>) => b.notices().filter((t) => /^Packs (re)?loaded/.test(t));
   // One fushid start on `root` (a fresh one without it): the report DMs it sent and the lines it logged.
   const start = async (
@@ -472,14 +481,15 @@ describe("the packs' start report is told once per distinct content, across rest
 });
 
 describe("standing problems are told once per content, across restarts", () => {
-  const tick = () => new Promise((r) => setTimeout(r, 50));
+  const tick = () => settle();
   const until = async (ok: () => boolean) => {
     for (let i = 0; i < 100 && !ok(); i++) await tick();
   };
 
   it("an alias mapping's warning: logged at each start, one DM over two starts", async () => {
     // The warning's rules (a commit move, a changed text, a clean read, a stale skip): arg-aliases.test.ts.
-    const repo = await TempRepo.create("fushi-pd-aliases-");
+    const sgit = new FakeSourceGit();
+    const repo = sgit.createRepo("aliases", join(mkdtempSync(join(tmpdir(), "fushi-pd-aliases-")), "repo"));
     const mapping = [
       "areas:",
       "  - id: region-a",
@@ -488,14 +498,8 @@ describe("standing problems are told once per content, across restarts", () => {
       "    zones: [zone-z1]",
       "",
     ];
-    await git(
-      [
-        "update-ref",
-        "refs/remotes/origin/main",
-        await repo.commit({ "mapping/zones.yaml": mapping.join("\n") }),
-      ],
-      repo.dir,
-    );
+    repo.updateRef("refs/remotes/origin/main", repo.commit({ "mapping/zones.yaml": mapping.join("\n") }));
+    repo.materializeStub("main");
     const repos = [
       "repos:",
       `  - { id: acme_app, gitDir: '${repo.gitDir}', defaultBranch: main, worktreeDir: '${join(repo.dir, ".wt")}', allow: read }`,
@@ -530,6 +534,7 @@ describe("standing problems are told once per content, across restarts", () => {
       const lines: string[] = [];
       const b = build("[git, knowledge, acme]", aliased, {
         repos,
+        sourceGit: sgit,
         log: (l) => lines.push(l),
         ...(root ? { root } : {}),
       });

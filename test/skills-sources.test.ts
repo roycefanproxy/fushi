@@ -22,7 +22,7 @@ import { PersonaConfig } from "../src/core/config/schema.ts";
 import { buildCall } from "../src/core/manifests/build.ts";
 import { taintHash } from "../src/core/manifests/hash.ts";
 import { parseToolsYaml } from "../src/core/manifests/schema.ts";
-import { realSourceGit } from "../src/core/packs/git.ts";
+import { realSourceGit, type SourceGit } from "../src/core/packs/git.ts";
 import { type LoadPacksOptions, loadPacks } from "../src/core/packs/load.ts";
 import { LockFile, LockSource, readLock, skillsFor, writePin } from "../src/core/packs/lock.ts";
 import { compareLoaded, SkillSets } from "../src/core/packs/skillsets.ts";
@@ -41,13 +41,14 @@ import {
 import { skillsLines, skillsStatus } from "../src/core/packs/status.ts";
 import { taintReport, toolTaint } from "../src/core/packs/taint.ts";
 import { SkillSources } from "../src/core/packs/updates.ts";
-import { type Db, offers, openRegistry } from "../src/core/registry/index.ts";
+import { type Db, offers } from "../src/core/registry/index.ts";
+import { type FakeRepo, FakeSourceGit } from "./support/fake-source-git.ts";
 import { skill, TempRepo, git as tgit } from "./support/gitrepo.ts";
 import { BUNDLED, IDENTIFIERS, writePack } from "./support/packs.ts";
-import { auditCount, audits } from "./support/registry.ts";
+import { auditCount, audits, migratedRegistry } from "./support/registry.ts";
 import { fakeOwnerDm } from "./support/sessions-world.ts";
 
-const sgit = realSourceGit({ secrets: () => new Map() });
+const realSgit = realSourceGit({ secrets: () => new Map() });
 
 function home() {
   const root = mkdtempSync(join(tmpdir(), "fushi-skills-"));
@@ -56,26 +57,42 @@ function home() {
   return { root, sourcesDir, lockFile: join(root, "lock.yaml") };
 }
 
-/** The team skills source: nested skills, a shared lib the scripts walk up to, a duplicate name. */
-async function teamRepo(): Promise<{ repo: TempRepo; c1: string }> {
+const TEAM_FILES = () => ({
+  "skills/alpha/SKILL.md": skill("alpha"),
+  "skills/alpha/scripts/run.py": { exec: "import lib\nprint('[]')\n" },
+  "skills/alpha/shared": { link: "../../lib" },
+  "skills/plugins/oncall/skills/beta/SKILL.md": skill("beta"),
+  "skills/dup/SKILL.md": skill("dup"),
+  "other/dup/SKILL.md": skill("dup"),
+  "lib/__init__.py": "x = 1\n",
+  ".hidden/gamma/SKILL.md": skill("gamma"),
+});
+
+/** The team skills source on a real temp git repo (for the keep-real git object tests). */
+async function realTeamRepo(): Promise<{ repo: TempRepo; c1: string }> {
   const repo = await TempRepo.create();
-  const c1 = await repo.commit({
-    "skills/alpha/SKILL.md": skill("alpha"),
-    "skills/alpha/scripts/run.py": { exec: "import lib\nprint('[]')\n" },
-    "skills/alpha/shared": { link: "../../lib" },
-    "skills/plugins/oncall/skills/beta/SKILL.md": skill("beta"),
-    "skills/dup/SKILL.md": skill("dup"),
-    "other/dup/SKILL.md": skill("dup"),
-    "lib/__init__.py": "x = 1\n",
-    ".hidden/gamma/SKILL.md": skill("gamma"),
-  });
+  const c1 = await repo.commit(TEAM_FILES());
   return { repo, c1 };
 }
 
-async function snapshotOf(h: ReturnType<typeof home>, repo: TempRepo, commit: string, id = "team") {
-  await sgit.fetch(mirrorDir(h.sourcesDir, id), repo.dir, "main");
+/** The team skills source in memory (no git subprocesses). */
+function fakeTeamRepo(): { sgit: FakeSourceGit; repo: FakeRepo; c1: string } {
+  const sgit = new FakeSourceGit();
+  const repo = sgit.createRepo("team");
+  const c1 = repo.commit(TEAM_FILES());
+  return { sgit, repo, c1 };
+}
+
+async function snapshotOf(
+  h: ReturnType<typeof home>,
+  repo: Pick<TempRepo, "dir">,
+  commit: string,
+  id = "team",
+  git: SourceGit = realSgit,
+) {
+  await git.fetch(mirrorDir(h.sourcesDir, id), repo.dir, "main");
   return materialise({
-    git: sgit,
+    git,
     gitDir: mirrorDir(h.sourcesDir, id),
     dir: sourceSnapshotDir(h.sourcesDir, id, commit),
     id,
@@ -87,7 +104,7 @@ async function snapshotOf(h: ReturnType<typeof home>, repo: TempRepo, commit: st
 describe("skills and packs 2: snapshots from git objects", () => {
   it("writes the whole subtree at the commit, never the working tree; read-only; verifiable", async () => {
     const h = home();
-    const { repo, c1 } = await teamRepo();
+    const { repo, c1 } = await realTeamRepo();
     repo.write({ "skills/alpha/SKILL.md": "uncommitted edit\n", "skills/new/SKILL.md": skill("new") });
     const info = await snapshotOf(h, repo, c1);
     assert.equal(info.dir, join(h.sourcesDir, `team@${c1}`));
@@ -149,8 +166,9 @@ describe("skills and packs 2: snapshots from git objects", () => {
 describe("skills and packs 5: a repo's skills and instructions at the base commit", () => {
   it("snapshots the repo's skillsDir and its root CLAUDE.md / AGENTS.md (a link read once)", async () => {
     const h = home();
-    const repo = await TempRepo.create();
-    const base = await repo.commit({
+    const sgit = new FakeSourceGit();
+    const repo = sgit.createRepo("web");
+    const base = repo.commit({
       "skills/lint/SKILL.md": skill("lint"),
       "skills/test/SKILL.md": skill("test"),
       "AGENTS.md": "Run make test.\n",
@@ -271,8 +289,8 @@ describe("skills and packs 3: the lock", () => {
 describe("skills and packs 4: each session's explicit skill set", () => {
   it("owner: the lock's pack and source skills, qualified; what isn't there is reported, never added", async () => {
     const h = home();
-    const { repo, c1 } = await teamRepo();
-    const info = await snapshotOf(h, repo, c1);
+    const { sgit, repo, c1 } = fakeTeamRepo();
+    const info = await snapshotOf(h, repo, c1, "team", sgit);
     const persona = join(h.root, "persona-skills");
     mkdirSync(join(persona, "hand-copied"), { recursive: true });
     const sets = new SkillSets({
@@ -326,8 +344,8 @@ describe("skills and packs 6: {source:<id>} in tool manifests", () => {
 `;
   async function setup(command: string) {
     const h = home();
-    const { repo, c1 } = await teamRepo();
-    const info = await snapshotOf(h, repo, c1);
+    const { sgit, repo, c1 } = fakeTeamRepo();
+    const info = await snapshotOf(h, repo, c1, "team", sgit);
     const packs = join(h.root, "packs");
     writePack(packs, "acme", {
       "pack.yaml": "name: acme\nversion: 1.0.0\ndescription: In-house.\n",
@@ -343,7 +361,7 @@ describe("skills and packs 6: {source:<id>} in tool manifests", () => {
       identifiers: IDENTIFIERS,
       sources: { dir: h.sourcesDir, resolve: (id) => (id === "team" ? info : undefined) },
     };
-    return { h, info, c1, o, repo };
+    return { h, sgit, info, c1, o, repo };
   }
 
   it("resolves to the pinned snapshot's file, run by an interpreter; records the script", async () => {
@@ -364,14 +382,16 @@ describe("skills and packs 6: {source:<id>} in tool manifests", () => {
   });
 
   it("a new pinned commit changes the tool's manifest hash, so a `clean` pin (sessions.taint) stops applying", async () => {
-    const { h, o, repo } = await setup('[python3, -I, "{source:team}/skills/alpha/scripts/run.py", --json]');
+    const { h, sgit, o, repo } = await setup(
+      '[python3, -I, "{source:team}/skills/alpha/scripts/run.py", --json]',
+    );
     const before = loadPacks(o);
     const hash1 = taintHash(before.tools[0] as never);
     const pin = { "acme/run_alpha": { mode: "clean" as const, hash: hash1 } };
     assert.equal(toolTaint(pin, "acme", before.tools[0] as never, "owner")?.mode, "clean");
     // The source moves on and the lock pins its new commit: same tools.yaml, a new resolved path.
-    const c2 = await repo.commit({ "skills/alpha/scripts/run.py": { exec: "import lib\nprint('[1]')\n" } });
-    const info2 = await snapshotOf(h, repo, c2);
+    const c2 = repo.commit({ "skills/alpha/scripts/run.py": { exec: "import lib\nprint('[1]')\n" } });
+    const info2 = await snapshotOf(h, repo, c2, "team", sgit);
     const after = loadPacks({ ...o, sources: { dir: h.sourcesDir, resolve: () => info2 } });
     assert.deepEqual(after.refused, []);
     const hash2 = taintHash(after.tools[0] as never);
@@ -427,9 +447,9 @@ describe("skills and packs 6: {source:<id>} in tool manifests", () => {
 describe("skills and packs 9: updates, Pin, Not now and rollback", () => {
   async function setup(validate: () => string[] = () => []) {
     const h = home();
-    const { repo, c1 } = await teamRepo();
+    const { sgit, repo, c1 } = fakeTeamRepo();
     writeFileSync(h.lockFile, `sources:\n  team: {commit: ${c1}}\nskills:\n  owner: [team:alpha]\n`);
-    const db: Db = openRegistry(join(h.root, "registry", "fushi.sqlite"));
+    const db: Db = migratedRegistry(join(h.root, "registry", "fushi.sqlite"));
     const audit = new AuditLog(db, { secretValues: () => [] });
     const lock = new LockSource({ file: h.lockFile });
     const fake = fakeOwnerDm({ cardIds: "lark:om_", sendId: "lark:om_x" });
@@ -575,11 +595,11 @@ describe("skills and packs 9: updates, Pin, Not now and rollback", () => {
 describe("skills and packs: the source git", () => {
   it("fetches only the followed branch into fushid's own mirror", async () => {
     const h = home();
-    const { repo, c1 } = await teamRepo();
+    const { repo, c1 } = await realTeamRepo();
     await tgit(["checkout", "--quiet", "-b", "side"], repo.dir);
     await repo.commit({ "side.txt": "x" });
-    const head = await sgit.fetch(mirrorDir(h.sourcesDir, "team"), repo.dir, "main");
+    const head = await realSgit.fetch(mirrorDir(h.sourcesDir, "team"), repo.dir, "main");
     assert.equal(head, c1);
-    assert.equal(await sgit.resolve(mirrorDir(h.sourcesDir, "team"), "refs/heads/side"), undefined);
+    assert.equal(await realSgit.resolve(mirrorDir(h.sourcesDir, "team"), "refs/heads/side"), undefined);
   });
 });

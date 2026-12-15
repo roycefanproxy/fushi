@@ -100,6 +100,7 @@ import {
   SkillSets,
   SkillSources,
   type SnapshotInfo,
+  type SourceGit,
   showLines,
   skillsConsole,
   skillsLines,
@@ -231,6 +232,10 @@ export interface ComposeOptions {
   slot?: { root: string; via?: "next" | "current"; confirmMs?: number; giveUpMs?: number };
   /** Tests only: a fake GitHub's origins for upgrades, in place of api.github.com and codeload.github.com. */
   github?: GitHubPlace;
+  /** Tests only: an in-memory SourceGit for knowledge reads and skill sources, in place of real git. */
+  sourceGit?: SourceGit;
+  /** Tests only: stand-in for `SessionManagerOptions.killGroup` (skips the start's OS process-table sweep). */
+  killGroup?: (pgid: number) => boolean;
   /** What opening the registry did (a backup, a newer registry run on): audited at start. */
   opened?: readonly OpenEvent[];
   /** T16: capture the owner's login-shell environment for sessions (fushid only; tests leave it off). */
@@ -1600,7 +1605,7 @@ function sessionsAndRouting(
   // and the scheduler read them), skills (linked into the persona's skills folder), policy and docs.
   // Knowledge read from registered repos (knowledge.md §2.8): tracked files at each repo's read commit,
   // through git's read hardening and no transport.
-  const knowledgeGit = realSourceGit({ secrets: () => lifecycle.secrets, readOnly: true });
+  const knowledgeGit = b.sourceGit ?? realSourceGit({ secrets: () => lifecycle.secrets, readOnly: true });
   const packs = installedPacks(b, ownerDm, {
     repos: () => repos.current(),
     git: knowledgeGit,
@@ -1630,7 +1635,7 @@ function sessionsAndRouting(
     log,
   });
   // Skills and packs: the sources' mirrors and pinned snapshots, the daily check and its DM cards, pins.
-  const sourceGit = realSourceGit({ secrets: () => lifecycle.secrets });
+  const sourceGit = b.sourceGit ?? realSourceGit({ secrets: () => lifecycle.secrets });
   const skillSources = new SkillSources({
     db,
     audit,
@@ -2317,6 +2322,7 @@ function sessionsAndRouting(
   });
   const sessions = new SessionManager({
     ...(b.now ? { now: b.now } : {}),
+    ...(b.killGroup ? { killGroup: b.killGroup } : {}),
     // Owner decision 2026-12-15: a conversation resuming on another release is told so; an owner session
     // knowing none of the owner's links takes them from the owner's typed messages stored for its chat.
     ...(b.version ? { version: b.version } : {}),

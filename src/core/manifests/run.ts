@@ -32,7 +32,7 @@ import { resolvePaths } from "../config/load.ts";
 import { type HostReachability, NETWORK_FAILURE, unreachableHint } from "../network/reachability.ts";
 import { SNAPSHOT_NAME_SBPL } from "../packs/sources.ts";
 import { hardenGit } from "../process/git-safe.ts";
-import { type CapturedStream, type SpawnResult, spawnProcess } from "../process/spawn.ts";
+import { type CapturedStream, type SpawnOptions, type SpawnResult, spawnProcess } from "../process/spawn.ts";
 import { childEnvDrops, type Secrets } from "../secrets/file.ts";
 import { pathForms } from "../sessions/fspaths.ts";
 import { secretReadDenies } from "../sessions/profiles.ts";
@@ -159,6 +159,8 @@ export interface RunOptions {
    * from `rawArgs`: a diagnosis's re-run of the same call. Its tool must be `tool`.
    */
   built?: BuiltCall;
+  /** Tests only: replaces the child process spawn while keeping validation, sandbox prep, env and shaping real. */
+  spawn?: (argv: readonly string[], options: SpawnOptions) => Promise<SpawnResult>;
 }
 
 /** What fushid saw of one call, apart from the tool's own output (`RunOptions.signals`). */
@@ -694,7 +696,7 @@ async function attempt(
   let run: SpawnResult | undefined;
   let startError: string | undefined;
   try {
-    run = await spawnProcess(prepared.argv, {
+    run = await (options.spawn ?? spawnProcess)(prepared.argv, {
       env: { kind: "allowlist", extra: call.env },
       // The pack's fixed values first: the runner's own (git's, the proxy's, TMPDIR) always win.
       set: { ...call.setEnv, ...runnerEnv },
@@ -847,6 +849,8 @@ export interface ProbeOptions extends Homes {
   baseEnv?: NodeJS.ProcessEnv;
   killGraceMs?: number;
   signal?: AbortSignal;
+  /** Tests only: replaces the child process spawn while keeping sandbox prep and env real. */
+  spawn?: (argv: readonly string[], options: SpawnOptions) => Promise<SpawnResult>;
 }
 
 /**
@@ -884,7 +888,7 @@ export async function runProbe(
     }
     if ("refused" in prepared) return prepared;
     try {
-      const ran = await spawnProcess(prepared.argv, {
+      const ran = await (o.spawn ?? spawnProcess)(prepared.argv, {
         env: { kind: "allowlist", extra: [...(o.env ?? [])] },
         set: { ...(o.set ?? {}), ...prepared.env, TMPDIR: s.tmp },
         secrets: o.secrets,
