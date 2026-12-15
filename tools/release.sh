@@ -108,6 +108,7 @@ done
 [ -n "$version_arg" ] || usage
 
 here=$(cd "$(dirname "$0")/.." && pwd)
+lib="$here/tools/release-lib.ts"
 repo=${FUSHI_RELEASE_REPO:-$here}
 branch=${FUSHI_RELEASE_BRANCH:-main}
 pick() { for c in "$@"; do if [ -x "$c" ]; then echo "$c"; return; fi; done; command -v "$(basename "$1")" || true; }
@@ -150,37 +151,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-# 0 when version $1 is above version $2 (both X.Y.Z).
-above() {
-  local a b i
-  IFS=. read -r -a a <<<"$1"
-  IFS=. read -r -a b <<<"$2"
-  for i in 0 1 2; do
-    if ((10#${a[i]} > 10#${b[i]})); then return 0; fi
-    if ((10#${a[i]} < 10#${b[i]})); then return 1; fi
-  done
-  return 1
-}
-
 # 1. The version.
-version=${version_arg#v}
-[[ $version =~ $semver ]] || fail "version" "$version_arg isn't semver X.Y.Z"
-tag="v$version"
-remote_tags=$(git ls-remote --tags origin 'v*') || fail "version" "can't list the tags on origin"
-remote_tags=$(printf '%s\n' "$remote_tags" | sed -n 's|^[0-9a-f]*[[:space:]]*refs/tags/\([^^]*\)$|\1|p')
-local_tags=$(git tag -l 'v*')
-newest=""
-while read -r t; do
-  [ -n "$t" ] || continue
-  [ "$t" = "$tag" ] && fail "version" "$tag already exists"
-  v=${t#v}
-  [[ $v =~ $semver ]] || continue
-  if [ -z "$newest" ] || above "$v" "${newest#v}"; then newest=$t; fi
-done < <(printf '%s\n%s\n' "$local_tags" "$remote_tags" | sort -u)
-if [ -n "$newest" ] && ! above "$version" "${newest#v}"; then
-  fail "version" "$tag isn't above the newest tag $newest"
-fi
+git ls-remote --tags origin 'v*' >"$work/remote-tags" || fail "version" "can't list the tags on origin"
+git tag -l 'v*' >"$work/local-tags"
+rc=0
+ver_out=$("$node" "$lib" check-version "$version_arg" "$work/local-tags" "$work/remote-tags") || rc=$?
+[ "$rc" -eq 0 ] || fail "version" "${ver_out:-version check failed}"
+{ IFS= read -r version || true; IFS= read -r tag || true; IFS= read -r newest || true; } <<<"$ver_out"
 
 # 2. The tree.
 cur=$(git symbolic-ref --short -q HEAD || true)
@@ -200,23 +177,6 @@ want=${want#v}
 [ "$node_version" = "$want" ] || fail "node" "node is $node_version, .node-version says $want"
 
 # 4. CI, on the PR that landed as HEAD.
-# Reads gh's JSON on stdin and prints the fields named in $FIELDS (dotted paths, "-" for a missing one) of
-# its first element (an array) or of itself; with $MATCH (a path=value), of the first element that matches;
-# with $ROOT (a dotted path), of what is there instead of the whole answer.
-pickjson() {
-  "$node" -e '
-    let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
-      const at = (o, p) => p.split(".").reduce((v, k) => (v == null ? v : v[k]), o);
-      let v = JSON.parse(s || "null");
-      if (process.env.ROOT) v = at(v, process.env.ROOT);
-      if (Array.isArray(v)) {
-        const [path, want] = (process.env.MATCH || "").split("=");
-        v = process.env.MATCH ? v.find((e) => String(at(e, path)) === want) : v[0];
-      }
-      if (v == null) return console.log("none");
-      console.log(process.env.FIELDS.split(" ").map((f) => { const x = at(v, f); return x == null || x === "" ? "-" : String(x); }).join(" "));
-    });'
-}
 # HEAD is a PR's squash commit (one parent, the base) or, as before squash merges, its merge commit (two:
 # the base, then the PR's head). Either way gh names the PR whose mergeCommit is HEAD.
 not_pr="HEAD ${head:0:12} isn't the commit of a PR merged into $branch: every change reaches main through a PR"
@@ -225,18 +185,10 @@ read -r _ base second extra <<<"$parents"
 [ -n "${base:-}" ] && [ -z "${extra:-}" ] || fail "ci" "$not_pr"
 pr_json=$("$gh" pr list --state merged --base "$branch" --search "$head" --json number,headRefOid,mergeCommit) ||
   fail "ci" "gh pr list failed (is gh logged in?)"
-pr=$(printf '%s' "$pr_json" | MATCH="mergeCommit.oid=$head" FIELDS="number headRefOid" pickjson) ||
-  fail "ci" "can't read gh's answer: $pr_json"
-read -r pr_number pr_headref <<<"$pr"
-[ "$pr_number" != "none" ] || fail "ci" "$not_pr"
-if [ -n "${second:-}" ]; then
-  [ "$pr_headref" = "$second" ] ||
-    fail "ci" "PR #$pr_number's head ${pr_headref:0:12} isn't HEAD's second parent ${second:0:12}: $not_pr"
-  shape="merged commit"
-else
-  shape="squashed commit"
-fi
-pr_head=$pr_headref
+rc=0
+pr_out=$(printf '%s' "$pr_json" | "$node" "$lib" match-pr "$head" "$branch" "$parents") || rc=$?
+[ "$rc" -eq 0 ] || fail "ci" "${pr_out:-match-pr failed}"
+{ IFS= read -r pr_number || true; IFS= read -r pr_head || true; IFS= read -r base || true; IFS= read -r shape || true; } <<<"$pr_out"
 
 # With --local, GitHub Actions can't run (it starts no job), so instead of the PR's CI run this commit is checked
 # here, now, as CI would: in a fresh clone of HEAD (not this checkout, so nothing uncommitted, untracked or
@@ -290,120 +242,44 @@ if [ -n "$local_ci" ]; then
     done
     wait "$pid" || code=$?
   }
-  # tally <log> <kind>: the counts node --test printed last in $local_dir/<log>.log, into n_tests, n_pass,
-  # n_fail, n_cancelled, n_skipped and n_todo, and n_files: the files none of whose tests match a
-  # --test-name-pattern, which it counts as one passing test each ("✔ <file> (…ms)" at the top level). Then
-  # $why: what breaks the rules of the CI job, but a failed or cancelled test (which a re-run may excuse). Every
-  # kind: no todo, the counts add up, more than 0 tests. Kinds mac, rerun-mac and vocab: none skipped too. Kind
-  # mac: more than 0 [mac] tests. Kind test is a shard's, as the check job holds it (skips allowed: the
-  # FUSHI_LIVE_LAUNCHD test, which test:mac runs, say).
-  tally() {
-    local out=$local_dir/$1.log kind=$2 k v
-    why=""
-    for k in tests pass fail cancelled skipped todo; do
-      v=$(sed -n "s/^ℹ $k \([0-9][0-9]*\)$/\1/p" "$out" | tail -n 1)
-      [ -n "$v" ] || { why="has no 'ℹ $k N' line"; return; }
-      printf -v "n_$k" '%s' "$v"
-    done
-    n_files=$(grep -c -E '^✔ [^ ]+\.test\.ts \([0-9.]+ms\)$' "$out" || true)
-    if [ "$n_todo" -ne 0 ]; then
-      why="has $n_todo todo tests, which CI refuses"
-    elif [ $((n_pass + n_fail + n_cancelled + n_skipped)) -ne "$n_tests" ]; then
-      why="has counts that don't add up: $n_pass passed, $n_fail failed, $n_cancelled cancelled, $n_skipped skipped of $n_tests"
-    elif [ "$n_tests" -eq 0 ]; then
-      why="ran no tests"
-    elif [ "$kind" != test ] && [ "$kind" != rerun-test ] && [ "$n_skipped" -ne 0 ]; then
-      grep -E '^ *﹣ ' "$out" >&2 || true
-      why="skipped $n_skipped tests: every one must run here (no 'ℹ skipped 0')"
-    elif [ "$kind" = mac ] && [ $((n_tests - n_files)) -le 0 ]; then
-      why="ran 0 [mac] tests"
-    fi
-  }
-  # The counts as the tag gives them: "test P/T[, S skipped]", or "mac P/T" of the [mac] tests alone.
-  tallied() {
-    if [[ $1 == *mac ]]; then
-      echo "mac $((n_pass - n_files))/$((n_tests - n_files))"
-    elif [ "$n_skipped" -eq 0 ]; then
-      echo "test $n_pass/$n_tests"
-    else
-      echo "test $n_pass/$n_tests, $n_skipped skipped"
-    fi
-  }
-  # The test files of the failed and cancelled tests, from the list node --test ends with ("test at
-  # <file>:L:C"), one a line; "?<where>" for a place that isn't one of the clone's test files (a test shared from
-  # test/support/, which node places there: there's no test file to run again).
-  failing_files() {
-    sed -n '/^✖ failing tests:$/,$ s/^test at \(.*\):[0-9][0-9]*:[0-9][0-9]*$/\1/p' "$1" |
-      sed -e 's|^file://||' -e "s|^$clone/||" | LC_ALL=C sort -u |
-      while read -r f; do
-        if [[ $f == test/*.test.ts && $f != *..* ]] && [ -f "$clone/$f" ]; then echo "$f"; else echo "?$f"; fi
-      done
-  }
-  # property_failures <log>: each property test fast-check failed, from node's failing-tests list, a line each:
-  # "<test file>: seed <S>, path "<P>"" (fast-check's "Property failed after N tests", then its
-  # "{ seed: S, path: "P", endOnFailure: true }" line, which replays the counterexample).
-  property_failures() {
-    sed -n '/^✖ failing tests:$/,$p' "$1" | awk -v clone="$clone/" '
-      /^test at / {
-        f = substr($0, 9); sub(/:[0-9]+:[0-9]+$/, "", f); sub(/^file:\/\//, "", f)
-        if (index(f, clone) == 1) f = substr(f, length(clone) + 1)
-        p = 0; next
-      }
-      /Property failed after/ { p = 1; next }
-      p && /\{ seed: -?[0-9]+, path: "[^"]*"/ {
-        seed = $0; sub(/^.*\{ seed: /, "", seed); sub(/,.*$/, "", seed)
-        path = $0; sub(/^.*, path: "/, "", path); sub(/".*$/, "", path)
-        print (f == "" ? "?" : f) ": seed " seed ", path \"" path "\""; p = 0
-      }'
-  }
   reran=""
-  # suite <label> <kind> <command…>: runs a suite once, holds it to its kind's rules (tally) and sets
-  # $suite_tally. A failed or cancelled test's files run again once, alone, held to the rules of rerun-<kind>;
-  # they must all pass then, and go into $reran. A failed property test refuses first: nothing runs again.
+  # suite <label> <kind> <command…>: runs a suite once, holds it to its kind's rules (eval-local-suite) and
+  # sets $suite_tally. A failed or cancelled test's files run again once, alone, held to the rules of
+  # rerun-<kind> (eval-local-rerun); they must all pass then, and go into $reran. A failed property test
+  # refuses first: nothing runs again.
   suite() {
-    local label=$1 kind=$2 files props p list again
+    local label=$1 kind=$2 out rc msg file again entry
+    local files=()
     shift 2
     say "--local: $label"
     in_clone "$kind" "$@"
-    tally "$kind" "$kind"
-    [ -z "$why" ] || { tail -n 40 "$local_dir/$kind.log" >&2; local_fail "$label $why"; }
-    suite_tally=$(tallied "$kind")
-    if [ $((n_fail + n_cancelled)) -eq 0 ]; then
-      [ "$code" -eq 0 ] || { tail -n 40 "$local_dir/$kind.log" >&2; local_fail "$label exited $code, with no test failed"; }
-      say "--local: $label passed: $suite_tally"
+    rc=0
+    out=$("$node" "$lib" eval-local-suite "$local_dir/$kind.log" "$code" "$label" "$kind" "$clone") || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      { IFS= read -r suite_tally || true; IFS= read -r msg || true; } <<<"$out"
+      say "$msg"
       return
     fi
-    sed -n '/^✖ failing tests:$/,$p' "$local_dir/$kind.log" | head -n 60 >&2
-    props=$(property_failures "$local_dir/$kind.log")
-    if [ -n "$props" ]; then
-      while IFS= read -r p; do echo "release: --local: $label: property test failed: $p" >&2; done <<<"$props"
-      local_fail "$label: a property test failed (fast-check found a counterexample): a real bug, never a flake, so nothing is run again"
+    if [ "$rc" -ne 10 ]; then
+      local_fail "${out:-$label failed}"
     fi
-    files=$(failing_files "$local_dir/$kind.log")
-    [ -n "$files" ] ||
-      local_fail "$label: $n_fail failed and $n_cancelled cancelled, but node --test named no failing test's file"
-    if grep -q '^?' <<<"$files"; then
-      local_fail "$label: a failing test is at $(grep '^?' <<<"$files" | cut -c2- | paste -sd ' ' -), in no test file of its own: there's none to run again alone"
-    fi
-    list=$(paste -sd ' ' - <<<"$files")
-    say "--local: $label: $n_fail failed and $n_cancelled cancelled ($suite_tally), in $list; running only those files again, once"
-    # $list unquoted: test/…/*.test.ts paths of the clone's, none with a space (failing_files).
+    {
+      IFS= read -r suite_tally || true
+      IFS= read -r msg || true
+      while IFS= read -r file; do [ -n "$file" ] && files+=("$file"); done
+    } <<<"$out"
+    say "$msg"
     if [ "$kind" = mac ]; then
-      # shellcheck disable=SC2086
-      in_clone rerun-mac env FUSHI_LIVE_LAUNCHD=1 "$pnpm" test:files '--test-name-pattern=\[mac\]' $list
+      in_clone rerun-mac env FUSHI_LIVE_LAUNCHD=1 "$pnpm" test:files '--test-name-pattern=\[mac\]' "${files[@]}"
     else
-      # shellcheck disable=SC2086
-      in_clone rerun-test env -u FUSHI_LIVE_LAUNCHD "$pnpm" test:files '--test-skip-pattern=\[mac\]' $list
+      in_clone rerun-test env -u FUSHI_LIVE_LAUNCHD "$pnpm" test:files '--test-skip-pattern=\[mac\]' "${files[@]}"
     fi
-    tally "rerun-$kind" "rerun-$kind"
-    if [ -n "$why" ] || [ $((n_fail + n_cancelled)) -ne 0 ] || [ "$code" -ne 0 ]; then
-      tail -n 40 "$local_dir/rerun-$kind.log" >&2
-      [ -n "$why" ] || why="exited $code, $n_fail failed and $n_cancelled cancelled"
-      local_fail "$label: run again, $list $why: it failed twice, so it isn't a flake"
-    fi
-    again=$(tallied "rerun-$kind")
-    say "--local: $label: $list passed when run again ($again): a flake, which the tag records"
-    reran="${reran:+$reran; }$list ($again)"
+    rc=0
+    out=$("$node" "$lib" eval-local-rerun "$local_dir/rerun-$kind.log" "$code" "$label" "$kind" "${files[@]}") || rc=$?
+    [ "$rc" -eq 0 ] || local_fail "${out:-$label rerun failed}"
+    { IFS= read -r again || true; IFS= read -r msg || true; IFS= read -r entry || true; } <<<"$out"
+    say "$msg"
+    reran="${reran:+$reran; }$entry"
   }
 
   say "--local: a fresh clone of ${head:0:12} in $local_dir"
@@ -434,11 +310,9 @@ if [ -n "$local_ci" ]; then
   # The list is there (checked at setup), so none of its tests may skip.
   say "--local: pnpm vocab:check"
   in_clone vocab env FUSHI_PRIVATE_VOCAB_FILE="$vocab" "$pnpm" vocab:check
-  tally vocab vocab
-  if [ -z "$why" ] && { [ "$code" -ne 0 ] || [ $((n_fail + n_cancelled)) -ne 0 ]; }; then
-    why="exited $code, $n_fail failed and $n_cancelled cancelled"
-  fi
-  [ -z "$why" ] || { tail -n 40 "$local_dir/vocab.log" >&2; local_fail "pnpm vocab:check $why"; }
+  rc=0
+  vocab_out=$("$node" "$lib" eval-local-vocab "$local_dir/vocab.log" "$code") || rc=$?
+  [ "$rc" -eq 0 ] || local_fail "${vocab_out:-pnpm vocab:check failed}"
   # The full suite, as the shards run it between them: unsharded, with no JUnit report, and without the [mac]
   # tests (on this Mac it would run them all, then test:mac again), which test:mac runs next, the real
   # LaunchAgent test among them.
@@ -457,117 +331,37 @@ else
   # still running, and a cancelled latest run is refused like any other ending.
   runs_json=$("$gh" run list --workflow CI --event pull_request --commit "$pr_head" --limit 20 \
     --json databaseId,startedAt,createdAt,attempt) || fail "ci" "gh run list failed (is gh logged in?)"
-  ci_run=$(printf '%s' "$runs_json" | "$node" -e '
-    let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
-      const runs = JSON.parse(s || "null");
-      if (!Array.isArray(runs)) throw new Error("not an array");
-      const at = (r) => Date.parse(r.startedAt || r.createdAt || "") || 0;
-      const latest = runs
-        .filter((r) => Number(r?.databaseId) > 0)
-        .sort((a, b) => at(b) - at(a) || Number(b.databaseId) - Number(a.databaseId))[0];
-      console.log(latest ? `${latest.databaseId} ${latest.attempt || 1} ${runs.length}` : "none");
-    });') || fail "ci" "can't read gh's answer: $runs_json"
-  read -r ci_run ci_attempt ci_runs <<<"$ci_run"
-  [ "$ci_run" != "none" ] || fail "ci" "PR #$pr_number has no CI run for its head ${pr_head:0:12}"
-  [ "$ci_runs" = 1 ] ||
-    say "PR #$pr_number's head has $ci_runs CI runs; the latest is run $ci_run (attempt $ci_attempt)"
-  run_json=$("$gh" api "repos/{owner}/{repo}/actions/runs/$ci_run") || fail "ci" "gh api for CI run $ci_run failed"
-  run=$(printf '%s' "$run_json" | FIELDS="event status conclusion head_sha" pickjson) ||
-    fail "ci" "can't read gh's answer for CI run $ci_run"
-  read -r ci_event ci_status ci_conclusion ci_head <<<"$run"
-  [ "$ci_event" = "pull_request" ] || fail "ci" "CI run $ci_run (PR #$pr_number) is a $ci_event run, not pull_request"
-  [ "$ci_head" = "$pr_head" ] ||
-    fail "ci" "CI run $ci_run tested head ${ci_head:0:12}, not PR #$pr_number's head ${pr_head:0:12}"
-  # What it tested is what landed, by content: the run's pull_requests[] is empty once the PR is merged, so
-  # the base comes from the merge it checked out (refs/pull/P/merge, GITHUB_SHA, which ci.yml's run-name puts at
-  # the end of the title). That merge's first parent must be HEAD's (the main the PR landed on), its second the
-  # PR's head, and its tree HEAD's: a squash commit has no second parent to compare, but it has the same files
-  # as the merge CI tested, or it isn't what CI tested.
-  older="the PR's CI ran against an older main: update the PR and let CI run again"
-  tested=$(printf '%s' "$run_json" | FIELDS="display_title" pickjson | sed -n 's/.* tested \([0-9a-f]\{40\}\)$/\1/p')
-  [ -n "$tested" ] || fail "ci" "CI run $ci_run's title names no tested merge (a run from before run-name): $older"
-  merge_json=$("$gh" api "repos/{owner}/{repo}/commits/$tested") || fail "ci" "gh api for commit ${tested:0:12} failed"
-  parents=$(printf '%s' "$merge_json" | FIELDS="parents.0.sha parents.1.sha commit.tree.sha" pickjson) ||
-    fail "ci" "can't read gh's answer for commit ${tested:0:12}"
-  read -r tested_base tested_head tested_tree <<<"$parents"
-  [ "$tested_head" = "$pr_head" ] ||
-    fail "ci" "CI run $ci_run's merge ${tested:0:12} isn't of PR #$pr_number's head ${pr_head:0:12}"
-  [ "$tested_base" = "$base" ] ||
-    fail "ci" "$older (PR #$pr_number landed on base ${base:0:12} but CI tested on base ${tested_base:0:12}, in run $ci_run)"
-  head_tree=$(git rev-parse "$head^{tree}") || fail "ci" "git rev-parse HEAD^{tree} failed"
-  [ "$tested_tree" = "$head_tree" ] ||
-    fail "ci" "the $shape's files aren't what CI tested (tree ${head_tree:0:12} landed vs ${tested_tree:0:12} tested, in run $ci_run's merge ${tested:0:12}): update the PR and let CI run again"
+  rc=0
+  run_pick=$(printf '%s' "$runs_json" | "$node" "$lib" pick-ci-run "$pr_number" "$pr_head") || rc=$?
+  [ "$rc" -eq 0 ] || fail "ci" "${run_pick:-pick-ci-run failed}"
+  { IFS= read -r ci_run || true; IFS= read -r _ || true; IFS= read -r _ || true; IFS= read -r ci_note || true; } <<<"$run_pick"
+  [ -z "$ci_note" ] || say "$ci_note"
 
-  # The run's jobs. The first line is the mac job: "none" (a run from before that job), or its kind, status and
-  # conclusion ("-" for none), the kind one of passed (completed, success), unstarted (it never got a runner:
-  # queued, waiting or pending, or cancelled before it started), running (in_progress), ran (it got a runner,
-  # or ended some other way than success, cancelled-before-starting or skipped) and other. A job that never got
-  # a runner has runner_id 0 or null, no runner_name and no steps; its started_at is no sign, as GitHub sets it
-  # to the job's created_at even then (run 44336523301's mac job: cancelled after 15 min without a runner,
-  # runner_id 0 and runner_name ""; then, re-run, queued with runner_id and runner_name null).
-  # Each further line names a job other than mac that didn't complete with success, or one of check (the gate),
-  # lint and a test shard that the run doesn't have: --mac-local excuses the mac job and no other.
+  run_json=$("$gh" api "repos/{owner}/{repo}/actions/runs/$ci_run") || fail "ci" "gh api for CI run $ci_run failed"
+  rc=0
+  run_meta=$(printf '%s' "$run_json" | "$node" "$lib" check-ci-run "$ci_run" "$pr_number" "$pr_head") || rc=$?
+  [ "$rc" -eq 0 ] || fail "ci" "${run_meta:-check-ci-run failed}"
+  { IFS= read -r ci_status || true; IFS= read -r ci_conclusion || true; IFS= read -r tested || true; } <<<"$run_meta"
+
+  # What it tested is what landed, by content: the merge it checked out (refs/pull/P/merge, named at the end
+  # of the run's title) has HEAD's first parent as base, the PR's head as second parent, and HEAD's tree.
+  merge_json=$("$gh" api "repos/{owner}/{repo}/commits/$tested") || fail "ci" "gh api for commit ${tested:0:12} failed"
+  head_tree=$(git rev-parse "$head^{tree}") || fail "ci" "git rev-parse HEAD^{tree} failed"
+  rc=0
+  merge_err=$(printf '%s' "$merge_json" | "$node" "$lib" check-tested-merge "$ci_run" "$pr_number" "$pr_head" "$base" "$head_tree" "$tested" "$shape") || rc=$?
+  [ "$rc" -eq 0 ] || fail "ci" "${merge_err:-check-tested-merge failed}"
+
+  # The run's jobs: the mac job and every other job (eval-ci-jobs in tools/release-lib.ts).
   jobs_json=$("$gh" api "repos/{owner}/{repo}/actions/runs/$ci_run/jobs") ||
     fail "ci" "gh api for CI run $ci_run's jobs failed"
-  jobs=$(printf '%s' "$jobs_json" | "$node" -e '
-    let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
-      const jobs = (JSON.parse(s || "null") || {}).jobs;
-      if (!Array.isArray(jobs)) throw new Error("no jobs[]");
-      const state = (j) => `${j.status || "-"} ${j.conclusion || "-"}`;
-      const mac = jobs.find((j) => j.name === "mac");
-      if (!mac) console.log("none");
-      else {
-        const runnerless = !(Number(mac.runner_id) > 0) && !mac.runner_name && !(mac.steps || []).length;
-        const kind =
-          mac.status === "completed" && mac.conclusion === "success" ? "passed"
-          : runnerless && ["queued", "waiting", "pending"].includes(mac.status) && !mac.conclusion ? "unstarted"
-          : runnerless && mac.status === "completed" && mac.conclusion === "cancelled" ? "unstarted"
-          : mac.status === "in_progress" ? "running"
-          : mac.status === "completed" && mac.conclusion !== "skipped" ? "ran"
-          : "other";
-        console.log(`${kind} ${state(mac)}`);
-      }
-      for (const j of jobs) {
-        if (j.name === "mac" || (j.status === "completed" && j.conclusion === "success")) continue;
-        console.log(`its ${j.name} job is ${state(j).replace(" ", ", ")}, not completed, success`);
-      }
-      if (!jobs.some((j) => j.name === "check")) console.log("it has no check job");
-      if (!jobs.some((j) => j.name === "lint")) console.log("it has no lint job");
-      if (!jobs.some((j) => /^test \(\d+\/\d+\)$/.test(j.name))) console.log("it has no test shard job");
-    });') || fail "ci" "can't read gh's answer for CI run $ci_run's jobs"
-  read -r mac_kind mac_state <<<"$(printf '%s\n' "$jobs" | head -n 1)"
-  mac_state=${mac_state/ /, }
-  others=$(printf '%s\n' "$jobs" | sed 1d)
-  no_mac="CI run $ci_run (PR #$pr_number) has no mac job: the [mac] tests didn't run (a run from before ci.yml's mac job); update the PR and let CI run again"
-  no_runner="CI's mac job never got a runner (GitHub macOS capacity); re-run it, or use --mac-local to run the [mac] tests here"
-  if [ -n "$mac_local" ]; then
-    case $mac_kind in
-      none) fail "ci" "$no_mac" ;;
-      passed)
-        say "--mac-local isn't needed: CI run $ci_run's mac job passed, so the [mac] tests ran in CI; releasing as without it"
-        mac_local="" ;;
-      unstarted) ;;
-      ran) fail "ci" "mac failed in CI; --mac-local is only for a mac job that never got a runner (CI run $ci_run's mac job is $mac_state, after it got a runner)" ;;
-      running) fail "ci" "CI run $ci_run's mac job is running ($mac_state): let it finish; --mac-local is only for a mac job that never got a runner" ;;
-      *) fail "ci" "CI run $ci_run (PR #$pr_number)'s mac job is $mac_state: --mac-local is only for a mac job that never got a runner" ;;
-    esac
-  fi
-  if [ -n "$mac_local" ]; then
-    # Every job but mac succeeded: the run's own status and conclusion count the mac job, so they can't say.
-    [ -z "$others" ] ||
-      fail "ci" "CI run $ci_run (PR #$pr_number): $(printf '%s\n' "$others" | paste -sd ';' - | sed 's/;/; /g'); --mac-local excuses only the mac job"
-    say "CI run $ci_run passed for PR #$pr_number but for its mac job, which never got a runner ($mac_state), tested on ${base:0:12} as it landed: every other job succeeded"
-  else
-    # A mac job that never got a runner, all else passed: say so, and name the way out.
-    if [ "$mac_kind" = unstarted ] && [ -z "$others" ]; then fail "ci" "$no_runner"; fi
-    [ "$ci_status" = "completed" ] ||
-      fail "ci" "CI run $ci_run (PR #$pr_number) is still $ci_status; try again when it passes"
-    [ "$ci_conclusion" = "success" ] || fail "ci" "CI run $ci_run (PR #$pr_number) ended $ci_conclusion"
-    # The [mac] tests ran on macOS: the run has a mac job that passed (a run from before that job has none).
-    [ "$mac_kind" != none ] || fail "ci" "$no_mac"
-    [ "$mac_kind" = passed ] || fail "ci" "CI run $ci_run (PR #$pr_number)'s mac job is $mac_state, not completed, success"
-    say "CI run $ci_run passed for PR #$pr_number, tested on ${base:0:12} as it landed, with its mac job"
-  fi
+  rc=0
+  jobs_out=$(printf '%s' "$jobs_json" | "$node" "$lib" eval-ci-jobs "$ci_run" "$pr_number" "$base" "$ci_status" "$ci_conclusion" "${mac_local:+1}") || rc=$?
+  [ "$rc" -eq 0 ] || fail "ci" "${jobs_out:-eval-ci-jobs failed}"
+  {
+    IFS= read -r run_mac_local || true
+    while IFS= read -r msg; do [ -n "$msg" ] && say "$msg"; done
+  } <<<"$jobs_out"
+  [ "$run_mac_local" = 1 ] && mac_local=1 || mac_local=""
 fi
 
 # With --mac-local: the [mac] tests, once on this Mac, with the checks ci.yml's mac job makes. The
@@ -585,53 +379,33 @@ if [ -n "$mac_local" ]; then
   code=0
   say "--mac-local: pnpm test:mac"
   "$pnpm" test:mac >"$out" 2>&1 || code=$?
-  if [ "$code" -ne 0 ]; then
-    tail -n 40 "$out" >&2
-    fail "mac-local" "pnpm test:mac exited $code"
-  fi
-  grep -qx 'ℹ fail 0' "$out" || { tail -n 40 "$out" >&2; fail "mac-local" "pnpm test:mac has no 'ℹ fail 0'"; }
-  if ! grep -qx 'ℹ skipped 0' "$out"; then
-    grep -E '^ *﹣ ' "$out" >&2 || true
-    fail "mac-local" "pnpm test:mac skipped some [mac] tests: every one must run on the Mac (no 'ℹ skipped 0')"
-  fi
-  total=$(sed -n 's/^ℹ tests \([0-9][0-9]*\)$/\1/p' "$out" | tail -n 1)
-  [ -n "$total" ] || fail "mac-local" "pnpm test:mac has no 'ℹ tests N' line"
-  # node --test counts a file none of whose tests match the name pattern as one passing test, "✔ <file> (…ms)"
-  # at the top level; the rest are the [mac] tests.
-  files=$(grep -c -E '^✔ [^ ]+\.test\.ts \([0-9.]+ms\)$' "$out" || true)
-  n_mac=$((total - files))
-  [ "$n_mac" -gt 0 ] || fail "mac-local" "pnpm test:mac ran 0 [mac] tests"
-  say "--mac-local: $n_mac [mac] tests passed on this Mac, none skipped"
+  rc=0
+  mac_out=$("$node" "$lib" eval-mac-local "$out" "$code") || rc=$?
+  [ "$rc" -eq 0 ] || fail "mac-local" "${mac_out:-pnpm test:mac failed}"
+  { IFS= read -r n_mac || true; IFS= read -r mac_msg || true; } <<<"$mac_out"
+  say "$mac_msg"
 fi
 
 # The GitHub repo the Release goes to (gh's, from origin): the install check reads it as FUSHI does.
-gh_repo=$("$gh" repo view --json nameWithOwner --jq .nameWithOwner) || fail "repo" "gh repo view failed"
-gh_repo=$(printf '%s' "$gh_repo" | tr -d '[:space:]')
-[[ $gh_repo =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$ ]] ||
-  fail "repo" "gh repo view named no GitHub repo (owner/name): $gh_repo"
+gh_repo_raw=$("$gh" repo view --json nameWithOwner --jq .nameWithOwner) || fail "repo" "gh repo view failed"
+rc=0
+gh_repo=$(printf '%s' "$gh_repo_raw" | "$node" "$lib" check-repo) || rc=$?
+[ "$rc" -eq 0 ] || fail "repo" "${gh_repo:-gh repo view failed}"
 
 # 5. Schema, floor, notes, tag.
 schema_json=$("$node" tools/schema.ts) || fail "tag" "tools/schema.ts failed"
-schema=$(printf '%s' "$schema_json" | sed -n 's/.*"schema":\([0-9][0-9]*\).*/\1/p')
-floor=$(printf '%s' "$schema_json" | sed -n 's/.*"floor":\([0-9][0-9]*\).*/\1/p')
-[ -n "$schema" ] && [ -n "$floor" ] || fail "tag" "tools/schema.ts printed no schema and floor: $schema_json"
-mac_note=""
-[ -z "$mac_local" ] || mac_note=" · mac: local, $n_mac tests (CI runner unavailable)"
+rc=0
 if [ -n "$local_ci" ]; then
-  message="ci: local (PR #$pr_number) · $local_note · node $node_version · schema $schema · floor $floor"
+  message=$(printf '%s' "$schema_json" | "$node" "$lib" build-tag-message local "$pr_number" "$node_version" "$local_note") || rc=$?
+elif [ -n "$mac_local" ]; then
+  message=$(printf '%s' "$schema_json" | "$node" "$lib" build-tag-message mac-local "$pr_number" "$node_version" "$ci_run" "$n_mac") || rc=$?
 else
-  message="ci run $ci_run (PR #$pr_number)$mac_note · node $node_version · schema $schema · floor $floor"
+  message=$(printf '%s' "$schema_json" | "$node" "$lib" build-tag-message ci "$pr_number" "$node_version" "$ci_run") || rc=$?
 fi
+[ "$rc" -eq 0 ] || fail "tag" "${message:-tools/schema.ts printed no schema and floor: $schema_json}"
 
 # The notes: that line, then each PR merged on main since the previous release ($newest, from step 1),
-# newest first: each commit on main's first-parent line (`git log --first-parent`). A squash commit is titled
-# by its subject, GitHub's "<title> (#N)"; a merge commit, from before squash merges, by its message body
-# (GitHub puts the PR's title there). A "#N" is kept only when this repo's PR #N is that commit (`gh api
-# .../pulls/N`, its merge_commit_sha): the repo was recreated, so commits from before name PRs that aren't
-# this repo's, and GitHub links "#N" in a Release's notes to whatever PR #N is here. A squash subject's
-# unverified "(#N)" is dropped. A merge without a body, its PR verified, is titled by `gh pr view`; any other
-# by its subject, without the "Merge pull request #N from ". Then no "#<digit>" is left in an unverified title.
-# A one-parent commit whose subject ends in no "(#N)" was pushed before every change went through a PR: left out.
+# newest first (notes-plan and notes-build in tools/release-lib.ts).
 range=$head
 if [ -n "$newest" ]; then
   if ! git rev-parse -q --verify "refs/tags/$newest" >/dev/null; then
@@ -640,41 +414,19 @@ if [ -n "$newest" ]; then
   range="$newest..$head"
 fi
 notes="$work/notes.md"
-{
-  printf '%s\n\n' "$message"
-  [ -z "$local_ci" ] ||
-    printf '%s\n\n' "Verified locally, because CI was unavailable: tools/release.sh --local ran the install, typecheck, lint, the vocabulary check, the full suite and the [mac] tests on a fresh clone of this commit, instead of the PR's CI run."
-  if [ -n "$newest" ]; then echo "Pull requests merged since $newest:"; else echo "Pull requests merged:"; fi
-} >"$notes"
-landed=$(git log --first-parent --format=%H "$range") || fail "notes" "git log $range failed"
-for m in $landed; do
-  subject=$(git log -1 --format=%s "$m")
-  read -r _ _ m_second _ <<<"$(git rev-list --parents -n 1 "$m")"
-  if [ -n "${m_second:-}" ]; then
-    title=$(git log -1 --format=%b "$m" | sed -n '/[^[:space:]]/{p;q;}')
-    number=$(printf '%s' "$subject" | sed -n 's/^Merge pull request #\([0-9][0-9]*\) .*/\1/p')
-  else
-    number=$(printf '%s' "$subject" | sed -n 's/.* (#\([0-9][0-9]*\))$/\1/p')
-    # No "(#N)": a commit pushed to main before every change went through a PR, so not a PR's.
-    [ -n "$number" ] || continue
-    title=$(printf '%s' "$subject" | sed 's/ (#[0-9][0-9]*)$//')
-  fi
-  ours=""
-  if [ -n "$number" ]; then
-    sha=$("$gh" api "repos/{owner}/{repo}/pulls/$number" --jq .merge_commit_sha 2>/dev/null || true)
-    [ "$sha" = "$m" ] && ours=1
-  fi
-  if [ -z "$title" ] && [ -n "$ours" ]; then
+git log --first-parent --format='%H%x1f%P%x1f%s%x1f%b%x1e' "$range" >"$work/log.txt" ||
+  fail "notes" "git log $range failed"
+: >"$work/pulls.tsv"
+while IFS=$'\t' read -r number m needs_title; do
+  [ -n "$number" ] || continue
+  sha=$("$gh" api "repos/{owner}/{repo}/pulls/$number" --jq .merge_commit_sha 2>/dev/null || true)
+  title=""
+  if [ "$sha" = "$m" ] && [ "$needs_title" = 1 ]; then
     title=$("$gh" pr view "$number" --json title --jq .title 2>/dev/null || true)
   fi
-  [ -n "$title" ] || title=$(printf '%s' "$subject" | sed 's/^Merge pull request #[0-9][0-9]* from //')
-  if [ -n "$ours" ]; then
-    echo "- $title (#$number)"
-  else
-    echo "- $title" | sed 's/#\([0-9]\)/PR \1/g'
-  fi
-done >>"$notes"
-grep -q "^- " "$notes" || echo "- none" >>"$notes"
+  printf '%s\t%s\t%s\n' "$number" "$sha" "$title" >>"$work/pulls.tsv"
+done < <("$node" "$lib" notes-plan "$work/log.txt")
+"$node" "$lib" notes-build "$message" "${local_ci:+1}" "$newest" "$work/log.txt" "$work/pulls.tsv" >"$notes"
 
 git tag -a "$tag" -m "$tag" -m "$message" || fail "tag" "git tag failed"
 say "tagged $tag: $message"
@@ -708,15 +460,14 @@ check_failed() {
 }
 check_home="$work/check-home"
 check_dir="$work/check-files"
-field() { printf '%s' "$check_out" | FIELDS="$1" pickjson 2>/dev/null || echo "-"; }
 # GitHub caches its answers to requests without a token (cache-control: public, max-age=60), so seconds
 # after step 7 its release list (or tag list) can predate the new Release (or tag): only that refusal is
 # retried, every $check_wait s, for up to $check_for s in all; any other failure fails at once.
 check_wait=${FUSHI_RELEASE_CHECK_WAIT:-15}
 check_for=${FUSHI_RELEASE_CHECK_FOR:-90}
-[[ $check_wait =~ ^[1-9][0-9]*$ && $check_for =~ ^[0-9]+$ ]] ||
-  check_failed "FUSHI_RELEASE_CHECK_WAIT ($check_wait) must be a whole number of seconds above 0, FUSHI_RELEASE_CHECK_FOR ($check_for) one of 0 or more"
-retries=$((check_for / check_wait))
+rc=0
+retries=$("$node" "$lib" check-install-timing "$check_wait" "$check_for") || rc=$?
+[ "$rc" -eq 0 ] || check_failed "${retries:-invalid FUSHI_RELEASE_CHECK_WAIT/FOR}"
 # Public repo: anonymous, as a token-less install reads it. Private: anonymous reads get 404, so the check
 # gets gh's token, held in a variable and exported only inside the check's subshell (never in an argument,
 # the output or a log; tracing is off around it).
@@ -731,6 +482,8 @@ case $is_private in
   false) say "install check: anonymous (public repo)" ;;
   *) check_failed "gh repo view --json isPrivate printed '$is_private', not true or false" ;;
 esac
+git -c core.quotePath=false ls-tree -r --name-only "$tag" >"$work/tree-paths" ||
+  check_failed "git ls-tree $tag failed"
 while :; do
   rm -rf "$check_home" "$check_dir"
   check_out=$(
@@ -738,35 +491,20 @@ while :; do
     env -u FUSHI_PERSONA FUSHI_HOME="$check_home" FUSHI_GITHUB_REPO="$gh_repo" \
       FUSHI_DEPLOY_BRANCH="$branch" "$node" "$here/tools/github-release.ts" get "$tag" "$check_dir" \
       --only "$tag" --allow-prerelease "$tag" 2>"$work/check.log" | tail -n 1) || true
-  [ "$(field ok)" != true ] && [ "$(field step)" = tag ] && [ "$retries" -gt 0 ] || break
-  case $(field reason) in
-    "$tag has no published GitHub Release."*) unseen="$tag's Release" ;;
-    "$tag isn't a release on GitHub ("*) unseen="$tag's tag" ;;
-    *) break ;;
-  esac
-  retries=$((retries - 1))
-  say "GitHub doesn't show $unseen yet (its API answers are cached up to 60 s); checking again in $check_wait s"
-  sleep "$check_wait"
+  rc=0
+  check_eval=$(printf '%s' "$check_out" | "$node" "$lib" eval-install-check "$tag" "$retries" "$work/check.log" "$work/tree-paths" "$check_dir") || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    { IFS= read -r check_sha || true; IFS= read -r check_bytes || true; IFS= read -r files || true; } <<<"$check_eval"
+    break
+  elif [ "$rc" -eq 10 ]; then
+    unseen=$check_eval
+    retries=$((retries - 1))
+    say "GitHub doesn't show $unseen yet (its API answers are cached up to 60 s); checking again in $check_wait s"
+    sleep "$check_wait"
+  else
+    check_failed "${check_eval:-eval-install-check failed}"
+  fi
 done
-if [ "$(field ok)" != true ]; then
-  why=$(field reason)
-  [ "$why" != "-" ] || why="tools/github-release.ts get printed no answer: $(tail -n 3 "$work/check.log" | tr '\n' ' ')"
-  check_failed "FUSHI couldn't install $tag from GitHub (step $(field step)): $why"
-fi
-check_sha=$(field sha256)
-check_bytes=$(field bytes)
-tree_paths=$(git -c core.quotePath=false ls-tree -r --name-only "$tag" | LC_ALL=C sort)
-got_paths=$(cd "$check_dir" && find . \( -type f -o -type l \) -print | sed 's|^\./||' | LC_ALL=C sort)
-missing=$(LC_ALL=C comm -23 <(printf '%s\n' "$tree_paths") <(printf '%s\n' "$got_paths") | sed '/^$/d')
-extra=$(LC_ALL=C comm -13 <(printf '%s\n' "$tree_paths") <(printf '%s\n' "$got_paths") | sed '/^$/d')
-if [ -n "$missing" ] || [ -n "$extra" ]; then
-  list() { printf '%s\n' "$1" | head -n 10 | paste -sd ' ' -; }
-  why=""
-  [ -z "$missing" ] || why="missing $(printf '%s\n' "$missing" | wc -l | tr -d ' '): $(list "$missing")"
-  [ -z "$extra" ] || why="${why:+$why; }extra $(printf '%s\n' "$extra" | wc -l | tr -d ' '): $(list "$extra")"
-  check_failed "the files FUSHI unpacked from GitHub's download of $tag aren't the tag's (git ls-tree): $why"
-fi
-files=$(printf '%s\n' "$tree_paths" | sed '/^$/d' | wc -l | tr -d ' ')
 say "install check passed: $tag from GitHub as an upgrade gets it ($check_bytes bytes, sha256 $check_sha), $files files, the tag's own"
 
 # 9. Published: installable.
