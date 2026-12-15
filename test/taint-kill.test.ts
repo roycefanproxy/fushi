@@ -43,31 +43,13 @@ import {
 } from "../src/core/process/tree.ts";
 import { getSession, updateSession } from "../src/core/registry/index.ts";
 import type { LeftoverGroup } from "../src/core/sessions/leftovers.ts";
-import { bashTmpdir } from "../src/core/sessions/profiles.ts";
 import { claudeCodeSpawner } from "../src/runtimes/claude/env.ts";
-import { claudeRuntime } from "../src/runtimes/claude/index.ts";
 import { sessionOptions } from "../src/runtimes/claude/options.ts";
+import { waitUntil } from "./support/clock.ts";
 import { LARK_NEVER } from "./support/modules.ts";
-import { realCli, type ScriptedCall, scriptedApi } from "./support/real-cli.ts";
+import { alive, realCli, realOwnerSession } from "./support/real-cli.ts";
 import { NO_REAL_SANDBOX } from "./support/sandbox.ts";
-import { dm, harness, started } from "./support/sessions-world.ts";
-
-const alive = (pid: number): boolean => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
-async function until(fn: () => boolean, ms = 20_000): Promise<void> {
-  for (const end = Date.now() + ms; Date.now() < end; ) {
-    if (fn()) return;
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  throw new Error("condition never held");
-}
+import { dm, type Harness, harness, started } from "./support/sessions-world.ts";
 
 /**
  * How long a test waits on a real sweep. Its `ps -E` listings read every process's command line and
@@ -135,7 +117,7 @@ describe("what taint changes: the kill [mac]", () => {
     // the CLI's group and the groups its Bash commands made for themselves (a group kill alone left both
     // commands running, reparented to init: the probe this test began as).
     const kill = (async () => {
-      await until(() => existsSync(fg) && existsSync(bg));
+      await waitUntil(() => existsSync(fg) && existsSync(bg), 20_000);
       if (child) await killTree(child);
     })();
     await realCli({
@@ -162,7 +144,7 @@ describe("what taint changes: the kill [mac]", () => {
       pids.every((p) => p > 1),
       pids.join(","),
     );
-    await until(() => pids.every((p) => !alive(p)), 5_000).catch(() => {});
+    await waitUntil(() => pids.every((p) => !alive(p)), 5_000).catch(() => {});
     assert.deepEqual(
       pids.map((p) => alive(p)),
       [false, false],
@@ -203,45 +185,32 @@ describe("a session's process tree: the tree walk", () => {
  * A real owner session (the session manager, the real CLI against the scripted API) that started a
  * background command and is running a foreground one, each writing its shell's pid; then `end` ends it.
  */
-async function realSession(end: (h: ReturnType<typeof harness>, sid: string) => void): Promise<number[]> {
+async function realSession(end: (h: Harness, sid: string) => void): Promise<number[]> {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "fushi-stop-")));
   // Each command writes its shell's pid in the session's own `$TMPDIR` (a known-local write to its own
-  // place: no card, and the session stays clean, so no restart at a mark). Filled once the session's ID is
-  // known, before the CLI's first request.
-  const calls: ScriptedCall[] = [];
-  const api = await scriptedApi(calls);
-  let live: ReturnType<typeof harness> | undefined;
-  try {
-    const h = harness({
-      home: join(home, "home"),
-      persona: { sessions: { env: { pass: ["ANTHROPIC_API_KEY"] } } },
-      extra: {
-        runtime: claudeRuntime(),
-        baseEnv: {
-          PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
-          HOME: join(home, "home"),
-          ANTHROPIC_BASE_URL: `http://127.0.0.1:${api.port}`,
-          ANTHROPIC_API_KEY: "test-key",
-          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-        },
-      },
-    });
-    live = h;
-    h.mgr.deliver("e1", dm("run them"));
-    const sid = h.mgr.sessionOf("e1")?.sessionId as string;
-    const tmp = bashTmpdir(h.paths, join(h.paths.sessionsDir, sid, "tmp"));
-    const bg = join(tmp, "bg.pid");
-    const fg = join(tmp, "fg.pid");
-    // No `$$` (a variable marks the session): each runs a sleep of its own length, found by it.
-    const n = 3000 + Math.floor(Math.random() * 900);
-    calls.push(
+  // place: no card, and the session stays clean, so no restart at a mark). No `$$` (a variable marks the
+  // session): each runs a sleep of its own length, found by it.
+  const n = 3000 + Math.floor(Math.random() * 900);
+  const w = await realOwnerSession({
+    home: join(home, "home"),
+    prompt: "run them",
+    calls: (tmp) => [
       {
         tool: "Bash",
-        input: { command: `touch ${bg}; sleep ${n}`, description: "bg", run_in_background: true },
+        input: {
+          command: `touch ${join(tmp, "bg.pid")}; sleep ${n}`,
+          description: "bg",
+          run_in_background: true,
+        },
       },
-      { tool: "Bash", input: { command: `touch ${fg}; sleep ${n + 1}`, description: "fg" } },
-    );
-    await until(() => existsSync(fg) && existsSync(bg), 30_000).catch((err) => {
+      { tool: "Bash", input: { command: `touch ${join(tmp, "fg.pid")}; sleep ${n + 1}`, description: "fg" } },
+    ],
+  });
+  const { h, sid } = w;
+  try {
+    const bg = join(w.tmp, "bg.pid");
+    const fg = join(w.tmp, "fg.pid");
+    await waitUntil(() => existsSync(fg) && existsSync(bg), 30_000).catch((err) => {
       throw new Error(
         `${(err as Error).message}: ${h.logs.slice(-5).join(" | ")} | approvals ${h.approvals.pending().length} | audit ${JSON.stringify(h.db.prepare("SELECT kind, decision, reason FROM audit ORDER BY audit_id DESC LIMIT 4").all())}`,
       );
@@ -261,13 +230,13 @@ async function realSession(end: (h: ReturnType<typeof harness>, sid: string) => 
       pids.join(","),
     );
     end(h, sid);
-    await until(() => pids.every((p) => !alive(p)), 10_000).catch(() => {});
+    await waitUntil(() => pids.every((p) => !alive(p)), 10_000).catch(() => {});
     return pids;
   } finally {
     // Whatever happened above (a failure, the test's timeout), the CLI and its commands end here: a CLI left
     // running keeps this file's process, and so the whole test run, waiting forever.
-    await live?.mgr.shutdown(new Date(Date.now() + 10_000)).catch(() => {});
-    api.server.close();
+    await h.mgr.shutdown(new Date(Date.now() + 10_000)).catch(() => {});
+    w.api.server.close();
   }
 }
 
@@ -381,7 +350,7 @@ describe("a session's run: its tag", () => {
       otherHome: child([process.execPath, "-e", loop], { [RUN_VAR]: otherHome }),
     };
     try {
-      await until(() => Object.values(kids).every((k) => k.pid !== undefined && alive(k.pid)), 5_000);
+      await waitUntil(() => Object.values(kids).every((k) => k.pid !== undefined && alive(k.pid)), 5_000);
       await new Promise((r) => setTimeout(r, 300));
       const tags = (await readTags()) as Map<number, string[]>;
       assert.ok(tags, "the listing worked");
@@ -400,8 +369,8 @@ describe("a session's run: its tag", () => {
         [...r.ended.pids].sort(),
         [kids.tagged.pid, ...(shown ? [kids.platform.pid] : [])].sort(),
       );
-      await until(() => !alive(kids.tagged.pid as number), 5_000);
-      if (shown) await until(() => !alive(kids.platform.pid as number), 5_000);
+      await waitUntil(() => !alive(kids.tagged.pid as number), 5_000);
+      if (shown) await waitUntil(() => !alive(kids.platform.pid as number), 5_000);
       else assert.ok(alive(kids.platform.pid as number), "no tag shown, no recorded group: left alone");
       for (const k of [kids.mentioned, kids.otherPersona, kids.otherHome]) assert.ok(alive(k.pid as number));
     } finally {
@@ -512,7 +481,7 @@ describe("a session's run: the sweep", () => {
   it("fails closed: a tag listing that fails leaves the recorded groups ended and the sweep incomplete", async () => {
     const loop = child(["/bin/sh", "-c", "while :; do sleep 1; done"]);
     try {
-      await until(() => loop.pid !== undefined && alive(loop.pid), 5_000);
+      await waitUntil(() => loop.pid !== undefined && alive(loop.pid), 5_000);
       const pgid = loop.pid as number;
       const r = await endStragglers(
         { tagged: () => true, groups: () => [{ pgid, at: Date.now() }] },
@@ -522,7 +491,7 @@ describe("a session's run: the sweep", () => {
       ).done;
       assert.equal(r.complete, false, "the caller keeps its records and tries again");
       assert.deepEqual(r.ended.groups, [pgid]);
-      await until(() => !alive(pgid), 5_000);
+      await waitUntil(() => !alive(pgid), 5_000);
       // And the bounded table failing too: nothing signalled, still incomplete, never "nothing left".
       const none = await endStragglers(
         { tagged: () => true, groups: () => [{ pgid: 4_000_000, at: 0 }] },
@@ -550,7 +519,7 @@ describe("a session's run: the sweep", () => {
     const recorded = child(["/bin/sh", "-c", "while :; do sleep 1; done"]);
     const tagged = child([process.execPath, "-e", "setInterval(() => {}, 1000)"], { [RUN_VAR]: tag });
     try {
-      await until(
+      await waitUntil(
         () => [...fillers, recorded, tagged].every((k) => k.pid !== undefined && alive(k.pid)),
         10_000,
       );
@@ -561,7 +530,7 @@ describe("a session's run: the sweep", () => {
         100,
       ).done;
       assert.equal(r.complete, true);
-      await until(() => !alive(recorded.pid as number) && !alive(tagged.pid as number), 5_000);
+      await waitUntil(() => !alive(recorded.pid as number) && !alive(tagged.pid as number), 5_000);
       assert.ok(
         fillers.every((f) => alive(f.pid as number)),
         "nothing else was touched",
@@ -614,7 +583,7 @@ describe("a session's run: the gate records each command's group before it runs"
     const run = new RunProcesses(TAG, { probe: p, onGroups: (g) => seen.push(g.map((x) => x.pgid).sort()) });
     run.attach(200);
     assert.equal(run.gate("toolu_1"), gateLine(token));
-    await until(() => seen.length > 0, 2_000);
+    await waitUntil(() => seen.length > 0, 2_000);
     // Every group under the CLI but its own; never 500, a stopped process outside the tree, nor 301.
     assert.deepEqual(seen, [[300, 400]]);
     assert.deepEqual(resumed, [300]);
@@ -630,7 +599,7 @@ describe("a session's run: the gate records each command's group before it runs"
     await new Promise((r) => setTimeout(r, 50));
     assert.equal(looks.length, 0, "no CLI yet: nothing to look under");
     run.attach(200);
-    await until(() => looks.length >= 4, 2_000);
+    await waitUntil(() => looks.length >= 4, 2_000);
     // The waits double from 10 ms: 20, 40, then 80 ms between looks. A busy machine runs a timer late, never
     // early, so each gap is at least its wait (comparing the last gap with the first, as this did, fails
     // when the first look runs late).
@@ -642,14 +611,14 @@ describe("a session's run: the gate records each command's group before it runs"
     run.done("toolu_2");
     assert.equal(run.waiting("toolu_2"), true, "still looked for after its call ended");
     clock += 31_000;
-    await until(() => !run.waiting("toolu_2"), 2_000);
+    await waitUntil(() => !run.waiting("toolu_2"), 2_000);
     const n = looks.length;
     await new Promise((r) => setTimeout(r, 500));
     assert.ok(looks.length <= n + 1, "no more looks once it expired");
     // A call allowed and never run: dropped at its deadline.
     run.gate("toolu_3");
     clock += 16 * 60_000;
-    await until(() => !run.waiting("toolu_3"), 2_000);
+    await waitUntil(() => !run.waiting("toolu_3"), 2_000);
     run.end();
     assert.equal(run.gate("toolu_4"), gateLine(gateToken("toolu_4")), "a closing process's call still waits");
     assert.equal(run.waiting("toolu_4"), false);
@@ -663,10 +632,10 @@ describe("a session's run: the gate records each command's group before it runs"
     run.attach(200);
     run.record([600]);
     run.gate("a");
-    await until(() => run.groups.some((g) => g.pgid === 300), 2_000);
+    await waitUntil(() => run.groups.some((g) => g.pgid === 300), 2_000);
     rows = parseGateTable(["200 100 200 S", "300 200 300 S", "310 200 310 Ts"].join("\n"));
     run.gate("b");
-    await until(() => !run.groups.some((g) => g.pgid === 600), 2_000);
+    await waitUntil(() => !run.groups.some((g) => g.pgid === 600), 2_000);
     assert.deepEqual(run.groups.map((g) => g.pgid).sort(), [300, 310]);
     run.end();
   });
@@ -693,7 +662,7 @@ describe("a session's run: the gate records each command's group before it runs"
     run.done("toolu_bg");
     const sh = child(["/bin/sh", "-c", `sleep 0.3; ${line}; exit 0`]);
     try {
-      await until(() => sh.exitCode !== null, 10_000);
+      await waitUntil(() => sh.exitCode !== null, 10_000);
       assert.equal(sh.exitCode, 0, "resumed, it ran to the end");
       assert.ok(run.groups.some((g) => g.pgid === sh.pid));
       assert.equal(run.waiting("toolu_bg"), false);
@@ -744,14 +713,14 @@ describe("owner decision 10: a command approved to outlive the session is left a
     lines.set(400, `zsh -c eval '${gate}echo "${approved}"'`);
     lines.set(510, `sh -c '${approved}'`);
     run.attach(200);
-    await until(() => run.approvedGroups().length > 0, 2_000);
+    await waitUntil(() => run.approvedGroups().length > 0, 2_000);
     assert.deepEqual(run.approvedGroups(), [300]);
     assert.deepEqual(run.groups.map((g) => g.pgid).sort(), [400, 500, 510]);
     assert.deepEqual(resumed.sort(), [300, 400, 510], "every stopped leader under the CLI resumed");
     table = parseGateTable(["200 100 200 S", "300 200 300 S", "600 200 600 Ts"].join("\n"));
     lines.set(600, `zsh -c eval '${approved}x'`);
     run.gate("toolu_h");
-    await until(() => run.groups.some((g) => g.pgid === 600), 2_000);
+    await waitUntil(() => run.groups.some((g) => g.pgid === 600), 2_000);
     assert.deepEqual(run.approvedGroups(), [300], "the token was taken when the approved shell was seen");
     run.end();
   });
@@ -760,7 +729,7 @@ describe("owner decision 10: a command approved to outlive the session is left a
     const a = child(["/bin/sh", "-c", "sleep 300 & wait"]);
     const b = child(["/bin/sh", "-c", "sleep 300"]);
     try {
-      await until(() => [a, b].every((k) => k.pid !== undefined && alive(k.pid)), 5_000);
+      await waitUntil(() => [a, b].every((k) => k.pid !== undefined && alive(k.pid)), 5_000);
       await new Promise((r) => setTimeout(r, 200));
       const ap = a.pid as number;
       const bp = b.pid as number;
@@ -786,7 +755,7 @@ describe("fushid's start: what the last fushid's sessions left recorded", () => 
   it("fails closed: a sweep that can't list every process keeps the records, tells the owner once, and a later one clears them", async () => {
     const loop = child(["/bin/sh", "-c", "while :; do sleep 1; done"]);
     try {
-      await until(() => loop.pid !== undefined && alive(loop.pid), 5_000);
+      await waitUntil(() => loop.pid !== undefined && alive(loop.pid), 5_000);
       const pgid = loop.pid as number;
       const { h, sid } = await leftover((now) => [{ pgid, at: now }]);
       const lines: string[] = [];
@@ -801,8 +770,8 @@ describe("fushid's start: what the last fushid's sessions left recorded", () => 
       });
       failing.mgr.reconcileAtStart();
       // The recorded group still dies (the bounded table worked); the tags didn't read, so it isn't done.
-      await until(() => !alive(pgid), 5_000);
-      await until(() => lines.length > 0, 5_000);
+      await waitUntil(() => !alive(pgid), 5_000);
+      await waitUntil(() => lines.length > 0, 5_000);
       assert.match(lines[0] as string, /couldn't list this Mac's processes/);
       assert.deepEqual(
         getSession(h.db, sid)?.cliGroups.map((g) => g.pgid),
@@ -810,7 +779,7 @@ describe("fushid's start: what the last fushid's sessions left recorded", () => 
         "kept for the next try",
       );
       // Its retry, 2 s later, can't list either: the owner isn't told again, and the record stays.
-      await until(() => failing.logs.some((l) => /again in 10 s$/.test(l)), SWEEP_MS);
+      await waitUntil(() => failing.logs.some((l) => /again in 10 s$/.test(l)), SWEEP_MS);
       assert.equal(lines.length, 1, "told once");
       assert.deepEqual(
         getSession(h.db, sid)?.cliGroups.map((g) => g.pgid),
@@ -820,7 +789,7 @@ describe("fushid's start: what the last fushid's sessions left recorded", () => 
       // A working sweep's listings are real ones: on a busy machine they take seconds (SWEEP_MS).
       const working = harness({ db: h.db, home: h.home, realKills: true });
       working.mgr.reconcileAtStart();
-      await until(() => getSession(h.db, sid)?.cliGroups.length === 0, SWEEP_MS);
+      await waitUntil(() => getSession(h.db, sid)?.cliGroups.length === 0, SWEEP_MS);
     } finally {
       loop.kill("SIGKILL");
     }
@@ -854,7 +823,7 @@ describe("fushid's start: what the last fushid's sessions left recorded", () => 
     };
     const first: LeftoverGroup[][] = [];
     const a = start(first);
-    await until(() => first.length === 1, 5_000);
+    await waitUntil(() => first.length === 1, 5_000);
     assert.deepEqual(
       first[0]?.map((g) => [g.pgid, g.sessionIds, g.seen]),
       [[pgid, [sid], t0]],
@@ -862,12 +831,12 @@ describe("fushid's start: what the last fushid's sessions left recorded", () => 
     const asked = first[0]?.[0]?.asked as number;
     assert.equal(asked, t0 + 2 * H, "asked at this start");
     assert.ok(!a.logs.some((l) => /^ended what the last fushid/.test(l)), a.logs.join("\n"));
-    await until(() => getSession(h.db, sid)?.cliGroups[0]?.asked === asked, 5_000);
+    await waitUntil(() => getSession(h.db, sid)?.cliGroups[0]?.asked === asked, 5_000);
     // fushid restarts before the owner answers (later still): the card again, its 24 h still counted from
     // the first ask.
     const second: LeftoverGroup[][] = [];
     const b = start(second, 3 * H);
-    await until(() => second.length === 1, 5_000);
+    await waitUntil(() => second.length === 1, 5_000);
     assert.equal(second[0]?.[0]?.asked, asked);
     // The card is done with it (End, Leave them, or 24 h): its record goes.
     b.mgr.leftoverDecided(pgid);
@@ -877,7 +846,7 @@ describe("fushid's start: what the last fushid's sessions left recorded", () => 
   it("a record from before this machine's last boot is dropped, never swept", async () => {
     const other = child(["/bin/sh", "-c", "while :; do sleep 1; done"]);
     try {
-      await until(() => other.pid !== undefined && alive(other.pid), 5_000);
+      await waitUntil(() => other.pid !== undefined && alive(other.pid), 5_000);
       const boot = bootTimeMs() as number;
       const { h, sid } = await leftover(() => [{ pgid: other.pid as number, at: boot - 1_000 }]);
       const next = harness({ db: h.db, home: h.home, realKills: true });
@@ -902,7 +871,7 @@ describe("a relay, and when a recorded group was last seen alive", () => {
     const r = relay();
     const pgid = r.pid as number;
     try {
-      await until(() => r.exitCode !== null, 5_000);
+      await waitUntil(() => r.exitCode !== null, 5_000);
       await new Promise((ok) => setTimeout(ok, 800));
       assert.ok((inGroup(pgid)?.length ?? 0) > 0, "the relay runs on, its leader gone");
       const now = Date.now();
@@ -927,7 +896,7 @@ describe("a relay, and when a recorded group was last seen alive", () => {
         200,
       ).done;
       assert.deepEqual(done.ended.groups, [pgid]);
-      await until(() => inGroup(pgid)?.length === 0, 5_000);
+      await waitUntil(() => inGroup(pgid)?.length === 0, 5_000, 50);
     } finally {
       try {
         process.kill(-pgid, "SIGKILL");
@@ -939,7 +908,7 @@ describe("a relay, and when a recorded group was last seen alive", () => {
     const r = relay();
     const pgid = r.pid as number;
     try {
-      await until(() => r.exitCode !== null, 5_000);
+      await waitUntil(() => r.exitCode !== null, 5_000);
       await new Promise((ok) => setTimeout(ok, 800));
       assert.ok((inGroup(pgid)?.length ?? 0) > 0, "the relay runs on, its leader gone");
       const t0 = Date.now();
@@ -964,10 +933,10 @@ describe("a relay, and when a recorded group was last seen alive", () => {
         },
       });
       next.mgr.reconcileAtStart();
-      await until(() => inGroup(pgid)?.length === 0, 10_000);
+      await waitUntil(() => inGroup(pgid)?.length === 0, 10_000, 50);
       assert.ok(lists >= 2, "ended by the retry");
       assert.deepEqual(offers, [], "judged at the start: ended, never the owner's to decide");
-      await until(() => getSession(h.db, sid)?.cliGroups.length === 0, 5_000);
+      await waitUntil(() => getSession(h.db, sid)?.cliGroups.length === 0, 5_000);
     } finally {
       try {
         process.kill(-pgid, "SIGKILL");
@@ -979,7 +948,7 @@ describe("a relay, and when a recorded group was last seen alive", () => {
     const stubborn = child(["/bin/sh", "-c", "trap '' TERM; while :; do sleep 1; done"]);
     const pgid = stubborn.pid as number;
     try {
-      await until(() => alive(pgid), 5_000);
+      await waitUntil(() => alive(pgid), 5_000);
       await new Promise((ok) => setTimeout(ok, 200));
       const t0 = Date.now();
       let tagsDone = false;
@@ -996,7 +965,7 @@ describe("a relay, and when a recorded group was last seen alive", () => {
           },
         },
       );
-      await until(() => inGroup(pgid)?.length === 0, 5_000);
+      await waitUntil(() => inGroup(pgid)?.length === 0, 5_000, 50);
       assert.ok(
         Date.now() - t0 < 2_000 && !tagsDone,
         `killed after ${Date.now() - t0} ms, before the tags came`,
@@ -1027,10 +996,10 @@ describe("a relay, and when a recorded group was last seen alive", () => {
     run.attach(200);
     run.record([300, 400]);
     clock += 31_000;
-    await until(() => kept.some((g) => g.some((x) => x.seen === clock)), 2_000);
+    await waitUntil(() => kept.some((g) => g.some((x) => x.seen === clock)), 2_000);
     // 400 is gone: dropped, and the row told.
     rows = parseGateTable(["200 100 200 S", "301 1 300 S"].join("\n"));
-    await until(() => run.groups.length === 1, 2_000);
+    await waitUntil(() => run.groups.length === 1, 2_000);
     assert.deepEqual(
       kept.at(-1)?.map((g) => g.pgid),
       [300],
@@ -1040,15 +1009,15 @@ describe("a relay, and when a recorded group was last seen alive", () => {
     rows = parseGateTable(["200 100 200 S", "301 1 300 S", "500 200 500 Ts"].join("\n"));
     run.record([500]);
     lines.set(500, `zsh -c eval '${line}nohup ./w &'`);
-    await until(() => run.approvedGroups().includes(500), 2_000);
+    await waitUntil(() => run.approvedGroups().includes(500), 2_000);
     assert.ok(!run.groups.some((g) => g.pgid === 500));
     assert.ok(!(kept.at(-1) ?? []).some((g) => g.pgid === 500), "the row no longer has it");
     // The approved shell's group emptied: dropped too, so a later shell with that pid is never spared.
     rows = parseGateTable(["200 100 200 S", "301 1 300 S"].join("\n"));
-    await until(() => run.approvedGroups().length === 0, 2_000);
+    await waitUntil(() => run.approvedGroups().length === 0, 2_000);
     // A reused pgid: 300 seen empty, dropped; the pgid back as someone else's group is never the run's.
     rows = parseGateTable(["200 100 200 S"].join("\n"));
-    await until(() => run.groups.length === 0, 2_000);
+    await waitUntil(() => run.groups.length === 0, 2_000);
     rows = parseGateTable(["200 100 200 S", "300 1 300 S", "301 300 300 S"].join("\n"));
     await new Promise((ok) => setTimeout(ok, 100));
     assert.deepEqual(run.groups, []);
@@ -1065,7 +1034,7 @@ describe("a relay, and when a recorded group was last seen alive", () => {
   it("a sweep's closes share one tag listing for their SIGTERM pass and one for their SIGKILL pass", async () => {
     const kids = [0, 1, 2].map(() => child(["/bin/sh", "-c", "while :; do sleep 1; done"]));
     try {
-      await until(() => kids.every((k) => k.pid !== undefined && alive(k.pid)), 5_000);
+      await waitUntil(() => kids.every((k) => k.pid !== undefined && alive(k.pid)), 5_000);
       await new Promise((ok) => setTimeout(ok, 200));
       const count = { tags: 0, members: 0 };
       const reads: SweepReads = {
@@ -1086,7 +1055,7 @@ describe("a relay, and when a recorded group was last seen alive", () => {
         assert.equal(r.complete, true);
         assert.equal(r.ended.pids.length, 1, "each close's own tagged process");
       }
-      await until(() => kids.every((k) => !alive(k.pid as number)), 5_000);
+      await waitUntil(() => kids.every((k) => !alive(k.pid as number)), 5_000);
       assert.deepEqual(count, { tags: 2, members: 3 }, "per pass, not per close: three closes, one of each");
       // Outside a sweep, a close reads its own.
       const alone = endStragglers({ tagged: () => false }, undefined, 100, reads);

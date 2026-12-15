@@ -46,6 +46,7 @@ import { type Db, offers, openRegistry } from "../src/core/registry/index.ts";
 import { skill, TempRepo, git as tgit } from "./support/gitrepo.ts";
 import { HOMES } from "./support/homes.ts";
 import { BUNDLED, IDENTIFIERS, writePack } from "./support/packs.ts";
+import { passSandbox } from "./support/runner-sandbox.ts";
 
 const sgit = realSourceGit({ secrets: () => new Map() });
 
@@ -590,10 +591,7 @@ describe("skills and packs 10: CLI fingerprints", () => {
       audit: new AuditLog(db, { secretValues: () => [] }),
       notify: (t) => notes.push(t),
       path: () => bin,
-      sandbox: {
-        kind: "test",
-        prepare: async (argv) => ({ argv: [...argv], env: {}, finish: async () => ({ denied: [] }) }),
-      },
+      sandbox: passSandbox(),
     });
     const tools = parseToolsYaml(`tools:
   - name: alert_show

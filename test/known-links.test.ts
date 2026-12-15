@@ -12,7 +12,6 @@ import { AuditLog } from "../src/core/audit/index.ts";
 import { RepoRegistry } from "../src/core/config/schema.ts";
 import { hostFixed, openedLink, outputLinks } from "../src/core/manifests/links.ts";
 import { runTool } from "../src/core/manifests/run.ts";
-import type { RunnerSandbox } from "../src/core/manifests/sandbox.ts";
 import { parseToolsYaml, ToolSpec } from "../src/core/manifests/schema.ts";
 import { toolLines } from "../src/core/packs/card.ts";
 import {
@@ -28,6 +27,7 @@ import {
 import { mcpName } from "../src/core/sessions/profiles.ts";
 import { type FakeQuery, init, until } from "./support/fake-sdk.ts";
 import { HOMES } from "./support/homes.ts";
+import { passSandbox } from "./support/runner-sandbox.ts";
 import { NO_REAL_SANDBOX } from "./support/sandbox.ts";
 import {
   ALICE,
@@ -556,14 +556,7 @@ describe("known links: the pieces", () => {
       ownerPath: undefined,
       audit: new AuditLog(db, { secretValues: () => [] }),
       actor: "session:test",
-      sandbox: {
-        kind: "test",
-        prepare: async (argv: string[]) => ({
-          argv: [...argv],
-          env: {},
-          finish: async () => ({ denied: [] }),
-        }),
-      } satisfies RunnerSandbox,
+      sandbox: passSandbox(),
     };
     const spec = (doc: Record<string, unknown>) =>
       ToolSpec.parse({
@@ -601,10 +594,7 @@ describe("known links: the pieces", () => {
   it("a runner call: links only on exit 0 with an ok outcome, only from arguments in the argv", async () => {
     const work = mkdtempSync(join(tmpdir(), "fushi-known-"));
     const db = openRegistry(join(work, "registry", "fushi.sqlite"));
-    const pass: RunnerSandbox = {
-      kind: "test",
-      prepare: async (argv) => ({ argv: [...argv], env: {}, finish: async () => ({ denied: [] }) }),
-    };
+    const pass = passSandbox();
     const options = {
       repos: { repos: RepoRegistry.parse({ repos: [] }).repos },
       secrets: new Map<string, string>(),

@@ -12,13 +12,13 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { waitUntil } from "./support/clock.ts";
 import {
   approve,
   assertCheckoutUntouched,
   git,
   MIN,
   session,
-  until,
   type World,
   world,
 } from "./support/coding-world.ts";
@@ -49,13 +49,13 @@ describe("coding: fushid pushes the session's own branch (push_branch, owner dec
     q.emit(
       assistant([{ type: "tool_use", id: "b1", name: "Bash", input: { command: "go test ./pay/..." } }]),
     );
-    await until(() => w.chat.cards.some((c) => c.op === "open"));
+    await waitUntil(() => w.chat.cards.some((c) => c.op === "open"));
     await commit(row.path, "retry once");
     await commit(row.path, "and log it");
     assert.equal((await q.tool("push_branch", {})).isError, false);
     w.clock.now += 12 * MIN;
     q.emit(success(""));
-    await until(() => w.chat.cards.some((c) => c.op === "close"));
+    await waitUntil(() => w.chat.cards.some((c) => c.op === "close"));
     const summary = w.chat.cards.find((c) => c.op === "close")?.summary;
     assert.match(summary?.line ?? "", /^✓ Done · /);
     assert.match(
@@ -285,7 +285,7 @@ describe("coding: fushid pushes the session's own branch (push_branch, owner dec
     q.emit(init("sdk-p6"));
     await commit(row.path, "shown");
     const held = q.pre("mcp__fushi__push_branch", {}, "pb1");
-    await until(() => w.approvals.pending().length === 1);
+    await waitUntil(() => w.approvals.pending().length === 1);
     const [a] = w.approvals.pending();
     await commit(row.path, "added after the card");
     w.approvals.decide(a?.approvalId as string, a?.actionHash as string, "approve", "chat", "owner");

@@ -25,7 +25,6 @@ import { AuditLog } from "../src/core/audit/index.ts";
 import {
   macSandbox,
   type ReadDeny,
-  type RunnerSandbox,
   type RunOptions,
   readDenyRules,
   runProbe,
@@ -38,6 +37,7 @@ import { spawnProcess } from "../src/core/process/spawn.ts";
 import { openRegistry } from "../src/core/registry/index.ts";
 import { pathForms } from "../src/core/sessions/fspaths.ts";
 import { secretReadDenies } from "../src/core/sessions/profiles.ts";
+import { passSandbox } from "./support/runner-sandbox.ts";
 import { NO_REAL_SANDBOX } from "./support/sandbox.ts";
 
 const SNAPSHOT = (home: string) => ({ parent: join(home, "sources"), name: SNAPSHOT_NAME_SBPL });
@@ -122,14 +122,10 @@ describe("FUSHI's runtime home: no manifest call reads there but its clones, sna
     mkdirSync(join(home, ".cache", "acme"), { recursive: true });
     symlinkSync(real, join(home, ".fushi"));
     const asked: Array<ReadDeny | undefined> = [];
-    const recording: RunnerSandbox = {
-      kind: "test",
+    const recording = passSandbox({
       writeScopes: true,
-      prepare: async (argv, _hosts, o) => {
-        asked.push(o?.denyReads);
-        return { argv: [...argv], env: {}, finish: async () => ({ denied: [] }) };
-      },
-    };
+      seen: (_argv, _hosts, o) => asked.push(o?.denyReads),
+    });
     const options = (over: Partial<RunOptions> = {}): RunOptions => ({
       repos: { repos: [] },
       secrets: new Map(),

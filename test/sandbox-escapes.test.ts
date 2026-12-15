@@ -38,7 +38,6 @@ import { AuditLog } from "../src/core/audit/index.ts";
 import {
   macSandbox,
   parseToolsYaml,
-  type RunnerSandbox,
   type RunOptions,
   runProbe,
   runTool,
@@ -56,6 +55,7 @@ import { openRegistry } from "../src/core/registry/index.ts";
 import { setupProfile } from "../src/core/workspace/setup.ts";
 import { approve, brief, world as codingWorld, session } from "./support/coding-world.ts";
 import { sandboxedBash } from "./support/real-cli.ts";
+import { passSandbox } from "./support/runner-sandbox.ts";
 import { NO_LOOPBACK, NO_REAL_SANDBOX } from "./support/sandbox.ts";
 import {
   ALICE,
@@ -687,14 +687,7 @@ describe("the Keychain opt-in: the runner asks for it only for a tool that decla
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fushi-kc-")));
     const db = openRegistry(join(root, "r.sqlite"));
     const asked: Array<boolean | undefined> = [];
-    const recording: RunnerSandbox = {
-      kind: "test",
-      writeScopes: true,
-      prepare: async (argv, _hosts, o) => {
-        asked.push(o?.keychain);
-        return { argv: [...argv], env: {}, finish: async () => ({ denied: [] }) };
-      },
-    };
+    const recording = passSandbox({ writeScopes: true, seen: (_argv, _hosts, o) => asked.push(o?.keychain) });
     const options: RunOptions = {
       repos: { repos: [] },
       secrets: new Map(),

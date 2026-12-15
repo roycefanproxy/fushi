@@ -48,6 +48,7 @@ import {
   Trees,
   withGateNote,
 } from "../src/core/workspace/index.ts";
+import { waitUntil } from "./support/clock.ts";
 import { codeHostGitconfig, codeHostRemote, git } from "./support/gitrepo.ts";
 
 const T0 = Date.parse("2026-11-16T01:00:00.000Z");
@@ -380,7 +381,7 @@ describe("repo clones (a): the first clone", () => {
     // A retry, then the kill switch mid-clone.
     e.clock.now += 61 * MIN;
     await e.clones.tick();
-    await until(() => getClone(e.db, "mono")?.state === "cloning");
+    await waitUntil(() => getClone(e.db, "mono")?.state === "cloning");
     setStopped(e.db, true, OWNER);
     e.clones.killSwitch(true);
     await e.clones.idle();
@@ -431,14 +432,6 @@ describe("repo clones (a): the first clone", () => {
     assert.equal(e.repos.get("mono")?.allow, "code");
   });
 });
-
-async function until(fn: () => boolean, ms = 60_000): Promise<void> {
-  const end = Date.now() + ms;
-  while (!fn()) {
-    if (Date.now() > end) throw new Error("condition never held");
-    await new Promise((r) => setTimeout(r, 5));
-  }
-}
 
 describe("repo clones (b): a code read, present, missing, fetch failed; code_head", () => {
   it("a missing commit waits on a fetch; one not on the remote is refused once fetched; a failure names the clone's age", async () => {
@@ -733,7 +726,7 @@ describe("repo clones (g): removing a repo", () => {
     await e.clones.tick();
     assert.equal(getClone(e.db, "mono")?.state, "orphaned");
     assert.ok(existsSync(e.clonePath), "never deleted on a file edit");
-    await until(() => e.owner.cards().length === 1);
+    await waitUntil(() => e.owner.cards().length === 1);
     const card = e.owner.cards()[0];
     assert.equal(card?.title, "Delete mono's clone?");
     assert.match(
@@ -769,7 +762,7 @@ describe("repo clones (g): removing a repo", () => {
     await e.cloned();
     writeFileSync(e.paths.reposFile, "repos: []\n");
     await e.clones.tick();
-    await until(() => e.owner.cards().length === 1);
+    await waitUntil(() => e.owner.cards().length === 1);
     e.clones.click({ cardId: "delete:mono", choice: "keep", by: OWNER });
     await e.clones.idle();
     assert.match(e.clones.lines(await e.clones.list())[0] ?? "", /^mono · not registered · \d+ KB$/);
@@ -788,7 +781,7 @@ describe("repo clones (g): removing a repo", () => {
     await e.cloned();
     writeFileSync(e.paths.reposFile, "repos: []\n");
     await e.clones.tick();
-    await until(() => e.owner.cards().length === 1);
+    await waitUntil(() => e.owner.cards().length === 1);
     e.clones.click({ cardId: "delete:mono", choice: "keep", by: OWNER });
     await e.clones.idle();
     const edits = e.owner.edits.length;

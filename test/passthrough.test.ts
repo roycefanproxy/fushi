@@ -38,6 +38,7 @@ import {
   writeScopeRules,
 } from "../src/core/manifests/index.ts";
 import { getSession, openRegistry } from "../src/core/registry/index.ts";
+import { passSandbox } from "./support/runner-sandbox.ts";
 import { NO_REAL_SANDBOX } from "./support/sandbox.ts";
 import { dm, finish, grp, harness, started } from "./support/sessions-world.ts";
 
@@ -535,10 +536,7 @@ describe("the passthrough write scope", () => {
       ),
       /can't enforce/,
     );
-    const open: RunnerSandbox = {
-      kind: "test",
-      prepare: async (argv) => ({ argv: [...argv], env: {}, finish: async () => ({ denied: [] }) }),
-    };
+    const open = passSandbox();
     const dir = mkdtempSync(join(tmpdir(), "fushi-pt-"));
     const r = await runTool(
       ToolSpec.parse(tool()),
@@ -557,11 +555,7 @@ describe("the passthrough write scope", () => {
     symlinkSync(join(home, ".ssh"), join(home, ".cache", "sneaky"));
     symlinkSync(join(home, ".cache", "real"), join(home, ".cache", "via"));
     const db = openRegistry(join(dir, "r.sqlite"));
-    const scoped: RunnerSandbox = {
-      kind: "test",
-      writeScopes: true,
-      prepare: async (argv) => ({ argv: [...argv], env: {}, finish: async () => ({ denied: [] }) }),
-    };
+    const scoped = passSandbox({ writeScopes: true });
     const logged: string[] = [];
     const run = (w: string) =>
       runTool(
@@ -653,17 +647,14 @@ describe("FUSHI's runtime home: no manifest call writes there", () => {
     symlinkSync(join(dir, "real-fushi"), join(home, ".fushi"));
     const db = openRegistry(join(dir, "r.sqlite"));
     const asked: Array<{ writes?: readonly string[]; deny?: WriteDeny }> = [];
-    const recording: RunnerSandbox = {
-      kind: "test",
+    const recording = passSandbox({
       writeScopes: true,
-      prepare: async (argv, _hosts, o) => {
+      seen: (_argv, _hosts, o) =>
         asked.push({
           ...(o?.writes ? { writes: o.writes } : {}),
           ...(o?.denyWrites ? { deny: o.denyWrites } : {}),
-        });
-        return { argv: [...argv], env: {}, finish: async () => ({ denied: [] }) };
-      },
-    };
+        }),
+    });
     const homeDirs = [join(dir, "real-fushi"), join(home, ".fushi")];
     // A typed tool that declares no `writable`: its own temp folder only (owner decision 2026-12-05).
     const typed = ToolSpec.parse({

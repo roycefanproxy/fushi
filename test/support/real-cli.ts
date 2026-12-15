@@ -1,11 +1,18 @@
 // The real Claude Code CLI (the Agent SDK's pinned binary) running Bash commands in its own sandbox, driven
 // by a scripted stand-in for the Messages API on a localhost port: each reply asks for the next command, and
 // the command's output comes back in the next request. No model and no network beyond localhost, so a
-// `[mac]` test can check what the sandbox FUSHI configures really allows.
+// `[mac]` test can check what the sandbox FUSHI configures really allows. Also a real owner session (the
+// session manager running the real CLI against the scripted API) and the process helpers such tests use.
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { join } from "node:path";
 // biome-ignore lint/style/noRestrictedImports: the point is the real CLI, not fushid's runtime port
 import { type Options, type Query, query } from "@anthropic-ai/claude-agent-sdk";
+import { getSession } from "../../src/core/registry/index.ts";
+import type { SessionManagerOptions } from "../../src/core/sessions/manager.ts";
+import { bashTmpdir } from "../../src/core/sessions/profiles.ts";
+import { claudeRuntime } from "../../src/runtimes/claude/index.ts";
+import { dm, type Harness, harness } from "./sessions-world.ts";
 
 interface ToolResultBlock {
   type: "tool_result";
@@ -90,6 +97,13 @@ export function sandboxedBash(o: {
  * tool-use ID (`toolu_<n>`). `before(n)`: awaited before the reply that is call `n` (or "done", at
  * `calls.length`), so a test can hold the turn open there.
  */
+/** The variables that point the real CLI at the scripted API on `port`, with no other traffic. */
+export const apiEnv = (port: number): Record<string, string> => ({
+  ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}`,
+  ANTHROPIC_API_KEY: "test-key",
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+});
+
 export async function scriptedApi(
   calls: readonly ScriptedCall[],
   o2: { before?: (next: number) => Promise<void> | undefined } = {},
@@ -185,12 +199,7 @@ export async function realCli(o: {
         },
         persistSession: false,
         sandbox: o.sandbox as NonNullable<Options["sandbox"]>,
-        env: {
-          ...o.env,
-          ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}`,
-          ANTHROPIC_API_KEY: "test-key",
-          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-        },
+        env: { ...o.env, ...apiEnv(port) },
         stderr: (d) => stderr.push(d),
         ...(o.extra ?? {}),
       },
@@ -206,4 +215,86 @@ export async function realCli(o: {
   if (outputs.size !== o.calls.length && !o.partial)
     throw new Error(`the CLI made ${outputs.size} of ${o.calls.length} calls: ${stderr.join("")}`);
   return o.calls.map((_, i) => outputs.get(`toolu_${i}`) ?? "");
+}
+
+/** Whether process `pid` is alive (signal 0 reaches it). */
+export const alive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/** SIGKILLs `pid` and, when given, its process group `pgid`; one already gone is skipped. */
+export const killAll = (pid: number, pgid: number | undefined): void => {
+  for (const target of [pid, ...(pgid ? [-pgid] : [])]) {
+    try {
+      process.kill(target, "SIGKILL");
+    } catch {
+      // Gone.
+    }
+  }
+};
+
+/**
+ * A real owner session: the session manager (sessions-world's `harness`, in `home`) running the real CLI
+ * against the scripted API (`scriptedApi`, with `before`), the API key passed to it. `prompt` is the owner's
+ * first DM; `calls(tmp)` then gives the scripted model's tool calls, `tmp` the session's own Bash temp folder,
+ * before the CLI's first request. `extra`: further session-manager options (a process clock). Returns the
+ * persona and options too, for a test that starts another manager on the same home.
+ */
+export async function realOwnerSession(o: {
+  home: string;
+  prompt: string;
+  calls: (tmp: string) => readonly ScriptedCall[];
+  before?: (next: number) => Promise<void> | undefined;
+  extra?: Partial<SessionManagerOptions>;
+}): Promise<{
+  h: Harness;
+  sid: string;
+  tmp: string;
+  api: Awaited<ReturnType<typeof scriptedApi>>;
+  persona: Record<string, unknown>;
+  extra: Partial<SessionManagerOptions>;
+}> {
+  const calls: ScriptedCall[] = [];
+  const api = await scriptedApi(calls, o.before ? { before: o.before } : {});
+  try {
+    const persona = { sessions: { env: { pass: ["ANTHROPIC_API_KEY"] } } };
+    const extra: Partial<SessionManagerOptions> = {
+      runtime: claudeRuntime(),
+      ...o.extra,
+      baseEnv: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: o.home, ...apiEnv(api.port) },
+    };
+    const h = harness({ home: o.home, persona, extra });
+    h.mgr.deliver("e1", dm(o.prompt));
+    const sid = h.mgr.sessionOf("e1")?.sessionId as string;
+    const tmp = bashTmpdir(h.paths, join(h.paths.sessionsDir, sid, "tmp"));
+    calls.push(...o.calls(tmp));
+    return { h, sid, tmp, api, persona, extra };
+  } catch (err) {
+    api.server.close();
+    throw err;
+  }
+}
+
+/**
+ * Ends a real owner session for good: stops it (unless it ended already), SIGKILLs its CLI's process group
+ * (a soft close leaves the CLI its grace, which the harness's clock never reaches) and closes the API.
+ */
+export function endRealSession(w: {
+  h: Harness;
+  sid: string;
+  api: { server: ReturnType<typeof createServer> };
+}): void {
+  const cli = getSession(w.h.db, w.sid)?.cliPgid;
+  try {
+    w.h.hub.transaction((emit) => w.h.mgr.stop(w.sid, "console", emit));
+  } catch {
+    // Stopped already.
+  }
+  if (cli !== undefined) killAll(cli, cli);
+  w.api.server.close();
 }

@@ -20,6 +20,7 @@ import { openRegistry } from "../src/core/registry/index.ts";
 import { FUSHI_TOOLS } from "../src/core/sessions/profiles.ts";
 import { HOMES } from "./support/homes.ts";
 import { acmeFiles, BUNDLED, IDENTIFIERS, tempPacks, writePack } from "./support/packs.ts";
+import { passSandbox } from "./support/runner-sandbox.ts";
 
 const head = "schemaVersion: 1\nname: acme\nversion: 2.3.0\ndescription: An in-house pack (test fixture).\n";
 const reserved = new Set(Object.values(FUSHI_TOOLS).flat());
@@ -357,10 +358,7 @@ describe("programs.<program>.env: the pack loader", () => {
 describe("programs.<program>.env: calls and the probe", () => {
   const db = openRegistry(join(mkdtempSync(join(tmpdir(), "fushi-progenv-")), "registry", "fushi.sqlite"));
   /** Runs the command as it is; `env` stands for what a real sandbox sets (its proxy variables). */
-  const sandbox = (env: Record<string, string> = {}): RunnerSandbox => ({
-    kind: "test",
-    prepare: async (argv) => ({ argv: [...argv], env, finish: async () => ({ denied: [] }) }),
-  });
+  const sandbox = (env: Record<string, string> = {}) => passSandbox({ env });
   const opts = (s: RunnerSandbox) => ({
     repos: { repos: [] },
     secrets: new Map([["ACME_BOT_SECRET", "s3cret-value-123"]]),

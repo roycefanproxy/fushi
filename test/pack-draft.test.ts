@@ -24,7 +24,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { PersonaConfig } from "../src/core/config/schema.ts";
-import type { RunnerSandbox } from "../src/core/manifests/sandbox.ts";
 import { ADD_VALUE_KEYS, readPackOps } from "../src/core/packs/change.ts";
 import { draftProblems } from "../src/core/packs/draft.ts";
 import {
@@ -53,6 +52,7 @@ import type { Live } from "../src/core/sessions/manager-types.ts";
 import { FUSHI_TOOLS } from "../src/core/sessions/profiles.ts";
 import { ADD_TOOL_RULE, OWNER_RULES, OWNER_RULES_KEPT } from "../src/core/sessions/prompt.ts";
 import { acmeFiles, BUNDLED, IDENTIFIERS, writePack } from "./support/packs.ts";
+import { passSandbox } from "./support/runner-sandbox.ts";
 import { NO_LOOPBACK, NO_REAL_SANDBOX } from "./support/sandbox.ts";
 import { dm, harness, started } from "./support/sessions-world.ts";
 
@@ -586,14 +586,12 @@ describe("`show` names each tool's program; `help` runs its help with no network
       homes: { home, fushiHome: join(home, ".fushi") },
       ownerPath: undefined,
       secrets: new Map(),
-      sandbox: {
+      sandbox: passSandbox({
         kind: "recording",
         writeScopes: true,
-        prepare: async (argv, hosts, o) => {
-          asked.push({ argv, hosts, o: (o ?? {}) as Record<string, unknown> });
-          return { argv: ["/bin/echo", "help text"], env: {}, finish: async () => ({ denied: [] }) };
-        },
-      },
+        argv: ["/bin/echo", "help text"],
+        seen: (argv, hosts, o) => asked.push({ argv, hosts, o: (o ?? {}) as Record<string, unknown> }),
+      }),
     });
     const r = await run(["docs-cli", "--help"], { signal: signal() });
     assert.ok(!("refused" in r));
@@ -620,10 +618,7 @@ describe("`show` names each tool's program; `help` runs its help with no network
       '#!/bin/sh\necho "usage: docs-cli $*"\necho "  --token string   API token (default \\"$API_TOKEN\\")"\necho "  --region string  (default \\"$DOCS_CLI_REGION\\")"\n',
     );
     chmodSync(cli, 0o755);
-    const passThrough: RunnerSandbox = {
-      kind: "test",
-      prepare: async (argv) => ({ argv: [...argv], env: {}, finish: async () => ({ denied: [] }) }),
-    };
+    const passThrough = passSandbox();
     const w = world({
       runHelp: helpRunner({
         homes: { home: join(root, "home"), fushiHome: join(root, ".fushi") },

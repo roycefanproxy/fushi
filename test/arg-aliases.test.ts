@@ -22,7 +22,6 @@ import {
   compileAliases,
   type EnumArgSpec,
   parseToolsYaml,
-  type RunnerSandbox,
   runTool,
   ToolSpec,
 } from "../src/core/manifests/index.ts";
@@ -31,6 +30,7 @@ import { openRegistry } from "../src/core/registry/index.ts";
 import { buildFushiServer, type FushiToolsOptions } from "../src/core/sessions/tools.ts";
 import { git, TempRepo } from "./support/gitrepo.ts";
 import { HOMES } from "./support/homes.ts";
+import { passSandbox } from "./support/runner-sandbox.ts";
 
 const VALUES = ["region-a", "region-b", "region-c"];
 const MAPPING = "mapping/acme_zones.yaml";
@@ -636,10 +636,7 @@ describe("the alias index (§4c)", () => {
 });
 
 describe("the runner and the session's schema", () => {
-  const OPEN: RunnerSandbox = {
-    kind: "test",
-    prepare: async (argv) => ({ argv: [...argv], env: {}, finish: async () => ({ denied: [] }) }),
-  };
+  const OPEN = passSandbox();
 
   it("refreshes before the call, runs the canonical value and notes the alias", async () => {
     const db = openRegistry(join(mkdtempSync(join(tmpdir(), "fushi-aliases-db-")), "r.sqlite"));

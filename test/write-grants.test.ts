@@ -28,7 +28,7 @@ import { expandPaths } from "../src/core/sessions/fspaths.ts";
 import { parseInstall, projectRefusal } from "../src/core/sessions/install.ts";
 import { bashTmpdir, cliTmpRootOf, sandboxFilesystem } from "../src/core/sessions/profiles.ts";
 import { grantRefusal, neverWritable } from "../src/core/sessions/writescope.ts";
-import { sessionOptions } from "../src/runtimes/claude/options.ts";
+import { type ClaudeProfileInput, sessionOptions } from "../src/runtimes/claude/options.ts";
 import { type FakeQuery, success, until } from "./support/fake-sdk.ts";
 import { sandboxedBash } from "./support/real-cli.ts";
 import { NO_REAL_SANDBOX } from "./support/sandbox.ts";
@@ -952,6 +952,33 @@ describe("workspace_request install: npm and pnpm (owner decision 4: the floor t
   });
 });
 
+/** An owner session's options input as fushid builds it, for the real CLI's sandbox: `over` on top. */
+const ownerInput = (
+  paths: ReturnType<typeof resolvePaths>,
+  scratch: string,
+  emptyCwd: string,
+  over: Partial<ClaudeProfileInput> = {},
+): ClaudeProfileInput => ({
+  profile: "owner",
+  outside: false,
+  paths,
+  scratch,
+  emptyCwd,
+  fushiTools: [],
+  codeTools: [],
+  mcpServer: { type: "stdio", command: "true" },
+  hooks: {},
+  canUseTool: async () => ({ behavior: "deny", message: "x" }),
+  systemPrompt: { type: "preset", preset: "claude_code", append: "", snapshot: true },
+  env: {},
+  spawn: () => {
+    throw new Error("not used");
+  },
+  abortController: new AbortController(),
+  internalHosts: [],
+  ...over,
+});
+
 describe("write grants: the real sandbox [mac]", () => {
   it("[mac] the CLI's sandbox takes a grant and its revoke from flag settings while the session runs", {
     skip: NO_REAL_SANDBOX,
@@ -965,29 +992,7 @@ describe("write grants: the real sandbox [mac]", () => {
     const notes = join(home, "notes");
     // The owner session's sandbox exactly as fushid builds it, without and with the grant.
     const build = (grants: string[]) =>
-      sessionOptions(
-        {
-          profile: "owner",
-          outside: false,
-          paths,
-          scratch,
-          emptyCwd: join(root, "cwd"),
-          grants,
-          fushiTools: [],
-          codeTools: [],
-          mcpServer: { type: "stdio", command: "true" },
-          hooks: {},
-          canUseTool: async () => ({ behavior: "deny", message: "x" }),
-          systemPrompt: { type: "preset", preset: "claude_code", append: "", snapshot: true },
-          env: {},
-          spawn: () => {
-            throw new Error("not used");
-          },
-          abortController: new AbortController(),
-          internalHosts: [],
-        },
-        home,
-      ).sandbox;
+      sessionOptions(ownerInput(paths, scratch, join(root, "cwd"), { grants }), home).sandbox;
     const out = await sandboxedBash({
       sandbox: build([]),
       cwd: scratch,
@@ -1019,26 +1024,7 @@ describe("write grants: the real sandbox [mac]", () => {
     mkdirSync(scratch, { recursive: true });
     const own = bashTmpdir(paths, scratch);
     mkdirSync(own, { recursive: true, mode: 0o700 });
-    const input = {
-      profile: "owner" as const,
-      outside: false,
-      paths,
-      scratch,
-      emptyCwd: join(home, "cwd"),
-      fushiTools: [],
-      codeTools: [],
-      mcpServer: { type: "stdio" as const, command: "true" },
-      hooks: {},
-      canUseTool: async () => ({ behavior: "deny" as const, message: "x" }),
-      systemPrompt: { type: "preset" as const, preset: "claude_code" as const, append: "", snapshot: true },
-      env: {},
-      spawn: () => {
-        throw new Error("not used");
-      },
-      abortController: new AbortController(),
-      internalHosts: [],
-      tmpdir: tmpdir(),
-    };
+    const input = ownerInput(paths, scratch, join(home, "cwd"), { tmpdir: tmpdir() });
     const root = cliTmpRootOf(input, home);
     assert.equal(root, own, "the session's own shell $TMPDIR, not its long scratch");
     const uid = process.getuid?.() ?? 0;
@@ -1065,26 +1051,7 @@ describe("write grants: the real sandbox [mac]", () => {
     const own = bashTmpdir(paths, scratch);
     mkdirSync(own, { recursive: true, mode: 0o700 });
     const sandbox = sessionOptions(
-      {
-        profile: "owner",
-        outside: false,
-        paths,
-        scratch,
-        emptyCwd: join(home, "cwd"),
-        fushiTools: [],
-        codeTools: [],
-        mcpServer: { type: "stdio", command: "true" },
-        hooks: {},
-        canUseTool: async () => ({ behavior: "deny", message: "x" }),
-        systemPrompt: { type: "preset", preset: "claude_code", append: "", snapshot: true },
-        env: {},
-        spawn: () => {
-          throw new Error("not used");
-        },
-        abortController: new AbortController(),
-        internalHosts: [],
-        tmpdir: tmpdir(),
-      },
+      ownerInput(paths, scratch, join(home, "cwd"), { tmpdir: tmpdir() }),
       home,
     ).sandbox;
     const tag = `fushi-tmp-${process.pid}`;
