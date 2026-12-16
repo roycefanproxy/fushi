@@ -1637,11 +1637,11 @@ describe("Lark membership and group metadata", () => {
     );
   });
 
-  it("maps group owner_id across union_id, bot open_id, app_id and user open_id, failing closed when unmappable", async () => {
+  it("maps group owner_id for bot open_id, app_id and union_id, failing closed for non-bot open_id or unsupported types", async () => {
     const { platform, adapter } = await started();
     assert.equal(adapter.botId(), `lark:${platform.botOpenId}`);
 
-    // Human owner returned as union_id (the default with user_id_type=union_id).
+    // Human owner returned as union_id (the default with user_id_type=union_id); never equals botId().
     platform.addGroup("oc_owner_union", {
       name: "Owner union",
       ownerId: "on_owner",
@@ -1651,6 +1651,7 @@ describe("Lark membership and group metadata", () => {
     });
     const unionMeta = await adapter.groupMetadata("lark:oc_owner_union", `lark:${platform.tenant}`);
     assert.equal(unionMeta.ownerId, "lark:on_owner");
+    assert.notEqual(unionMeta.ownerId, adapter.botId());
     assert.equal(unionMeta.external, undefined);
     assert.equal(unionMeta.outsideMembers, 0);
 
@@ -1688,7 +1689,7 @@ describe("Lark membership and group metadata", () => {
       undefined,
     );
 
-    // Human owner returned as open_id resolves via directory (contact.user.get) or observed cache.
+    // Non-bot open_id omits ownerId without calling the contact directory.
     platform.directory.set("on_owner", { openId: "ou_owner", name: "Owner" });
     platform.addGroup("oc_owner_open", {
       name: "Owner open",
@@ -1696,19 +1697,25 @@ describe("Lark membership and group metadata", () => {
       ownerIdType: "open_id",
       tenantKey: platform.tenant,
     });
+    const beforeContact = platform.calls.filter((c) => c.api === "contact.user.get").length;
     assert.equal(
       (await adapter.groupMetadata("lark:oc_owner_open", `lark:${platform.tenant}`)).ownerId,
-      "lark:on_owner",
+      undefined,
+    );
+    assert.equal(
+      platform.calls.filter((c) => c.api === "contact.user.get").length,
+      beforeContact,
+      "no directory lookup for non-bot open_id",
     );
 
-    // Unmappable open_id, user_id, or missing owner_id_type fail closed (ownerId omitted).
-    platform.addGroup("oc_unmapped_open", {
-      name: "Unmapped open",
-      ownerId: "ou_unknown",
-      ownerIdType: "open_id",
+    // Spoofed union_id carrying the bot's open_id, user_id, or missing owner_id_type fail closed.
+    platform.addGroup("oc_spoof_union", {
+      name: "Spoof union",
+      ownerId: platform.botOpenId,
+      ownerIdType: "union_id",
     });
     assert.equal(
-      (await adapter.groupMetadata("lark:oc_unmapped_open", `lark:${platform.tenant}`)).ownerId,
+      (await adapter.groupMetadata("lark:oc_spoof_union", `lark:${platform.tenant}`)).ownerId,
       undefined,
     );
     platform.addGroup("oc_user_id", {
@@ -1722,7 +1729,7 @@ describe("Lark membership and group metadata", () => {
     );
     platform.addGroup("oc_no_type", {
       name: "Missing type",
-      ownerId: "on_owner",
+      ownerId: platform.botOpenId,
     });
     assert.equal(
       (await adapter.groupMetadata("lark:oc_no_type", `lark:${platform.tenant}`)).ownerId,

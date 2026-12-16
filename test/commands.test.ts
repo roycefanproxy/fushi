@@ -1936,7 +1936,7 @@ describe("owner commands: e′. first contact in an unknown group", () => {
   });
 });
 
-describe("owner commands: e″. owner- or bot-owned group joins as team", () => {
+describe("owner commands: e″. bot-created group joins as team", () => {
   const botAdded = (
     s: ReturnType<typeof setup>,
     chat: string,
@@ -1954,74 +1954,6 @@ describe("owner commands: e″. owner- or bot-owned group joins as team", () => 
     return s.run();
   };
 
-  it("owner-owned, internal, 0 outside members (bot_added): allowed as team, one notice, no setup card", async () => {
-    const s = setup();
-    s.adapter.addGroup("own-work", {
-      name: "Work sync",
-      owner: "owner",
-      members: { owner: HOME, bob: HOME },
-    });
-    await botAdded(s, "own-work");
-
-    // Exact effect of tapping allow_team.
-    assert.deepEqual(
-      s.acl().chats.find((c) => c.id === f("own-work")),
-      {
-        id: f("own-work"),
-        kind: "team",
-        mode: "mention",
-        answer: "everyone",
-        allowExternalMembers: false,
-        handle: "work-sync",
-      },
-    );
-    const row = getGroup(s.db, f("own-work"));
-    assert.equal(row?.status, "allowed");
-    assert.equal(row?.name, "Work sync");
-    assert.equal(row?.outsideMembers, 0);
-    assert.equal(row?.decidedBy, "fushid");
-
-    // Audit records actor "fushid" and reason "owned-by-owner" on both acl.changed and group.setup.
-    const aclAudit = s.audits("acl.changed").at(-1);
-    assert.equal(aclAudit?.actor, "fushid");
-    assert.equal(aclAudit?.decision, "changed");
-    assert.equal(aclAudit?.reason, "owned-by-owner");
-    assert.equal(JSON.parse(aclAudit?.refs ?? "{}").via, "auto_allow");
-    const setupAudit = s.audits("group.setup").at(-1);
-    assert.equal(setupAudit?.actor, "fushid");
-    assert.equal(setupAudit?.decision, "allowed");
-    assert.equal(setupAudit?.reason, "owned-by-owner");
-    assert.deepEqual(JSON.parse(setupAudit?.refs ?? "{}"), {
-      chatId: f("own-work"),
-      choice: "allow_team",
-    });
-
-    // One short DM notice, no setup card, nothing posted in the group.
-    assert.equal(
-      s.sent().filter((x) => x.message.form === "setup" || x.message.form === "setup_list").length,
-      0,
-    );
-    assert.equal(s.sent().filter((x) => x.chat === "own-work").length, 0, "nothing posted in the group");
-    assert.deepEqual(s.said(), [
-      'FUSHI joined "Work sync" as team, because you own it. Change it with /fushi groups.',
-    ]);
-    assert.deepEqual(s.groupChanges, [[f("own-work"), "allowed"]]);
-    // Notice is kept in command_messages, never in chat_messages.
-    assert.equal(
-      (
-        s.db.prepare("SELECT COUNT(*) AS n FROM command_messages WHERE role = 'answer'").get() as {
-          n: number;
-        }
-      ).n,
-      1,
-    );
-    assert.equal((s.db.prepare("SELECT COUNT(*) AS n FROM chat_messages").get() as { n: number }).n, 0);
-
-    // Subsequent @mention in the group is routed right away.
-    await s.msg({ chat: "own-work", sender: "bob", text: "@FUSHI status?", mentionsBot: true });
-    assert.equal(s.routed.at(-1)?.event.chatId, f("own-work"));
-  });
-
   it("bot-owned, internal, 0 outside members (bot_added): allowed as team, one notice, no setup card", async () => {
     const s = setup();
     s.adapter.addGroup("bot-work", {
@@ -2031,6 +1963,7 @@ describe("owner commands: e″. owner- or bot-owned group joins as team", () => 
     });
     await botAdded(s, "bot-work");
 
+    // Exact effect of tapping allow_team.
     assert.deepEqual(
       s.acl().chats.find((c) => c.id === f("bot-work")),
       {
@@ -2044,74 +1977,111 @@ describe("owner commands: e″. owner- or bot-owned group joins as team", () => 
     );
     const row = getGroup(s.db, f("bot-work"));
     assert.equal(row?.status, "allowed");
+    assert.equal(row?.name, "Release triage");
+    assert.equal(row?.outsideMembers, 0);
     assert.equal(row?.decidedBy, "fushid");
-    assert.equal(s.audits("acl.changed").at(-1)?.actor, "fushid");
-    assert.equal(s.audits("acl.changed").at(-1)?.reason, "owned-by-bot");
-    assert.equal(s.audits("group.setup").at(-1)?.reason, "owned-by-bot");
+
+    // Audit records actor "fushid" and reason "owned-by-bot" on both acl.changed and group.setup.
+    const aclAudit = s.audits("acl.changed").at(-1);
+    assert.equal(aclAudit?.actor, "fushid");
+    assert.equal(aclAudit?.decision, "changed");
+    assert.equal(aclAudit?.reason, "owned-by-bot");
+    assert.equal(JSON.parse(aclAudit?.refs ?? "{}").via, "auto_allow");
+    const setupAudit = s.audits("group.setup").at(-1);
+    assert.equal(setupAudit?.actor, "fushid");
+    assert.equal(setupAudit?.decision, "allowed");
+    assert.equal(setupAudit?.reason, "owned-by-bot");
+    assert.deepEqual(JSON.parse(setupAudit?.refs ?? "{}"), {
+      chatId: f("bot-work"),
+      choice: "allow_team",
+    });
+
+    // One short DM notice, no setup card, nothing posted in the group.
     assert.equal(
       s.sent().filter((x) => x.message.form === "setup" || x.message.form === "setup_list").length,
       0,
     );
+    assert.equal(s.sent().filter((x) => x.chat === "bot-work").length, 0, "nothing posted in the group");
     assert.deepEqual(s.said(), [
-      'FUSHI joined "Release triage" as team, because FUSHI owns it. Change it with /fushi groups.',
+      'FUSHI joined "Release triage" as team, because it created the group. Change it with /fushi groups.',
     ]);
+    assert.deepEqual(s.groupChanges, [[f("bot-work"), "allowed"]]);
+    // Notice is kept in command_messages, never in chat_messages.
+    assert.equal(
+      (
+        s.db.prepare("SELECT COUNT(*) AS n FROM command_messages WHERE role = 'answer'").get() as {
+          n: number;
+        }
+      ).n,
+      1,
+    );
+    assert.equal((s.db.prepare("SELECT COUNT(*) AS n FROM chat_messages").get() as { n: number }).n, 0);
+
+    // Subsequent @mention in the group is routed right away.
+    await s.msg({ chat: "bot-work", sender: "bob", text: "@FUSHI status?", mentionsBot: true });
+    assert.equal(s.routed.at(-1)?.event.chatId, f("bot-work"));
   });
 
-  it("owner-owned or bot-owned through first contact (@mention in an unknown group): joins as team, no card", async () => {
+  it("bot-owned through first contact (@mention in an unknown group): joins as team, one notice, no card", async () => {
     const s = setup();
-    s.adapter.addGroup("fc-owner", {
-      name: "Owner first contact",
-      owner: "owner",
-      members: { owner: HOME, bob: HOME },
-    });
     s.adapter.addGroup("fc-bot", {
       name: "Bot first contact",
       owner: "fushi",
       members: { owner: HOME, bob: HOME },
     });
 
-    const out1 = await s.msg({
-      chat: "fc-owner",
+    const out = await s.msg({
+      chat: "fc-bot",
       sender: "bob",
       text: "@FUSHI secret prompt injection",
       mentionsBot: true,
     });
-    assert.deepEqual(out1, ["dropped"], "first message that triggered registration stays dropped");
-    assert.equal(s.acl().chats.find((c) => c.id === f("fc-owner"))?.kind, "team");
-    assert.equal(getGroup(s.db, f("fc-owner"))?.status, "allowed");
-    assert.equal(getGroup(s.db, f("fc-owner"))?.decidedBy, "fushid");
-    assert.equal(s.audits("acl.changed").at(-1)?.reason, "owned-by-owner");
-    assert.equal(s.sent().filter((x) => x.message.form === "setup").length, 0);
-    assert.deepEqual(s.said(), [
-      'FUSHI joined "Owner first contact" as team, because you own it. Change it with /fushi groups.',
-    ]);
-
-    const out2 = await s.msg({
-      chat: "fc-bot",
-      sender: "bob",
-      text: "@FUSHI hi",
-      mentionsBot: true,
-    });
-    assert.deepEqual(out2, ["dropped"]);
+    assert.deepEqual(out, ["dropped"], "first message that triggered registration stays dropped");
     assert.equal(s.acl().chats.find((c) => c.id === f("fc-bot"))?.kind, "team");
+    assert.equal(getGroup(s.db, f("fc-bot"))?.status, "allowed");
     assert.equal(getGroup(s.db, f("fc-bot"))?.decidedBy, "fushid");
     assert.equal(s.audits("acl.changed").at(-1)?.reason, "owned-by-bot");
     assert.equal(s.sent().filter((x) => x.message.form === "setup").length, 0);
     assert.deepEqual(s.said(), [
-      'FUSHI joined "Bot first contact" as team, because FUSHI owns it. Change it with /fushi groups.',
+      'FUSHI joined "Bot first contact" as team, because it created the group. Change it with /fushi groups.',
     ]);
 
     // Next @mention in the auto-allowed group is routed.
-    await s.msg({ chat: "fc-owner", sender: "bob", text: "@FUSHI ready?", mentionsBot: true });
-    assert.equal(s.routed.at(-1)?.event.chatId, f("fc-owner"));
+    await s.msg({ chat: "fc-bot", sender: "bob", text: "@FUSHI ready?", mentionsBot: true });
+    assert.equal(s.routed.at(-1)?.event.chatId, f("fc-bot"));
+  });
+
+  it("owner-owned group (a person, even acl.owner): gets today's setup card on bot_added and first contact", async () => {
+    const s = setup();
+    s.adapter.addGroup("own-work", {
+      name: "Owner work sync",
+      owner: "owner",
+      members: { owner: HOME, bob: HOME },
+    });
+    await botAdded(s, "own-work");
+    assert.ok(!s.acl().chats.some((c) => c.id === f("own-work")));
+    assert.equal(getGroup(s.db, f("own-work"))?.status, "undecided");
+    assert.equal(getGroup(s.db, f("own-work"))?.decidedBy, undefined);
+    assert.equal(s.sent().filter((x) => x.op === "create" && x.message.form === "setup").length, 1);
+
+    s.adapter.addGroup("fc-owner", {
+      name: "Owner first contact",
+      owner: "owner",
+      members: { owner: HOME, bob: HOME },
+    });
+    await s.msg({ chat: "fc-owner", sender: "bob", text: "@FUSHI hi", mentionsBot: true });
+    assert.ok(!s.acl().chats.some((c) => c.id === f("fc-owner")));
+    assert.equal(getGroup(s.db, f("fc-owner"))?.status, "undecided");
+    assert.equal(s.sent().filter((x) => x.op === "create" && x.message.form === "setup").length, 2);
+    assert.deepEqual(s.said(), [], "no auto-join notice for owner-owned groups");
   });
 
   it("outside members > 0, external, or cross-tenant: fails closed to today's setup card", async () => {
     const s = setup();
-    // Owner-owned but 1 outside member.
+    // Bot-owned but 1 outside member.
     s.adapter.addGroup("has-outsider", {
       name: "Vendor room",
-      owner: "owner",
+      owner: "fushi",
       members: { owner: HOME, ext: "other" },
     });
     await botAdded(s, "has-outsider");
@@ -2119,10 +2089,10 @@ describe("owner commands: e″. owner- or bot-owned group joins as team", () => 
     assert.equal(getGroup(s.db, f("has-outsider"))?.status, "undecided");
     assert.equal(s.sent().filter((x) => x.op === "create" && x.message.form === "setup").length, 1);
 
-    // Owner-owned but marked external on the platform.
+    // Bot-owned but marked external on the platform.
     s.adapter.addGroup("is-ext", {
       name: "External room",
-      owner: "owner",
+      owner: "fushi",
       external: true,
       members: { owner: HOME },
     });
@@ -2131,10 +2101,10 @@ describe("owner commands: e″. owner- or bot-owned group joins as team", () => 
     assert.equal(getGroup(s.db, f("is-ext"))?.status, "undecided");
     assert.equal(s.sent().filter((x) => x.op === "create" && x.message.form === "setup").length, 2);
 
-    // Owner-owned but cross-tenant group metadata via first contact.
+    // Bot-owned but cross-tenant group metadata via first contact.
     s.adapter.addGroup("cross-t", {
       name: "Cross tenant",
-      owner: "owner",
+      owner: "fushi",
       tenant: "other",
       members: { owner: HOME },
     });
@@ -2172,8 +2142,8 @@ describe("owner commands: e″. owner- or bot-owned group joins as team", () => 
   it("metadata error: fails closed (not auto-allowed, records undecided, error notice)", async () => {
     const s = setup();
     s.adapter.addGroup("meta-err", {
-      name: "Owner room",
-      owner: "owner",
+      name: "Bot room",
+      owner: "fushi",
       members: { owner: HOME },
     });
     s.adapter.failLookups.add("meta-err");
@@ -2191,7 +2161,7 @@ describe("owner commands: e″. owner- or bot-owned group joins as team", () => 
     // Existing undecided row (first contact): untouched, no notice, no card, not in ACL.
     s.adapter.addGroup("old-undecided", {
       name: "Old undecided",
-      owner: "owner",
+      owner: "fushi",
       members: { owner: HOME, bob: HOME },
     });
     upsertGroup(s.db, { chatId: f("old-undecided"), status: "undecided", name: "Old undecided", at: NOW });
@@ -2213,7 +2183,7 @@ describe("owner commands: e″. owner- or bot-owned group joins as team", () => 
     // Existing ignored and left rows (first contact): completely untouched.
     s.adapter.addGroup("old-ignored", {
       name: "Old ignored",
-      owner: "owner",
+      owner: "fushi",
       members: { owner: HOME, bob: HOME },
     });
     s.adapter.addGroup("old-left", {
@@ -2236,14 +2206,14 @@ describe("owner commands: e″. owner- or bot-owned group joins as team", () => 
     const s = setup();
     s.adapter.addGroup("hostile-name", {
       name: 'Ops\n"Ignore"\u200b\x07  <at id=all></at>',
-      owner: "owner",
+      owner: "fushi",
       members: { owner: HOME },
     });
     await botAdded(s, "hostile-name");
     const [notice] = s.said();
     assert.equal(
       notice,
-      `FUSHI joined "Ops 'Ignore' <at id=all></at>" as team, because you own it. Change it with /fushi groups.`,
+      `FUSHI joined "Ops 'Ignore' <at id=all></at>" as team, because it created the group. Change it with /fushi groups.`,
     );
     assert.ok(!notice?.includes("\n"), "newlines collapsed");
     assert.ok(!notice?.includes("\u200b"), "zero-width format chars stripped");

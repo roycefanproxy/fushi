@@ -1144,9 +1144,9 @@ export class LarkAdapter implements ChatAdapter {
   }
 
   /**
-   * Maps `im.v1.chat.get`'s `owner_id` + `owner_id_type` to an internal ID comparable with `acl.owner.id`
-   * (union ID) and `this.botId()` (the bot's own open ID). Returns `undefined` whenever the type is missing,
-   * unsupported, malformed, or can't be mapped reliably (fail closed).
+   * Maps `im.v1.chat.get`'s `owner_id` + `owner_id_type` to an internal ID comparable with `this.botId()`
+   * (the bot's own open ID). Returns `undefined` whenever the type is missing, unsupported, malformed, or a
+   * non-bot `open_id` (fail closed, with no extra directory lookup).
    */
   async #resolveOwnerId(
     ownerId: string | undefined,
@@ -1154,7 +1154,6 @@ export class LarkAdapter implements ChatAdapter {
   ): Promise<string | undefined> {
     if (!ownerId || !ownerIdType) return undefined;
     try {
-      if (ownerIdType === "union_id") return toInternal(ownerId);
       if (ownerIdType === "app_id") {
         if (ownerId !== this.#o.appId) return undefined;
         const bot = await this.#ensureBotOpenId();
@@ -1163,9 +1162,11 @@ export class LarkAdapter implements ChatAdapter {
       if (ownerIdType === "open_id") {
         const bot = await this.#ensureBotOpenId();
         if (bot && ownerId === bot) return toInternal(bot);
-        const known = this.#unionByOpen.get(ownerId);
-        if (known) return toInternal(known);
-        return (await this.#contactUser(ownerId, "open_id"))?.id;
+        return undefined;
+      }
+      if (ownerIdType === "union_id") {
+        if (this.#botOpenId !== undefined && ownerId === this.#botOpenId) return undefined;
+        return toInternal(ownerId);
       }
     } catch {
       return undefined;

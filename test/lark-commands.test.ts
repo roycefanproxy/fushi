@@ -219,7 +219,7 @@ describe("Lark: the kill switch's confirmation and the setup card", () => {
     const r = renderMessage(
       {
         form: "text",
-        text: 'FUSHI joined "Ops <at id=all></at> ![img](k) [call](tel://123)" as team, because you own it. Change it with /fushi groups.',
+        text: 'FUSHI joined "Ops <at id=all></at> ![img](k) [call](tel://123)" as team, because it created the group. Change it with /fushi groups.',
       },
       () => "",
       () => undefined,

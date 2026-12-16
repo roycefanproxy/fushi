@@ -1640,21 +1640,18 @@ export class OwnerCommandHandler implements OwnerCommands {
 
   /**
    * Why a brand-new group qualifies to join as `team` without a setup card, or undefined (fail closed).
-   * Requires successful metadata read, internal group, zero outside members, and owner matching either the
-   * FUSHI owner or FUSHI itself.
+   * Requires successful metadata read, internal group, zero outside members, and owner matching FUSHI's own
+   * bot ID (never a person, including the FUSHI owner).
    */
-  #autoAllowReason(i: GroupAdded): "owned-by-owner" | "owned-by-bot" | undefined {
+  #autoAllowReason(i: GroupAdded): "owned-by-bot" | undefined {
     if (i.error !== undefined || !i.metadata) return undefined;
     if (i.event.chatIsExternal || i.metadata.external === true) return undefined;
     if (i.metadata.outsideMembers !== 0) return undefined;
-    const acl = this.#o.acl();
-    if (!i.firstContact && i.event.tenantId !== acl.owner.tenantId) return undefined;
+    if (!i.firstContact && i.event.tenantId !== this.#o.acl().owner.tenantId) return undefined;
     const ownerId = i.metadata.ownerId;
-    if (!ownerId) return undefined;
-    if (ownerId === acl.owner.id) return "owned-by-owner";
     const botId = this.#o.adapter()?.botId?.();
-    if (botId && ownerId === botId) return "owned-by-bot";
-    return undefined;
+    if (!ownerId || !botId) return undefined;
+    return ownerId === botId ? "owned-by-bot" : undefined;
   }
 
   /** Records the group; its card's content, or undefined when auto-allowed or details can't be read. */
@@ -1708,9 +1705,8 @@ export class OwnerCommandHandler implements OwnerCommands {
       if (r.ok) {
         const clean = shownName(i.metadata.name);
         const label = clean ? `"${clean}"` : chatId;
-        const why = autoReason === "owned-by-owner" ? "because you own it" : "because FUSHI owns it";
         await this.#say(
-          `FUSHI joined ${label} as team, ${why}. Change it with /fushi groups.${
+          `FUSHI joined ${label} as team, because it created the group. Change it with /fushi groups.${
             r.outside > 0
               ? ` Not served while ${plural(r.outside, "member is", "members are")} from outside your organisation.`
               : ""

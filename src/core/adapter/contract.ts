@@ -453,8 +453,8 @@ export interface GroupMetadata {
   /** The name of whoever added FUSHI, when asked for and listed. */
   addedByName?: string;
   /**
-   * The group's owner as an internal ID comparable with `acl.owner.id` and `adapter.botId()`, when the
-   * platform reports one and its ID type maps reliably; absent otherwise (fail closed).
+   * The group's owner as an internal ID comparable with `adapter.botId()`, when the platform reports one and
+   * its ID type maps reliably; absent otherwise (fail closed).
    */
   ownerId?: string;
   /** True when the platform marks the group external or belonging to another tenant; absent when internal. */
