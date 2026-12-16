@@ -29,6 +29,9 @@ export interface FakeLarkChat {
   botIn: boolean;
   botCount: number;
   users: Array<{ union: string; name: string; tenant: string }>;
+  ownerId?: string;
+  ownerIdType?: string;
+  tenantKey?: string;
 }
 
 const quiet: lark.Logger = {
@@ -168,6 +171,9 @@ export class FakeLarkPlatform {
       botIn: o.botIn ?? true,
       botCount: o.botCount ?? 1,
       users: o.users ?? [],
+      ...(o.ownerId !== undefined ? { ownerId: o.ownerId } : {}),
+      ...(o.ownerIdType !== undefined ? { ownerIdType: o.ownerIdType } : {}),
+      ...(o.tenantKey !== undefined ? { tenantKey: o.tenantKey } : {}),
     };
     this.chats.set(chat, c);
     return c;
@@ -619,6 +625,9 @@ export class FakeLarkPlatform {
                   external: c.external,
                   user_count: String(c.users.length),
                   bot_count: String(c.botCount),
+                  ...(c.ownerId !== undefined ? { owner_id: c.ownerId } : {}),
+                  ...(c.ownerIdType !== undefined ? { owner_id_type: c.ownerIdType } : {}),
+                  ...(c.tenantKey !== undefined ? { tenant_key: c.tenantKey } : {}),
                 },
               };
             },

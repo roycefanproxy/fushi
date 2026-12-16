@@ -223,8 +223,8 @@ Commands work while stopped. Clicks (setup, controls, stop confirmation, progres
 | Row | When | Refs |
 |---|---|---|
 | `owner.command` | every command, done or not | `chatId`, `messageId`, `verb`, `outcome` (`done`, `noop`, `refused`, `unknown`, `no-target`), targets as IDs and numbers; never free text |
-| `acl.changed` | every ACL write or refusal | `chatId` or `botId`, `before`, `after`, `via` (`command`, `setup_card`) |
-| `group.setup` | card sent, decided, rejected (`left`, `replaced`) | `chatId`, `choice` |
+| `acl.changed` | every ACL write or refusal | `chatId` or `botId`, `before`, `after`, `via` (`command`, `setup_card`, `auto_allow`) |
+| `group.setup` | card sent, decided, auto-allowed (`owned-by-owner`, `owned-by-bot`), rejected (`left`, `replaced`) | `chatId`, `choice` |
 | `owner.saved` | `/fushi saved` | `minutes`, `topicId` |
 | existing | `killswitch`, `session.stop`/`start`, `chat.card_click`, `inbound.backfill`, `memory.forget` (with diff) | — |
 

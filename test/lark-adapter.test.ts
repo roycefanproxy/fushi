@@ -1636,6 +1636,149 @@ describe("Lark membership and group metadata", () => {
       ["chat.get", "members.get"],
     );
   });
+
+  it("maps group owner_id across union_id, bot open_id, app_id and user open_id, failing closed when unmappable", async () => {
+    const { platform, adapter } = await started();
+    assert.equal(adapter.botId(), `lark:${platform.botOpenId}`);
+
+    // Human owner returned as union_id (the default with user_id_type=union_id).
+    platform.addGroup("oc_owner_union", {
+      name: "Owner union",
+      ownerId: "on_owner",
+      ownerIdType: "union_id",
+      tenantKey: platform.tenant,
+      users: [{ union: "on_owner", name: "Owner", tenant: platform.tenant }],
+    });
+    const unionMeta = await adapter.groupMetadata("lark:oc_owner_union", `lark:${platform.tenant}`);
+    assert.equal(unionMeta.ownerId, "lark:on_owner");
+    assert.equal(unionMeta.external, undefined);
+    assert.equal(unionMeta.outsideMembers, 0);
+
+    // Bot owner returned as open_id matches adapter.botId().
+    platform.addGroup("oc_bot_open", {
+      name: "Bot open",
+      ownerId: platform.botOpenId,
+      ownerIdType: "open_id",
+      tenantKey: platform.tenant,
+      users: [{ union: "on_owner", name: "Owner", tenant: platform.tenant }],
+    });
+    const botOpenMeta = await adapter.groupMetadata("lark:oc_bot_open", `lark:${platform.tenant}`);
+    assert.equal(botOpenMeta.ownerId, adapter.botId());
+
+    // Bot owner returned as app_id matches adapter.botId() only for FUSHI's own appId.
+    platform.addGroup("oc_bot_app", {
+      name: "Bot app",
+      ownerId: "cli_0123456789abcdef",
+      ownerIdType: "app_id",
+      tenantKey: platform.tenant,
+      users: [{ union: "on_owner", name: "Owner", tenant: platform.tenant }],
+    });
+    assert.equal(
+      (await adapter.groupMetadata("lark:oc_bot_app", `lark:${platform.tenant}`)).ownerId,
+      adapter.botId(),
+    );
+    platform.addGroup("oc_other_app", {
+      name: "Other app",
+      ownerId: "cli_otherbot",
+      ownerIdType: "app_id",
+      tenantKey: platform.tenant,
+    });
+    assert.equal(
+      (await adapter.groupMetadata("lark:oc_other_app", `lark:${platform.tenant}`)).ownerId,
+      undefined,
+    );
+
+    // Human owner returned as open_id resolves via directory (contact.user.get) or observed cache.
+    platform.directory.set("on_owner", { openId: "ou_owner", name: "Owner" });
+    platform.addGroup("oc_owner_open", {
+      name: "Owner open",
+      ownerId: "ou_owner",
+      ownerIdType: "open_id",
+      tenantKey: platform.tenant,
+    });
+    assert.equal(
+      (await adapter.groupMetadata("lark:oc_owner_open", `lark:${platform.tenant}`)).ownerId,
+      "lark:on_owner",
+    );
+
+    // Unmappable open_id, user_id, or missing owner_id_type fail closed (ownerId omitted).
+    platform.addGroup("oc_unmapped_open", {
+      name: "Unmapped open",
+      ownerId: "ou_unknown",
+      ownerIdType: "open_id",
+    });
+    assert.equal(
+      (await adapter.groupMetadata("lark:oc_unmapped_open", `lark:${platform.tenant}`)).ownerId,
+      undefined,
+    );
+    platform.addGroup("oc_user_id", {
+      name: "User ID",
+      ownerId: "u_12345",
+      ownerIdType: "user_id",
+    });
+    assert.equal(
+      (await adapter.groupMetadata("lark:oc_user_id", `lark:${platform.tenant}`)).ownerId,
+      undefined,
+    );
+    platform.addGroup("oc_no_type", {
+      name: "Missing type",
+      ownerId: "on_owner",
+    });
+    assert.equal(
+      (await adapter.groupMetadata("lark:oc_no_type", `lark:${platform.tenant}`)).ownerId,
+      undefined,
+    );
+  });
+
+  it("fetches bot info lazily when needed for bot-owned metadata and fails closed if bot info fails", async () => {
+    const w1 = larkWorld({ now: () => NOW });
+    assert.equal(w1.adapter.botId(), undefined, "not yet known before start or bot info lookup");
+    w1.platform.addGroup("oc_bot_lazy", {
+      name: "Bot lazy",
+      ownerId: w1.platform.botOpenId,
+      ownerIdType: "open_id",
+    });
+    const meta1 = await w1.adapter.groupMetadata("lark:oc_bot_lazy", `lark:${w1.platform.tenant}`);
+    assert.equal(meta1.ownerId, `lark:${w1.platform.botOpenId}`);
+    assert.equal(w1.adapter.botId(), `lark:${w1.platform.botOpenId}`);
+
+    const w2 = larkWorld({ now: () => NOW });
+    w2.platform.botInfoMode = "network";
+    w2.platform.addGroup("oc_bot_fail", {
+      name: "Bot fail",
+      ownerId: w2.platform.botOpenId,
+      ownerIdType: "open_id",
+    });
+    const meta2 = await w2.adapter.groupMetadata("lark:oc_bot_fail", `lark:${w2.platform.tenant}`);
+    assert.equal(meta2.ownerId, undefined, "fails closed when bot info cannot be fetched");
+    assert.equal(w2.adapter.botId(), undefined);
+  });
+
+  it("marks external and cross-tenant groups in groupMetadata and counts outside members", async () => {
+    const { platform, adapter } = await started();
+    platform.addGroup("oc_ext", {
+      name: "External group",
+      external: true,
+      ownerId: "on_owner",
+      ownerIdType: "union_id",
+      users: [{ union: "on_owner", name: "Owner", tenant: platform.tenant }],
+    });
+    const ext = await adapter.groupMetadata("lark:oc_ext", `lark:${platform.tenant}`);
+    assert.equal(ext.external, true);
+    assert.equal(ext.outsideMembers, 1);
+
+    platform.addGroup("oc_cross_tenant", {
+      name: "Cross-tenant group",
+      external: false,
+      tenantKey: "tenant_other",
+      ownerId: "on_owner",
+      ownerIdType: "union_id",
+      users: [{ union: "on_owner", name: "Owner", tenant: platform.tenant }],
+    });
+    const cross = await adapter.groupMetadata("lark:oc_cross_tenant", `lark:${platform.tenant}`);
+    assert.equal(cross.external, true);
+    assert.equal(cross.outsideMembers, 1);
+  });
 });
 
 describe("Lark history read", () => {

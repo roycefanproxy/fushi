@@ -772,7 +772,7 @@ export class Intake {
       receivedAt,
       chatId,
       tenantId,
-      chatIsExternal: (metadata?.outsideMembers ?? 0) > 0,
+      chatIsExternal: metadata?.external === true || (metadata?.outsideMembers ?? 0) > 0,
     };
     this.#o.commands.groupAdded({
       event,

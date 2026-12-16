@@ -452,6 +452,13 @@ export interface GroupMetadata {
   botMembers: string[];
   /** The name of whoever added FUSHI, when asked for and listed. */
   addedByName?: string;
+  /**
+   * The group's owner as an internal ID comparable with `acl.owner.id` and `adapter.botId()`, when the
+   * platform reports one and its ID type maps reliably; absent otherwise (fail closed).
+   */
+  ownerId?: string;
+  /** True when the platform marks the group external or belonging to another tenant; absent when internal. */
+  external?: boolean;
 }
 
 /**
@@ -882,6 +889,11 @@ export interface ChatAdapter {
   membership(chatId: string, options?: LookupOptions): Promise<Membership>;
   /** Metadata only (name, counts, bots); never the group's messages. */
   groupMetadata(chatId: string, homeTenant: string, addedBy?: string): Promise<GroupMetadata>;
+  /**
+   * FUSHI's own internal ID on this platform when known, comparable with `GroupMetadata.ownerId`; absent
+   * when the adapter doesn't know its own ID yet (fail closed).
+   */
+  botId?(): string | undefined;
   leaveGroup(chatId: string): Promise<void>;
   /**
    * Every group FUSHI is a member of (names only, never members or messages), for the owner's

@@ -82,7 +82,7 @@ import {
   upsertGroup,
 } from "../registry/index.ts";
 import { describeSchedule, slotLabel } from "../scheduler/cron.ts";
-import type { GroupEvent } from "../sessions/groups.ts";
+import { type GroupEvent, shownName } from "../sessions/groups.ts";
 import { Serial } from "../util/serial.ts";
 import { hhmm } from "../util/time.ts";
 import { every } from "../util/timers.ts";
@@ -1638,14 +1638,35 @@ export class OwnerCommandHandler implements OwnerCommands {
     await this.#sendSetups(ready);
   }
 
-  /** Records the group; its card's content, or undefined (and the owner told) when its details can't be read. */
+  /**
+   * Why a brand-new group qualifies to join as `team` without a setup card, or undefined (fail closed).
+   * Requires successful metadata read, internal group, zero outside members, and owner matching either the
+   * FUSHI owner or FUSHI itself.
+   */
+  #autoAllowReason(i: GroupAdded): "owned-by-owner" | "owned-by-bot" | undefined {
+    if (i.error !== undefined || !i.metadata) return undefined;
+    if (i.event.chatIsExternal || i.metadata.external === true) return undefined;
+    if (i.metadata.outsideMembers !== 0) return undefined;
+    const acl = this.#o.acl();
+    if (!i.firstContact && i.event.tenantId !== acl.owner.tenantId) return undefined;
+    const ownerId = i.metadata.ownerId;
+    if (!ownerId) return undefined;
+    if (ownerId === acl.owner.id) return "owned-by-owner";
+    const botId = this.#o.adapter()?.botId?.();
+    if (botId && ownerId === botId) return "owned-by-bot";
+    return undefined;
+  }
+
+  /** Records the group; its card's content, or undefined when auto-allowed or details can't be read. */
   async #groupAdded(i: GroupAdded): Promise<SetupItem | undefined> {
     const at = this.#now();
     const chatId = i.event.chatId;
+    const existing = getGroup(this.#o.db, chatId);
     const allowed = this.#o.acl().chats.some((c) => c.id === chatId);
     if (i.firstContact) {
-      if (allowed || getGroup(this.#o.db, chatId) !== undefined) return undefined;
+      if (allowed || existing !== undefined) return undefined;
     }
+    const isNew = !allowed && existing === undefined;
     upsertGroup(this.#o.db, {
       chatId,
       status: allowed ? "allowed" : "undecided",
@@ -1654,8 +1675,8 @@ export class OwnerCommandHandler implements OwnerCommands {
       ...(i.event.addedBy ? { addedBy: i.event.addedBy } : {}),
       at,
     });
-    this.#o.groupChanged?.(chatId, "added");
     if (!i.metadata) {
+      this.#o.groupChanged?.(chatId, "added");
       const lead = i.firstContact
         ? i.firstContact.mentionsBot
           ? "Someone @mentioned FUSHI in a group it wasn't set up for"
@@ -1673,6 +1694,32 @@ export class OwnerCommandHandler implements OwnerCommands {
       });
       return undefined;
     }
+    const autoReason = isNew ? this.#autoAllowReason(i) : undefined;
+    if (autoReason) {
+      const r = await this.#allowGroup(chatId, "team", "auto_allow", "fushid", i.metadata.name, autoReason);
+      this.#o.audit.write({
+        actor: "fushid",
+        kind: "group.setup",
+        decision: r.ok ? "allowed" : "refused",
+        reason: autoReason,
+        refs: { chatId, choice: "allow_team" },
+        at,
+      });
+      if (r.ok) {
+        const clean = shownName(i.metadata.name);
+        const label = clean ? `"${clean}"` : chatId;
+        const why = autoReason === "owned-by-owner" ? "because you own it" : "because FUSHI owns it";
+        await this.#say(
+          `FUSHI joined ${label} as team, ${why}. Change it with /fushi groups.${
+            r.outside > 0
+              ? ` Not served while ${plural(r.outside, "member is", "members are")} from outside your organisation.`
+              : ""
+          }`,
+        );
+        return undefined;
+      }
+    }
+    this.#o.groupChanged?.(chatId, "added");
     const why = i.firstContact?.mentionsBot ? MENTION_SETUP_WHY : undefined;
     const mentionedBy = i.firstContact?.mentionsBot ? i.firstContact.senderId : undefined;
     return {
@@ -2105,8 +2152,9 @@ export class OwnerCommandHandler implements OwnerCommands {
   /** One ACL change, audited (`acl.changed`), or the refusal told to the owner. */
   async #aclWrite(
     change: AclChange,
-    via: "command" | "setup_card",
+    via: "command" | "setup_card" | "auto_allow",
     actor: string,
+    reason?: string,
   ): Promise<{ ok: true; changed: boolean; before?: AclChat; after?: AclChat } | { ok: false }> {
     const key = "chatId" in change ? { chatId: change.chatId } : { botId: change.botId };
     try {
@@ -2120,6 +2168,7 @@ export class OwnerCommandHandler implements OwnerCommands {
           actor,
           kind: "acl.changed",
           decision: "changed",
+          ...(reason === undefined ? {} : { reason }),
           refs: { ...key, op: change.op, before: pick(r.before) ?? null, after: pick(r.after) ?? null, via },
         });
       if (r.changed) this.#o.aclChanged?.();
@@ -2204,15 +2253,17 @@ export class OwnerCommandHandler implements OwnerCommands {
   async #allowGroup(
     chatId: string,
     kind: "team" | "oncall",
-    via: "command" | "setup_card",
+    via: "command" | "setup_card" | "auto_allow",
     actor: string,
     name?: string,
+    reason?: string,
   ): Promise<{ ok: boolean; outside: number; handle?: string }> {
     const groupName = name ?? getGroup(this.#o.db, chatId)?.name ?? "";
     const r = await this.#aclWrite(
       { op: "allow", chatId, kind, ...(groupName ? { name: groupName } : {}) },
       via,
       actor,
+      reason,
     );
     if (!r.ok) return { ok: false, outside: 0 };
     const handle = r.after?.handle;
