@@ -1124,14 +1124,74 @@ export class LarkAdapter implements ChatAdapter {
     };
   }
 
+  botId(): string | undefined {
+    if (this.#botOpenId === undefined) return undefined;
+    try {
+      return toInternal(this.#botOpenId);
+    } catch {
+      return undefined;
+    }
+  }
+
+  async #ensureBotOpenId(): Promise<string | undefined> {
+    if (this.#botOpenId !== undefined) return this.#botOpenId;
+    try {
+      this.#botOpenId = await this.#botInfo();
+      return this.#botOpenId;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Maps `im.v1.chat.get`'s `owner_id` + `owner_id_type` to an internal ID comparable with `this.botId()`
+   * (the bot's own open ID). Returns `undefined` whenever the type is missing, unsupported, malformed, or a
+   * non-bot `open_id` (fail closed, with no extra directory lookup).
+   */
+  async #resolveOwnerId(
+    ownerId: string | undefined,
+    ownerIdType: string | undefined,
+  ): Promise<string | undefined> {
+    if (!ownerId || !ownerIdType) return undefined;
+    try {
+      if (ownerIdType === "app_id") {
+        if (ownerId !== this.#o.appId) return undefined;
+        const bot = await this.#ensureBotOpenId();
+        return bot ? toInternal(bot) : undefined;
+      }
+      if (ownerIdType === "open_id") {
+        const bot = await this.#ensureBotOpenId();
+        if (bot && ownerId === bot) return toInternal(bot);
+        return undefined;
+      }
+      if (ownerIdType === "union_id") {
+        if (this.#botOpenId !== undefined && ownerId === this.#botOpenId) return undefined;
+        return toInternal(ownerId);
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  }
+
   async groupMetadata(chatId: string, homeTenant: string, addedBy?: string): Promise<GroupMetadata> {
     const chat = toPlatform(chatId);
     const info = await this.#chatInfo(chat);
     const members = await this.#listMembers(chat);
+    let crossTenant = false;
+    if (typeof info.tenant_key === "string" && info.tenant_key !== "") {
+      try {
+        crossTenant = toInternal(info.tenant_key) !== homeTenant;
+      } catch {
+        crossTenant = true;
+      }
+    }
+    const external = info.external === true || crossTenant;
     let outside = members.filter((m) => m.tenantId !== homeTenant).length;
-    if (info.external === true && outside === 0) outside = 1;
+    if (external && outside === 0) outside = 1;
     const bots = Number.parseInt(info.bot_count ?? "0", 10);
     const users = Number.parseInt(info.user_count ?? "", 10);
+    const ownerId = await this.#resolveOwnerId(info.owner_id, info.owner_id_type);
     const meta: GroupMetadata = {
       chatId,
       name: info.name ?? "",
@@ -1140,6 +1200,8 @@ export class LarkAdapter implements ChatAdapter {
       otherBotCount: Number.isFinite(bots) ? Math.max(0, bots - 1) : 0,
       // Lark's member list leaves bots out; only their count is known.
       botMembers: [],
+      ...(ownerId !== undefined ? { ownerId } : {}),
+      ...(external ? { external: true } : {}),
     };
     const adder = addedBy === undefined ? undefined : members.find((m) => m.id === addedBy);
     if (adder?.name) meta.addedByName = adder.name;

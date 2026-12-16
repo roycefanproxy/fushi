@@ -144,6 +144,10 @@ export interface FakeChat {
   botIsMember: boolean;
   external: boolean;
   otherBots: number;
+  /** The group's owner (platform ID), when set. */
+  owner?: string;
+  /** The group's own tenant (platform ID), when set. */
+  tenant?: string;
   /** The person, for a DM. */
   peer?: string;
 }
@@ -183,6 +187,8 @@ export interface FakeAdapterOptions {
   now?: () => Date;
   /** The internal-ID prefix (default `fake`): a second fake adapter under another name (`fake2`). */
   prefix?: string;
+  /** FUSHI's own platform ID on the fake platform (default `fushi`). */
+  botId?: string;
   /** The platform's limits (`fits`); FAKE_LIMITS where not given. */
   limits?: Partial<FakeLimits>;
   /**
@@ -329,6 +335,7 @@ export class FakeAdapter implements ChatAdapter {
   failUploads = false;
   readonly images?: ImagesFacet;
   readonly #o: FakeAdapterOptions;
+  readonly #botPlatformId: string;
   #state: ConnectionState = { connected: false, error: "not started" };
   #next = 0;
   readonly #byKey = new Map<string, Sent>();
@@ -337,6 +344,7 @@ export class FakeAdapter implements ChatAdapter {
   constructor(options: FakeAdapterOptions) {
     this.#o = options;
     this.name = options.prefix ?? FAKE_PREFIX;
+    this.#botPlatformId = options.botId ?? "fushi";
     this.capabilities = { ...FAKE_CAPABILITIES, ...options.capabilities };
     this.limits = { ...FAKE_LIMITS, ...options.limits };
     const d = options.detectors;
@@ -393,7 +401,14 @@ export class FakeAdapter implements ChatAdapter {
 
   addGroup(
     id: string,
-    o: { name?: string; members?: Record<string, string>; external?: boolean; otherBots?: number } = {},
+    o: {
+      name?: string;
+      members?: Record<string, string>;
+      external?: boolean;
+      otherBots?: number;
+      owner?: string;
+      tenant?: string;
+    } = {},
   ): FakeChat {
     const chat: FakeChat = {
       kind: "group",
@@ -402,6 +417,8 @@ export class FakeAdapter implements ChatAdapter {
       botIsMember: true,
       external: o.external ?? false,
       otherBots: o.otherBots ?? 0,
+      ...(o.owner !== undefined ? { owner: o.owner } : {}),
+      ...(o.tenant !== undefined ? { tenant: o.tenant } : {}),
     };
     this.chats.set(id, chat);
     this.#cache.delete(id);
@@ -695,13 +712,19 @@ export class FakeAdapter implements ChatAdapter {
     return value;
   }
 
+  botId(): string {
+    return this.toInternal(this.#botPlatformId);
+  }
+
   async groupMetadata(chatId: string, homeTenant: string, addedBy?: string): Promise<GroupMetadata> {
     const id = this.toPlatform(chatId);
     if (this.failLookups.has(id)) throw new AdapterError("chat lookup timed out");
     const chat = this.chats.get(id);
     if (!chat) throw new AdapterError("no such chat");
     let outside = [...chat.members.values()].filter((t) => this.toInternal(t) !== homeTenant).length;
-    if (chat.external && outside === 0) outside = 1;
+    const external =
+      chat.external || (chat.tenant !== undefined && this.toInternal(chat.tenant) !== homeTenant);
+    if (external && outside === 0) outside = 1;
     const meta: GroupMetadata = {
       chatId,
       name: chat.name,
@@ -709,6 +732,8 @@ export class FakeAdapter implements ChatAdapter {
       outsideMembers: outside,
       otherBotCount: chat.otherBots,
       botMembers: [],
+      ...(chat.owner !== undefined ? { ownerId: this.toInternal(chat.owner) } : {}),
+      ...(external ? { external: true } : {}),
     };
     if (addedBy && chat.members.has(this.toPlatform(addedBy))) meta.addedByName = this.toPlatform(addedBy);
     return meta;

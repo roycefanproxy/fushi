@@ -214,6 +214,21 @@ describe("Lark: the kill switch's confirmation and the setup card", () => {
     assert.match(list, /mentioned by Bob &#60;at id=all>&#60;\/at>/);
     assert.ok(!list.includes("<at id=all>"));
   });
+
+  it("the auto-join DM notice escapes outside group-name markup when rendered as a Lark post", () => {
+    const r = renderMessage(
+      {
+        form: "text",
+        text: 'FUSHI joined "Ops <at id=all></at> ![img](k) [call](tel://123)" as team, because it created the group. Change it with /fushi groups.',
+      },
+      () => "",
+      () => undefined,
+    );
+    assert.equal(r.msgType, "post");
+    assert.ok(!r.content.includes("<at id=all>"), "mention tag is escaped");
+    assert.ok(!r.content.includes("![img](k)"), "image syntax is escaped");
+    assert.ok(!r.content.includes("](tel://"), "non-web markdown link is escaped");
+  });
 });
 
 describe("Lark: several groups' setup in one card", () => {
