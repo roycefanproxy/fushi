@@ -51,6 +51,8 @@ export class FakeGitHub {
   down = false;
   /** The tarball endpoint answers with this status (and GitHub's JSON error) instead of its redirect. */
   tarballStatus: number | undefined;
+  /** API requests without a token get GitHub's rate-limit answer (403, remaining 0), as on a shared address. */
+  rateLimitAnonymous = false;
   /** Each tag's Release where it differs from `releaseOf`'s. */
   readonly releases = new Map<string, FakeRelease | null>();
   /** A tag's Release when `releases` doesn't name it: by default, a published one. */
@@ -130,6 +132,16 @@ export class FakeGitHub {
     const url = new URL(req.url ?? "/", this.api);
     this.requests.push(`${req.method} ${url.pathname}`);
     if (req.headers.authorization !== undefined) this.authorized++;
+    if (this.rateLimitAnonymous && req.headers.authorization === undefined)
+      return this.#json(
+        res,
+        403,
+        { message: "API rate limit exceeded" },
+        {
+          "x-ratelimit-remaining": "0",
+          "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + 3600),
+        },
+      );
     const base = `/repos/${this.repo}/`;
     if (!url.pathname.startsWith(base)) return this.#json(res, 404, { message: "Not Found" });
     const rest = url.pathname.slice(base.length);
