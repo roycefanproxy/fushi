@@ -175,6 +175,8 @@ export interface RunSignals {
   startDenied?: string;
   /** That program, by its real path (resolved on the child's PATH when the command named it bare). */
   startProgram?: string;
+  /** The call's raw stderr (already capped by `STDERR_CAP`), omitted when blank; in-memory only for tool health. */
+  stderr?: string;
   /** The call as it ran (validated, aliases resolved): a re-run of the same call runs exactly this. */
   built?: BuiltCall;
   /** The call was stopped (a session stop, the kill switch) before it finished. */
@@ -543,6 +545,7 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
     deniedHosts: denied,
     ...(startDenied !== undefined ? { startDenied } : {}),
     ...(startPath !== undefined ? { startProgram: startPath } : {}),
+    ...(run && run.stderr.text.trim() !== "" ? { stderr: run.stderr.text } : {}),
     built: call,
     stopped: run?.aborted === true,
   });

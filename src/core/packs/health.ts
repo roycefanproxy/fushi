@@ -23,6 +23,14 @@
 // when the program never started. A fix that widens access always reads "if it is meant to …". Calls keep
 // running while a tool is out of service: a run that works brings it back.
 //
+// Attribution (owner decision 2026-12-17): Seatbelt denies from a watched rerun or watched call are
+// attributed to FUSHI's setup only when the failure itself points there — its stderr reads like a permission,
+// sandbox or OS keychain refusal, or it gives no explanation at all (empty stderr, or a crash/signal with
+// nothing printed). When stderr states a self-contained non-permission cause (e.g. a missing path, bad
+// revision, usage error, not found), incidental denies are dismissed: no health change, no owner notice, and
+// `tool.diagnosis` records the verdict as `own_error`. Lossless call signals (proxy-refused undeclared hosts,
+// exit-71 wrapper exec refusal) still count on their own.
+//
 // The owner's `/fushi fix <tool>` (2026-12-11, ../commands/fix.ts) applies the pack fix a tool's record names
 // (`fixFor`): the declarations from its blocks, and FUSHI's last sight of each (`Sighting`: the exact host,
 // folder or file, when, on which kind of call), which fushid keeps in memory only, as it does the notice.
@@ -343,6 +351,74 @@ const KEYCHAIN_BLOCK: Block = {
   fix: "keychain: true",
 };
 
+/**
+ * Generic permission / sandbox / OS keychain failure patterns shared across tool-health attribution (owner
+ * decision 2026-12-17). Seatbelt denies on a failing run are attributed to FUSHI's setup only when the
+ * failure's stderr matches one of these patterns or gives no explanation at all (empty stderr, or a crash or
+ * signal with nothing printed). Everything else with non-empty stderr (missing path, bad revision, usage
+ * error, remote 403/404, login error, etc.) is treated as the call's own error so incidental Seatbelt denies
+ * never raise a false `setup` alarm.
+ *
+ * Kept as a small permission allowlist in one place rather than an endless tool-specific list of "own error"
+ * patterns, and phrase-anchored (e.g. "sandbox violation" / "denied by sandbox", not bare "sandbox") so a
+ * missing file path such as `src/sandbox.ts` does not match.
+ */
+const PERMISSION_PATTERNS: readonly string[] = [
+  // POSIX / OS permission and read-only filesystem messages and errno codes.
+  "operation not permitted",
+  "permission denied",
+  "read-only file ?system",
+  "\\bEPERM\\b",
+  "\\bEACCES\\b",
+  "\\bEROFS\\b",
+  // macOS Seatbelt / sandbox wording (phrase-anchored so paths naming "sandbox" do not match).
+  "sandbox[- ]exec",
+  "sandbox (?:violation|denied|blocked|restriction|policy|profile|error|refused|prevent\\w*)",
+  "(?:denied|blocked|refused|restricted|prevented|not permitted|disallowed) by (?:the )?sandbox",
+  // OS keychain / keyring refusal by the sandbox.
+  "(?:keychain|keyring) (?:access|denied|blocked|locked|unavailable|error)",
+  "(?:cannot|can't|could not|couldn't|failed to|unable to) (?:access|open|read|unlock|query|use) (?:the )?(?:keychain|keyring)",
+  "\\berrSec[A-Za-z]+\\b",
+  "\\bSecKeychain[A-Za-z]*\\b",
+];
+
+/** Matches stderr that itself points at a permission, sandbox or OS keychain failure. */
+export const PERMISSION_FAILURE = new RegExp(PERMISSION_PATTERNS.join("|"), "i");
+
+/**
+ * Whether a failed run's stderr points at a sandbox/permission failure (or gives no explanation at all).
+ * Returns false when stderr states a self-contained non-permission cause (the call's own error).
+ */
+export function stderrPointsToSandbox(stderr: string): boolean {
+  const trimmed = stderr.trim();
+  return trimmed === "" || PERMISSION_FAILURE.test(trimmed);
+}
+
+/**
+ * Trailing bracketed annotations `runTool` appends to `ToolResult.reason`. Stripped when falling back from
+ * `signals.stderr` to `result.reason` so FUSHI's own wording (e.g. "The runner's sandbox ...") never tricks
+ * attribution into thinking the tool's stderr mentioned the sandbox.
+ */
+const RUNNER_NOTES =
+  /(?: \[(?:The runner's sandbox [^\]]+|matched: [^\]]+|not retried: [^\]]+|tried \d+ times, retrying after [^\]]+|[^\]]+ also tried to reach [^\]]+)\])+$/;
+
+/**
+ * Extracts the failure's stderr/explanation text from a failed run's signals and result. Prefers raw
+ * `signals.stderr` (populated by `runTool`, including for `output.reduce` tools whose `result.reason` hides
+ * stderr); falls back to the detail after `exited with code <N>` / `killed by <SIG>` in `result.reason`
+ * (returning "" when there is only the bare exit/signal summary, i.e. empty stderr).
+ */
+function runStderr(result: ToolResult, signals: RunSignals | undefined): string {
+  if (signals?.stderr !== undefined) return signals.stderr;
+  const clean = (result.reason ?? "").replace(RUNNER_NOTES, "").trim();
+  if (clean === "") return "";
+  const m =
+    /^(?:exited with code -?\d+|killed by [A-Za-z0-9_+.-]+|timed out after [0-9.]+s)(?:: ([\s\S]*))?$/.exec(
+      clean,
+    );
+  return m ? (m[1] ?? "").trim() : clean;
+}
+
 /** One diagnosis: how it re-ran the tool, how that went, and the blocks seen in its failing runs. */
 export interface Diagnosis {
   via: "check" | "rerun";
@@ -357,6 +433,8 @@ export interface Diagnosis {
   runs: number;
   /** A reload replaced the manifest before a run: no verdict. */
   stale?: boolean;
+  /** The failing run's stderr stated a non-permission cause (incidental Seatbelt denies dismissed). */
+  ownError?: boolean;
 }
 
 export interface ToolHealthOptions {
@@ -733,11 +811,31 @@ export class ToolHealth {
     // A call that started before a pack reload isn't judged against the manifest that replaced its own.
     if (!this.#current(spec)) return result;
     const benign = this.#benign(spec.name);
-    const blocks = merge(watched, signalBlocks(signals)).filter(
-      (b) => VERDICT_KINDS.has(b.kind) && !this.#isBenign(benign, b),
-    );
+    const pointsToSandbox = stderrPointsToSandbox(runStderr(result, signals));
+    const sandbox = watched.filter((b) => VERDICT_KINDS.has(b.kind) && !this.#isBenign(benign, b));
+    const free = signalBlocks(signals).filter((b) => VERDICT_KINDS.has(b.kind) && !this.#isBenign(benign, b));
+    const blocks = pointsToSandbox ? merge(sandbox, free) : free;
     const row = this.#row(spec.name);
     const out = row.state === "setup" || row.state === "failing";
+    if (!pointsToSandbox && blocks.length === 0 && sandbox.length > 0) {
+      // Incidental Seatbelt denies on a call whose stderr states a non-permission cause: audit as the
+      // call's own error, with no health change and no owner notice.
+      this.#o.audit.write({
+        actor: "fushid",
+        kind: "tool.diagnosis",
+        decision: "own_error",
+        reason: "call's own error",
+        refs: {
+          tool: spec.name,
+          via: "call",
+          runs: 1,
+          watched: true,
+          // Kinds only: no path or host the tool chose is audited.
+          blocks: watched.map((b) => b.kind),
+          verdict: "own_error",
+        },
+      });
+    }
     if (blocks.length === 0) return out ? this.#served(spec, result, row, ctx) : result;
     const before = new Set(this.#recorded(spec.name).map((b) => b.key));
     const certain = blocks.every((b) => b.sure === true || before.has(this.#hk(b.key)));
@@ -845,7 +943,9 @@ export class ToolHealth {
       this.#worked(spec, d.via === "check" ? "check" : "diagnosis", []);
       if (d.via === "rerun" || free.length === 0) return "worked";
     }
-    const seen = (d?.blocks ?? []).filter((b) => VERDICT_KINDS.has(b.kind) && !this.#isBenign(benign, b));
+    const seen = d?.ownError
+      ? []
+      : (d?.blocks ?? []).filter((b) => VERDICT_KINDS.has(b.kind) && !this.#isBenign(benign, b));
     // Certain only when every block named was seen in two failing runs (the call's own signal or an earlier
     // diagnosis, then this one), or is a program that never started; else likely.
     if (d && d.outcome !== undefined && d.outcome !== "ok" && seen.length > 0) {
@@ -998,13 +1098,28 @@ export class ToolHealth {
         }
         await (this.#o.sleep ?? pause)(LINES_GRACE_MS);
         const lines = stream ? (s?.nonces ?? []).flatMap((n) => stream.take(n)) : [];
-        const blocks = merge(
-          lines.map((l) => blockOf(l, this.#o.homes)),
-          signalBlocks(s),
-        );
+        const sandboxBlocks = lines.map((l) => blockOf(l, this.#o.homes));
+        const freeBlocks = signalBlocks(s);
+        const blocks = merge(sandboxBlocks, freeBlocks);
         d.outcome = r.outcome;
         if (r.outcome === "ok") {
           d.benign = merge(d.benign, blocks);
+          break;
+        }
+        // Only attribute Seatbelt denies when stderr itself points at a permission/sandbox failure or gives
+        // no explanation at all (owner decision 2026-12-17). Lossless call signals (proxy-refused undeclared
+        // hosts, exit-71 wrapper exec refusal) still count on their own.
+        if (!stderrPointsToSandbox(runStderr(r, s))) {
+          const benign = this.#benign(spec.name);
+          const freeVerdict = freeBlocks.filter(
+            (b) => VERDICT_KINDS.has(b.kind) && !this.#isBenign(benign, b),
+          );
+          if (freeVerdict.length > 0) {
+            d.blocks = merge(d.blocks, freeBlocks);
+          } else {
+            d.blocks = merge(d.blocks, blocks);
+            d.ownError = true;
+          }
           break;
         }
         d.blocks = merge(d.blocks, blocks);
@@ -1017,7 +1132,8 @@ export class ToolHealth {
     this.#o.audit.write({
       actor: "fushid",
       kind: "tool.diagnosis",
-      decision: d.stale ? "stale" : (d.outcome ?? "not_run"),
+      decision: d.stale ? "stale" : d.ownError ? "own_error" : (d.outcome ?? "not_run"),
+      ...(d.ownError ? { reason: "call's own error" } : {}),
       refs: {
         tool: spec.name,
         via: d.via,
@@ -1026,6 +1142,7 @@ export class ToolHealth {
         // Kinds only: no path or host the tool chose is audited.
         blocks: d.blocks.map((b) => b.kind),
         ...(d.benign.length > 0 ? { benign: d.benign.map((b) => b.kind) } : {}),
+        ...(d.ownError ? { verdict: "own_error" } : {}),
       },
     });
     return d.outcome === "refused" || d.stale || !this.#current(spec) ? undefined : d;
@@ -1420,15 +1537,20 @@ export class ToolHealth {
         text: `${tool}: working. ${d.via === "check" ? "Its check" : "The same call"} passed under watch${d.watched ? "" : " (without the sandbox's lines)"}.`,
       };
     if (verdict === undefined)
-      return d.watched
+      return d.ownError
         ? {
             ok: true,
-            text: `${tool}: the re-run failed, and FUSHI's sandbox refused it nothing it could see: the cause looks outside FUSHI's setup (the input, a login, the service).`,
+            text: `${tool}: the re-run failed with its own error (not a permission or sandbox failure): the cause looks outside FUSHI's setup (the input, a login, the service).`,
           }
-        : {
-            ok: false,
-            text: `${tool}: the re-run failed, but FUSHI couldn't read its sandbox's lines (its log reader didn't start), so it can't say what stopped it; \`fushi doctor\` shows the log reader's state.`,
-          };
+        : d.watched
+          ? {
+              ok: true,
+              text: `${tool}: the re-run failed, and FUSHI's sandbox refused it nothing it could see: the cause looks outside FUSHI's setup (the input, a login, the service).`,
+            }
+          : {
+              ok: false,
+              text: `${tool}: the re-run failed, but FUSHI couldn't read its sandbox's lines (its log reader didn't start), so it can't say what stopped it; \`fushi doctor\` shows the log reader's state.`,
+            };
     const row = this.#enter(spec, verdict.state, verdict.reason, verdict.source);
     return { ok: true, text: `${tool}: ${words(tool, row)}` };
   }
