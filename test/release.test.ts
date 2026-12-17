@@ -1765,6 +1765,25 @@ describe("tools/release.sh (end-to-end)", { concurrency: 8 }, () => {
     assert.equal(s.releaseState("v0.1.0"), "published");
   });
 
+  it("install check rate limit: an anonymous check GitHub rate-limits is done again, once, with gh's token, and publishes", {
+    timeout: TEST_MS,
+  }, async (t) => {
+    const s = await setup(t, "plain");
+    assert.ok(s.github);
+    s.github.rateLimitAnonymous = true;
+    const r = await s.release("0.1.0");
+    assert.equal(r.code, 0, r.err + r.out);
+    assert.match(r.out, /release: install check: anonymous \(public repo\)\n/);
+    assert.match(
+      r.out,
+      /release: install check: GitHub's anonymous rate limit is used up at this network address; checking again with gh's token\n/,
+    );
+    assert.match(r.out, /release: install check passed: v0\.1\.0 /);
+    assert.ok(s.github.authorized > 0, "token sent on the second check");
+    assert.doesNotMatch(r.out + r.err + s.ghLog().join("\n"), /fake-gh-token|owner-token/);
+    assert.equal(s.releaseState("v0.1.0"), "published");
+  });
+
   it("step 7 recovery: failing release create leaves the pushed tag, keeps the notes file, and prints the hand command", {
     timeout: TEST_MS,
   }, async (t) => {

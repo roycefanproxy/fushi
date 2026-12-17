@@ -468,7 +468,8 @@ check_for=${FUSHI_RELEASE_CHECK_FOR:-90}
 rc=0
 retries=$("$node" "$lib" check-install-timing "$check_wait" "$check_for") || rc=$?
 [ "$rc" -eq 0 ] || check_failed "${retries:-invalid FUSHI_RELEASE_CHECK_WAIT/FOR}"
-# Public repo: anonymous, as a token-less install reads it. Private: anonymous reads get 404, so the check
+# Public repo: anonymous, as a token-less install reads it (with gh's token once if GitHub's anonymous rate limit
+# is used up at this address). Private: anonymous reads get 404, so the check
 # gets gh's token, held in a variable and exported only inside the check's subshell (never in an argument,
 # the output or a log; tracing is off around it).
 is_private=$("$gh" repo view --json isPrivate --jq .isPrivate) || check_failed "gh repo view --json isPrivate failed"
@@ -501,6 +502,14 @@ while :; do
     retries=$((retries - 1))
     say "GitHub doesn't show $unseen yet (its API answers are cached up to 60 s); checking again in $check_wait s"
     sleep "$check_wait"
+  elif [ -z "$check_token" ] && [[ $check_eval == *"rate limit is used up"* ]]; then
+    # A public repo's anonymous check shares GitHub's 60-an-hour limit with everyone behind this network
+    # address (an office network's shared address uses it up). Check again, once, with gh's token: what the
+    # check proves (the tag's Release downloads and installs as the tag's own files) doesn't depend on it.
+    { set +x; } 2>/dev/null
+    check_token=$("$gh" auth token 2>/dev/null) || check_token=""
+    [ -n "$check_token" ] || check_failed "$check_eval, and gh auth token printed no token to check with"
+    say "install check: GitHub's anonymous rate limit is used up at this network address; checking again with gh's token"
   else
     check_failed "${check_eval:-eval-install-check failed}"
   fi
