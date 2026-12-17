@@ -21,8 +21,10 @@ import {
   blockOf,
   checkSpec,
   DIAGNOSIS_MS,
+  PERMISSION_FAILURE,
   rerunnable,
   signalBlocks,
+  stderrPointsToSandbox,
   ToolHealth,
 } from "../src/core/packs/health.ts";
 import type { PackRequests } from "../src/core/packs/install.ts";
@@ -66,6 +68,9 @@ interface Run {
   lines?: Array<{ tag: DenyTag; op: string; target: string }>;
   hosts?: string[];
   startDenied?: string;
+  reason?: string;
+  stderr?: string;
+  exitCode?: number | null;
 }
 
 const failed = (reason = ADVICE): ToolResult => ({
@@ -169,13 +174,18 @@ function world(
         nonces: [nonce],
         deniedHosts: next.hosts ?? [],
         ...(next.startDenied ? { startDenied: next.startDenied } : {}),
+        ...(next.stderr !== undefined ? { stderr: next.stderr } : {}),
         stopped: false,
       });
       return next.outcome === "ok"
         ? ok()
         : next.outcome === "timedOut"
-          ? { ...failed(), outcome: "timedOut" }
-          : failed();
+          ? { ...failed(next.reason), tool: s.name, outcome: "timedOut" }
+          : {
+              ...failed(next.reason),
+              tool: s.name,
+              ...(next.exitCode !== undefined ? { exitCode: next.exitCode } : {}),
+            };
     },
     openStream: async (_signal, attachMs) => {
       attachBounds.push(attachMs);
@@ -1482,5 +1492,348 @@ describe("tool health: the re-review's findings", () => {
     await w2.health.checkAll();
     assert.equal(w2.told.length, 2, w2.told.join("\n"));
     assert.match(w2.told[1] ?? "", /cdn\.acme\.example/);
+  });
+});
+
+describe("tool health: attribution (call's own error vs sandbox, owner decision 2026-12-17)", () => {
+  const WRITE_LINE = {
+    tag: "write" as const,
+    op: "file-write-create",
+    target: `${HOME}/.acme-cache/incidental.tmp`,
+  };
+  const OTHER_LINE = {
+    tag: "other" as const,
+    op: "mach-lookup",
+    target: "com.apple.cfprefsd.daemon",
+  };
+  /** A re-runnable tool with no check, like the git pack's `code_read`. */
+  const codeRead = () =>
+    spec({
+      name: "code_read",
+      command: ["git", "--git-dir={repo}", "show", "--no-textconv", "{commit}:{path}"],
+      args: {
+        repo: { type: "repo" },
+        commit: { type: "commit" },
+        path: {
+          type: "pattern",
+          regex: "(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))[A-Za-z0-9._@+/-]+",
+          maxLen: 300,
+        },
+      },
+      dataClass: "code",
+      hosts: [],
+      writable: undefined,
+      check: undefined,
+    });
+  const codeBuilt = {
+    ok: true,
+    tool: "code_read",
+    argv: [
+      "git",
+      "--git-dir=/r/app/.git",
+      "show",
+      "--no-textconv",
+      "0123456789abcdef0123456789abcdef01234567:services/app/x.go",
+    ],
+    timeoutMs: 10_000,
+  } as unknown as BuiltCall;
+
+  it("exit 128 with `fatal: path … does not exist` plus incidental write denies in the watched rerun: no setup verdict, no notice, tool stays working", async () => {
+    const tool = codeRead();
+    const missing =
+      "exited with code 128: fatal: path 'services/app/x.go' does not exist in '0123456789abcdef0123456789abcdef01234567'";
+    const w = world({
+      tools: [tool],
+      runs: [{ outcome: "failed", exitCode: 128, reason: missing, lines: [WRITE_LINE, OTHER_LINE] }],
+    });
+    // The tool is already known working from an earlier good call.
+    await w.health.afterCall(
+      tool,
+      {},
+      { ...ok(), tool: "code_read", dataClass: "code" },
+      sig({ tool: "code_read", outcome: "ok" }),
+      owner,
+    );
+    assert.equal(toolHealthRow(w.db, "code_read")?.state, "working");
+
+    const original: ToolResult = {
+      tool: "code_read",
+      dataClass: "code",
+      outcome: "failed",
+      text: "",
+      truncated: false,
+      exitCode: 128,
+      timedOut: false,
+      reason: missing,
+    };
+    const r = await w.health.afterCall(tool, {}, original, sig({ tool: "code_read", built: codeBuilt }), {
+      ...owner,
+      sessionId: "s1",
+    });
+    assert.deepEqual(r, original, "session keeps the tool's own stderr");
+    assert.equal(toolHealthRow(w.db, "code_read")?.state, "working");
+    assert.equal(w.told.length, 0, "no false alarm to the owner");
+    assert.equal(
+      w.rows("tool.health").filter((row) => row.decision === "setup").length,
+      0,
+      "no setup audit row",
+    );
+    const diag = w.rows("tool.diagnosis").at(-1);
+    assert.equal(diag?.decision, "own_error");
+    const refs = JSON.parse(diag?.refs ?? "{}");
+    assert.deepEqual(refs.blocks, ["write", "other"]);
+    assert.equal(refs.verdict, "own_error");
+    assert.equal(w.ran.length, 1, "no retry after own error");
+  });
+
+  it("a watched call failing with its own non-permission error plus incidental write denies: no setup verdict, no notice", async () => {
+    const tool = spec({ check: undefined });
+    const w = world({ tools: [tool] });
+    await w.health.afterCall(tool, {}, ok(), sig({ outcome: "ok" }), owner);
+    const watch = await w.health.watchCall(tool, new AbortController().signal);
+    assert.ok(watch);
+    w.inject("aaaaaaaaaaaa", [WRITE_LINE, OTHER_LINE]);
+    watch.tagged("aaaaaaaaaaaa");
+    const captured = await watch.finish("failed");
+    watch.close();
+    const original = failed("exited with code 1: Error: resource services/app/x.go not found");
+    const r = await w.health.afterCall(
+      tool,
+      { doc: "d1" },
+      original,
+      sig({ nonces: ["aaaaaaaaaaaa"] }),
+      owner,
+      captured,
+    );
+    assert.deepEqual(r, original);
+    assert.equal(toolHealthRow(w.db, "doc_read")?.state, "working");
+    assert.equal(w.told.length, 0);
+    const diag = w.rows("tool.diagnosis").at(-1);
+    assert.equal(diag?.decision, "own_error");
+    assert.equal(JSON.parse(diag?.refs ?? "{}").verdict, "own_error");
+  });
+
+  it("a tool's check failing with a non-permission error plus incidental write denies: failing (cause unknown), never setup", async () => {
+    const w = world({
+      runs: [
+        {
+          outcome: "failed",
+          reason: "exited with code 1: not logged in; run acme auth login",
+          lines: [WRITE_LINE],
+        },
+      ],
+    });
+    const r = await w.health.afterCall(
+      spec(),
+      { doc: "d1" },
+      failed("exited with code 1: not logged in"),
+      sig(),
+      owner,
+    );
+    assert.equal(toolHealthRow(w.db, "doc_read")?.state, "failing");
+    assert.match(r.reason ?? "", /^out of service: FUSHI's own check of doc_read fails too/);
+    assert.doesNotMatch(w.told[0] ?? "", /writable:/);
+    assert.equal(w.rows("tool.diagnosis").at(-1)?.decision, "own_error");
+  });
+
+  it("Operation not permitted (and other permission/sandbox wordings) plus a write deny: setup verdict and notice, as today", async () => {
+    for (const err of [
+      "exited with code 1: open /tmp/x: Operation not permitted",
+      "exited with code 1: error: cannot create file: Permission denied",
+      "exited with code 1: write failed: Read-only file system",
+      "exited with code 1: Error: EPERM, open '/Users/owner/.acme-cache/x'",
+      "exited with code 1: Error: EACCES",
+      "exited with code 1: blocked by sandbox",
+    ]) {
+      const tool = codeRead();
+      const w = world({
+        tools: [tool],
+        runs: [{ outcome: "failed", reason: err, lines: [WRITE_LINE] }],
+      });
+      const r = await w.health.afterCall(
+        tool,
+        {},
+        { ...failed(err), tool: "code_read", dataClass: "code" },
+        sig({ tool: "code_read", built: codeBuilt }),
+        owner,
+      );
+      assert.equal(toolHealthRow(w.db, "code_read")?.state, "setup", err);
+      assert.equal(w.told.length, 1, err);
+      assert.match(r.reason ?? "", /^likely a FUSHI setup problem, not your input/, err);
+      assert.match(r.reason ?? "", /writing outside its declared folders/, err);
+      assert.match(w.told[0] ?? "", /writable: \[~\/\.acme-cache\]/, err);
+    }
+  });
+
+  it("empty stderr (or a signal crash with nothing printed) plus a deny: setup, as today", async () => {
+    for (const [exitCode, reason] of [
+      [1, "exited with code 1"],
+      [null, "killed by SIGSEGV"],
+    ] as const) {
+      const tool = codeRead();
+      const w = world({
+        tools: [tool],
+        runs: [{ outcome: "failed", exitCode, reason, lines: [WRITE_LINE] }],
+      });
+      const r = await w.health.afterCall(
+        tool,
+        {},
+        { ...failed(reason), tool: "code_read", dataClass: "code", exitCode },
+        sig({ tool: "code_read", built: codeBuilt }),
+        owner,
+      );
+      assert.equal(toolHealthRow(w.db, "code_read")?.state, "setup", reason);
+      assert.equal(w.told.length, 1, reason);
+      assert.match(r.reason ?? "", /^likely a FUSHI setup problem, not your input/, reason);
+    }
+  });
+
+  it("a network failure is unchanged: reachability hint kept (even with incidental denies), proxy-refused host still setup", async () => {
+    const netTool = spec({ check: undefined, idempotent: true });
+    const hint =
+      "None of this tool's hosts (api.acme.example) is reachable from this machine right now: the network or a VPN may be down. Say so rather than retrying or guessing.";
+    const netErr =
+      "exited with code 7: curl: (7) Failed to connect to api.acme.example port 443: Connection refused";
+
+    // Plain network failure with no denies: unchanged, hint preserved.
+    const w1 = world({
+      tools: [netTool],
+      runs: [{ outcome: "failed", exitCode: 7, reason: netErr }],
+    });
+    const orig1: ToolResult = { ...failed(netErr), exitCode: 7, hint };
+    const r1 = await w1.health.afterCall(netTool, {}, orig1, sig({ built: BUILT }), owner);
+    assert.deepEqual(r1, orig1);
+    assert.equal(r1.hint, hint);
+    assert.equal(w1.told.length, 0);
+
+    // Network failure with an incidental write deny in the watched rerun: not blamed on write, hint preserved.
+    const w2 = world({
+      tools: [netTool],
+      runs: [{ outcome: "failed", exitCode: 7, reason: netErr, lines: [WRITE_LINE] }],
+    });
+    await w2.health.afterCall(netTool, {}, ok(), sig({ outcome: "ok" }), owner);
+    const r2 = await w2.health.afterCall(netTool, {}, orig1, sig({ built: BUILT }), owner);
+    assert.deepEqual(r2, orig1);
+    assert.equal(r2.hint, hint);
+    assert.equal(toolHealthRow(w2.db, "doc_read")?.state, "working");
+    assert.equal(w2.told.length, 0);
+    assert.equal(w2.rows("tool.diagnosis").at(-1)?.decision, "own_error");
+
+    // Proxy-refused undeclared host (HTTP 403 from fushid's proxy): still setup naming the host to owner.
+    const proxyErr = "exited with code 56: curl: (56) CONNECT tunnel failed, response 403";
+    const w3 = world({
+      tools: [netTool],
+      runs: [
+        {
+          outcome: "failed",
+          exitCode: 56,
+          reason: proxyErr,
+          hosts: ["cdn.acme.example"],
+          lines: [WRITE_LINE],
+        },
+      ],
+    });
+    const r3 = await w3.health.afterCall(
+      netTool,
+      {},
+      { ...failed(proxyErr), exitCode: 56 },
+      sig({ built: BUILT, deniedHosts: ["cdn.acme.example"] }),
+      owner,
+    );
+    assert.equal(toolHealthRow(w3.db, "doc_read")?.state, "setup");
+    assert.match(r3.reason ?? "", /a host its pack doesn't declare/);
+    assert.doesNotMatch(r3.reason ?? "", /writing outside its declared folders/);
+    assert.match(w3.told[0] ?? "", /hosts: \[cdn\.acme\.example\]/);
+    assert.doesNotMatch(w3.told[0] ?? "", /writable:/);
+  });
+
+  it("raw signals.stderr is inspected even when result.reason hides stderr (output.reduce), and pack_request diagnose names own error", async () => {
+    const tool = codeRead();
+    // An `output.reduce` tool hides stderr from `result.reason` ("exited with code 1"), but `runTool`
+    // passes raw `signals.stderr` in memory so attribution still sees the tool's own explanation.
+    const w = world({
+      tools: [tool],
+      runs: [
+        {
+          outcome: "failed",
+          exitCode: 1,
+          reason: "exited with code 1",
+          stderr: "error: unknown option '--bogus'\n",
+          lines: [WRITE_LINE],
+        },
+        {
+          outcome: "failed",
+          exitCode: 1,
+          reason: "exited with code 1",
+          stderr: "error: unknown option '--bogus'\n",
+          lines: [WRITE_LINE],
+        },
+      ],
+    });
+    const orig: ToolResult = {
+      tool: "code_read",
+      dataClass: "code",
+      outcome: "failed",
+      text: "",
+      truncated: false,
+      exitCode: 1,
+      timedOut: false,
+      reason: "exited with code 1",
+    };
+    const r = await w.health.afterCall(
+      tool,
+      {},
+      orig,
+      sig({ tool: "code_read", built: codeBuilt, stderr: "error: unknown option '--bogus'\n" }),
+      { ...owner, sessionId: "s1" },
+    );
+    assert.deepEqual(r, orig);
+    assert.equal(toolHealthRow(w.db, "code_read"), undefined, "no health row written");
+    assert.equal(w.told.length, 0);
+
+    const asked = await w.health.diagnose("code_read", new AbortController().signal, "s1");
+    assert.equal(asked.ok, true);
+    assert.match(
+      asked.text,
+      /^code_read: the re-run failed with its own error \(not a permission or sandbox failure\)/,
+    );
+  });
+
+  it("shared permission patterns match OS/sandbox/keychain errors and empty stderr, not self-contained tool errors or paths mentioning sandbox/keychain", () => {
+    assert.ok(PERMISSION_FAILURE instanceof RegExp);
+    for (const s of [
+      "",
+      "   \n\t ",
+      "open /tmp/x: Operation not permitted",
+      "Permission denied",
+      "Read-only file system",
+      "Read-only filesystem",
+      "EPERM: open failed",
+      "EACCES",
+      "EROFS",
+      "sandbox-exec: failed",
+      "sandbox violation while writing",
+      "denied by the sandbox",
+      "keychain access blocked",
+      "failed to access the keychain",
+      "errSecInteractionNotAllowed",
+      "SecKeychainSearchCopyNext failed",
+    ]) {
+      assert.equal(stderrPointsToSandbox(s), true, `expected sandbox-attributed: ${JSON.stringify(s)}`);
+    }
+    for (const s of [
+      "fatal: path 'services/app/x.go' does not exist in '0123456789abcdef0123456789abcdef01234567'",
+      "fatal: path 'src/core/manifests/sandbox.ts' does not exist in '01234567'",
+      "fatal: path 'pkg/keychain/store.go' does not exist in '01234567'",
+      "fatal: bad revision 'HEAD~999'",
+      "error: unknown option 'bogus'",
+      "Error: resource not found",
+      "invalid argument '--foo'",
+      "API error 403: Access Denied",
+      "not logged in; run acme auth login",
+      "curl: (7) Failed to connect to api.acme.example port 443: Connection refused",
+    ]) {
+      assert.equal(stderrPointsToSandbox(s), false, `expected own error: ${JSON.stringify(s)}`);
+    }
   });
 });

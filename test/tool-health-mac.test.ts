@@ -26,7 +26,7 @@ import { ToolHealth } from "../src/core/packs/health.ts";
 import { spawnProcess } from "../src/core/process/spawn.ts";
 import { toolHealthRow } from "../src/core/registry/index.ts";
 import { mcpName } from "../src/core/sessions/profiles.ts";
-import { migratedRegistry } from "./support/registry.ts";
+import { audits, migratedRegistry } from "./support/registry.ts";
 import { NO_REAL_SANDBOX } from "./support/sandbox.ts";
 import { dm, finish, harness, started } from "./support/sessions-world.ts";
 
@@ -68,6 +68,15 @@ if (mode === "fetch" || mode === "status") {
   try { fs.readFileSync(home + "/.netrc"); } catch (e) { fail("netrc: " + e.code); }
 } else if (mode === "write") {
   try { fs.writeFileSync(arg, "x"); } catch (e) { fail("write: " + e.code); }
+} else if (mode === "incidental_write_own_error") {
+  // Attempts incidental writes outside declared folders (as git/OS libraries do), ignores the sandbox denies,
+  // and fails with a self-contained missing-path error (exit 128) — the 2026-12-17 live false-alarm shape.
+  for (let i = 0; i < 3; i++) {
+    if (i > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+    try { fs.writeFileSync(arg, "x"); } catch {}
+  }
+  process.stderr.write("fatal: path 'services/app/x.go' does not exist in '0123456789abcdef0123456789abcdef01234567'\\n");
+  process.exit(128);
 } else if (mode === "launchctl") {
   const r = spawnSync("/bin/launchctl", ["version"]);
   if (r.error) fail("launchctl: " + r.error.code);
@@ -568,5 +577,94 @@ describe("tool health: the production reader on the real kernel log", () => {
         .split("\n")
         .some((l) => l.trim().startsWith(`${process.pid} `) && l.includes(record.id)),
     );
+  });
+});
+
+describe("tool health on the real sandbox: call's own error with incidental write denies (owner decision 2026-12-17)", () => {
+  it("[mac] exit 128 with `fatal: path … does not exist` plus real Seatbelt write denies: no setup verdict, no notice, tool stays working", {
+    skip: NO_REAL_SANDBOX,
+    timeout: 120_000,
+  }, async (t) => {
+    const probe = await openDenialStream()();
+    if ("unavailable" in probe) {
+      t.skip(`no kernel log stream here: ${probe.unavailable}`);
+      return;
+    }
+    probe.close();
+    const outside = join(root, "incidental-outside.txt");
+    // Re-runnable tool with no check, no hosts, no writable folders — same shape as `code_read`.
+    const readTool = ToolSpec.parse({
+      name: "code_read_sim",
+      description: "Read a file at a commit.",
+      command: [program, cli, `${marker}-none`, home, "incidental_write_own_error", outside],
+      timeoutMs: 20_000,
+      cap: { bytes: 4096, lines: 100 },
+      dataClass: "code",
+      profiles: ["owner"],
+      hosts: [],
+    });
+    const db = migratedRegistry(join(root, "r6", "fushi.sqlite"));
+    const audit = new AuditLog(db);
+    const told: string[] = [];
+    const health = new ToolHealth({
+      db,
+      audit,
+      notify: (x) => told.push(x),
+      notices: memoryNotices(),
+      version: "v0.3.29",
+      homes,
+      packOf: () => ({ name: "git" }),
+      tools: () => [readTool],
+      run: (spec, args, r) =>
+        runTool(spec, args, {
+          ...runOptions(db, {
+            actor: "fushid",
+            signal: r.signal,
+            signals: r.signals,
+            tagged: r.tagged,
+            ...(r.built ? { built: r.built } : {}),
+          }),
+          audit: { write: (row) => audit.write({ ...row, kind: r.kind }) },
+        }),
+      openStream: openDenialStream(),
+      ...WATCH,
+      stopped: () => false,
+    });
+    // Start from known-working, as in production.
+    await health.afterCall(
+      readTool,
+      {},
+      {
+        tool: "code_read_sim",
+        dataClass: "code",
+        outcome: "ok",
+        text: "package app\n",
+        truncated: false,
+        exitCode: 0,
+        timedOut: false,
+      },
+      { tool: "code_read_sim", outcome: "ok", nonces: [], deniedHosts: [], stopped: false },
+      { owner: true, signal: new AbortController().signal },
+    );
+    assert.equal(toolHealthRow(db, "code_read_sim")?.state, "working");
+
+    let signals: RunSignals | undefined;
+    const ran = await runTool(readTool, {}, runOptions(db, { signals: (s) => (signals = s) }));
+    assert.equal(ran.outcome, "failed");
+    assert.equal(ran.exitCode, 128);
+    assert.match(ran.reason ?? "", /fatal: path 'services\/app\/x\.go' does not exist/);
+
+    const served = await health.afterCall(readTool, {}, ran, signals, {
+      owner: true,
+      signal: new AbortController().signal,
+    });
+    assert.deepEqual(served, ran, "session keeps the tool's own stderr, not FUSHI's setup text");
+    assert.equal(toolHealthRow(db, "code_read_sim")?.state, "working");
+    assert.equal(told.length, 0, told.join("\n"));
+    const diags = audits(db, "tool.diagnosis");
+    assert.equal(diags.at(-1)?.decision, "own_error");
+    const refs = JSON.parse(diags.at(-1)?.refs ?? "{}");
+    assert.equal(refs.verdict, "own_error");
+    assert.ok(Array.isArray(refs.blocks) && refs.blocks.includes("write"), JSON.stringify(refs));
   });
 });
