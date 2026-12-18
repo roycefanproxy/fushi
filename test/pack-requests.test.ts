@@ -49,7 +49,7 @@ import {
 } from "../src/core/config/trial.ts";
 import { manifestHash, taintHash } from "../src/core/manifests/hash.ts";
 import { ToolSpec } from "../src/core/manifests/index.ts";
-import { argLoosening, toolLines } from "../src/core/packs/card.ts";
+import { argLoosening, LEAF_CONTEXT, leafDiff, toolLines } from "../src/core/packs/card.ts";
 import {
   asPackRequest,
   DETAIL_NOT_SENT,
@@ -1033,7 +1033,7 @@ describe("pack requests: what a version changes is never invisible", () => {
     assert.deepEqual(argLoosening({ type: "string", maxLen: 60 }, { type: "string", maxLen: 20 }), []);
     assert.match(
       d,
-      /⚠ Tool `acme_stats` now runs with `METRICS_CLI_REGION` set or changed in its program's fixed environment \(the values under pack\.yaml\)\./,
+      /⚠ Program `metrics-cli`'s fixed environment changes for the 1 tool of this pack that runs it: `METRICS_CLI_REGION` set \(the values under pack\.yaml\)\./,
     );
     // The value, once, under pack.yaml; the tool's field by name.
     assert.match(
@@ -1163,6 +1163,79 @@ describe("pack requests: what a version changes is never invisible", () => {
       changedMany.plan.shown.detail,
       /⚠ Tool `acme_deploy` now acts as `--profile=root`; it acted as `--profile=prod-admin`\./,
     );
+  });
+});
+
+describe("pack requests: a program's fixed environment is one warning, not one per tool", () => {
+  // 2026-12-18: one value of programs.<p>.env changed (two rules added to a CLI's command policy) and the card
+  // listed each of the 12 tools that run the program as changed, with a warning each, and wrote the long value
+  // whole twice: 14,600 characters, refused.
+  const rule = (i: number) => `{"id":"r${i}","command":"logs search${i}","action":"allow"}`;
+  const policy = (n: number) =>
+    `[${[...Array.from({ length: n }, (_, i) => rule(i)), '{"id":"rest","command":"*","action":"deny"}'].join(",")}]`;
+  const pack = (rules: number, edit: (tools: string[]) => void = () => {}) =>
+    edited((f) => {
+      f["pack.yaml"] =
+        `${f["pack.yaml"]}programs:\n  acme-cli:\n    env:\n      ACME_CLI_POLICY: '${policy(rules)}'\n`;
+      const tools = Array.from({ length: 12 }, (_, i) =>
+        tool(`acme_t${String(i).padStart(2, "0")}`, [], "[acme-cli, query, '--service={service}']"),
+      );
+      edit(tools);
+      f["tools.yaml"] = `tools:\n${tools.join("\n")}\n`;
+    });
+
+  it("one changed value for 12 tools: one warning naming the program, no tool listed as changed, a short card", async () => {
+    const w = world({ installed: pack(60), source: pack(62) });
+    const p = await w.requests.plan(install);
+    assert.ok(p.ok, !p.ok ? p.reason : "");
+    const d = p.plan.shown.detail;
+    const warnings = d.split("\n").filter((l) => l.startsWith("- ⚠"));
+    assert.deepEqual(warnings, [
+      "- ⚠ Program `acme-cli`'s fixed environment changes for the 12 tools of this pack that run it: `ACME_CLI_POLICY` changed (the values under pack.yaml).",
+    ]);
+    assert.doesNotMatch(d, /Changed tool|^- changed /m);
+    assert.match(d, /^pack acme: 2\.3\.0 → 2\.3\.0; 0 new, 0 changed, 0 removed tools;/m);
+    assert.ok(d.length < 2_500, `${d.length} characters`);
+    // Every changed character is on the card, once, with the unchanged text around it; the rest isn't.
+    assert.match(
+      d,
+      /^~ pack\.yaml\.programs\.acme-cli\.env\.ACME_CLI_POLICY: \d+ → \d+ characters, changed only from character \d+; the unchanged text around it:$/m,
+    );
+    assert.match(d, /^ {4}was: {4}""$/m);
+    const now = /^ {4}now: {4}(".*")$/m.exec(d.replace(/\n↪ /g, ""))?.[1];
+    assert.ok(now, d);
+    const added = JSON.parse(now) as string;
+    assert.ok(added.includes(rule(60).slice(8)) && added.includes(rule(61)), added);
+    assert.ok(!d.replaceAll("\\", "").includes(rule(10)), "unchanged rules stay off the card");
+  });
+
+  it("a long changed string shows every changed character, whole characters only, and a short one stays whole", () => {
+    const x = `${"a".repeat(300)}\u{1F600}${"b".repeat(300)}`;
+    const y = `${"a".repeat(300)}\u{1F603}${"b".repeat(300)}`;
+    assert.deepEqual(leafDiff("pack.yaml.v", x, y), [
+      "~ pack.yaml.v: 602 → 602 characters, changed only from character 301; the unchanged text around it:",
+      `    before: …"${"a".repeat(LEAF_CONTEXT)}"`,
+      '    was:    "\u{1F600}"',
+      '    now:    "\u{1F603}"',
+      `    after:  "${"b".repeat(LEAF_CONTEXT)}"…`,
+    ]);
+    assert.deepEqual(leafDiff("pack.yaml.v", "old", "new"), ['~ pack.yaml.v: "old" → "new"']);
+  });
+
+  it("a tool that also changes itself is still listed, with its own lines", async () => {
+    const own = (tools: string[]) => {
+      tools[3] = (tools[3] as string).replace("A test tool.", "A test tool, reworded.");
+    };
+    const p = await world({ installed: pack(60), source: pack(62, own) }).requests.plan(install);
+    assert.ok(p.ok, !p.ok ? p.reason : "");
+    const d = p.plan.shown.detail;
+    assert.deepEqual(
+      [...d.matchAll(/\*\*Changed tool `([a-z0-9_]+)`\*\*/g)].map((m) => m[1]),
+      ["acme_t03"],
+    );
+    assert.match(d, /^- description: A test tool\.\n\+ description: A test tool, reworded\.$/m);
+    assert.equal((d.match(/fixed environment changes/g) ?? []).length, 1);
+    assert.match(d, /^pack acme: 2\.3\.0 → 2\.3\.0; 0 new, 1 changed, 0 removed tools;/m);
   });
 });
 

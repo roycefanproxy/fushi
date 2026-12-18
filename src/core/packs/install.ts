@@ -1786,11 +1786,13 @@ export class PackRequests {
     const nextTools = new Map(p.next.tools.map((t) => [t.name, t]));
     const added = [...nextTools.keys()].filter((n) => !prevTools.has(n)).sort();
     const removed = [...prevTools.keys()].filter((n) => !nextTools.has(n)).sort();
+    // A tool changes when its own definition does: its program's fixed environment (pack.yaml) is one
+    // warning per program below, never an entry for each tool that runs it (2026-12-18: one value used by
+    // 12 tools made 12 warnings and 12 entries, and a card too long to show).
     const changed = [...nextTools.keys()]
       .filter(
         (n) =>
-          prevTools.has(n) &&
-          manifestHash(prevTools.get(n) as ToolSpec) !== manifestHash(nextTools.get(n) as ToolSpec),
+          prevTools.has(n) && ownHash(prevTools.get(n) as ToolSpec) !== ownHash(nextTools.get(n) as ToolSpec),
       )
       .sort();
     // Warning lines: what widens FUSHI, then what narrows its checks or isn't shown.
@@ -1799,6 +1801,7 @@ export class PackRequests {
     for (const n of added) widens.push(`New tool ${code(n)}: ${newToolLine(nextTools.get(n) as ToolSpec)}.`);
     for (const n of changed)
       toolWarnings(n, prevTools.get(n) as ToolSpec, nextTools.get(n) as ToolSpec, widens, warns);
+    widens.push(...programEnvWarnings(prevTools, nextTools));
     // A clean pin covers its tool's pack, so any change to the pack lapses it, the unchanged tools' too.
     // A removed tool: what calls it fails, and the owner's taint setting for it applies to nothing.
     for (const n of removed)
@@ -2576,12 +2579,7 @@ function toolWarnings(n: string, a: ToolSpec, b: ToolSpec, widens: string[], war
   const env = b.env.filter((x) => !a.env.includes(x));
   if (env.length > 0)
     widens.push(`Tool ${code(n)} now passes ${env.map(code).join(", ")} from fushid's environment.`);
-  const pa = a.programEnv ?? {};
-  const pe = Object.entries(b.programEnv ?? {}).filter(([k, v]) => pa[k] !== v);
-  if (pe.length > 0)
-    widens.push(
-      `Tool ${code(n)} now runs with ${pe.map(([k]) => code(k)).join(", ")} set or changed in its program's fixed environment (the values under pack.yaml).`,
-    );
+  // Its program's fixed environment: one warning per program (`programEnvWarnings`).
   const ia = identityFlags(a.command);
   const ib = identityFlags(b.command);
   if (!isDeepStrictEqual(ia, ib))
@@ -2628,6 +2626,51 @@ function toolWarnings(n: string, a: ToolSpec, b: ToolSpec, widens: string[], war
       );
     else warns.push(`Tool ${code(n)} no longer serves the role ${code(a.role as string)}.`);
   }
+}
+
+/**
+ * A tool's own manifest hash: its spec without the fixed environment its program gets from pack.yaml
+ * (`programEnv`), which `programEnvWarnings` reports once per program. The manifest hash itself keeps it.
+ */
+function ownHash(t: ToolSpec): string {
+  const { programEnv: _programEnv, ...own } = t;
+  return manifestHash(own as ToolSpec);
+}
+
+/**
+ * One warning per program whose fixed environment (pack.yaml `programs.<p>.env`) changes for the tools that
+ * run it in both versions: the variables set, changed or removed, by name (the values are under pack.yaml),
+ * and how many of the pack's tools run with it. A new tool's own warning names its program's variables.
+ */
+function programEnvWarnings(
+  prev: ReadonlyMap<string, ToolSpec>,
+  next: ReadonlyMap<string, ToolSpec>,
+): string[] {
+  const by = new Map<string, { names: Map<string, "set" | "changed" | "removed">; tools: number }>();
+  for (const [n, b] of next) {
+    const a = prev.get(n);
+    if (!a) continue;
+    const pa = a.programEnv ?? {};
+    const pb = b.programEnv ?? {};
+    const names = [...new Set([...Object.keys(pa), ...Object.keys(pb)])].filter((k) => pa[k] !== pb[k]);
+    if (names.length === 0) continue;
+    const program = programBase(b.command[0] ?? "");
+    const entry = by.get(program) ?? { names: new Map(), tools: 0 };
+    for (const k of names)
+      if (!entry.names.has(k))
+        entry.names.set(k, pa[k] === undefined ? "set" : pb[k] === undefined ? "removed" : "changed");
+    entry.tools += 1;
+    by.set(program, entry);
+  }
+  return [...by]
+    .sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0))
+    .map(([program, { names, tools }]) => {
+      const what = [...names]
+        .sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0))
+        .map(([k, how]) => `${code(k)} ${how}`)
+        .join(", ");
+      return `Program ${code(program)}'s fixed environment changes for the ${tools} tool${tools === 1 ? "" : "s"} of this pack that run${tools === 1 ? "s" : ""} it: ${what} (the values under pack.yaml).`;
+    });
 }
 
 /** A changed tool in one summary line: who it acts as, its environment, who uses it, and what changes. */
