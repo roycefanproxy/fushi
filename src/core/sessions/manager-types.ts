@@ -522,6 +522,12 @@ export interface SessionManagerOptions {
    * incident's room; never with outside members). Its group session gets the `user-level` group tools.
    */
   userLevel?: (chatId: string) => boolean;
+  /**
+   * The packs' `user-level` tools in this group chat now (owner decision 2026-12-18): any allowed group without
+   * outside members (`userLevelToolsAllowed`). Separate from `userLevel`, which decides what its replies may
+   * carry. Without it, the tools follow `userLevel`, as before.
+   */
+  userLevelTools?: (chatId: string) => boolean;
   /** Person-identifying patterns from the loaded packs' policies (T14), for the reply checks. */
   policyIdentifiers?: () => readonly IdentifierPattern[];
   /** People named in alert cards' person fields (T14, Q8): never repeated in any reply. */
