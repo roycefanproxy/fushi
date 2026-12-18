@@ -1306,6 +1306,64 @@ export function isPackVersion(v: unknown): v is string {
   return typeof v === "string" && v.length <= PACK_VERSION_MAX && PACK_VERSION.test(v);
 }
 
+/** A pack's self-check's time limit, by default and at most (`SelfCheckSpec`). */
+export const SELF_CHECK_TIMEOUT_MS = 30_000;
+export const SELF_CHECK_TIMEOUT_MAX_MS = 120_000;
+
+/**
+ * A pack's self-check (pack.yaml `selfCheck`, owner decision 2026-12-18): a command fushid runs on every
+ * candidate version of the pack before its install or change card, for a pack whose files must agree with
+ * each other in a way the pack format can't see (a tool's allowed commands and the CLI's own command policy).
+ * It runs in the candidate's folder, read-only, in the runner's sandbox with no network, no credentials, no
+ * Keychain, and writes only in a temp folder of its own (src/core/packs/install.ts `SelfCheckRunner`). A
+ * failure (an exit but 0, its time limit, not starting) refuses the version: no card. `command[0]` is a
+ * program on PATH or an absolute path, never a shell, a wrapper or git; a script in the pack runs with an
+ * interpreter, its path relative to the pack's folder (`[python3, -I, checks/lists.py]`). No placeholders,
+ * and no argument names a place outside the pack's folder (an absolute or `~/` path, a `..` segment).
+ */
+export const SelfCheckSpec = z
+  .object({
+    command: z
+      .array(
+        z
+          .string()
+          .min(1)
+          .max(500)
+          .refine((a) => !hasControlChar(a), "no control characters")
+          .refine(
+            (a) => !/[{}]/.test(a),
+            "no placeholders: the check runs in the pack's folder, so a file in the pack is named relative to it (checks/lists.py)",
+          ),
+      )
+      .min(1)
+      .max(32),
+    timeoutMs: z.int().min(1000).max(SELF_CHECK_TIMEOUT_MAX_MS).default(SELF_CHECK_TIMEOUT_MS),
+  })
+  .strict()
+  .superRefine((s, ctx) => {
+    const issue = (message: string, path: (string | number)[]) =>
+      ctx.addIssue({ code: "custom", message, path });
+    const program = s.command[0] ?? "";
+    const base = programBase(program);
+    if (!PROGRAM_KEY.test(program))
+      issue(
+        "command[0] is a program on PATH or an absolute path: run a script in the pack with an interpreter ([python3, -I, checks/lists.py])",
+        ["command", 0],
+      );
+    else if (FORBIDDEN_PROGRAMS.has(base))
+      issue(`program "${base}" is not allowed (no shells)`, ["command", 0]);
+    else if (isGitProgram(program) || isGitAlias(program))
+      issue("a self-check doesn't run git", ["command", 0]);
+    s.command.forEach((a, i) => {
+      if (i === 0) return;
+      if (/^\s*[~/]/.test(a) || /(?:^|[=,:])[~/]/.test(a))
+        issue("a path is relative to the pack's folder: no absolute or ~/ path", ["command", i]);
+      else if (/(?:^|[/=,:])\.\.(?:\/|$)/.test(a))
+        issue("a path stays inside the pack's folder: no .. segment", ["command", i]);
+    });
+  });
+export type SelfCheckSpec = z.infer<typeof SelfCheckSpec>;
+
 export const PackFile = z
   .object({
     /**
@@ -1336,6 +1394,11 @@ export const PackFile = z
           }
       })
       .optional(),
+    /**
+     * Optional (owner decision 2026-12-18): a command fushid runs on each candidate version before its card;
+     * a failure refuses the version (`SelfCheckSpec`). Additive within format 1.
+     */
+    selfCheck: SelfCheckSpec.optional(),
   })
   .strict();
 export type PackFile = z.infer<typeof PackFile>;

@@ -32,6 +32,7 @@ import {
   parsePackFile,
   parseToolsYaml,
   programBase,
+  type SelfCheckSpec,
   type ToolSpec,
 } from "../manifests/schema.ts";
 import { secretValueReason } from "../process/envshape.ts";
@@ -126,6 +127,8 @@ export interface LoadedPack {
   scripts: ScriptRef[];
   /** `pack.yaml`'s `programs`: how to read a program's version, the versions its tools expect. */
   programs: Record<string, ProgramSpec>;
+  /** `pack.yaml`'s `selfCheck`: run by fushid on each candidate version before its card (./install.ts). */
+  selfCheck?: SelfCheckSpec;
 }
 
 /** A program's version settings from one pack's `pack.yaml` (CLI version drift). */
@@ -205,6 +208,7 @@ export const PACK_FAULTS = {
   "pack-programs":
     "its pack.yaml's programs settings break a rule (a program none of its tools runs, env set twice, under two spellings, or also passed by a tool)",
   "pack-secret": "its pack.yaml's programs env holds a value that is, or looks like, a secret",
+  "pack-self-check": "its pack.yaml's selfCheck runs a program from inside a pack or a source",
   "tools-yaml": "a tools.yaml (the pack's or a skill's) isn't valid YAML",
   "tools-format":
     "a tools.yaml (the pack's or a skill's) doesn't follow the tool format (a key it doesn't take, or a value missing or of the wrong kind)",
@@ -556,6 +560,15 @@ function stagePack(name: string, o: Loading): Staged {
     }
   }
 
+  // The pack's self-check (owner decision 2026-12-18) runs a program as a tool does: never one from a pack or
+  // a source (a script in the pack runs with an interpreter, by its path relative to the pack's folder).
+  const checker = meta.selfCheck?.command[0];
+  if (checker?.includes("/") && insideAny(resolve(checker), noProgramIn))
+    throw new PackRefused(
+      `pack.yaml: selfCheck runs a program from inside a pack or a source (run a script in the pack with an interpreter: [python3, -I, checks/…])`,
+      "pack-self-check",
+    );
+
   let policy: PolicyFile | undefined;
   if (has("policy.yaml")) {
     let raw: unknown;
@@ -613,6 +626,7 @@ function stagePack(name: string, o: Loading): Staged {
       executables: [...executables(dir, files.keys())],
       scripts,
       programs,
+      ...(meta.selfCheck ? { selfCheck: meta.selfCheck } : {}),
     },
     declared,
     ...(policy ? { policy } : {}),

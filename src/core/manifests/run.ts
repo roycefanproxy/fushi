@@ -848,6 +848,11 @@ export interface ProbeOptions extends Homes {
   set?: Readonly<Record<string, string>>;
   /** How much of stdout and of stderr is kept (default 4096 bytes, 20 lines each). */
   capture?: { bytes: number; lines: number };
+  /**
+   * The working folder (default its temp folder): a pack's self-check runs in its candidate's folder, which
+   * it reads and, where the sandbox scopes writes, never writes (src/core/packs/install.ts).
+   */
+  cwd?: string;
   sandbox?: RunnerSandbox;
   baseEnv?: NodeJS.ProcessEnv;
   killGraceMs?: number;
@@ -857,11 +862,11 @@ export interface ProbeOptions extends Homes {
 }
 
 /**
- * Runs a fixed argv for fushid's own check (a program's version probe, CLI version drift) the way the
- * runner runs a typed tool: in the runner's sandbox with no hosts (no network), the allowlisted environment,
- * a fresh temp folder as its cwd and TMPDIR, writes only there where the sandbox scopes writes, and reads
- * FUSHI's runtime home and the owner's credentials as a tool does (`homeReadDeny`; its program's tools'
- * declared `credentials` too). A small capture.
+ * Runs a fixed argv for fushid's own check (a program's version probe, CLI version drift, a pack's
+ * self-check) the way the runner runs a typed tool: in the runner's sandbox with no hosts (no network), the
+ * allowlisted environment, a fresh temp folder as its cwd (or `cwd`) and TMPDIR, writes only there where the
+ * sandbox scopes writes, and reads FUSHI's runtime home and the owner's credentials as a tool does
+ * (`homeReadDeny`; its program's tools' declared `credentials` too). A small capture.
  * Audits nothing: the caller does.
  */
 export async function runProbe(
@@ -896,7 +901,7 @@ export async function runProbe(
         set: { ...(o.set ?? {}), ...prepared.env, TMPDIR: s.tmp },
         secrets: o.secrets,
         ...(o.baseEnv ? { baseEnv: o.baseEnv } : {}),
-        cwd: s.tmp,
+        cwd: o.cwd ?? s.tmp,
         timeoutMs: o.timeoutMs,
         ...(o.killGraceMs === undefined ? {} : { killGraceMs: o.killGraceMs }),
         capture: o.capture ?? { bytes: 4096, lines: 20 },

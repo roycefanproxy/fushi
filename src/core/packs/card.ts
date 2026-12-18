@@ -1,6 +1,7 @@
 // The pack card's parts (./install.ts): a tool's fields line by line, a line diff, policy.yaml's changes
 // field by field, and the files a version adds, changes or removes. Every value is shown whole: a long line
-// wraps onto `↪ ` continuation lines, never cut. Pure.
+// wraps onto `↪ ` continuation lines, never cut. A long string pack.yaml changes is shown by its changed part,
+// every changed character with the unchanged text around it (`leafDiff`). Pure.
 import { isDeepStrictEqual } from "node:util";
 import type { ToolSpec } from "../manifests/schema.ts";
 import type { PolicyFile } from "./policy.ts";
@@ -168,10 +169,48 @@ export function leafDiff(prefix: string, a: unknown, b: unknown): string[] {
     }
     if (x === undefined) out.push(...wrap(`+ ${path}: ${JSON.stringify(y)}`));
     else if (y === undefined) out.push(...wrap(`- ${path}: ${JSON.stringify(x)}`));
+    else if (typeof x === "string" && typeof y === "string" && x.length + y.length > LEAF_WHOLE_MAX)
+      out.push(...changedPart(path, x, y));
     else out.push(...wrap(`~ ${path}: ${JSON.stringify(x)} → ${JSON.stringify(y)}`));
   };
   walk(prefix, a, b);
   return out;
+}
+
+/** A changed string longer than this, its old and new values together, is shown by its changed part. */
+export const LEAF_WHOLE_MAX = 400;
+/** The unchanged text shown on each side of a long string's changed part, at most. */
+export const LEAF_CONTEXT = 60;
+
+/**
+ * A long string's change by its changed part (2026-12-18: a 4,300-character command policy in one pack.yaml
+ * value, two rules added, written whole before and after made the card too long to show): the text between
+ * the longest common start and end, as it was and as it is, with up to LEAF_CONTEXT unchanged characters on
+ * each side. Every changed character is shown; only unchanged text is left out, and the line says so.
+ */
+function changedPart(path: string, x: string, y: string): string[] {
+  const most = Math.min(x.length, y.length);
+  let start = 0;
+  while (start < most && x[start] === y[start]) start++;
+  let end = 0;
+  while (end < most - start && x[x.length - 1 - end] === y[y.length - 1 - end]) end++;
+  // Never between the halves of a surrogate pair.
+  const high = (c: number) => c >= 0xd800 && c <= 0xdbff;
+  const low = (c: number) => c >= 0xdc00 && c <= 0xdfff;
+  if (start > 0 && high(x.charCodeAt(start - 1))) start--;
+  if (end > 0 && low(x.charCodeAt(x.length - end))) end--;
+  let from = Math.max(0, start - LEAF_CONTEXT);
+  if (from > 0 && low(x.charCodeAt(from))) from--;
+  let to = Math.min(x.length, x.length - end + LEAF_CONTEXT);
+  if (to < x.length && low(x.charCodeAt(to))) to++;
+  const J = (s: string) => JSON.stringify(s);
+  return [
+    `~ ${path}: ${x.length} → ${y.length} characters, changed only from character ${start + 1}; the unchanged text around it:`,
+    `    before: ${from > 0 ? "…" : ""}${J(x.slice(from, start))}`,
+    `    was:    ${J(x.slice(start, x.length - end))}`,
+    `    now:    ${J(y.slice(start, y.length - end))}`,
+    `    after:  ${J(x.slice(x.length - end, to))}${to < x.length ? "…" : ""}`,
+  ].flatMap((l) => wrap(l));
 }
 
 type Op = { op: " " | "-" | "+"; text: string; at: number };

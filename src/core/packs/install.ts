@@ -90,6 +90,8 @@ import { dirname, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parse } from "yaml";
 import { z } from "zod";
+import { redactor } from "../approvals/redact.ts";
+import type { AuditEntry } from "../audit/index.ts";
 import { canonicalJson } from "../canonical.ts";
 import { stampOf } from "../config/load.ts";
 import { type PersonaConfig, SOURCE_ID } from "../config/schema.ts";
@@ -125,6 +127,7 @@ import {
 import {
   argLoosening,
   changedLines,
+  cutAt,
   identityFlags,
   invisibleIn,
   leafDiff,
@@ -494,9 +497,17 @@ export interface PackRequestsOptions {
   /**
    * FUSHI's loaded secret values, read at each `show` of a tool's definition (owner decision 2026-12-14): a
    * string holding one is shown as `<hidden>` (./definition.ts). Without it, only credential-looking strings
-   * and environment values are hidden.
+   * and environment values are hidden. A failed self-check's output is redacted with them, too.
    */
   secrets?: () => Iterable<string>;
+  /**
+   * Runs a pack's self-check (owner decision 2026-12-18), its pack.yaml's `selfCheck`, on each candidate
+   * version before its card. Without it, a version that declares one is refused: its check can't run.
+   */
+  selfCheck?: SelfCheckRunner;
+  /** The audit log: each self-check run is a `pack.self_check` row. */
+  audit?: { write: (e: AuditEntry) => unknown };
+  log?: (line: string) => void;
 }
 
 /** How `help` runs a program's help (compose.ts wires `helpRunner`). */
@@ -525,7 +536,7 @@ export const HELP_CAPTURE = { bytes: 16_384, lines: 400 } as const;
 /** What `helpRunner` needs from fushid: the homes, PATHs and secrets every probe runs with. */
 export type HelpRunnerOptions = Omit<
   ProbeOptions,
-  "timeoutMs" | "env" | "set" | "capture" | "signal" | "credentials"
+  "timeoutMs" | "env" | "set" | "capture" | "signal" | "credentials" | "cwd"
 >;
 
 /**
@@ -553,6 +564,62 @@ export function helpRunner(o: HelpRunnerOptions): HelpRunner {
       stdout: ran.stdout.text,
       stderr: ran.stderr.text,
       truncated: fromStdout ? ran.stdout.truncated : ran.stderr.truncated,
+    };
+  };
+}
+
+/**
+ * How a pack's self-check runs (owner decision 2026-12-18; compose.ts wires `selfCheckRunner`): `argv` (the
+ * pack.yaml's `selfCheck.command`) in `cwd`, a read-only copy of the candidate version, with `set`, the
+ * candidate's fixed variables for that program, if any.
+ */
+export type SelfCheckRunner = (
+  argv: readonly string[],
+  o: { cwd: string; timeoutMs: number; set?: Readonly<Record<string, string>> },
+) => Promise<SelfCheckRun>;
+
+/** A self-check's run: its exit and the start of its output, or why it couldn't run in the sandbox. */
+export type SelfCheckRun =
+  | { refused: string }
+  | {
+      exitCode: number | null;
+      timedOut: boolean;
+      /** Why it didn't start (the spawn's own words), if it didn't. */
+      error?: string;
+      stdout: string;
+      stderr: string;
+    };
+
+/** What a failed self-check's notice to the owner quotes of its output, at most: lines and characters. */
+export const SELF_CHECK_EXCERPT = { lines: 20, chars: 2048 } as const;
+
+/** The audit kind of a pack's self-check (decision `passed` or `failed`). */
+export const SELF_CHECK_AUDIT_KIND = "pack.self_check";
+
+/**
+ * The self-check's runner as fushid wires it: `runProbe` with its working folder the candidate's copy, no
+ * network, no Keychain, no credential file, writes only in its own temp folder (where the sandbox scopes
+ * writes: macOS), the basic environment only with the candidate's fixed variables for its program, and a
+ * capture of the excerpt's size from each of stdout and stderr.
+ */
+export function selfCheckRunner(o: HelpRunnerOptions): SelfCheckRunner {
+  return async (argv, h) => {
+    const r = await runProbe(argv, {
+      ...o,
+      timeoutMs: h.timeoutMs,
+      env: [],
+      ...(h.set ? { set: h.set } : {}),
+      cwd: h.cwd,
+      capture: { bytes: SELF_CHECK_EXCERPT.chars, lines: SELF_CHECK_EXCERPT.lines },
+    });
+    if ("refused" in r) return r;
+    const ran = r.ran;
+    return {
+      exitCode: ran.exitCode,
+      timedOut: ran.timedOut,
+      ...(ran.error !== undefined ? { error: ran.error } : {}),
+      stdout: ran.stdout.text,
+      stderr: ran.stderr.text,
     };
   };
 }
@@ -1154,15 +1221,134 @@ export class PackRequests {
     if (!p.ok) return this.#refuse(i.pack, p, o, i.action);
     let c: { ok: true; plan: PackPlan } | Refusal;
     try {
-      // A source in a git checkout: which of the files FUSHI will commit hold uncommitted changes now.
       const q = p.planned;
-      const preview =
-        q.repo && this.#o.git ? await commitPreview(this.#o.git, q.from, q.repo, commitPaths(q)) : undefined;
-      c = this.#card(q, preview);
+      // The pack's own self-check on this version, before any card (owner decision 2026-12-18).
+      const checked = await this.#selfCheck(q, i.action);
+      if (!checked.ok) c = checked;
+      else {
+        // A source in a git checkout: which of the files FUSHI will commit hold uncommitted changes now.
+        const preview =
+          q.repo && this.#o.git
+            ? await commitPreview(this.#o.git, q.from, q.repo, commitPaths(q))
+            : undefined;
+        c = this.#card(q, preview, checked.passed);
+      }
     } finally {
       p.cleanup();
     }
     return c.ok ? c : this.#refuse(i.pack, c, o, i.action);
+  }
+
+  /**
+   * The candidate's self-check (owner decision 2026-12-18), when its pack.yaml declares one: its command run
+   * by `selfCheck` in a copy of the version's files made for it alone, read-only (its folder and files lose
+   * their write bits; on macOS the sandbox lets it write only its own temp folder), with no network, no
+   * credentials and no Keychain. Passed: the card says so (`passed`, the command). Failed (an exit but 0, its
+   * time limit, not starting, the sandbox refusing it, or no runner here): refused before any card. The
+   * session hears how it failed in fixed words; the owner's notice quotes the command and the start of what
+   * it printed (`SELF_CHECK_EXCERPT`), FUSHI's secrets and credential-looking values redacted. Each run is a
+   * `pack.self_check` audit row (passed or failed, never its output). No `selfCheck`: nothing runs.
+   */
+  async #selfCheck(
+    p: Planned,
+    action: "install" | "change",
+  ): Promise<{ ok: true; passed?: string } | Refusal> {
+    const spec = p.next.selfCheck;
+    if (!spec) return { ok: true };
+    const command = spec.command.join(" ");
+    const started = this.#now().getTime();
+    const audit = (decision: "passed" | "failed", reason?: string, r?: SelfCheckRun) => {
+      try {
+        this.#o.audit?.write({
+          actor: "fushid",
+          kind: SELF_CHECK_AUDIT_KIND,
+          decision,
+          ...(reason !== undefined ? { reason } : {}),
+          refs: {
+            pack: p.name,
+            version: p.next.version,
+            action,
+            ...(r && !("refused" in r) ? { exitCode: r.exitCode, timedOut: r.timedOut } : {}),
+            ms: Math.max(0, this.#now().getTime() - started),
+          },
+        });
+      } catch (err) {
+        this.#o.log?.(`packs: the self-check's audit row couldn't be written: ${errorText(err)}`);
+      }
+    };
+    const on = action === "change" ? "the pack with this change" : "this version";
+    const run = this.#o.selfCheck;
+    if (!run) {
+      audit("failed", "no self-check runner here");
+      return {
+        ok: false,
+        reason: `the pack declares a self-check (pack.yaml \`selfCheck\`), which FUSHI can't run here, so it can't check ${on}`,
+      };
+    }
+    const program = programBase(spec.command[0] ?? "");
+    const set = Object.entries(p.next.programs).find(([k, v]) => programBase(k) === program && v.env)?.[1]
+      .env;
+    const tmp = this.#o.tmpDir ?? tmpdir();
+    let r: SelfCheckRun;
+    let dir: string | undefined;
+    try {
+      dir = mkdtempSync(join(tmp, "fushi-selfcheck-"));
+      const folder = join(dir, p.name);
+      writeTree(folder, p.files, p.modes);
+      writeBits(folder, false);
+      r = await run(spec.command, { cwd: folder, timeoutMs: spec.timeoutMs, ...(set ? { set } : {}) });
+    } catch (err) {
+      r = { refused: `its folder couldn't be made: ${errorText(err)}` };
+    } finally {
+      if (dir !== undefined) {
+        writeBits(dir, true);
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+    const scrub = (text: string) =>
+      dir === undefined ? text : text.split(dir).join(join(tmp, "fushi-selfcheck-<random>"));
+    if ("refused" in r) {
+      audit("failed", "the sandbox refused it", r);
+      return {
+        ok: false,
+        reason: `the pack's self-check couldn't run in FUSHI's sandbox, so FUSHI can't check ${on}`,
+        detail: scrub(`the pack's self-check \`${command}\` couldn't run in FUSHI's sandbox: ${r.refused}`),
+        kind: "fushi",
+      };
+    }
+    if (r.error === undefined && !r.timedOut && r.exitCode === 0) {
+      audit("passed", undefined, r);
+      return { ok: true, passed: command };
+    }
+    const how =
+      r.error !== undefined
+        ? "didn't start"
+        : r.timedOut
+          ? `timed out after ${spec.timeoutMs / 1000} s`
+          : r.exitCode === null
+            ? "was stopped by a signal"
+            : `exited ${r.exitCode}`;
+    audit("failed", how, r);
+    const hide = redactor(() => this.#o.secrets?.() ?? []);
+    const said = [
+      ...(r.error !== undefined ? [`(it didn't start: ${r.error})`] : []),
+      ...(r.stderr.trim() !== "" && r.stdout.trim() !== "" ? ["stderr:"] : []),
+      ...(r.stderr.trim() !== "" ? r.stderr.replace(/\n+$/, "").split("\n") : []),
+      ...(r.stderr.trim() !== "" && r.stdout.trim() !== "" ? ["stdout:"] : []),
+      ...(r.stdout.trim() !== "" ? r.stdout.replace(/\n+$/, "").split("\n") : []),
+    ];
+    const excerpt = cutAt(said.slice(0, SELF_CHECK_EXCERPT.lines).join("\n"), SELF_CHECK_EXCERPT.chars);
+    const shown =
+      said.length > 0
+        ? `It printed (its first lines, secrets hidden):\n${hide(excerpt)}`
+        : "It printed nothing.";
+    return {
+      ok: false,
+      reason: `the pack's own self-check (pack.yaml \`selfCheck\`) fails on ${on}: it ${how}`,
+      detail: scrub(
+        `the pack's self-check \`${hide(command)}\` ${how} on ${on === "this version" ? `version ${p.next.version}` : on}; it runs on every version before its card, in a read-only copy of its folder, with no network and no credentials. ${shown}`,
+      ),
+    };
   }
 
   /**
@@ -1779,18 +1965,20 @@ export class PackRequests {
     }
   }
 
-  #card(p: Planned, preview?: CommitPreview): { ok: true; plan: PackPlan } | Refusal {
+  #card(p: Planned, preview?: CommitPreview, selfChecked?: string): { ok: true; plan: PackPlan } | Refusal {
     const c = this.#o.config();
     const taint = c.sessions.taint?.tools ?? {};
     const prevTools = new Map((p.prev?.tools ?? []).map((t) => [t.name, t]));
     const nextTools = new Map(p.next.tools.map((t) => [t.name, t]));
     const added = [...nextTools.keys()].filter((n) => !prevTools.has(n)).sort();
     const removed = [...prevTools.keys()].filter((n) => !nextTools.has(n)).sort();
+    // A tool changes when its own definition does: its program's fixed environment (pack.yaml) is one
+    // warning per program below, never an entry for each tool that runs it (2026-12-18: one value used by
+    // 12 tools made 12 warnings and 12 entries, and a card too long to show).
     const changed = [...nextTools.keys()]
       .filter(
         (n) =>
-          prevTools.has(n) &&
-          manifestHash(prevTools.get(n) as ToolSpec) !== manifestHash(nextTools.get(n) as ToolSpec),
+          prevTools.has(n) && ownHash(prevTools.get(n) as ToolSpec) !== ownHash(nextTools.get(n) as ToolSpec),
       )
       .sort();
     // Warning lines: what widens FUSHI, then what narrows its checks or isn't shown.
@@ -1799,6 +1987,7 @@ export class PackRequests {
     for (const n of added) widens.push(`New tool ${code(n)}: ${newToolLine(nextTools.get(n) as ToolSpec)}.`);
     for (const n of changed)
       toolWarnings(n, prevTools.get(n) as ToolSpec, nextTools.get(n) as ToolSpec, widens, warns);
+    widens.push(...programEnvWarnings(prevTools, nextTools));
     // A clean pin covers its tool's pack, so any change to the pack lapses it, the unchanged tools' too.
     // A removed tool: what calls it fails, and the owner's taint setting for it applies to nothing.
     for (const n of removed)
@@ -1849,6 +2038,11 @@ export class PackRequests {
       warns.push(
         `Group-safe doc${retold.length > 1 ? "s" : ""} ${retold.join(", ")} change${retold.length > 1 ? "" : "s"} text: every allowlisted group reads the new text.`,
       );
+    // The pack's self-check (owner decision 2026-12-18): dropping it narrows what each later version is checked by.
+    if (p.prev?.selfCheck && !p.next.selfCheck)
+      warns.push(
+        `The pack's self-check goes: FUSHI no longer runs ${code(p.prev.selfCheck.command.join(" "))} on its later versions before their cards.`,
+      );
     // policy.yaml, entry by entry.
     const policy = policyChanges(policyOf(p.installedFiles), policyOf(p.files));
     widens.push(...policy.widens);
@@ -1866,6 +2060,7 @@ export class PackRequests {
             version: x.version,
             description: x.description,
             ...(Object.keys(x.programs).length > 0 ? { programs: x.programs } : {}),
+            ...(x.selfCheck ? { selfCheck: x.selfCheck } : {}),
           }
         : {};
     metaLines.push(...leafDiff("pack.yaml", meta(p.prev), meta(p.next)));
@@ -2020,6 +2215,9 @@ export class PackRequests {
         ...head,
         summary,
         `From ${where}.`,
+        ...(selfChecked !== undefined
+          ? wrap(`Its self-check passed on this version: ${code(selfChecked)} (pack.yaml \`selfCheck\`).`)
+          : []),
         ...(repoAt && !ch
           ? [
               ...wrap(
@@ -2576,12 +2774,7 @@ function toolWarnings(n: string, a: ToolSpec, b: ToolSpec, widens: string[], war
   const env = b.env.filter((x) => !a.env.includes(x));
   if (env.length > 0)
     widens.push(`Tool ${code(n)} now passes ${env.map(code).join(", ")} from fushid's environment.`);
-  const pa = a.programEnv ?? {};
-  const pe = Object.entries(b.programEnv ?? {}).filter(([k, v]) => pa[k] !== v);
-  if (pe.length > 0)
-    widens.push(
-      `Tool ${code(n)} now runs with ${pe.map(([k]) => code(k)).join(", ")} set or changed in its program's fixed environment (the values under pack.yaml).`,
-    );
+  // Its program's fixed environment: one warning per program (`programEnvWarnings`).
   const ia = identityFlags(a.command);
   const ib = identityFlags(b.command);
   if (!isDeepStrictEqual(ia, ib))
@@ -2628,6 +2821,51 @@ function toolWarnings(n: string, a: ToolSpec, b: ToolSpec, widens: string[], war
       );
     else warns.push(`Tool ${code(n)} no longer serves the role ${code(a.role as string)}.`);
   }
+}
+
+/**
+ * A tool's own manifest hash: its spec without the fixed environment its program gets from pack.yaml
+ * (`programEnv`), which `programEnvWarnings` reports once per program. The manifest hash itself keeps it.
+ */
+function ownHash(t: ToolSpec): string {
+  const { programEnv: _programEnv, ...own } = t;
+  return manifestHash(own as ToolSpec);
+}
+
+/**
+ * One warning per program whose fixed environment (pack.yaml `programs.<p>.env`) changes for the tools that
+ * run it in both versions: the variables set, changed or removed, by name (the values are under pack.yaml),
+ * and how many of the pack's tools run with it. A new tool's own warning names its program's variables.
+ */
+function programEnvWarnings(
+  prev: ReadonlyMap<string, ToolSpec>,
+  next: ReadonlyMap<string, ToolSpec>,
+): string[] {
+  const by = new Map<string, { names: Map<string, "set" | "changed" | "removed">; tools: number }>();
+  for (const [n, b] of next) {
+    const a = prev.get(n);
+    if (!a) continue;
+    const pa = a.programEnv ?? {};
+    const pb = b.programEnv ?? {};
+    const names = [...new Set([...Object.keys(pa), ...Object.keys(pb)])].filter((k) => pa[k] !== pb[k]);
+    if (names.length === 0) continue;
+    const program = programBase(b.command[0] ?? "");
+    const entry = by.get(program) ?? { names: new Map(), tools: 0 };
+    for (const k of names)
+      if (!entry.names.has(k))
+        entry.names.set(k, pa[k] === undefined ? "set" : pb[k] === undefined ? "removed" : "changed");
+    entry.tools += 1;
+    by.set(program, entry);
+  }
+  return [...by]
+    .sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0))
+    .map(([program, { names, tools }]) => {
+      const what = [...names]
+        .sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0))
+        .map(([k, how]) => `${code(k)} ${how}`)
+        .join(", ");
+      return `Program ${code(program)}'s fixed environment changes for the ${tools} tool${tools === 1 ? "" : "s"} of this pack that run${tools === 1 ? "s" : ""} it: ${what} (the values under pack.yaml).`;
+    });
 }
 
 /** A changed tool in one summary line: who it acts as, its environment, who uses it, and what changes. */
@@ -2812,6 +3050,28 @@ function writeTree(
     writeFileSync(abs, buf, { flag: "wx", mode: 0o600 });
     chmodSync(abs, (modes.get(rel) ?? 0o644) | 0o600);
   }
+}
+
+/**
+ * Takes the write bits from every folder and file under `dir` (`writable` false), or gives the folders theirs
+ * back (true), so the folder can be removed: a self-check's copy of a version is read-only.
+ */
+function writeBits(dir: string, writable: boolean): void {
+  const walk = (d: string) => {
+    for (const e of readdirSync(d, { withFileTypes: true })) {
+      const at = join(d, e.name);
+      if (e.isDirectory()) {
+        if (writable) chmodSync(at, 0o700);
+        walk(at);
+        if (!writable) chmodSync(at, 0o500);
+      } else if (e.isFile() && !writable) chmodSync(at, lstatSync(at).mode & 0o555);
+    }
+  };
+  try {
+    if (writable) chmodSync(dir, 0o700);
+    walk(dir);
+    if (!writable) chmodSync(dir, 0o500);
+  } catch {}
 }
 
 /**
