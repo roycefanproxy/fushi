@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { parse } from "yaml";
-import { userLevelState } from "../src/core/acl/userlevel.ts";
+import { userLevelState, userLevelToolsAllowed } from "../src/core/acl/userlevel.ts";
 import { aclSchema } from "../src/core/config/schema.ts";
 import { writeAcl } from "../src/core/config/write.ts";
 import { openRegistry, upsertGroup } from "../src/core/registry/index.ts";
@@ -86,5 +86,25 @@ describe("skills and packs 8: user-level data per chat", () => {
       true,
     );
     assert.doesNotMatch(readFileSync(file, "utf8"), /userLevel/);
+  });
+  it("owner decision 2026-12-18: the user-level tools in every allowed group without outside members, apart from the replies' switch", () => {
+    const acl = aclSchema(LARK_ADAPTERS).parse(
+      parse(`owner: { id: 'lark:owner', tenantId: 'lark:t1' }
+chats:
+  - { id: 'lark:oc_team', kind: team, mode: mention, answer: everyone }
+  - { id: 'lark:oc_war', kind: oncall, mode: active, answer: everyone }
+  - { id: 'lark:oc_post', kind: team, mode: post_only }
+  - { id: 'lark:oc_ext', kind: team, mode: mention, answer: everyone, allowExternalMembers: true }
+`),
+    );
+    const db = openRegistry(join(mkdtempSync(join(tmpdir(), "fushi-ul-db-")), "registry", "fushi.sqlite"));
+    assert.equal(userLevelToolsAllowed(db, acl, "lark:oc_team"), true);
+    assert.equal(userLevelState(db, acl, "lark:oc_team").allowed, false, "the replies' switch stays off");
+    assert.equal(userLevelToolsAllowed(db, acl, "lark:oc_war"), true);
+    assert.equal(userLevelToolsAllowed(db, acl, "lark:oc_post"), false, "post_only: no session there");
+    assert.equal(userLevelToolsAllowed(db, acl, "lark:oc_ext"), false, "outside members allowed: never");
+    assert.equal(userLevelToolsAllowed(db, acl, "lark:oc_other"), false, "not an allowed group");
+    upsertGroup(db, { chatId: "lark:oc_team", status: "allowed", outsideMembers: 1, at: new Date() });
+    assert.equal(userLevelToolsAllowed(db, acl, "lark:oc_team"), false, "an outside member joined: never");
   });
 });

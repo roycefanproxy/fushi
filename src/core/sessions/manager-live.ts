@@ -173,11 +173,14 @@ export function fushiToolsFor(
   // the server then serves only the profile's own tools (./tools.ts `buildFushiServer`).
   const has = (tool: string) => offers(profile, tool);
   // Skills and packs: the manifest tools whose `profiles` name the profile's key; a `user-level` one, for a
-  // profile that takes it per chat (a group), only while its chat allows user-level data.
+  // profile that takes it per chat (a group), only while its chat allows user-level tools (owner decision
+  // 2026-12-18: any allowed group without outside members; what replies may show is decided apart).
   const manifest = (o.manifest?.() ?? []).filter(
     (t) =>
       t.profiles.includes(def.keys.manifest) &&
-      (t.dataClass !== "user-level" || def.userLevel === "allowed" || o.userLevel?.(row.chatId) === true),
+      (t.dataClass !== "user-level" ||
+        def.userLevel === "allowed" ||
+        (o.userLevelTools ?? o.userLevel)?.(row.chatId) === true),
   );
   // Safeguards §4: the owner's taint per pack tool (`sessions.taint`, read at start), for this profile.
   const taintTools = o.persona.sessions.taint?.tools;

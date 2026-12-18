@@ -55,7 +55,7 @@ export function aclSchema(adapters: readonly string[]) {
       .literal("allowed")
       .optional()
       .describe(
-        "`allowed` lets replies in this chat carry identifiers (user, account and record IDs, raw log lines) and gives its group session the packs' `user-level` tools that list `group`. Phone numbers, emails and secrets are still blocked. Off unless you turn it on (`/fushi userlevel <chat> on`, or the setup card), and never in effect while the group has members from outside your organisation.",
+        "`allowed` lets replies in this chat carry identifiers (user, account and record IDs, raw log lines). The packs' `user-level` tools (log queries) work in every allowed group without outside members whatever this says (owner decision 2026-12-18): querying to debug isn't showing the data, and without `allowed` the reply checks still hide identifiers and raw lines.",
       ),
   };
   /** A chat FUSHI answers in: when mentioned (`mention`), or every message (`active`). */

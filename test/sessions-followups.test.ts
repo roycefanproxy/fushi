@@ -440,7 +440,37 @@ describe("sessions: skills and packs", () => {
     allowed = false;
     const r = await on.q.tool("raw_lines", {});
     assert.equal(r.isError, true);
-    assert.match(r.text, /user-level data isn't allowed in this chat now/);
+    assert.match(r.text, /this tool isn't available in this chat now/);
+  });
+
+  it("owner decision 2026-12-18: an allowed group's session queries with the user-level tools while its replies' switch stays off", async () => {
+    const manifest = `
+tools:
+  - name: raw_lines
+    description: Raw log lines.
+    command: [echo, hi]
+    timeoutMs: 30000
+    cap: { bytes: 1000, lines: 10 }
+    dataClass: user-level
+    profiles: [owner, group]
+`;
+    let tools = true;
+    const h = harness({ manifest, userLevel: () => false, userLevelTools: () => tools });
+    const on = await started(h, "g1", grp("hi"));
+    assert.ok(on.q.toolNames().includes("raw_lines"), "offered: the group may query");
+    // Past the gate: whether the command then runs is the runner's sandbox, which a Linux CI container may refuse.
+    const ok = await on.q.tool("raw_lines", {});
+    assert.doesNotMatch(ok.text, /this tool isn't available in this chat now/);
+    const refused = () => auditRows(h.db, "tool.call", "reason").filter((a) => a.reason === "user-level-off");
+    assert.equal(refused().length, 0, "the gate let the call through");
+    tools = false;
+    const r = await on.q.tool("raw_lines", {});
+    assert.equal(r.isError, true);
+    assert.match(r.text, /this tool isn't available in this chat now/);
+    assert.equal(refused().length, 1, "a refusal is audited, so the check above can fail");
+    await finish(h, on.q, on.sid);
+    const off = await started(h, "g2", grp("hi", { chatId: "lark:oc_other" }));
+    assert.ok(!off.q.toolNames().includes("raw_lines"), "not offered once the tools rule says no");
   });
 });
 
