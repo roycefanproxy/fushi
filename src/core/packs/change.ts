@@ -8,8 +8,8 @@
 //
 // Three files only, each by its own address: a tool's entry by the tool's name in the tools.yaml that
 // declares it (the pack's own or a skill's), never by its place in the list; or a key path in pack.yaml or
-// policy.yaml. pack.yaml's `name`, `version` and `schemaVersion` aren't among them: fushid bumps the version
-// itself (`bumpPatch`), so the owner never has to. Anything an operation didn't name that changes anyway (a
+// policy.yaml. pack.yaml's `name`, `version`, `schemaVersion` and `selfCheck` aren't among them: fushid bumps
+// the version itself (`bumpPatch`), so the owner never has to, and the self-check is the owner's own. Anything an operation didn't name that changes anyway (a
 // YAML alias shares a node) refuses the request.
 //
 // The YAML writer reformats some lines it didn't change (a flow collection's spacing): `keepLayout` keeps
@@ -58,8 +58,12 @@ import { editScript } from "./card.ts";
 export const PACK_CHANGE_FILES = ["pack.yaml", "policy.yaml"] as const;
 export type PackChangeFile = (typeof PACK_CHANGE_FILES)[number];
 
-/** pack.yaml's keys fushid keeps: the pack's name and format, and the version it bumps itself. */
-const PACK_YAML_FIXED = new Set(["name", "version", "schemaVersion"]);
+/**
+ * pack.yaml's keys fushid keeps: the pack's name and format, the version it bumps itself, and the pack's
+ * self-check (owner decision 2026-12-18), the owner's own guard on every version, which a change it checks
+ * never edits.
+ */
+const PACK_YAML_FIXED = new Set(["name", "version", "schemaVersion", "selfCheck"]);
 
 /** Keys whose strings name a place or a host in a pack's files, beyond config's: printable ASCII only. */
 const PACK_ASCII = new Set(["credentials", "env"]);
@@ -270,7 +274,7 @@ export function readPackOps(raw: unknown): PackOp[] | { refused: string } {
     const top = r.op.path[0] as string;
     if (file === "pack.yaml" && PACK_YAML_FIXED.has(top))
       return {
-        refused: `${which}: pack.yaml's \`${top}\` isn't changed this way${top === "version" ? " (fushid bumps the version itself)" : ""}`,
+        refused: `${which}: pack.yaml's \`${top}\` isn't changed this way${top === "version" ? " (fushid bumps the version itself)" : top === "selfCheck" ? " (the pack's own check on every version: the owner edits it)" : ""}`,
       };
     out.push({ ...r.op, file: file as PackChangeFile });
   }

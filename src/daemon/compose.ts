@@ -38,7 +38,7 @@ import {
 import { OwnerDm } from "../core/adapter/owner.ts";
 import { RegistryAdapterStore } from "../core/adapter/store.ts";
 import { ApprovalDesk, Approvals, OsNotifier, redactor } from "../core/approvals/index.ts";
-import { AuditLog } from "../core/audit/index.ts";
+import { type AuditEntry, AuditLog } from "../core/audit/index.ts";
 import { auditNotices, type OnceNotices } from "../core/audit/once.ts";
 import { OwnerCommandHandler, type VoiceSettings } from "../core/commands/index.ts";
 import { type LoadedConfig, type Paths, PersonaConfigSource } from "../core/config/load.ts";
@@ -111,7 +111,14 @@ import {
   taintReport,
   unversionedPackLine,
 } from "../core/packs/index.ts";
-import { type HelpRunner, helpRunner, PackRequests, packRecordKey } from "../core/packs/install.ts";
+import {
+  type HelpRunner,
+  helpRunner,
+  PackRequests,
+  packRecordKey,
+  type SelfCheckRunner,
+  selfCheckRunner,
+} from "../core/packs/install.ts";
 import { RefusalNotices } from "../core/packs/refusal-notice.ts";
 import { sourceLimits } from "../core/packs/source-dir.ts";
 import { PeopleAccess, PeopleNotes } from "../core/people/index.ts";
@@ -1446,6 +1453,13 @@ export interface RequestsParts {
    */
   runHelp?: HelpRunner;
   /**
+   * Runs a pack's self-check on each candidate version before its card (owner decision 2026-12-18): as
+   * fushid's own probes run, in a read-only copy of the version. Without it, a pack that declares one is refused.
+   */
+  selfCheck?: SelfCheckRunner;
+  /** The audit log: each self-check run is a row. */
+  audit?: { write: (e: AuditEntry) => unknown };
+  /**
    * FUSHI's loaded secret values, read at each use: a tool's definition `pack_request show` gives hides a
    * string holding one (owner decision 2026-12-14).
    */
@@ -1529,6 +1543,9 @@ export function packAndConfigRequests(p: RequestsParts): {
     ...(p.packs.health ? { health: p.packs.health } : {}),
     ...(p.programPath ? { programPath: p.programPath } : {}),
     ...(p.runHelp ? { runHelp: p.runHelp } : {}),
+    ...(p.selfCheck ? { selfCheck: p.selfCheck } : {}),
+    ...(p.audit ? { audit: p.audit } : {}),
+    ...(p.log ? { log: p.log } : {}),
     ...(p.secretValues ? { secrets: p.secretValues } : {}),
     ...(p.packGit ? { git: p.packGit } : {}),
     ...(p.now ? { now: p.now } : {}),
@@ -1726,6 +1743,15 @@ function sessionsAndRouting(
         secrets: lifecycle.secrets,
         log,
       })(argv, h),
+    // A pack's self-check on each candidate version (2026-12-18): a probe's sandbox in a read-only copy of it.
+    selfCheck: (argv, h) =>
+      selfCheckRunner({
+        homes: { home: homedir(), fushiHome: paths.home },
+        ownerPath: ownerPathOf(b.shell),
+        secrets: lifecycle.secrets,
+        log,
+      })(argv, h),
+    audit,
     // A tool's definition hides a string holding one of FUSHI's secrets as loaded now (2026-12-14).
     secretValues: () => lifecycle.secrets.values(),
     reposNotes: (raw) => {
