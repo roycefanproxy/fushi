@@ -192,6 +192,7 @@ export function harness(
     /** Skills and packs: each session's skill set, and user-level data per chat. */
     skills?: SessionManagerOptions["skills"];
     userLevel?: SessionManagerOptions["userLevel"];
+    userLevelTools?: SessionManagerOptions["userLevelTools"];
     report?: FakeSdk["report"];
     onMisrouted?: SessionManagerOptions["onMisrouted"];
     /** Any other manager option (the upgrade's hold and resume hooks). */
@@ -277,6 +278,7 @@ export function harness(
     ...(o.stickers ? { stickers: o.stickers } : {}),
     ...(o.skills ? { skills: o.skills } : {}),
     ...(o.userLevel ? { userLevel: o.userLevel } : {}),
+    ...(o.userLevelTools ? { userLevelTools: o.userLevelTools } : {}),
     ...(o.onMisrouted ? { onMisrouted: o.onMisrouted } : {}),
     ...timers,
     ...(o.extra ?? {}),

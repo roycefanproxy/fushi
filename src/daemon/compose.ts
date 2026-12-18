@@ -19,7 +19,7 @@ import { readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import pkg from "../../package.json" with { type: "json" };
-import { userLevelState } from "../core/acl/userlevel.ts";
+import { userLevelState, userLevelToolsAllowed } from "../core/acl/userlevel.ts";
 import { AlertPoll } from "../core/adapter/alertpoll.ts";
 import { awayLine, startBackfill } from "../core/adapter/backfill.ts";
 import { ChatLog } from "../core/adapter/chatlog.ts";
@@ -2474,6 +2474,9 @@ function sessionsAndRouting(
     // Skills and packs: each session's explicit skills from the lock; a session that loaded others is ended.
     skills: sessionSkills,
     userLevel: (chatId) => userLevelState(db, acl(), chatId).allowed,
+    // Owner decision 2026-12-18: an allowed group's session may query with the user-level tools; its replies
+    // still show identifiers only where `userLevel` (the per-chat switch) allows.
+    userLevelTools: (chatId) => userLevelToolsAllowed(db, acl(), chatId),
     policyIdentifiers: () => packs.load.policy.personPatterns(),
     alertPersons: () => packs.persons.values(),
     turnDone: (t) => notices.publish("session.turnDone", { episodeId: t.episodeId, lastReply: t.lastReply }),

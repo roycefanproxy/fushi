@@ -38,6 +38,7 @@ export type ToolOptions = Pick<
   | "toolHealth"
   | "recorder"
   | "userLevel"
+  | "userLevelTools"
   | "groups"
   | "topics"
   | "builtinTools"
@@ -300,8 +301,9 @@ export async function runManifest(
   // Any value but `allowed` checks the chat again.
   if (profileDef(live.profile).userLevel !== "allowed" && spec.dataClass === "user-level") {
     const chatId = getSession(o.db, live.sessionId)?.chatId;
-    if (!chatId || o.userLevel?.(chatId) !== true) {
-      const reason = "user-level data isn't allowed in this chat now, so this tool isn't available";
+    if (!chatId || (o.userLevelTools ?? o.userLevel)?.(chatId) !== true) {
+      const reason =
+        "this tool isn't available in this chat now (FUSHI isn't allowed here, or members from outside your organisation are)";
       o.audit.write({
         actor: live.sessionId,
         kind: "tool.call",

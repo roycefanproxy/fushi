@@ -203,7 +203,7 @@ Code: `src/core/manifests/expression.ts` (the tokenizer, parser and canonical te
 | On | the ACL's `userLevel: allowed` (`/fushi userlevel <chat> on|off`, or the toggle on an allowed group's card from `/fushi groups <n>`); automatically for a war room the alarm bot shared, while its incident topic is open or mitigated (the owner hears when it starts and ends) |
 | Never | while the group has members from outside the company (`allowExternalMembers`, or the membership last seen) |
 | Replies there | identifiers (user, conversation, device, message IDs) and lines from tool output pass; emails, phone numbers, secrets and code blocks are still blocked; each such reply is audited (`reply.user_level`, with what the normal checks would have blocked) |
-| Tools | a `user-level` tool listing `group` is offered to such a chat's group session, and refused at call time once the chat stops allowing it. A `user-level` tool never goes to coding sessions |
+| Tools | apart from this switch (owner decision 2026-12-18): a `user-level` tool listing `group` is offered to the group session of every allowed group without outside members, and refused at call time once the chat stops qualifying; replies there still follow this switch. A `user-level` tool never goes to coding sessions |
 
 ## 6. Updates
 

@@ -21,6 +21,20 @@ export interface UserLevelState {
   blocked?: "outside-members";
 }
 
+/**
+ * Whether a group session in `chatId` may use the packs' `user-level` tools now (owner decision 2026-12-18):
+ * any group the owner allowed, team or oncall, that FUSHI answers in, with no members from outside the
+ * organisation. Querying logs to debug isn't showing their data: what a reply may carry stays
+ * `userLevelState` (the per-chat switch, or an open incident's room), and the reply checks still hide
+ * identifiers and raw lines in a group without it.
+ */
+export function userLevelToolsAllowed(db: Db, acl: Acl, chatId: string): boolean {
+  const chat = acl.chats.find((c) => c.id === chatId);
+  if (!chat || chat.mode === "post_only") return false;
+  if (chat.allowExternalMembers || (getGroup(db, chatId)?.outsideMembers ?? 0) > 0) return false;
+  return true;
+}
+
 /** Whether `chatId` allows user-level data now. */
 export function userLevelState(db: Db, acl: Acl, chatId: string): UserLevelState {
   const chat = acl.chats.find((c) => c.id === chatId);

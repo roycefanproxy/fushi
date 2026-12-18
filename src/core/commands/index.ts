@@ -1050,8 +1050,8 @@ export class OwnerCommandHandler implements OwnerCommands {
     }
     await this.#say(
       on
-        ? `${place}: user-level data allowed. Replies there may carry IDs (such as user, account and record IDs) and raw log lines (phone numbers, emails and secrets are still blocked; each such reply is audited), and its sessions get the user-level tools from their next start.`
-        : `${place}: user-level data off. Replies there are checked as in any group again, and the user-level tools are refused there.`,
+        ? `${place}: user-level data allowed. Replies there may carry IDs (such as user, account and record IDs) and raw log lines (phone numbers, emails and secrets are still blocked; each such reply is audited).`
+        : `${place}: user-level data off. Replies there hide IDs and raw log lines again; FUSHI can still query logs there to debug.`,
     );
     return { outcome: "done", refs: { chatId, userLevel: on } };
   }
