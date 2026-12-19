@@ -2091,7 +2091,7 @@ export class PackRequests {
         `Your clean taint pin${lapsing.length > 1 ? "s" : ""} on ${lapsing.map(code).join(", ")} lapse${lapsing.length > 1 ? "" : "s"}: a pin covers its tool's whole pack, so any change to the pack lapses it. ${lapsing.length > 1 ? "Their" : "Its"} results mark sessions again until you pin the new hash${lapsing.length > 1 ? "es" : ""} yourself.`,
       );
     const writeCapable = (t: ToolSpec) =>
-      t.role === "change_open_draft" || t.passthrough !== undefined || t.risky;
+      t.role === "change_open_draft" || t.role === "change_update" || t.passthrough !== undefined || t.risky;
     if (!(p.prev?.tools ?? []).some(writeCapable)) {
       const first = p.next.tools.filter(writeCapable).map((t) => t.name);
       if (first.length > 0)

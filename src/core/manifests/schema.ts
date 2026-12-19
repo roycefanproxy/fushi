@@ -19,11 +19,12 @@ export const DATA_CLASSES = ["aggregate", "user-level", "code", "docs"] as const
 export type DataClass = (typeof DATA_CLASSES)[number];
 
 /**
- * Code-host roles (T12, walkthrough coding.md §2.4): a pack's tool that opens a draft change (an MR or a
- * pull request) or reads a change's state. Core knows only these shapes; the pack supplies the command.
- * fushid runs a role tool itself (no session is offered one) and reads one JSON object from its output.
+ * Code-host roles (T12, walkthrough coding.md §2.4): a pack's tool that opens a change (an MR or a pull
+ * request), draft or ready, reads a change's state, or updates an open change's title, description or draft
+ * state. Core knows only these shapes; the pack supplies the command. fushid runs a role tool itself (no
+ * session is offered one) and reads one JSON object from its output.
  */
-export const TOOL_ROLES = ["change_open_draft", "change_status"] as const;
+export const TOOL_ROLES = ["change_open_draft", "change_status", "change_update"] as const;
 export type ToolRole = (typeof TOOL_ROLES)[number];
 
 /**
@@ -39,19 +40,59 @@ type OldToolRole = keyof typeof OLD_TOOL_ROLES;
 const isOldToolRole = (r: unknown): r is OldToolRole =>
   typeof r === "string" && Object.hasOwn(OLD_TOOL_ROLES, r);
 
-/** Each role's arguments: name, type, and the most a string may hold. */
-export const ROLE_ARGS: Record<ToolRole, Record<string, { types: readonly string[]; maxLen?: number }>> = {
+/**
+ * One argument of a role: its types, the most a string may hold, and an enum's exact `values`.
+ * - `may`: the tool may leave it out, and fushid then doesn't pass it (a code host's command that needs no
+ *   local repo, or no host path; a `change_open_draft` tool without `draft` opens drafts only). Declared, it
+ *   is required, like every role argument.
+ * - `perCall`: declared `optional` with no default, and passed only when the session gave it (the fields
+ *   `change_update` changes: one left out stays as it is on the code host).
+ */
+export interface RoleArg {
+  types: readonly string[];
+  maxLen?: number;
+  values?: readonly string[];
+  may?: true;
+  perCall?: true;
+}
+
+/** The draft flag a role takes: `true` (a draft) or `false` (ready for review). */
+const DRAFT_ARG: RoleArg = { types: ["enum"], values: ["true", "false"] };
+/** Where the change is: the repo's read path (`{repo}`), or its path on the code host (`remotePath`). */
+const WHERE = {
+  repo: { types: ["repo"], may: true },
+  remotePath: { types: ["pattern"], maxLen: 300, may: true },
+} as const satisfies Record<string, RoleArg>;
+
+/** Each role's arguments (`remotePath`: the repo's path on its code host, from its `remote`). */
+export const ROLE_ARGS: Record<ToolRole, Record<string, RoleArg>> = {
   change_open_draft: {
-    repo: { types: ["repo"] },
+    ...WHERE,
     branch: { types: ["pattern"], maxLen: 200 },
     target: { types: ["pattern", "string"], maxLen: 200 },
     title: { types: ["string"], maxLen: 120 },
     description: { types: ["string"], maxLen: 8000 },
+    draft: { ...DRAFT_ARG, may: true },
   },
   change_status: {
-    repo: { types: ["repo"] },
+    ...WHERE,
     url: { types: ["pattern"], maxLen: 500 },
   },
+  change_update: {
+    ...WHERE,
+    url: { types: ["pattern"], maxLen: 500, may: true },
+    id: { types: ["pattern"], maxLen: 100, may: true },
+    title: { types: ["string"], maxLen: 120, perCall: true },
+    description: { types: ["string"], maxLen: 8000, perCall: true },
+    draft: { ...DRAFT_ARG, perCall: true },
+  },
+};
+
+/** Arguments a role's tool must declare at least one of: what names the repo, and what names the change. */
+export const ROLE_NEEDS_ONE: Record<ToolRole, ReadonlyArray<readonly string[]>> = {
+  change_open_draft: [["repo", "remotePath"]],
+  change_status: [],
+  change_update: [["url", "id"]],
 };
 
 /** Programs a manifest may never run: shells, and wrappers that would run a shell or another program. */
@@ -688,16 +729,40 @@ export const ToolSpec = z
     }
     if (tool.role) {
       const want = ROLE_ARGS[tool.role];
-      const names = Object.keys(tool.args).sort();
-      if (names.join(",") !== Object.keys(want).sort().join(","))
-        issue(`role ${tool.role} takes exactly the arguments ${Object.keys(want).join(", ")}`, ["args"]);
+      const names = Object.keys(tool.args);
+      const missing = Object.keys(want).filter((n) => !want[n]?.may && !names.includes(n));
+      const extra = names.filter((n) => !Object.hasOwn(want, n));
+      if (missing.length > 0 || extra.length > 0) {
+        const may = Object.keys(want).filter((n) => want[n]?.may);
+        issue(
+          `role ${tool.role} takes the arguments ${Object.keys(want)
+            .filter((n) => !want[n]?.may)
+            .join(", ")}${may.length > 0 ? `, and may take ${may.join(", ")}` : ""}`,
+          ["args"],
+        );
+      }
+      for (const one of ROLE_NEEDS_ONE[tool.role])
+        if (!one.some((n) => names.includes(n)))
+          issue(`role ${tool.role} needs one of the arguments ${one.join(", ")}`, ["args"]);
       for (const [name, w] of Object.entries(want)) {
         const spec = tool.args[name];
         if (!spec) continue;
         if (!w.types.includes(spec.type)) issue(`${name}: type ${w.types.join(" or ")}`, ["args", name]);
-        if (spec.optional) issue(`${name}: a role's arguments are required`, ["args", name]);
+        if (w.perCall) {
+          // A default would change a field the session didn't ask to change (a ready PR back to draft).
+          if (!spec.optional)
+            issue(`${name}: optional, passed only when the session changes it`, ["args", name]);
+          if ("default" in spec && spec.default !== undefined)
+            issue(`${name}: no default: a field the session leaves out stays as it is`, ["args", name]);
+        } else if (spec.optional) issue(`${name}: a role's arguments are required`, ["args", name]);
         if (w.maxLen !== undefined && "maxLen" in spec && spec.maxLen > w.maxLen)
           issue(`${name}: maxLen at most ${w.maxLen}`, ["args", name]);
+        if (
+          w.values !== undefined &&
+          spec.type === "enum" &&
+          (spec.aliases !== undefined || [...spec.values].sort().join(",") !== [...w.values].sort().join(","))
+        )
+          issue(`${name}: exactly the values ${w.values.join(", ")}, no aliases`, ["args", name]);
       }
       if (tool.selectLines)
         issue("a role tool returns its whole JSON answer (no selectLines)", ["selectLines"]);

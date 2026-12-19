@@ -85,10 +85,14 @@ export const DAY = 24 * 60 * MIN;
 /** Test-side git (setup and what a coding session would run): never fushid's own commands. */
 export { git };
 
-/** The code-host pack: two role tools, placeholder commands (the scripted runner answers them). */
+/**
+ * The code-host pack: three role tools, placeholder commands (the scripted runner answers them). `mr_open`
+ * opens a draft or a ready MR (`draft`); `mr_update` names the MR by the repo's path on the code host and the
+ * recorded ID, as a CLI without a git-dir option does.
+ */
 export const CODEHOST_TOOLS = `tools:
   - name: mr_open
-    description: Open a draft merge request.
+    description: Open a merge request, a draft or ready.
     role: change_open_draft
     args:
       repo: { type: repo }
@@ -96,7 +100,22 @@ export const CODEHOST_TOOLS = `tools:
       target: { type: pattern, regex: '[a-z0-9._/-]+', maxLen: 200 }
       title: { type: string, maxLen: 120 }
       description: { type: string, maxLen: 8000, noNewlines: false }
-    command: [codehost-cli, mr, create, '--git-dir={repo}', '--source={branch}', '--target={target}', '--title={title}', '--body={description}', --draft]
+      draft: { type: enum, values: ['true', 'false'] }
+    command: [codehost-cli, mr, create, '--git-dir={repo}', '--source={branch}', '--target={target}', '--title={title}', '--body={description}', '{if:draft=true}--draft']
+    timeoutMs: 60000
+    cap: { bytes: 4096, lines: 20 }
+    dataClass: code
+    profiles: [owner]
+  - name: mr_update
+    description: Change a merge request's title, description or draft state.
+    role: change_update
+    args:
+      remotePath: { type: pattern, regex: '[A-Za-z0-9._/~-]+', maxLen: 300 }
+      id: { type: pattern, regex: '[0-9]{1,12}', maxLen: 12 }
+      title: { type: string, maxLen: 120, optional: true }
+      description: { type: string, maxLen: 8000, noNewlines: false, optional: true }
+      draft: { type: enum, values: ['true', 'false'], optional: true }
+    command: [codehost-cli, mr, update, '--project={remotePath}', '--number={id}', '--title={title}', '--body={description}', '{if:draft=true}--draft', '{if:draft=false}--ready']
     timeoutMs: 60000
     cap: { bytes: 4096, lines: 20 }
     dataClass: code
@@ -223,6 +242,8 @@ export interface WorldOptions {
   persona?: Record<string, unknown>;
   /** Install the code-host pack (default yes). */
   codehost?: boolean;
+  /** The code-host pack's tools.yaml (default `CODEHOST_TOOLS`). */
+  codehostTools?: string;
   /** The session chat shows progress cards (`Chat.cards`). */
   progress?: boolean;
   /** More repos.yaml entries after `mono` (the world's folders given). */
@@ -479,7 +500,7 @@ export async function world(o: WorldOptions = {}) {
   writePack(packsHome, "codehost", {
     "pack.yaml":
       "schemaVersion: 1\nname: codehost\nversion: 1.0.0\ndescription: A code host (test fixture).\n",
-    "tools.yaml": CODEHOST_TOOLS,
+    "tools.yaml": o.codehostTools ?? CODEHOST_TOOLS,
   });
   const load = loadPacks({
     names: o.codehost === false ? ["git"] : ["git", "codehost"],
@@ -628,9 +649,11 @@ export async function world(o: WorldOptions = {}) {
       : {}),
     coding: {
       draftMr: (sid, a, signal) => desk().draftMr(sid, a, signal),
+      updateMr: (sid, a, signal) => desk().updateMr(sid, a, signal),
       pushBranch: (sid, signal, tip) => desk().pushBranch(sid, signal, tip),
       pushCard: (sid) => desk().pushCard(sid),
-      draftCheck: (sid) => desk().draftCheck(sid),
+      draftCheck: (sid, a) => desk().draftCheck(sid, a),
+      updateCheck: (sid, a) => desk().updateCheck(sid, a),
       requestSetup: (sid) => desk().requestSetup(sid),
       closed: (sid, by) => desk().closed(sid, by),
       cardLines: (sid) => desk().cardLines(sid),

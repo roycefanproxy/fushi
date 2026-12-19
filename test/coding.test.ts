@@ -209,7 +209,7 @@ describe("coding (b): an approved brief becomes a coding session and a draft MR;
     assert.equal(opened.isError, false);
     assert.match(
       opened.text,
-      /Draft PR opened: https:\/\/code\.example\/pay\/checkout\/-\/merge_requests\/1301/,
+      /PR opened \(draft\): https:\/\/code\.example\/pay\/checkout\/-\/merge_requests\/1301/,
     );
     assert.deepEqual(w.hostRuns[0], {
       tool: "mr_open",
@@ -219,10 +219,11 @@ describe("coding (b): an approved brief becomes a coding session and a draft MR;
         target: "master",
         title: "fix: retry once on timeout",
         description: "Retry once.\nTests pass.",
+        draft: "true",
       },
     });
     const dmLine = w.owner.sent.find(
-      (x) => x.message.form === "text" && x.message.text.startsWith("Draft PR opened"),
+      (x) => x.message.form === "text" && x.message.text.startsWith("PR opened (draft)"),
     );
     assert.equal(dmLine?.replyTo, header.messageId, "in the coding episode");
     const entries = () =>
@@ -234,7 +235,7 @@ describe("coding (b): an approved brief becomes a coding session and a draft MR;
     // The session card shows the base commit and the MR.
     assert.deepEqual(w.coding.cardLines(sid), [
       `Base commit: ${w.head}`,
-      "PR: https://code.example/pay/checkout/-/merge_requests/1301 (opened)",
+      "PR: https://code.example/pay/checkout/-/merge_requests/1301 (opened, draft)",
     ]);
     // The MR watch: every 10 minutes, state fields only.
     w.answers.change_status = () =>
@@ -343,7 +344,7 @@ describe("coding (b): an approved brief becomes a coding session and a draft MR;
     assert.equal((await s.q.tool("draft_mr", { title: "fix", description: "d" })).isError, true);
     assert.match(
       v.owner.texts().at(-1) ?? "",
-      /The PR tool's answer isn't a draft PR .*check https:\/\/code\.example\/mr\/8/,
+      /The PR tool's answer isn't the draft PR asked for \(the tool opened a ready PR, not the draft one asked for\), so I didn't record it: check https:\/\/code\.example\/mr\/8/,
     );
     v.answers.change_open_draft = () =>
       JSON.stringify({ url: "https://code.example/mr/9", draft: true, sha: "b".repeat(40) });

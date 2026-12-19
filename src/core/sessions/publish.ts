@@ -4,7 +4,8 @@
 // sends out needs the owner's tap:
 //   push_branch    the card shows the branch's commits, diffstat, new and binary files and large literal
 //                  additions; the commit shown is pinned, and only that commit is pushed;
-//   draft_mr       the title and the description.
+//   draft_mr       the title, the description, and whether it opens as a draft or ready for review;
+//   update_mr      what it changes on the session's open MR: the title, the description, draft or ready.
 // `post_to_group` and `topic_add` never get one: a group holds no private data, a clean owner session no
 // untrusted content, and a tainted owner session has them refused (./ruleoftwo.ts). The guard (./guard.ts
 // `publish`) holds each card call and, once approved, runs exactly the recorded input; the tool handlers then
@@ -14,13 +15,14 @@ import { actionHash } from "../approvals/hash.ts";
 import type { PublishHold } from "./guard.ts";
 import { mcpName } from "./profiles.ts";
 
-export const PUBLISH_TOOLS = ["push_branch", "draft_mr"] as const;
+export const PUBLISH_TOOLS = ["push_branch", "draft_mr", "update_mr"] as const;
 export type PublishTool = (typeof PUBLISH_TOOLS)[number];
 
 /** The input fields each publish tool's identity covers. */
 const FIELDS: Record<PublishTool, readonly string[]> = {
   push_branch: ["tip"],
-  draft_mr: ["title", "description"],
+  draft_mr: ["title", "description", "draft"],
+  update_mr: ["title", "description", "draft"],
 };
 
 const BY_MCP = new Map(PUBLISH_TOOLS.map((t) => [mcpName(t), t]));
@@ -56,21 +58,77 @@ export function takeApproved(l: ApprovedPublish, tool: PublishTool, input: Recor
 /** What a publish tool says when it is called without the owner's approval. */
 export const NOT_APPROVED = "this runs only from the owner's card: call the tool again and wait for the tap";
 
-/** `draft_mr`'s card. */
+/** `draft_mr`'s card: a draft unless the call gives `draft: false`. */
 export function draftMrHold(input: Record<string, unknown>): PublishHold {
   const title = typeof input.title === "string" ? input.title.trim() : "";
   const description = typeof input.description === "string" ? input.description : "";
   if (title === "" || description.trim() === "")
     return { refused: "draft_mr needs a title and a description" };
+  if (input.draft !== undefined && typeof input.draft !== "boolean")
+    return { refused: "draft_mr's draft is true or false" };
+  const ready = input.draft === false;
   return {
-    input: { title: input.title, description: input.description },
+    input: {
+      title: input.title,
+      description: input.description,
+      ...(input.draft !== undefined ? { draft: input.draft } : {}),
+    },
     shown: {
-      title: "Open this draft PR?",
-      summary: `Draft PR: ${oneLine(title, 200)}`,
+      title: ready ? "Open this PR, ready for review?" : "Open this draft PR?",
+      summary: `${ready ? "PR (ready for review)" : "Draft PR"}: ${oneLine(title, 200)}`,
       detail: `Title: ${title}\n\n${description}`,
       run: "Open",
     },
-    reasons: ["The code host shows the title and the description to everyone who can read the repo."],
+    reasons: [
+      "The code host shows the title and the description to everyone who can read the repo.",
+      ...(ready ? ["Ready for review: the code host may ask its reviewers for a review now."] : []),
+    ],
+  };
+}
+
+/** `update_mr`'s card: what it changes on the session's open MR. */
+export function updateMrHold(input: Record<string, unknown>): PublishHold {
+  const title = typeof input.title === "string" ? input.title.trim() : undefined;
+  const description = typeof input.description === "string" ? input.description : undefined;
+  if (input.draft !== undefined && typeof input.draft !== "boolean")
+    return { refused: "update_mr's draft is true or false" };
+  if (title === "" || (description !== undefined && description.trim() === ""))
+    return { refused: "update_mr's title and description aren't empty" };
+  if (title === undefined && description === undefined && input.draft === undefined)
+    return { refused: "update_mr needs at least one of a title, a description or draft" };
+  const state =
+    input.draft === undefined
+      ? undefined
+      : input.draft
+        ? "Mark it a draft again"
+        : "Mark it ready for review";
+  const what = [
+    ...(title !== undefined ? ["title"] : []),
+    ...(description !== undefined ? ["description"] : []),
+    ...(state !== undefined ? [input.draft ? "draft" : "ready"] : []),
+  ];
+  return {
+    input: {
+      ...(input.title !== undefined ? { title: input.title } : {}),
+      ...(input.description !== undefined ? { description: input.description } : {}),
+      ...(input.draft !== undefined ? { draft: input.draft } : {}),
+    },
+    shown: {
+      title: "Change this session's PR?",
+      summary: `PR change (${what.join(", ")})${title !== undefined ? `: ${oneLine(title, 200)}` : ""}`,
+      detail: [
+        ...(title !== undefined ? [`Title: ${title}`] : []),
+        ...(state !== undefined ? [`${state}.`] : []),
+        ...(description !== undefined ? [`Description:\n\n${description}`] : []),
+      ].join("\n\n"),
+      run: "Change",
+    },
+    reasons: [
+      "The code host shows the title and the description to everyone who can read the repo.",
+      ...(input.draft === false
+        ? ["Ready for review: the code host may ask its reviewers for a review now."]
+        : []),
+    ],
   };
 }
 
@@ -99,7 +157,7 @@ function oneLine(s: string, max: number): string {
 }
 
 /**
- * Whether a coding session's `push_branch` and `draft_mr` need the owner's card: its reads aren't restricted
+ * Whether a coding session's `push_branch`, `draft_mr` and `update_mr` need the owner's card: its reads aren't restricted
  * to its own places (safeguards §2.3), because its tree is a checkout-layout worktree or its repo is marked
  * `readsHome`. A clone-layout tree of any other repo reads only its own places, so it holds no private data.
  */

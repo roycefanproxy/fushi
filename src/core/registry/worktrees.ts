@@ -34,6 +34,8 @@ export interface WorktreeRow {
   mrId: string | undefined;
   mrState: MrState | undefined;
   mrSha: string | undefined;
+  /** The MR is a draft (true) or ready for review (false); undefined when not known (migration 39). */
+  mrDraft: boolean | undefined;
   mrCheckedAt: string | undefined;
   createdAt: string;
   lastActivityAt: string;
@@ -64,6 +66,7 @@ interface Row {
   mr_id: string | null;
   mr_state: MrState | null;
   mr_sha: string | null;
+  mr_draft: number | null;
   mr_checked_at: string | null;
   created_at: string;
   last_activity_at: string;
@@ -96,6 +99,7 @@ const fromRow = (r: Row): WorktreeRow => ({
   mrId: u(r.mr_id),
   mrState: u(r.mr_state),
   mrSha: u(r.mr_sha),
+  mrDraft: r.mr_draft === null || r.mr_draft === undefined ? undefined : r.mr_draft === 1,
   mrCheckedAt: u(r.mr_checked_at),
   createdAt: r.created_at,
   lastActivityAt: r.last_activity_at,
@@ -197,6 +201,7 @@ export interface WorktreePatch {
   mrId?: string | null;
   mrState?: MrState;
   mrSha?: string | null;
+  mrDraft?: boolean | null;
   mrCheckedAt?: string;
   lastActivityAt?: string;
   keepUntil?: string | null;
@@ -219,6 +224,7 @@ const COLUMNS: Record<keyof WorktreePatch, string> = {
   mrId: "mr_id",
   mrState: "mr_state",
   mrSha: "mr_sha",
+  mrDraft: "mr_draft",
   mrCheckedAt: "mr_checked_at",
   lastActivityAt: "last_activity_at",
   keepUntil: "keep_until",
@@ -231,11 +237,11 @@ const COLUMNS: Record<keyof WorktreePatch, string> = {
 
 export function updateWorktree(db: Db, worktreeId: string, patch: WorktreePatch): WorktreeRow {
   const sets: string[] = [];
-  const values: Array<string | null> = [];
-  for (const [key, value] of Object.entries(patch) as Array<[keyof WorktreePatch, string | null]>) {
+  const values: Array<string | number | null> = [];
+  for (const [key, value] of Object.entries(patch) as Array<[keyof WorktreePatch, string | boolean | null]>) {
     if (value === undefined) continue;
     sets.push(`${COLUMNS[key]} = ?`);
-    values.push(value);
+    values.push(typeof value === "boolean" ? (value ? 1 : 0) : value);
   }
   if (sets.length > 0)
     db.prepare(`UPDATE worktrees SET ${sets.join(", ")} WHERE worktree_id = ?`).run(...values, worktreeId);
