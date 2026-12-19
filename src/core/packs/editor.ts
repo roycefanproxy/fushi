@@ -144,6 +144,9 @@ export class PackEditor {
       suggested: r.suggestion !== undefined,
       untrusted: r.suggestion?.untrusted === true,
       hidden: src.hidden,
+      // The card shows what the editor worked from (independent review 2026-12-19).
+      owner: r.owner,
+      ...(r.suggestion ? { suggestion: r.suggestion.text } : {}),
     };
     const profile = this.profile;
     let lastProblem: string | undefined;

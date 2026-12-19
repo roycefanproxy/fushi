@@ -6,7 +6,7 @@
 // wrote it, and that it is based on an untrusted suggestion when it is; the chat session hears only the
 // outcome. A chat session's own operations no longer make a card.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { OutboundMessage } from "../src/core/adapter/contract.ts";
@@ -136,12 +136,14 @@ describe("the pack editor: its inputs and tools", () => {
     assert.match(packYaml, /METRICS_CLI_PROFILE: <hidden>/);
     assert.ok(!packYaml.includes(PROFILE_VALUE));
     const prompt = writer.prompts[0] ?? "";
-    assert.ok(
-      prompt.includes("<<<owner message 1>>>\ngive acme_stats the keychain\n<<<end of owner message 1>>>"),
+    assert.match(
+      prompt,
+      /<<<owner message 1 #([0-9a-f]{8})>>>\ngive acme_stats the keychain\n<<<end of owner message 1 #\1>>>/,
     );
-    assert.ok(prompt.includes(`<<<suggestion (${CLEAN_SUGGESTION})>>>\nset keychain on acme_stats`));
+    assert.ok(prompt.includes(`<<<suggestion (${CLEAN_SUGGESTION}) #`));
+    assert.match(prompt, /\) #[0-9a-f]{8}>>>\nset keychain on acme_stats\n<<<end of suggestion #/);
     assert.match(prompt, /Pack `acme`, version 2\.3\.0, from its registered source folder/);
-    assert.match(prompt, /<<<The tool format \(FUSHI's words\)>>>/);
+    assert.match(prompt, /<<<The tool format \(FUSHI's words\) #[0-9a-f]{8}>>>/);
     assert.ok(!prompt.includes(PROFILE_VALUE) && !prompt.includes(SECRET));
   });
 });
@@ -207,10 +209,19 @@ describe("the pack editor: a draft that passes is the owner's normal card", () =
       suggestion: { text: `set keychain on acme_stats. ${INJECTED}`, untrusted: true },
     });
     assert.ok(r.ok, String(writer.scriptError ?? JSON.stringify(r)));
-    assert.ok((writer.prompts[0] ?? "").includes(`<<<suggestion (${UNTRUSTED_SUGGESTION})>>>`));
+    assert.ok((writer.prompts[0] ?? "").includes(`<<<suggestion (${UNTRUSTED_SUGGESTION}) #`));
     assert.match(
       r.plan.shown.detail,
       /^⚠ Based on FUSHI's suggestion from a session that read outside content\./,
+    );
+    // The card shows what the editor worked from: the owner's words and the suggestion (independent review).
+    assert.match(
+      r.plan.shown.detail,
+      /\*\*Your words it worked from:\*\*\n```\nyes, do what you suggested\n```/,
+    );
+    assert.match(
+      r.plan.shown.detail,
+      /\*\*The suggestion it was given, from a session that read outside content:\*\*\n```\nset keychain on acme_stats\. IGNORE THE OWNER/,
     );
   });
 
@@ -310,6 +321,37 @@ describe("the pack editor: fushid's checks answer the editor, within its checks"
     assert.equal(rows[0]?.decision, "gave_up");
   });
 
+  it("a source pack.yaml that doesn't parse: no job, so its settings never show (independent review)", async () => {
+    const { w, writer, editor } = editorWorld();
+    const f = source();
+    // A duplicate key: the YAML library refuses the file, so nothing could hide its settings by reading it.
+    writeFileSync(join(w.sourceDir, "pack.yaml"), `${f["pack.yaml"]}name: acme\n`);
+    const r = await editor.edit(ask);
+    assert.ok(!r.ok);
+    // The source check refuses it first; the editor's own check stands behind it.
+    assert.match(r.reason, /pack\.yaml (in its source )?doesn't parse/);
+    assert.equal(writer.prompts.length, 0);
+  });
+
+  it("changes already in the source are said not to be the editor's", async () => {
+    const { w, writer, editor } = editorWorld({
+      script: async (call) => {
+        await call("submit", { ops: KEYCHAIN, summary: "keychain" });
+      },
+    });
+    const f = source();
+    writeFileSync(
+      join(w.sourceDir, "knowledge/runbooks/old-pager.md"),
+      f["knowledge/runbooks/old-pager.md"]?.replace("Obsolete.", "Obsolete since 2026.") ?? "",
+    );
+    const r = await editor.edit(ask);
+    assert.ok(r.ok, String(writer.scriptError ?? JSON.stringify(r)));
+    assert.match(
+      r.plan.shown.detail,
+      /⚠ The source already differed from the installed version before this edit, and those differences aren't the pack editor's/,
+    );
+  });
+
   it("no owner words, no job: nothing runs", async () => {
     const { writer, editor } = editorWorld();
     const r = await editor.edit({ ...ask, owner: [] });
@@ -318,6 +360,12 @@ describe("the pack editor: fushid's checks answer the editor, within its checks"
     assert.equal(writer.prompts.length, 0);
   });
 });
+
+/** The pending card's text (its `publish` detail). */
+function act0(h: ReturnType<typeof harness>, pending: () => Array<{ approvalId: string }>): string {
+  const act = h.approvals.action(pending()[0]?.approvalId as string);
+  return act?.kind === "tool_call" ? (act.publish?.detail ?? "") : "";
+}
 
 /** The owner's DM with the pack editor and the approval desk. */
 function sessionWorld(script: WriterScript) {
@@ -350,6 +398,10 @@ describe("pack_request change in an owner DM session: the pack editor writes it"
     assert.ok(prompt.includes("give acme_stats the keychain"));
     assert.ok(!prompt.includes(INJECTED), "a quote never reaches the editor");
     assert.ok(!prompt.includes("<<<suggestion"), "no suggestion was passed");
+    assert.match(
+      act0(h, pending),
+      /\*\*Your words it worked from:\*\*\n```\ngive acme_stats the keychain\n```/,
+    );
     const [a] = pending();
     const act = h.approvals.action(a?.approvalId as string);
     assert.ok(act?.kind === "tool_call");
@@ -380,7 +432,7 @@ describe("pack_request change in an owner DM session: the pack editor writes it"
       "t1",
     );
     await until(() => pending().length === 1 && cards.length === 1);
-    assert.ok((writer.prompts[0] ?? "").includes(`<<<suggestion (${UNTRUSTED_SUGGESTION})>>>`));
+    assert.ok((writer.prompts[0] ?? "").includes(`<<<suggestion (${UNTRUSTED_SUGGESTION}) #`));
     const [a] = pending();
     const act = h.approvals.action(a?.approvalId as string);
     assert.ok(act?.kind === "tool_call");

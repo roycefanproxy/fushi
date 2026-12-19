@@ -697,10 +697,48 @@ export interface ForOwner {
 export interface EditorMark {
   /** The chat session passed the editor a suggestion. */
   suggested: boolean;
+  /**
+   * The owner's words the editor worked from, and the suggestion it was given: the card shows them (each cut
+   * at `EDITOR_WORDS_SHOWN`), so the owner compares the change with what they asked for (independent review
+   * 2026-12-19). Absent: not shown.
+   */
+  owner?: readonly string[];
+  suggestion?: string;
   /** That session had read outside content: the card says the change is based on an untrusted suggestion. */
   untrusted: boolean;
   /** Values the editor never reads (FUSHI's secrets, the pack's hidden settings): hidden in what it hears. */
   hidden: readonly string[];
+}
+
+/** How much of the owner's words, and of the suggestion, the pack editor's card shows, at most (characters). */
+export const EDITOR_WORDS_SHOWN = { owner: 400, suggestion: 600 } as const;
+
+/** The card's lines of what the pack editor worked from: the owner's words, then the suggestion. */
+function editorInputLines(e: EditorMark): string[] {
+  const block = (title: string, text: string, max: number) => [
+    title,
+    "```",
+    ...fenced(
+      cutAt(text, max)
+        .split("\n")
+        .flatMap((l) => wrap(visible(l))),
+    ),
+    "```",
+  ];
+  return [
+    ...(e.owner && e.owner.length > 0
+      ? block("**Your words it worked from:**", e.owner.join("\n"), EDITOR_WORDS_SHOWN.owner)
+      : []),
+    ...(e.suggestion !== undefined
+      ? block(
+          e.untrusted
+            ? "**The suggestion it was given, from a session that read outside content:**"
+            : "**FUSHI's suggestion it was given:**",
+          e.suggestion,
+          EDITOR_WORDS_SHOWN.suggestion,
+        )
+      : []),
+  ];
 }
 
 /** Where the pack editor reads the tool format: its prompt (./editor.ts). */
@@ -1360,6 +1398,13 @@ export class PackRequests {
     if (!r.ok) return { ok: false, reason: (await this.#refuse(pack, r, {}, "change")).reason };
     const installed = this.#o.live().packs.find((x) => x.name === pack);
     const packYaml = r.files.get("pack.yaml");
+    // Its settings are hidden by reading it: one that doesn't parse would show them (independent review
+    // 2026-12-19), and no change of the pack could load anyway.
+    if (!yamlParses(packYaml))
+      return {
+        ok: false,
+        reason: `pack ${pack}'s pack.yaml in its source doesn't parse now, so FUSHI's pack editor can't read it with its settings hidden: the owner fixes it first`,
+      };
     const hidden = [
       ...(this.#o.secrets?.() ?? []),
       ...hiddenEnvValues(installed?.programs ?? {}),
@@ -2443,7 +2488,9 @@ export class PackRequests {
           ...gitLines,
           ...(ch.source !== p.installed
             ? wrap(
-                "⚠ The source already differed from the installed version before this edit: the install below brings those changes too.",
+                editor
+                  ? "⚠ The source already differed from the installed version before this edit, and those differences aren't the pack editor's: the install below brings them too."
+                  : "⚠ The source already differed from the installed version before this edit: the install below brings those changes too.",
               )
             : []),
           "**Then FUSHI installs the result:**",
@@ -2517,7 +2564,11 @@ export class PackRequests {
       const lines = [
         // The pack editor's change (owner decision 2026-12-19): where it came from, first.
         ...(editor
-          ? [...(editor.untrusted ? wrap(EDITOR_UNTRUSTED_LINE) : []), ...wrap(editorLine(editor))]
+          ? [
+              ...(editor.untrusted ? wrap(EDITOR_UNTRUSTED_LINE) : []),
+              ...wrap(editorLine(editor)),
+              ...editorInputLines(editor),
+            ]
           : []),
         ...authoredBlock,
         ...head,
@@ -3348,6 +3399,13 @@ function editorRank(path: string): number {
   if (path === "policy.yaml") return 2;
   if (path.startsWith("knowledge/")) return 4;
   return 3;
+}
+
+/** Whether a YAML file parses as one mapping, with no error (a duplicate key, say). */
+function yamlParses(buf: Buffer | undefined): boolean {
+  if (buf === undefined) return false;
+  const doc = parseDocument(buf.toString("utf8"));
+  return doc.errors.length === 0 && isMap(doc.contents);
 }
 
 /** Whether pack.yaml's environment value `name` of `program` is one no session reads, by its raw spec. */
