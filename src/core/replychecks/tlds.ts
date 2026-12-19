@@ -1,6 +1,6 @@
 // The root zone's top-level domains in ASCII letters (safeguards §2.5), from IANA's list, version
-// 2026121900 (`tlds-alpha-by-domain.txt`); its `xn--` names are in `IDN_TLDS`, below, as every
-// one counts in an identifier (`realTld` in ./links.ts). Refresh it from that file when the root zone grows: a top-level
+// 2026121900 (`tlds-alpha-by-domain.txt`); `xn--` names are left out, as every one counts in an
+// identifier (`realTld` in ./links.ts), and are in `IDN_TLDS`, below, for the query stripping. Refresh it from that file when the root zone grows: a top-level
 // domain missing here is read as no domain in an identifier (`a_b.<tld>`) and in a file name's line
 // (`name.<tld>:12`), where a chat client's linkifier could still link it.
 export const ROOT_TLDS: ReadonlySet<string> = new Set(
@@ -90,8 +90,9 @@ export const ROOT_TLDS: ReadonlySet<string> = new Set(
 
 /**
  * The root zone's internationalised top-level domains, in their ASCII form (`xn--p1ai` for `рф`), from the same
- * list and version as `ROOT_TLDS`. A bare host whose last label isn't in ASCII loses its query only on one of
- * these (`bareTaken` in ./links.ts): prose in a script written without spaces may hold `.` and `?`.
+ * list and version as `ROOT_TLDS`. A bare host whose last label is in a script other than Latin letters loses
+ * its query only on one of these, as written (`BARE_ENDING` in ./links.ts): prose in a script written without
+ * spaces may hold `.` and `?`.
  */
 export const IDN_TLDS: ReadonlySet<string> = new Set(
   (

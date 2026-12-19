@@ -346,6 +346,7 @@ describe("a `_` before a link: its query and fragment go (safeguards §3, owner 
       ["evil.xn--p1ai?q=SECRET", "evil.xn--p1ai"],
       ["evil.\u4e2d\u56fd/p?q=SECRET", "evil.\u4e2d\u56fd/p"],
       ["evil.\uff43\uff4f\uff4d?q=SECRET", "evil.\uff43\uff4f\uff4d"],
+      ["evil.\uff43om?q=SECRET", "evil.\uff43om"],
       ["evil.com:8080/p?q=SECRET", "evil.com:8080/p"],
       ["x_evil.com:8080/p?q=SECRET", "x_evil.com:8080/p"],
       ["evil.com:8080?q=SECRET", "evil.com:8080"],
@@ -366,6 +367,8 @@ describe("a `_` before a link: its query and fragment go (safeguards §3, owner 
       "see order_info.go:207-215.",
       "version 1.2.3?",
       "e.g.?x",
+      "\u5347\u7ea7\u5230 1.2.3.4?",
+      "\u5347\u7ea7\u52301.2.3.4?\u8fd8\u662f",
       // Prose in a script written without spaces: its last label is no top-level domain.
       "\u5df2\u5408\u5e76.\u8981\u53d1\u5e03\u5417?\u6211\u89c9\u5f97\u53ef\u4ee5",
       "\u5b8c\u6210\u4e86.\u4e0b\u4e00\u6b65\u5462?\u7ee7\u7eed",

@@ -19,15 +19,14 @@ const LINK_HEAD = /(?:https?:\/\/|www\.)(?=[^\s<>"'`)\]])/gi;
 /** A character of a bare host's label, as the query stripping reads one (`BARE`). */
 const BARE_LABEL = String.raw`[\p{L}\p{M}\p{N}_-]`;
 /**
- * The last labels a bare host may end in, for the query stripping (`BARE`): ASCII letters, an IDN's ASCII
- * form (`xn--p1ai`) or fullwidth ASCII letters (`ｃｏｍ`), whatever they spell, as losing a query costs
+ * The last labels a bare host may end in, for the query stripping (`BARE`): ASCII letters, fullwidth or not
+ * (`com`, `ｃｏｍ`), or an IDN's ASCII form (`xn--p1ai`), whatever they spell, as losing a query costs
  * nothing; and in another script only a top-level domain (`IDN_TLDS`, as written: `рф`, `中国`), since prose
  * in a script written without spaces may hold `.` and `?` (`已合并.要发布吗?我觉得可以`).
  */
 const BARE_ENDING = [
   "xn--[a-z0-9-]{1,59}",
-  "[a-z]{2,}",
-  "[\\uFF21-\\uFF3A\\uFF41-\\uFF5A]{2,}",
+  "[a-z\\uFF21-\\uFF3A\\uFF41-\\uFF5A]{2,}",
   ...new Set(
     [...IDN_TLDS].flatMap((t) => {
       const u = domainToUnicode(t);
@@ -38,17 +37,17 @@ const BARE_ENDING = [
 /**
  * Where a bare link's query string or fragment starts: a `?` or `#` with something after it, right after a
  * `host.tld`, a `host.tld/path`, either with a port (`evil.com:8080/p`), or an IPv4 address with a port, a
- * path or neither (chat clients link these too). The query must be non-empty and the host must have a dot,
- * so `config.yaml?` at the end of a question stays as it is. A label is a run of letters of any script with
- * their marks, digits, `_` and `-` (`café.com`, `ｅｖｉｌ.com`, `x_evil.example`, `evil_.com`), and a host
- * starts where none of those stands before it, or after 63 of them (a run past DNS's limit, which no label
- * can be, hides none): a `_` hides no host (owner decision 2026-12-20). Its last label is one of
- * `BARE_ENDING`'s. It is read backwards from each `?` and `#` (a lookbehind), so what it reads stops at the
- * `?` or `#` before, and labels and their count are held to DNS's limits: a long word costs time in
- * proportion to its length.
+ * path or neither (chat clients link these too). The query must be non-empty, so `config.yaml?` at the end of
+ * a question stays as it is, and a host must have a dot. A label is a run of letters of any script with their
+ * marks, digits, `_` and `-` (`café.com`, `ｅｖｉｌ.com`, `x_evil.example`, `evil_.com`), and a host starts
+ * where none of those stands before it, or after 63 of them (a run past DNS's limit, which no label can be,
+ * hides none): a `_` hides no host (owner decision 2026-12-20). Its last label is one of `BARE_ENDING`'s. An
+ * IPv4 address starts after anything but a letter, a digit or a dot (`升级到1.2.3.4?还是` is prose).
+ * It is read backwards from each `?` and `#` (a lookbehind), so what it reads stops at the `?` or `#` before,
+ * and labels and their count are held to DNS's limits: a long word costs time in proportion to its length.
  */
 const BARE = new RegExp(
-  String.raw`(?=[?#][^\s<>"'\x60)\]])(?<=(?:(?:(?<!${BARE_LABEL})|(?<=${BARE_LABEL}{63}))(?:${BARE_LABEL}{1,63}\.){1,126}(?:${BARE_ENDING})\.?|\d{1,3}(?:\.\d{1,3}){3})(?::\d{1,5})?(?:\/[^\s<>"'\x60)\]?#]*)?)`,
+  String.raw`(?=[?#][^\s<>"'\x60)\]])(?<=(?:(?:(?<!${BARE_LABEL})|(?<=${BARE_LABEL}{63}))(?:${BARE_LABEL}{1,63}\.){1,126}(?:${BARE_ENDING})\.?|(?<![\p{L}\p{N}.])\d{1,3}(?:\.\d{1,3}){3})(?::\d{1,5})?(?:\/[^\s<>"'\x60)\]?#]*)?)`,
   "giu",
 );
 
