@@ -7,6 +7,7 @@ import {
   CODING_RULES,
   CORE_RULES,
   type ComposedTurn,
+  IDENTIFIER_RULE,
   INCIDENT_LINE,
   KNOWLEDGE_RULE,
   PROMISE_RULE,
@@ -65,6 +66,17 @@ describe("session prompt: the fixed rules", () => {
     assert.match(PROMISE_RULE, /say plainly what you can't do\.$/);
     assert.ok(CORE_RULES.split("\n").includes(PROMISE_RULE));
     for (const p of ["owner", "group", "coding"] as const) assert.ok(text(p).includes(PROMISE_RULE), p);
+  });
+
+  it("write identifiers in inline code, in every session (owner decision 2026-12-20)", () => {
+    // Live, a marked session's config namespace, file:line references and metric name came out defanged.
+    assert.match(
+      IDENTIFIER_RULE,
+      /^Write identifiers in inline code: service names, config keys, metric names/,
+    );
+    assert.match(IDENTIFIER_RULE, /file paths with their line numbers, commands and IDs/);
+    assert.ok(CORE_RULES.split("\n").includes(IDENTIFIER_RULE));
+    for (const p of ["owner", "group", "coding"] as const) assert.ok(text(p).includes(IDENTIFIER_RULE), p);
   });
 
   it("give the knowledge rule to owner and group sessions, never to coding ones (no knowledge tools)", () => {
