@@ -56,7 +56,14 @@ import {
   readOp,
   valueProblem,
 } from "../config/requests.ts";
-import { ENV_CLASSES, envClassOf, isPackVersion, TOOL_NAME, ToolSpec } from "../manifests/schema.ts";
+import {
+  ENV_CLASSES,
+  envClassOf,
+  isPackVersion,
+  PROGRAM_ENV_VALUE_MAX,
+  TOOL_NAME,
+  ToolSpec,
+} from "../manifests/schema.ts";
 import { editScript } from "./card.ts";
 import { visibleName } from "./visible.ts";
 
@@ -251,11 +258,20 @@ export function readPackOps(raw: unknown): PackOp[] | { refused: string } {
       out.push({ op: "remove_tool", tool: r.tool });
       continue;
     }
+    // A program's fixed environment value (owner decision 2026-12-19): its own limit, not an operation's. A
+    // CLI's command policy runs past 4,000 characters, and an editable one is set whole.
+    const envValue = programEnvValue(x);
+    if (envValue !== undefined && envValue.length > PROGRAM_ENV_VALUE_MAX)
+      return {
+        refused: `${which}: a program's environment value is at most ${PROGRAM_ENV_VALUE_MAX} characters`,
+      };
     const r = readOp(x, which, {
       keys: ["tool", "file"],
       only: "only `op`, `tool` or `file`, `path` and `value`",
       // Every value is shown in a code block (the card's diff): a backtick, `<` or `>` is shown as it is.
       rules: { markup: true, ascii: PACK_ASCII },
+      // As JSON, each character of a printable ASCII string is at most two.
+      ...(envValue !== undefined ? { maxChars: () => 2 * PROGRAM_ENV_VALUE_MAX + 2 } : {}),
     });
     if ("refused" in r) return r;
     const { tool, file } = r.rest;
@@ -574,6 +590,22 @@ export function editPack(files: ReadonlyMap<string, Buffer>, ops: readonly PackO
       bySession: bySession.has(name),
     })),
   };
+}
+
+/** The string an operation sets at pack.yaml's `programs.<p>.env.<NAME>`, if that is what it is. */
+function programEnvValue(raw: unknown): string | undefined {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const r = raw as Record<string, unknown>;
+  const path = r.path;
+  return r.op === "set" &&
+    r.file === "pack.yaml" &&
+    Array.isArray(path) &&
+    path.length === 4 &&
+    path[0] === "programs" &&
+    path[2] === "env" &&
+    typeof r.value === "string"
+    ? r.value
+    : undefined;
 }
 
 /** Why a session doesn't change program `program`'s classification list `list`. */
