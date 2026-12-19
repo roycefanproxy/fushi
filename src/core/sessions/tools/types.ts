@@ -84,10 +84,12 @@ export interface FushiToolsOptions {
   stickerUndo?(change: string | undefined): StickerUndoResult;
   /**
    * Group sessions (T10): `ask_owner`, a request beyond the group profile, and `brief`, a coding brief;
-   * each becomes an approval card in the owner's DM and returns at once (the session isn't paused).
+   * each becomes an approval card in the owner's DM (the session isn't paused). A `brief` is a suggestion
+   * (clean writers step 3): FUSHI's brief writer writes the brief from the owner's own words in the turn (the
+   * call waits for it), or the owner gets the suggestion on a card when the turn has none.
    */
   askOwner?(args: AskOwnerInput): AskResult;
-  brief?(args: unknown): AskResult;
+  brief?(args: unknown): AskResult | Promise<AskResult>;
   /**
    * `draft_mr` (coding sessions, T12): fushid fills the repo, the session's own branch and the target, runs
    * the code-host pack's `change_open_draft` tool (a draft unless `draft` is false, owner decision
@@ -110,10 +112,15 @@ export interface FushiToolsOptions {
   }): Promise<{ ok: boolean; text: string }>;
   /**
    * `push_branch` (clone-layout coding sessions): fushid pushes the session's own branch from its tree to the
-   * code host, outside the sandbox; no force, no other branch. `tip` is the commit a card pinned, when the
-   * session's push needs one (safeguards §2.3).
+   * code host, outside the sandbox; no force, no other branch; only within its brief's scope (clean writers
+   * step 3). `tip` is the commit a card pinned, when the push needs one (safeguards §2.3, a sensitive file, a
+   * widening); `widen` and `why` ask the owner to widen the scope, on that card.
    */
-  pushBranch?(args: { tip?: string | undefined }): Promise<{ ok: boolean; text: string }>;
+  pushBranch?(args: {
+    tip?: string | undefined;
+    widen?: string[] | undefined;
+    why?: string | undefined;
+  }): Promise<{ ok: boolean; text: string }>;
   /**
    * `request_setup` (clone-layout coding sessions): asks the owner to run the repo's setup again, on a card
    * bound to the dependency files the session changed; never runs anything by itself.

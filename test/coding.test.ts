@@ -13,13 +13,15 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { changeBrief, parseBrief } from "../src/core/approvals/brief.ts";
+import { BriefWriter } from "../src/core/approvals/brief-writer.ts";
 import { ApprovalDesk } from "../src/core/approvals/desk.ts";
 import { actionHash } from "../src/core/approvals/hash.ts";
 import { closeReasonOf, getEpisode, getSession, worktreesIn } from "../src/core/registry/index.ts";
 import { SessionManager } from "../src/core/sessions/index.ts";
 import { CODING_RULES } from "../src/core/sessions/prompt.ts";
 import { insertTopic, readEntries } from "../src/core/topics/store.ts";
-import { briefTurn } from "../src/core/workspace/index.ts";
+import { briefTurn, spawnGit } from "../src/core/workspace/index.ts";
+import { gitRepoReader } from "../src/core/workspace/repo-reader.ts";
 import { claudeRuntime } from "../src/runtimes/claude/index.ts";
 import { waitUntil } from "./support/clock.ts";
 import {
@@ -39,6 +41,7 @@ import {
 } from "./support/coding-world.ts";
 import { init, success } from "./support/fake-sdk.ts";
 import { LARK_SESSIONS } from "./support/modules.ts";
+import { FakeWriter } from "./support/writers.ts";
 
 describe("coding (a): the repo registry, live", () => {
   it("loads read-only first; a code entry is checked; a change reloads with no restart; a bad file holds starts", async () => {
@@ -46,7 +49,7 @@ describe("coding (a): the repo registry, live", () => {
     assert.equal(w.repos.get("mono")?.allow, "read");
     assert.match(
       parseBrief(
-        { goal: "fix", repo: "mono", base: "master", scope: "x", acceptanceTests: "y" },
+        { goal: "fix", repo: "mono", base: "master", task: "x", scope: ["pay/**"], acceptanceTests: "y" },
         w.repos.current(),
         () => true,
       ).ok
@@ -358,8 +361,27 @@ describe("coding (b): an approved brief becomes a coding session and a draft MR;
 });
 
 describe("coding (c): a brief from the owner's DM gets the same card (G1, D1)", () => {
-  it("the owner session drafts with `brief`; nothing starts until the tap; the tap starts the session", async () => {
+  it("the owner session suggests with `brief`; FUSHI's brief writer writes it from the owner's typed words and the repo; nothing starts until the tap; the session starts with its scope", async () => {
     const w = await world();
+    // Clean writers step 3: the writer reads FUSHI's clone of mono at master, through fushid's git.
+    const writer = new FakeWriter(async (call) => {
+      const root = await call("read_repo");
+      assert.match(root.text, /^\.gitignore\npay\/$/m);
+      const file = await call("read_repo", { path: "pay/retry.go" });
+      assert.equal(file.text, "package pay\n");
+      const found = await call("search_repo", { text: "package pay" });
+      assert.match(found.text, /^pay\/retry\.go:1:package pay$/m);
+      const brief = {
+        goal: "fix",
+        task: "Guard the retry on timeout so it fires once.",
+        scope: ["pay/**"],
+        acceptanceTests: "go test ./pay/...",
+      };
+      const c = await call("check", { brief });
+      assert.equal(c.isError, false, c.text);
+      await call("submit", { brief, summary: "retry once" });
+    });
+    const repoGit = spawnGit({ secrets: () => new Map() });
     const desk = new ApprovalDesk({
       db: w.db,
       approvals: w.approvals,
@@ -372,6 +394,14 @@ describe("coding (c): a brief from the owner's DM gets the same card (G1, D1)", 
       addNote: (sid, note) => w.mgr.addNote(sid, note),
       repos: () => w.repos.current(),
       coding: w.coding,
+      briefWriter: new BriefWriter({
+        model: writer,
+        reader: async (repo) => {
+          const tip = await w.clones.remoteTip(repo.id, repo.defaultBranch);
+          const dir = w.clones.path(repo.id);
+          return tip && dir ? gitRepoReader(repoGit, dir, tip) : { refused: "no clone" };
+        },
+      }),
       now: () => new Date(w.clock.now),
     });
     const mgr = new SessionManager({
@@ -405,28 +435,44 @@ describe("coding (c): a brief from the owner's DM gets the same card (G1, D1)", 
     });
     await waitUntil(() => w.sdk.queries.length === 1);
     const q = w.sdk.last;
-    assert.ok(q.toolNames().includes("brief"), "owner sessions draft briefs (G1)");
+    assert.ok(q.toolNames().includes("brief"), "owner sessions suggest briefs (G1)");
     assert.ok(!q.toolNames().some((t) => /coding|start/.test(t)), "no tool starts a coding session");
     const r = await q.tool("brief", {
-      goal: "fix",
       repo: "mono",
+      goal: "fix",
       base: "master",
       evidence: ["5xx doubling"],
-      scope: "guard the retry on timeout",
+      task: "guard the retry on timeout",
+      scope: ["pay/**", ".github/**"],
       acceptanceTests: "go test ./pay/...",
       owner: "extra field",
     });
-    assert.equal(r.isError, false);
+    assert.equal(r.isError, false, r.text);
+    assert.match(r.text, /FUSHI's brief writer wrote the brief/);
+    // The writer read the owner's typed words, and the session's call only as a suggestion.
+    const prompt = writer.prompts[0] ?? "";
+    assert.match(prompt, /<<<owner message 1 #[0-9a-f]{8}>>>\nok, fix it against master\n/);
+    assert.match(prompt, /scope: pay\/\*\*, \.github\/\*\*\n/);
+    assert.ok(!prompt.includes("extra field"));
     const [a] = w.approvals.list({ status: "pending" }, undefined, 10).map((x) => x.item);
     assert.equal(a?.kind, "brief");
-    assert.equal(a?.reason, "A coding brief from the owner's DM");
+    assert.equal(
+      a?.reason,
+      "A coding brief, written by FUSHI's brief writer from your words in the owner's DM",
+    );
+    assert.match(
+      a?.action.detail ?? "",
+      /^goal: fix\nrepo: mono\nscope: pay\/\*\*\ntask: Guard the retry on timeout so it fires once\.\n/,
+    );
     assert.equal(
       worktreesIn(w.db, [...(["queued", "creating", "active"] as const)]).length,
       0,
       "nothing starts on words",
     );
     await desk.idle();
-    assert.equal(w.owner.cards().at(-1)?.title, "Approve this coding brief?");
+    const card = w.owner.cards().at(-1);
+    assert.equal(card?.title, "Approve this coding brief?");
+    assert.ok(card?.reasons.some((x) => /^Written by FUSHI's brief writer/.test(x)));
     desk.click({
       approvalId: a?.approvalId ?? "",
       actionHash: a?.actionHash ?? "",
@@ -436,6 +482,8 @@ describe("coding (c): a brief from the owner's DM gets the same card (G1, D1)", 
     // The tap queued the start (real git, as slow as the machine is): wait for it, not for a deadline.
     await w.coding.idle();
     assert.equal(worktreesIn(w.db, ["active"]).length, 1);
+    const { q: coding } = await session(w);
+    assert.match(promptText(coding), /\nscope: pay\/\*\*\n/);
     await desk.idle();
     await waitUntil(
       () => w.owner.texts().some((t) => /^Brief .* approved \(a\d+\)\. Coding session started/.test(t)),
@@ -463,13 +511,28 @@ describe("coding (c): a brief from the owner's DM gets the same card (G1, D1)", 
       },
     ];
     const ok = parseBrief(
-      { goal: "fix", repo: "mono", base: "master", scope: "s", acceptanceTests: "t", sneaky: "x" },
+      {
+        goal: "fix",
+        repo: "mono",
+        base: "master",
+        task: "s",
+        scope: ["pay/**"],
+        acceptanceTests: "t",
+        sneaky: "x",
+      },
       repos,
       () => true,
     );
     assert.ok(ok.ok && !("sneaky" in ok.brief));
     const long = parseBrief(
-      { goal: "fix", repo: "mono", base: "master", scope: "s".repeat(2001), acceptanceTests: "t" },
+      {
+        goal: "fix",
+        repo: "mono",
+        base: "master",
+        task: "s".repeat(2001),
+        scope: ["pay/**"],
+        acceptanceTests: "t",
+      },
       repos,
       () => true,
     );

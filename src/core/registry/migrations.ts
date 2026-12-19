@@ -2023,6 +2023,29 @@ const v39 = `
 ALTER TABLE worktrees ADD COLUMN mr_draft INTEGER CHECK (mr_draft IS NULL OR mr_draft IN (0, 1));
 `;
 
+// Migration 40 (owner decision 2026-12-19, clean writers step 3): a brief's scope and its widenings.
+// `briefs.paths`: the path globs its coding session may change, as JSON (NULL: a brief from before scopes,
+// whose session's scope is the whole repo); fixed like the brief's other fields, by a trigger of its own.
+// `brief_scope`: the globs the owner's tap on a card added to a brief's scope for one coding session (its
+// worktree), each with that approval.
+// `worktrees.scope_notice_at`: when a session from before scopes was told its scope is the whole repo
+// (once). Additive: an older release never reads them.
+const v40 = `
+ALTER TABLE briefs ADD COLUMN paths TEXT CHECK (paths IS NULL OR json_valid(paths));
+CREATE TRIGGER briefs_paths_fixed BEFORE UPDATE OF paths ON briefs
+  BEGIN SELECT RAISE(ABORT, 'a brief''s content is fixed; store a new brief'); END;
+CREATE TABLE brief_scope (
+  brief_id     TEXT NOT NULL REFERENCES briefs (brief_id),
+  worktree_id  TEXT NOT NULL,
+  glob         TEXT NOT NULL,
+  approval_id  TEXT NOT NULL,
+  session_id   TEXT,
+  added_at     TEXT NOT NULL,
+  PRIMARY KEY (worktree_id, glob)
+) STRICT;
+ALTER TABLE worktrees ADD COLUMN scope_notice_at TEXT;
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, sql: v1 },
   { version: 2, sql: v2 },
@@ -2089,4 +2112,5 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 37, sql: v37, kind: "expand", name: "the links a conversation knows" },
   { version: 38, sql: v38, kind: "expand", name: "the release a session last ran on" },
   { version: 39, sql: v39, kind: "expand", name: "a coding session's MR is a draft or ready" },
+  { version: 40, sql: v40, kind: "expand", name: "a coding brief's scope and its widenings" },
 ];

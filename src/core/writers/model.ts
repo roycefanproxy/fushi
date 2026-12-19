@@ -63,13 +63,13 @@ export interface WriterLimits {
 }
 
 /** The writers, by id: each has one profile (./profiles.ts). */
-export const WRITER_IDS = ["pack_editor"] as const;
+export const WRITER_IDS = ["pack_editor", "brief_writer"] as const;
 export type WriterId = (typeof WRITER_IDS)[number];
 
 /** A writer's profile: who it is, its fixed instructions, its model tier and its limits. */
 export interface WriterProfile {
   readonly id: WriterId;
-  /** What the owner and the audit call it: "FUSHI's pack editor". */
+  /** What the owner and the audit call it: "FUSHI's pack editor", "FUSHI's brief writer". */
   readonly title: string;
   /** Its fixed instructions (no persona, no memory, no repo or owner text). */
   readonly instructions: string;

@@ -534,7 +534,7 @@ describe("coding (e, f): closed MRs, dirty worktrees, abandon, idle, stop, kill,
       await w.coding.command([], OWNER),
       /^Coding sessions:\n1\. one · mono · fushi\/one-[0-9a-f]{4} · no PR · idle 0 min\n2\. two/,
     );
-    assert.match(await w.coding.command(["1"], OWNER), /scope: one/);
+    assert.match(await w.coding.command(["1"], OWNER), /scope: \*\* \(the whole repo[^\n]*\ntask: one\n/);
     // Stop: the worktree and the row stay.
     w.hub.transaction((emit) => w.mgr.stop(two.sid, OWNER, emit));
     assert.ok(existsSync(two.row.path));

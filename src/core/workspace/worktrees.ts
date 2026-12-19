@@ -12,15 +12,17 @@
 // A command in a coding tree goes through `treeGit`: the tree's `.git` checked (no `commondir`, `gitdir` or
 // `config.worktree` a session could plant) and pinned (GIT_DIR, GIT_COMMON_DIR, GIT_WORK_TREE), so git reads
 // only the config, refs and objects fushid set up, never another repo's a session points it at.
+import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import type { AuditLog } from "../audit/index.ts";
 import { isLocalRemote, type ResolvedRepo } from "../config/schema.ts";
-import { GIT_REDIRECTS, READ_SAFE, SAFE } from "../process/git-safe.ts";
+import { GIT_REDIRECTS, NO_TRANSPORT, READ_SAFE, SAFE } from "../process/git-safe.ts";
 import { program } from "../process/programs.ts";
 import { spawnProcess } from "../process/spawn.ts";
 import type { Secrets } from "../secrets/file.ts";
+import type { PathChange } from "./scope.ts";
 
 export interface GitResult {
   code: number | null;
@@ -32,6 +34,10 @@ export interface GitResult {
   aborted?: boolean;
   /** fushid refused to run it: the tree's `.git` could point git elsewhere (`pinTree`). */
   refused?: string;
+  /** stdout went past its cap (`GitRun.maxBytes`): `stdout` is cut. */
+  truncated?: boolean;
+  /** stdout's bytes as written, when the run asked for them (`GitRun.binary`). */
+  bytes?: Buffer;
 }
 
 export interface GitRun {
@@ -43,6 +49,12 @@ export interface GitRun {
   onStderr?: (text: string) => void;
   /** Variables set for this command: a tree's pinned GIT_DIR, GIT_COMMON_DIR and GIT_WORK_TREE. */
   env?: Readonly<Record<string, string>>;
+  /** stdout kept, at most (default 256 KiB); past it the result says `truncated`. */
+  maxBytes?: number;
+  /** Keep stdout's raw bytes too (`GitResult.bytes`): output that may be binary, such as objects. */
+  binary?: boolean;
+  /** Written to the command's stdin (`cat-file --batch`'s object IDs). */
+  input?: string;
 }
 
 /** Runs one git command (argv without `git`); `cwd` is a worktree or the temp folder, never a checkout. */
@@ -63,10 +75,11 @@ export function spawnGit(o: { secrets: () => Secrets; baseEnv?: NodeJS.ProcessEn
       ...(o.baseEnv ? { baseEnv: o.baseEnv } : {}),
       cwd: r.cwd ?? tmpdir(),
       timeoutMs: r.timeoutMs,
-      capture: { bytes: 262_144 },
+      capture: { bytes: r.maxBytes ?? 262_144, ...(r.binary ? { binary: true } : {}) },
       stderrCapture: { bytes: 8192, lines: 40 },
       ...(r.signal ? { signal: r.signal } : {}),
       ...(r.onStderr ? { onStderr: r.onStderr } : {}),
+      ...(r.input !== undefined ? { input: r.input } : {}),
     });
     return {
       code: out.error ? null : out.exitCode,
@@ -74,11 +87,17 @@ export function spawnGit(o: { secrets: () => Secrets; baseEnv?: NodeJS.ProcessEn
       stderr: (out.error ?? out.stderr.text).slice(0, 2000),
       timedOut: out.timedOut,
       aborted: out.aborted,
+      ...(out.stdout.truncated ? { truncated: true } : {}),
+      ...(out.stdout.bytes ? { bytes: out.stdout.bytes } : {}),
     };
   };
 }
 
 const FULL = /^[0-9a-f]{40}$/;
+/** A full object ID: SHA-1, or SHA-256 in a repo that uses it. */
+const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+/** A push's review, at most (`reviewPush`): commits since the base, objects, and their bytes. */
+export const REVIEW_LIMITS = { commits: 1000, objects: 50_000, bytes: 128 * 1024 * 1024 } as const;
 /** `pushTree`'s refusal of a remote that is a folder on this machine. */
 export const LOCAL_PUSH_REFUSED =
   "the repo's remote is a folder on this machine, and fushid pushes only to a code host";
@@ -474,6 +493,222 @@ export class Trees {
   }
 
   /**
+   * What a push of `tip` carries since `base` (clean writers step 3, ./scope.ts): the tree diff (`net`) and
+   * every commit's own changes in base..tip (`history`, merges against each parent), each a path record with
+   * renames off (a rename is its two paths), and `blobs`, which reads file contents the same checked way.
+   * Never the session's word for an object: every object comes from FUSHI's clone (`gitDir`, which only
+   * fushid's fetches write) or, for an object only the tree has, from the tree's own object folder, and every
+   * one is hashed against its ID before it is used. The diffs are computed here, from those checked objects,
+   * never by a git process reading the tree's folder again (the session writes it, and git doesn't check an
+   * object on read). A commit below the range must be in the clone and an ancestor of the base; with
+   * `onDefault`, the base must be an ancestor of that commit (the default branch's tip), so the code host's
+   * PR can show nothing this review didn't. No replace refs, commit-graph, multi-pack index or attributes
+   * file; no transport. A tree entry git itself refuses (`..`, `.git`, a `/`) refuses the push. A range past
+   * REVIEW_LIMITS is refused: never a partial review.
+   */
+  async reviewPush(o: {
+    gitDir: string;
+    /** The tree's own `.git/objects`. */
+    treeObjects: string;
+    base: string;
+    tip: string;
+    /** The default branch's tip in the clone: the base must be its ancestor. */
+    onDefault?: string;
+    signal?: AbortSignal;
+  }): Promise<
+    | {
+        ok: true;
+        net: PathChange[];
+        history: PathChange[];
+        /** Objects' contents by ID, each checked against its ID; undefined when one isn't there or doesn't match. */
+        blobs: (ids: readonly string[]) => Promise<Map<string, Buffer> | undefined>;
+      }
+    | { ok: false; reason: string }
+  > {
+    if (!OID.test(o.base) || !OID.test(o.tip) || (o.onDefault !== undefined && !OID.test(o.onDefault)))
+      return { ok: false, reason: "the base and the tip must be full commit IDs" };
+    const idBytes = o.base.length / 2;
+    const ZERO_ID = "0".repeat(o.base.length);
+    /** git in the clone; `tree`: the tree's own objects too, after the clone's. */
+    const run = (
+      args: readonly string[],
+      x: { maxBytes?: number; binary?: boolean; input?: string; tree?: boolean } = {},
+    ) =>
+      this.#o.git(
+        [
+          ...READ_SAFE,
+          "-c",
+          "core.commitGraph=false",
+          "-c",
+          "core.multiPackIndex=false",
+          "-c",
+          "core.attributesFile=/dev/null",
+          `--git-dir=${o.gitDir}`,
+          ...args,
+        ],
+        {
+          timeoutMs: 5 * 60_000,
+          env: {
+            ...(x.tree ? { GIT_ALTERNATE_OBJECT_DIRECTORIES: o.treeObjects } : {}),
+            GIT_NO_REPLACE_OBJECTS: "1",
+            ...NO_TRANSPORT,
+          },
+          ...(o.signal ? { signal: o.signal } : {}),
+          ...(x.maxBytes !== undefined ? { maxBytes: x.maxBytes } : {}),
+          ...(x.binary ? { binary: true } : {}),
+          ...(x.input !== undefined ? { input: x.input } : {}),
+        },
+      );
+    const text = async (args: readonly string[], tree: boolean): Promise<string> => {
+      const r = await run(args, { maxBytes: 16 * 1024 * 1024, tree });
+      if (r.truncated) throw new Error(`the ${args[0]} output is over 16 MiB`);
+      if (r.code !== 0) throw new Error(firstLine(r.stderr) || `git ${args[0]} failed`);
+      return r.stdout;
+    };
+    /** Checked objects by ID: the range's (clone first, then the tree's), and the clone's as they are read. */
+    const store = new Map<string, { type: string; data: Buffer }>();
+    let bytes = 0;
+    const read = async (ids: readonly string[], tree: boolean): Promise<boolean> => {
+      const want = [...new Set(ids)].filter((id) => !store.has(id));
+      if (want.length === 0) return true;
+      if (want.some((id) => !OID.test(id) || id.length !== o.base.length)) return false;
+      const r = await run(["cat-file", "--batch"], {
+        input: `${want.join("\n")}\n`,
+        binary: true,
+        maxBytes: REVIEW_LIMITS.bytes - bytes + want.length * 100,
+        tree,
+      });
+      if (r.code !== 0 || r.truncated || !r.bytes) return false;
+      const objs = parseObjects(r.bytes);
+      if (!objs) return false;
+      for (const x of objs) {
+        if (objectId(x.type, x.data, x.id.length) !== x.id) return false;
+        bytes += x.data.length;
+        store.set(x.id, { type: x.type, data: x.data });
+      }
+      return want.every((id) => store.has(id)) && bytes <= REVIEW_LIMITS.bytes;
+    };
+    /** An object, checked: the range's, or else the clone's alone. */
+    const get = async (id: string, type: string): Promise<Buffer> => {
+      if (!store.has(id) && !(await read([id], false)))
+        throw new ReviewRefused(`an object the push needs isn't in FUSHI's clone, or doesn't match its ID`);
+      const x = store.get(id);
+      if (!x || x.type !== type) throw new ReviewRefused(`an object isn't the ${type} it should be`);
+      return x.data;
+    };
+    const isAncestor = async (a: string, b: string): Promise<boolean> =>
+      (await run(["merge-base", "--is-ancestor", a, b])).code === 0;
+    const commitOf = async (id: string) => parseCommit(await get(id, "commit"), o.base.length);
+    const treeOf = async (id: string) => parseTree(await get(id, "tree"), idBytes);
+    const diffTrees = async (
+      a: string | undefined,
+      b: string | undefined,
+      prefix: string,
+    ): Promise<PathChange[]> => {
+      if (a === b) return [];
+      const A = a ? await treeOf(a) : new Map<string, TreeItem>();
+      const B = b ? await treeOf(b) : new Map<string, TreeItem>();
+      const out: PathChange[] = [];
+      for (const name of [...new Set([...A.keys(), ...B.keys()])].sort()) {
+        const x = A.get(name);
+        const y = B.get(name);
+        if (x && y && x.mode === y.mode && x.id === y.id) continue;
+        const path = `${prefix}${name}`;
+        const xTree = x?.mode === TREE_MODE;
+        const yTree = y?.mode === TREE_MODE;
+        if (xTree || yTree)
+          out.push(...(await diffTrees(xTree ? x?.id : undefined, yTree ? y?.id : undefined, `${path}/`)));
+        const xf = x && !xTree ? x : undefined;
+        const yf = y && !yTree ? y : undefined;
+        if (!xf && !yf) continue;
+        out.push({
+          path,
+          oldMode: xf?.mode ?? "000000",
+          newMode: yf?.mode ?? "000000",
+          oldSha: xf?.id ?? ZERO_ID,
+          newSha: yf?.id ?? ZERO_ID,
+          status: xf && yf ? (xf.mode === yf.mode ? "M" : "T") : xf ? "D" : "A",
+        });
+      }
+      return out;
+    };
+    try {
+      const range = `${o.base}..${o.tip}`;
+      if (o.onDefault !== undefined && !(await isAncestor(o.base, o.onDefault)))
+        return {
+          ok: false,
+          reason:
+            "the session's base isn't on the repo's default branch, so its PR would show commits fushid didn't review",
+        };
+      const count = Number((await text(["rev-list", "--count", range], true)).trim());
+      if (!Number.isInteger(count)) return { ok: false, reason: "git didn't count the branch's commits" };
+      if (count > REVIEW_LIMITS.commits)
+        return {
+          ok: false,
+          reason: `the branch has ${count} commits since its base, more than the ${REVIEW_LIMITS.commits} fushid reviews: squash them`,
+        };
+      const ids = (await text(["rev-list", "--objects", "--no-object-names", range], true))
+        .split("\n")
+        .filter((l) => l !== "");
+      if (ids.length > REVIEW_LIMITS.objects)
+        return {
+          ok: false,
+          reason: `the push carries ${ids.length} objects, more than the ${REVIEW_LIMITS.objects} fushid checks: split it`,
+        };
+      if (!(await read(ids, true)))
+        return {
+          ok: false,
+          reason: `an object the push would carry is missing, over ${REVIEW_LIMITS.bytes / 1024 / 1024} MiB in all, or doesn't match its ID`,
+        };
+      // The branch's own commits, walked from the tip through checked objects; below them, only the clone's
+      // ancestors of the base.
+      const mine = new Set<string>();
+      const below = new Set<string>();
+      const todo = [o.tip];
+      while (todo.length > 0) {
+        const c = todo.pop() as string;
+        if (mine.has(c) || below.has(c)) continue;
+        if (store.get(c)?.type !== "commit" || c === o.base) {
+          below.add(c);
+          continue;
+        }
+        mine.add(c);
+        if (mine.size > REVIEW_LIMITS.commits)
+          return { ok: false, reason: "the branch has too many commits to review" };
+        todo.push(...(await commitOf(c)).parents);
+      }
+      for (const c of below)
+        if (c !== o.base && !(await isAncestor(c, o.base)))
+          return {
+            ok: false,
+            reason:
+              "the branch holds commits that are neither the session's own nor its base's, which fushid didn't review",
+          };
+      const tipTree = (await commitOf(o.tip)).tree;
+      const net = await diffTrees((await commitOf(o.base)).tree, tipTree, "");
+      const history: PathChange[] = [];
+      for (const c of mine) {
+        const k = await commitOf(c);
+        if (k.parents.length === 0) history.push(...(await diffTrees(undefined, k.tree, "")));
+        for (const p of k.parents) history.push(...(await diffTrees((await commitOf(p)).tree, k.tree, "")));
+      }
+      const blobs = async (want: readonly string[]) => {
+        for (const id of want) if (!store.has(id) && !(await read([id], false))) return undefined;
+        const m = new Map<string, Buffer>();
+        for (const id of want) {
+          const x = store.get(id);
+          if (x?.type !== "blob") return undefined;
+          m.set(id, x.data);
+        }
+        return m;
+      };
+      return { ok: true, net, history, blobs };
+    } catch (err) {
+      return { ok: false, reason: (err as Error).message.slice(0, 300) };
+    }
+  }
+
+  /**
    * `git push <remote> refs/heads/<branch>:refs/heads/<branch>` from a coding tree's own `.git`, outside the
    * session's sandbox, with the owner's SSH agent (`push_branch`). `remote` is the repo's registered remote
    * (repos.yaml), pushed to by URL: nothing in the tree names where it goes. The tree's `remote.origin.url`
@@ -490,10 +725,11 @@ export class Trees {
     remote: string;
     branch: string;
     /**
-     * The commit the owner's card showed (safeguards §2.3, a repo marked `readsHome`): pushed only while it is the branch's tip, and
-     * pushed by its ID, so a commit made after the check isn't sent either.
+     * The commit fushid reviewed (clean writers step 3), and the owner's card showed when there was one:
+     * pushed only while it is the branch's tip, and pushed by its ID, so a commit made after the review isn't
+     * sent either.
      */
-    tip?: string;
+    tip: string;
     signal?: AbortSignal;
   }): Promise<{ ok: true; tip: string; upToDate: boolean } | { ok: false; reason: string }> {
     if (!insideDir(o.tree, o.root) || o.tree === o.root)
@@ -516,16 +752,24 @@ export class Trees {
       return { ok: false, reason: "the tree's origin has a push URL fushid didn't write" };
     const tip = await this.treeTip(o.tree, o.branch);
     if (tip === undefined) return { ok: false, reason: `the tree has no branch ${o.branch}` };
-    if (o.tip !== undefined && o.tip !== tip)
+    if (!OID.test(o.tip) || o.tip !== tip)
       return {
         ok: false,
-        reason: `${o.branch} moved since the owner's card (${o.tip.slice(0, 7)} → ${tip.slice(0, 7)}): call push_branch again for a new card`,
+        reason: `${o.branch} moved since fushid checked it (${o.tip.slice(0, 7)} → ${tip.slice(0, 7)}): call push_branch again`,
       };
     const ref = `refs/heads/${o.branch}`;
-    const src = o.tip ?? ref;
+    const src = o.tip;
     const r = await this.#tree(
       o.tree,
       [
+        // What fushid reviewed is what goes: no replace refs or commit-graph a session planted (`reviewPush`).
+        "--no-replace-objects",
+        "-c",
+        "core.commitGraph=false",
+        "-c",
+        "core.multiPackIndex=false",
+        "-c",
+        "pack.useBitmaps=false",
         "-c",
         "push.followTags=false",
         "-c",
@@ -674,4 +918,103 @@ export function largeLiterals(patch: string): string[] {
     out.push(`${file}: +${shown}… (${(token ?? text).length} characters${token ? " unbroken" : ""})`);
   }
   return out;
+}
+
+/** `cat-file --batch` output: each object's ID, type and content; undefined when it doesn't parse or one is missing. */
+function parseObjects(buf: Buffer): Array<{ id: string; type: string; data: Buffer }> | undefined {
+  const out: Array<{ id: string; type: string; data: Buffer }> = [];
+  let at = 0;
+  while (at < buf.length) {
+    const nl = buf.indexOf(0x0a, at);
+    if (nl < 0) return undefined;
+    const [id, type, size] = buf.subarray(at, nl).toString("utf8").split(" ");
+    const n = Number(size);
+    if (!id || !type || type === "missing" || !Number.isInteger(n) || n < 0) return undefined;
+    const start = nl + 1;
+    if (start + n > buf.length) return undefined;
+    out.push({ id, type, data: buf.subarray(start, start + n) });
+    at = start + n + 1;
+  }
+  return out;
+}
+
+/** An object's ID as git computes it: the hash of `<type> <size>\0` and its content (SHA-1, or SHA-256). */
+export function objectId(type: string, data: Buffer, idLength: number): string {
+  return createHash(idLength === 64 ? "sha256" : "sha1")
+    .update(`${type} ${data.length}\0`)
+    .update(data)
+    .digest("hex");
+}
+
+/** A tree's mode, as `parseTree` writes it (git writes `40000`). */
+const TREE_MODE = "040000";
+
+/** One tree entry: its mode (six digits) and its object's ID. */
+interface TreeItem {
+  mode: string;
+  id: string;
+}
+
+/** Why a push's review refuses, in words for the session (`reviewPush`). */
+class ReviewRefused extends Error {
+  override name = "ReviewRefused";
+}
+
+/** A commit object's tree and parents (its header, up to the blank line). */
+function parseCommit(data: Buffer, idLength: number): { tree: string; parents: string[] } {
+  const end = data.indexOf("\n\n");
+  const head = data
+    .subarray(0, end < 0 ? data.length : end)
+    .toString("utf8")
+    .split("\n");
+  const id = new RegExp(`^[0-9a-f]{${idLength}}$`);
+  const tree = head[0]?.startsWith("tree ") ? head[0].slice(5) : "";
+  if (!id.test(tree)) throw new ReviewRefused("a commit on the branch doesn't parse");
+  const parents: string[] = [];
+  for (const l of head.slice(1)) {
+    if (!l.startsWith("parent ")) break;
+    const p = l.slice(7);
+    if (!id.test(p)) throw new ReviewRefused("a commit on the branch doesn't parse");
+    parents.push(p);
+  }
+  return { tree, parents };
+}
+
+/**
+ * A tree object's entries by name: `<mode> <name>\0<id>` each. A name git itself refuses (empty, `.`, `..`,
+ * `.git` in any case, or holding a `/` or NUL) refuses the review: such a tree could say one path and mean
+ * another.
+ */
+function parseTree(data: Buffer, idBytes: number): Map<string, TreeItem> {
+  const out = new Map<string, TreeItem>();
+  let at = 0;
+  while (at < data.length) {
+    const sp = data.indexOf(0x20, at);
+    const nul = data.indexOf(0, sp + 1);
+    if (sp < 0 || nul < 0 || nul + 1 + idBytes > data.length)
+      throw new ReviewRefused("a tree on the branch doesn't parse");
+    const mode = data.subarray(at, sp).toString("utf8").padStart(6, "0");
+    const name = data.subarray(sp + 1, nul).toString("utf8");
+    if (!/^[0-7]{6}$/.test(mode)) throw new ReviewRefused("a tree on the branch doesn't parse");
+    if (name === "" || name === "." || name === ".." || name.includes("/") || isDotGit(name))
+      throw new ReviewRefused(
+        `a tree on the branch names an entry git refuses (${JSON.stringify(name.slice(0, 40))})`,
+      );
+    if (out.has(name)) throw new ReviewRefused("a tree on the branch names an entry twice");
+    out.set(name, { mode, id: data.subarray(nul + 1, nul + 1 + idBytes).toString("hex") });
+    at = nul + 1 + idBytes;
+  }
+  return out;
+}
+
+/**
+ * A name a checkout would take as `.git`: in any case, with characters macOS ignores in a name, trailing dots
+ * or spaces (Windows), or the short name `git~1` (as git's own checks: fsck's `.git` rules).
+ */
+function isDotGit(name: string): boolean {
+  const n = name
+    .replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2063\u206a-\u206f\ufeff]/g, "")
+    .replace(/[. ]+$/, "")
+    .toLowerCase();
+  return n === ".git" || n === "git~1";
 }

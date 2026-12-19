@@ -20,7 +20,11 @@
 //     the owner starts it anyway; a failure, or install scripts the output says were skipped, is a card;
 //     re-runs only on the owner's tap of a [Run setup] card the session asked for, bound to a hash of the
 //     dependency files it changed;
-//   - pushes a session's own branch for it (`push_branch`).
+//   - pushes a session's own branch for it (`push_branch`), and only within its brief's scope (clean writers
+//     step 3, ./scope.ts): fushid reviews what the push carries, from objects it checked itself
+//     (Trees.reviewPush); a path outside the scope refuses it, naming the paths, and a sensitive file holds it
+//     for the owner's card with its full diff (./push-card.ts), from any coding session, in scope or not. The
+//     owner's tap on a push card that asks to widen the scope records the globs with the brief (`brief_scope`).
 // Rows from before the move (`layout: checkout`, Q5) keep T12's commands on the owner's `.git` until they close.
 // Nothing here imports an agent SDK: the session manager starts and ends sessions.
 import { existsSync, mkdirSync, rmSync } from "node:fs";
@@ -63,7 +67,18 @@ import { Serial } from "../util/serial.ts";
 import { type Clones, keepRef, ago as since } from "./clones.ts";
 import { type CodeHost, remotePathOf } from "./codehost.ts";
 import { type DiskGuard, gib } from "./disk.ts";
+import { sensitivePart } from "./push-card.ts";
 import { within } from "./repos.ts";
+import {
+  GITLINK_MODE,
+  globProblem,
+  listPaths,
+  type PushReview,
+  reviewPush,
+  SCOPE_LIMITS,
+  sensitiveGlobs,
+  wildcardOnly,
+} from "./scope.ts";
 import {
   dependencyChanges,
   pointsToScripts,
@@ -129,6 +144,13 @@ export interface CodingDeskOptions {
   >;
   /** The persona's branch prefix (`fushi/`): `push_branch` pushes only branches under it. */
   personaPrefix?: string;
+  /** How a card masks secrets (the approval store's redactor): a push card's sensitive part is sized by it. */
+  redact?: (text: string) => string;
+  /**
+   * Where a sensitive diff too long for its card is written for the owner (`~/.fushi/reviews/`, a place no
+   * session writes). Without it such a push is refused.
+   */
+  reviewsDir?: string;
   /**
    * Setup (./setup.ts): the step runner, fushid's git (the dependency files a re-run is bound to), and the
    * places a step works with. Without it a repo's `setup:` steps are refused (the start waits on a card).
@@ -318,6 +340,7 @@ export class CodingDesk implements CodingStarter {
           evidence: string;
           suspected_location: string | null;
           scope: string;
+          paths: string | null;
           acceptance_tests: string;
           topic_id: string | null;
         }
@@ -330,6 +353,7 @@ export class CodingDesk implements CodingStarter {
       evidence: JSON.parse(r.evidence) as string[],
       ...(r.suspected_location ? { suspectedLocation: r.suspected_location } : {}),
       scope: r.scope,
+      ...(r.paths !== null && r.paths !== undefined ? { paths: JSON.parse(r.paths) as string[] } : {}),
       acceptanceTests: r.acceptance_tests,
       ...(r.topic_id ? { topicId: r.topic_id } : {}),
     };
@@ -1031,7 +1055,9 @@ export class CodingDesk implements CodingStarter {
       if (this.#brief(row.briefId)?.goal === "reproduce" || !tool)
         return (await this.#draftMr(sessionId, { title: "", description: "" }, new AbortController().signal))
           .text;
-      return undefined;
+      // Clean writers step 3: no card for an MR the scope refuses anyway.
+      const repo = this.#o.repos.get(row.repoId);
+      return repo ? this.#outOfScope(row, repo) : undefined;
     });
   }
 
@@ -1053,6 +1079,12 @@ export class CodingDesk implements CodingStarter {
         ok: false,
         text: "This is a reproduce brief: it ends with a report (how to trigger the bug, what you observed, the evidence), never a PR.",
       };
+    }
+    // Clean writers step 3: an MR only for a branch within its brief's scope.
+    const out = await this.#outOfScope(row, repo);
+    if (out) {
+      this.#audit("mr.refused", "scope", refs);
+      return { ok: false, text: out };
     }
     const root = this.#root(sessionId);
     if (!this.#o.host.tool("change_open_draft")) {
@@ -1176,6 +1208,11 @@ export class CodingDesk implements CodingStarter {
     }
     const url = row.mrUrl;
     const refs = { worktreeId: row.worktreeId, sessionId, url };
+    const out = await this.#outOfScope(row, repo);
+    if (out) {
+      this.#audit("mr.update_refused", "scope", refs);
+      return { ok: false, text: out };
+    }
     const what = changed(a).join(", ");
     const root = this.#root(sessionId);
     const r = await this.#o.host.update(
@@ -1219,31 +1256,255 @@ export class CodingDesk implements CodingStarter {
    * own branch from its tree, outside the sandbox, with the owner's SSH agent, then fetches FUSHI's clone.
    * Only the row's branch, under the repo's branch prefix; only clone-layout trees of repos with a `remote`.
    * No tap (owner decision 2026-11-17, and the Rule of Two, safeguards §2.3: the session reads only its own
-   * places). A repo marked `readsHome` is the exception: its push is the owner's tap on a card (`pushCard`),
-   * and only the commit that card showed (`tip`) is pushed.
+   * places), except: a repo marked `readsHome` pushes only on the owner's card (`pushCard`); and (clean
+   * writers step 3) a push is reviewed first, at the commit it sends: a path outside the brief's scope refuses
+   * it, and a sensitive file needs the owner's card with its full diff. `approved`: what the owner's card
+   * pinned (its commit, and the globs its tap adds to the scope), with its approval.
    */
-  pushBranch(sessionId: string, signal: AbortSignal, tip?: string): Promise<{ ok: boolean; text: string }> {
-    return this.#serial.run(() => this.#pushBranch(sessionId, signal, tip));
+  pushBranch(
+    sessionId: string,
+    signal: AbortSignal,
+    approved?: {
+      tip?: string | undefined;
+      widen?: readonly string[] | undefined;
+      approvalId?: string | undefined;
+    },
+  ): Promise<{ ok: boolean; text: string }> {
+    return this.#serial.run(() => this.#pushBranch(sessionId, signal, approved));
   }
 
   /**
-   * `push_branch`'s card (safeguards §2.3, a repo marked `readsHome`): the branch, its tip, and what the push carries since the tree's
-   * base: the commits, the diffstat, new and binary files, and large literal additions. Or why fushid won't
-   * push it (the same refusals as the push).
+   * `push_branch`'s card, or none: what the guard shows the owner before the push runs. A card when the
+   * repo is marked `readsHome` (`card`: the branch, its tip and what it carries since the base), when the
+   * push changes a sensitive file (its full diff), or when it asks to widen the scope (`widen`, `why`);
+   * otherwise none, and the push goes on by itself. Or why fushid won't push it: the same refusals as the
+   * push, a path outside the scope (naming the paths) among them.
    */
-  async pushCard(
+  pushCard(sessionId: string, o: { widen?: unknown; why?: unknown; card?: boolean }): Promise<PushPlan> {
+    return this.#serial.run(() => this.#pushCard(sessionId, o));
+  }
+
+  async #pushCard(
     sessionId: string,
-  ): Promise<{ ok: true; branch: string; tip: string; detail: string } | { ok: false; text: string }> {
+    o: { widen?: unknown; why?: unknown; card?: boolean },
+  ): Promise<PushPlan> {
     const p = await this.#pushable(sessionId, false);
     if (!p.ok) return p;
-    const { row } = p;
-    const preview = await this.#o.trees.pushPreview({
-      tree: row.path,
+    const { row, repo } = p;
+    const w = widenOf(o.widen, o.why);
+    if (!w.ok) return w;
+    const tip = await this.#o.trees.treeTip(row.path, row.branch);
+    if (tip === undefined)
+      return { ok: false, text: `fushid couldn't read ${row.branch}: the tree has no such branch.` };
+    const r = await this.#review(row, repo, tip, w.widen);
+    if (!r.ok) return r;
+    const refused = this.#scopeRefusal(row, r.review, r.scope, w.widen.length > 0);
+    if (refused) return { ok: false, text: refused };
+    const added = w.widen.filter((g) => !r.scope.globs.includes(g));
+    if (w.widen.length > 0 && added.length === 0)
+      return {
+        ok: false,
+        text: "Those globs are in the brief's scope already: call push_branch without `widen`.",
+      };
+    const sensitive = r.review.sensitive;
+    if (!o.card && added.length === 0 && sensitive.length === 0) return { ok: true, card: false };
+    const redact = this.#o.redact ?? ((t: string) => t);
+    const parts: string[] = [];
+    if (added.length > 0) {
+      const now = await this.#review(row, repo, tip);
+      const newly = now.ok ? now.review.outside : [];
+      parts.push(
+        [
+          `**Widen the scope** of brief ${row.briefId} for this session with:`,
+          ...added.map((g) => `  \`${g}\``),
+          ...(added.some(wildcardOnly)
+            ? ["⚠ A glob of wildcards only covers (nearly) the whole repo: the scope would mean nothing."]
+            : []),
+          `Why, in the session's words: ${w.why}`,
+          `Its scope now: ${r.scope.legacy ? "the whole repo" : r.scope.globs.map((g) => `\`${g}\``).join(", ")}`,
+          ...(newly.length > 0 ? ["This push changes, outside that scope:", listPaths(newly)] : []),
+        ].join("\n"),
+      );
+    }
+    // A `readsHome` repo's card also shows what the branch carries (its commits, diffstat, new files...).
+    let preview: string | undefined;
+    if (o.card) {
+      const pv = await this.#o.trees.pushPreview({
+        tree: row.path,
+        branch: row.branch,
+        base: row.baseCommit ?? row.base,
+      });
+      if (!pv.ok) return { ok: false, text: `fushid couldn't read ${row.branch}: ${pv.reason}.` };
+      preview = pv.detail;
+    }
+    let file: string | undefined;
+    if (sensitive.length > 0) {
+      // The objects of each side that is a file (never a submodule's commit, which isn't in this repo).
+      const ids = new Set<string>();
+      for (const c of sensitive) {
+        if (!/^0+$/.test(c.oldSha) && c.oldMode !== GITLINK_MODE) ids.add(c.oldSha);
+        if (!/^0+$/.test(c.newSha) && c.newMode !== GITLINK_MODE) ids.add(c.newSha);
+      }
+      const blobs = await r.blobs([...ids]);
+      if (!blobs)
+        return {
+          ok: false,
+          text: "fushid couldn't read the sensitive files' contents, so nothing was pushed.",
+        };
+      // The sensitive part gets the room the widening leaves; the branch's summary yields to it. The card
+      // masks what looks like a credential (`redact`): a diff it would mask goes whole to the file instead,
+      // and the card says so, so no masked line passes for the whole diff.
+      const room = SENSITIVE_BUDGET - redact(parts.join("\n\n")).length - 2;
+      const at = { reviewsDir: this.#o.reviewsDir, fileName: `${row.worktreeId}-${tip.slice(0, 12)}` };
+      let sp = sensitivePart(sensitive, blobs, { ...at, budget: room });
+      if (sp.ok && !sp.file && redact(sp.text) !== sp.text)
+        sp = sensitivePart(sensitive, blobs, { ...at, budget: 0, masked: true });
+      if (!sp.ok) return { ok: false, text: `Nothing was pushed: ${sp.reason}.` };
+      file = sp.file;
+      parts.push(sp.text);
+    }
+    // Never a silent cut: the card's detail is cut past APPROVAL_DETAIL_MAX, so what must show whole (the
+    // widening, the sensitive part) is checked to fit as the card will show it, and only the branch's summary
+    // is shortened, saying so.
+    const must = redact(parts.join("\n\n"));
+    if (must.length > SENSITIVE_BUDGET)
+      return {
+        ok: false,
+        text: "Nothing was pushed: what the owner's card must show whole doesn't fit on it; push fewer sensitive files at a time.",
+      };
+    if (preview !== undefined) {
+      const room = SENSITIVE_BUDGET - must.length - 2;
+      const shown = redact(preview);
+      parts.push(
+        shown.length <= room
+          ? preview
+          : `${preview.slice(0, Math.max(0, room - 80 - (shown.length - preview.length)))}\n… (the branch's summary is cut here to fit the card)`,
+      );
+    }
+    const title =
+      added.length > 0
+        ? `Widen this session's scope and push \`${row.branch}\`?`
+        : sensitive.length > 0
+          ? `Push \`${row.branch}\`, which changes sensitive files?`
+          : `Push \`${row.branch}\` to the code host?`;
+    return {
+      ok: true,
+      card: true,
       branch: row.branch,
-      base: row.baseCommit ?? row.base,
+      tip,
+      title,
+      summary: `Push ${row.branch} at ${tip.slice(0, 7)}${sensitive.length > 0 ? ` (${sensitive.length} sensitive file${sensitive.length === 1 ? "" : "s"})` : ""}${added.length > 0 ? `, widening its scope with ${added.join(", ")}` : ""}`,
+      detail: parts.join("\n\n"),
+      widen: added,
+      ...(added.length > 0 ? { why: w.why } : {}),
+      readsHome: o.card === true,
+      reasons: [
+        ...(sensitive.length > 0 ? [SENSITIVE_REASON] : []),
+        ...(added.length > 0 ? [WIDEN_REASON] : []),
+        ...(file ? [`The whole sensitive diff is in ${file}.`] : []),
+      ],
+    };
+  }
+
+  /**
+   * The session's scope: its brief's globs and the ones the owner's taps added for this worktree; a brief
+   * from before scopes: `**`. Undefined when the brief's row is missing or unreadable: no push then.
+   */
+  #scope(row: WorktreeRow): BriefScope | undefined {
+    const db = this.#o.db;
+    const r = db.prepare("SELECT paths FROM briefs WHERE brief_id = ?").get(row.briefId) as
+      | { paths: string | null }
+      | undefined;
+    if (!r) return undefined;
+    const added = (
+      db
+        .prepare("SELECT glob FROM brief_scope WHERE worktree_id = ? ORDER BY added_at, glob")
+        .all(row.worktreeId) as Array<{ glob: string }>
+    ).map((x) => x.glob);
+    if (r.paths === null || r.paths === undefined) return { globs: ["**", ...added], legacy: true };
+    try {
+      const v = JSON.parse(r.paths) as unknown;
+      if (!Array.isArray(v) || v.length === 0 || v.some((x) => typeof x !== "string" || globProblem(x)))
+        return undefined;
+      return { globs: [...(v as string[]), ...added], legacy: false };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** What a push of `tip` carries against the scope (plus `extra` globs) and the repo's sensitive paths. */
+  async #review(
+    row: WorktreeRow,
+    repo: ResolvedRepo,
+    tip: string,
+    extra: readonly string[] = [],
+  ): Promise<
+    | {
+        ok: true;
+        review: PushReview;
+        scope: BriefScope;
+        blobs: (ids: readonly string[]) => Promise<Map<string, Buffer> | undefined>;
+      }
+    | { ok: false; text: string }
+  > {
+    const clone = this.#o.clones?.path(repo.id);
+    const base = row.baseCommit;
+    if (!clone || !base || !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(base))
+      return {
+        ok: false,
+        text: "fushid can't review this push (no base commit or no clone of the repo), so nothing was pushed.",
+      };
+    const scope = this.#scope(row);
+    if (!scope)
+      return {
+        ok: false,
+        text: "fushid can't read this session's brief, so it can't check its scope: nothing was pushed.",
+      };
+    // The base must be on the default branch: the code host's PR shows what's past it there.
+    const onDefault = await this.#o.clones?.remoteTip(repo.id, repo.defaultBranch);
+    if (!onDefault)
+      return {
+        ok: false,
+        text: `fushid can't read ${repo.defaultBranch} in its clone, so nothing was pushed.`,
+      };
+    const r = await this.#o.trees.reviewPush({
+      gitDir: clone,
+      treeObjects: join(row.path, ".git", "objects"),
+      base,
+      tip,
+      onDefault,
     });
-    if (!preview.ok) return { ok: false, text: `fushid couldn't read ${row.branch}: ${preview.reason}.` };
-    return { ok: true, branch: row.branch, tip: preview.tip, detail: preview.detail };
+    if (!r.ok) {
+      this.#audit(
+        "branch.review",
+        "failed",
+        { worktreeId: row.worktreeId, repoId: row.repoId, tip },
+        r.reason,
+      );
+      return {
+        ok: false,
+        text: `fushid couldn't review what this push carries, so nothing was pushed: ${r.reason}.`,
+      };
+    }
+    const review = reviewPush(r.net, r.history, [...scope.globs, ...extra], sensitiveGlobs(repo));
+    return { ok: true, review, scope, blobs: r.blobs };
+  }
+
+  /** Why a reviewed push is refused for its scope or its history, in words for the session; undefined: it isn't. */
+  #scopeRefusal(row: WorktreeRow, r: PushReview, scope: BriefScope, widening: boolean): string | undefined {
+    if (r.outside.length > 0)
+      return [
+        `Nothing was pushed: ${r.outside.length === 1 ? "this path is" : `these ${r.outside.length} paths are`} outside brief ${row.briefId}'s scope${widening ? ", even with the globs you asked for" : ""} (${scope.globs.map((g) => `\`${g}\``).join(", ")}), in the branch's changes since its base or in one of its commits:`,
+        listPaths(r.outside),
+        "Undo those changes (for a commit that changed one and a later one that changed it back, rewrite the branch so no commit touches it), or ask the owner to widen the scope: call push_branch with `widen` (the globs to add) and `why`; their tap on that card adds them, and the push goes on.",
+      ].join("\n");
+    if (r.historyOnly.length > 0)
+      return [
+        "Nothing was pushed: a commit on the branch holds a version of a sensitive file other than the one the owner's card would show (the base's, then the tip's), and a merge keeps that commit:",
+        listPaths(r.historyOnly),
+        "Rewrite the branch so each sensitive file goes straight from its base version to its final one (squash those commits), then push again.",
+      ].join("\n");
+    return undefined;
   }
 
   /** The session's row and repo when fushid pushes its branch; else why not (audited, the owner told). */
@@ -1295,47 +1556,157 @@ export class CodingDesk implements CodingStarter {
   async #pushBranch(
     sessionId: string,
     signal: AbortSignal,
-    tip: string | undefined,
+    approved:
+      | { tip?: string | undefined; widen?: readonly string[] | undefined; approvalId?: string | undefined }
+      | undefined,
   ): Promise<{ ok: boolean; text: string }> {
     const p = await this.#pushable(sessionId, true);
     if (!p.ok) return p;
     const { row, repo } = p;
     const refs = { worktreeId: row.worktreeId, sessionId, repoId: row.repoId, branch: row.branch };
     // Safeguards §2.3: a repo whose sessions read the owner's home pushes only the commit a card pinned.
-    if (tip === undefined && repo.readsHome === true) {
+    if (approved?.tip === undefined && repo.readsHome === true) {
       this.#audit("branch.push", "refused", refs, "no approved commit");
       return { ok: false, text: "push_branch runs only from the owner's card: call it again." };
     }
-    const r = await this.#o.trees.pushTree({
+    // Clean writers step 3: the owner's tap on a card that asked to widen the scope adds its globs, recorded
+    // with the brief (and that approval), before the push is reviewed against it.
+    if (approved?.widen && approved.widen.length > 0 && approved.approvalId) {
+      const at = this.#now().toISOString();
+      for (const g of approved.widen)
+        if (globProblem(g) === undefined)
+          this.#o.db
+            .prepare(
+              `INSERT OR IGNORE INTO brief_scope (brief_id, worktree_id, glob, approval_id, session_id, added_at)
+               VALUES (?, ?, ?, ?, ?, ?)`,
+            )
+            .run(row.briefId, row.worktreeId, g, approved.approvalId, sessionId, at);
+      this.#audit("brief.scope_widened", "widened", {
+        ...refs,
+        briefId: row.briefId,
+        approvalId: approved.approvalId,
+        globs: [...approved.widen],
+      });
+      await this.#o.dmLine(
+        `Brief ${row.briefId}'s scope widened, on your tap: ${approved.widen.map((g) => `\`${g}\``).join(", ")}.`,
+        this.#root(sessionId),
+      );
+    }
+    const tip = approved?.tip ?? (await this.#o.trees.treeTip(row.path, row.branch));
+    if (tip === undefined) {
+      this.#audit("branch.push", "failed", refs, "no branch");
+      return { ok: false, text: `The push of ${row.branch} failed: the tree has no such branch.` };
+    }
+    const r = await this.#review(row, repo, tip);
+    if (!r.ok) {
+      this.#audit("branch.push", "refused", refs, "review");
+      return r;
+    }
+    const refused = this.#scopeRefusal(row, r.review, r.scope, false);
+    if (refused) {
+      this.#audit(
+        "branch.push",
+        "refused",
+        {
+          ...refs,
+          tip,
+          outside: r.review.outside.slice(0, 50),
+          historyOnly: r.review.historyOnly.slice(0, 50),
+        },
+        r.review.outside.length > 0 ? "scope" : "history",
+      );
+      return { ok: false, text: refused };
+    }
+    // A sensitive file goes only with the owner's card for exactly this commit (the guard shows it).
+    if (r.review.sensitive.length > 0 && approved?.tip !== tip) {
+      this.#audit(
+        "branch.push",
+        "refused",
+        { ...refs, tip, sensitive: r.review.sensitive.map((c) => c.path).slice(0, 50) },
+        "sensitive",
+      );
+      return {
+        ok: false,
+        text: [
+          "Nothing was pushed: this push changes sensitive files, which go only with the owner's card showing their full diff:",
+          listPaths(r.review.sensitive.map((c) => c.path)),
+          "Call push_branch again (with no `tip`): fushid shows the owner that card.",
+        ].join("\n"),
+      };
+    }
+    const legacy = r.scope.legacy ? await this.#legacyNotice(row, sessionId) : undefined;
+    const pushed = await this.#o.trees.pushTree({
       tree: row.path,
       root: repo.worktreeDir,
       remote: repo.remote,
       branch: row.branch,
-      ...(tip !== undefined ? { tip } : {}),
+      tip,
       signal,
     });
-    if (!r.ok) {
-      this.#audit("branch.push", "failed", refs, r.reason);
+    if (!pushed.ok) {
+      this.#audit("branch.push", "failed", refs, pushed.reason);
       return {
         ok: false,
-        text: `The push of ${row.branch} failed: ${r.reason}.${/non-fast-forward/.test(r.reason) ? " Someone else pushed to it: tell the owner; don't force anything." : ""}`,
+        text: `The push of ${row.branch} failed: ${pushed.reason}.${/non-fast-forward/.test(pushed.reason) ? " Someone else pushed to it: tell the owner; don't force anything." : ""}`,
       };
     }
     updateWorktree(this.#o.db, row.worktreeId, { lastActivityAt: this.#now().toISOString() });
-    this.#audit("branch.push", r.upToDate ? "up_to_date" : "pushed", { ...refs, tip: r.tip });
+    this.#audit("branch.push", pushed.upToDate ? "up_to_date" : "pushed", {
+      ...refs,
+      tip: pushed.tip,
+      ...(r.review.sensitive.length > 0
+        ? { sensitive: r.review.sensitive.map((c) => c.path).slice(0, 50) }
+        : {}),
+      ...(approved?.approvalId ? { approvalId: approved.approvalId } : {}),
+    });
     // FUSHI's clone learns the branch now, not at the next scheduled fetch.
     const fetched = await this.#o.clones?.fetch(repo.id, "coding").catch(() => undefined);
-    const short = r.tip.slice(0, 7);
+    const short = pushed.tip.slice(0, 7);
     await this.#o.dmLine(
-      r.upToDate
+      pushed.upToDate
         ? `\`${row.branch}\` is already on the code host at ${short}.`
         : `Pushed \`${row.branch}\` (${short}) to the code host.`,
       this.#root(sessionId),
     );
     return {
       ok: true,
-      text: `${r.upToDate ? "Already pushed" : "Pushed"}: ${row.branch} at ${r.tip} is on the code host${fetched && !fetched.ok ? " (FUSHI's clone fetches it at its next fetch)" : ""}. If its PR isn't open yet, open it with draft_mr.`,
+      text: `${pushed.upToDate ? "Already pushed" : "Pushed"}: ${row.branch} at ${pushed.tip} is on the code host${fetched && !fetched.ok ? " (FUSHI's clone fetches it at its next fetch)" : ""}. If its PR isn't open yet, open it with draft_mr.${legacy ? ` ${legacy}` : ""}`,
     };
+  }
+
+  /**
+   * A session from before scopes (its brief names none: the whole repo is its scope), told once, at its
+   * first push since (clean writers step 3, migration): the owner in its thread, the session in the answer.
+   */
+  async #legacyNotice(row: WorktreeRow, sessionId: string): Promise<string | undefined> {
+    const r = this.#o.db
+      .prepare("SELECT scope_notice_at FROM worktrees WHERE worktree_id = ?")
+      .get(row.worktreeId) as { scope_notice_at: string | null } | undefined;
+    if (!r || r.scope_notice_at !== null) return undefined;
+    this.#o.db
+      .prepare("UPDATE worktrees SET scope_notice_at = ? WHERE worktree_id = ?")
+      .run(this.#now().toISOString(), row.worktreeId);
+    this.#audit("brief.scope_legacy", "noticed", {
+      worktreeId: row.worktreeId,
+      sessionId,
+      briefId: row.briefId,
+    });
+    await this.#o.dmLine(LEGACY_SCOPE_LINE(row.briefId), this.#root(sessionId));
+    return "Your brief is from before briefs named a scope, so your scope is the whole repo; sensitive files still go only with the owner's card.";
+  }
+
+  /**
+   * Why `draft_mr` or `update_mr` is refused for the branch's scope (clean writers step 3: what its push may
+   * carry, its MR may too), or undefined. Only clone-layout trees: a checkout-layout one fushid never pushes.
+   */
+  async #outOfScope(row: WorktreeRow, repo: ResolvedRepo): Promise<string | undefined> {
+    if (row.layout !== "clone") return undefined;
+    const tip = await this.#o.trees.treeTip(row.path, row.branch);
+    if (tip === undefined) return undefined;
+    const r = await this.#review(row, repo, tip);
+    if (!r.ok) return r.text.replace("nothing was pushed", "no PR was opened or changed");
+    const refused = this.#scopeRefusal(row, r.review, r.scope, false);
+    return refused?.replace("Nothing was pushed", "No PR was opened or changed");
   }
 
   /** The session manager's close hook: any close of a coding session cleans its worktree up. */
@@ -2204,4 +2575,71 @@ function changed(a: { title?: string; description?: string; draft?: boolean }): 
     ...(a.description !== undefined ? ["description"] : []),
     ...(a.draft !== undefined ? [a.draft ? "back to draft" : "ready for review"] : []),
   ];
+}
+
+/** A brief's scope as fushid checks a push against it (clean writers step 3). */
+interface BriefScope {
+  /** Its globs and the ones the owner's taps added; `**` for a brief from before scopes. */
+  globs: string[];
+  /** A brief from before scopes. */
+  legacy: boolean;
+}
+
+/** `push_branch`'s card (clean writers step 3; safeguards §2.3), none needed, or why fushid refuses the push. */
+export type PushPlan =
+  | { ok: false; text: string }
+  | { ok: true; card: false }
+  | {
+      ok: true;
+      card: true;
+      branch: string;
+      /** The commit the card shows: only it is pushed. */
+      tip: string;
+      title: string;
+      summary: string;
+      detail: string;
+      /** The globs the owner's tap adds to the scope (none: no widening). */
+      widen: string[];
+      /** The session's reason for widening. */
+      why?: string;
+      /** The card is there because the repo is marked `readsHome` (its lead reason says so). */
+      readsHome: boolean;
+      reasons: string[];
+    };
+
+/** The sensitive and widening parts of a push card, and a `readsHome` preview, at most (the card's detail). */
+const SENSITIVE_BUDGET = 7_600;
+
+/** A push card's reason when it changes a sensitive file. */
+export const SENSITIVE_REASON =
+  "Sensitive files (dependency manifests and lock files, CI and build config, auth and secrets code, agent instruction files, FUSHI's files, symlinks and submodules, and the repo's own `sensitive` list) go only on your tap, with their full diff, from every coding session, in scope or not.";
+/** A push card's reason when it asks to widen the scope. */
+export const WIDEN_REASON =
+  "Push widens the brief's scope with these globs for this session, recorded with the brief; No leaves the scope as it is and pushes nothing.";
+
+/** The one-time line for a session whose brief is from before scopes. */
+export const LEGACY_SCOPE_LINE = (briefId: string): string =>
+  `Brief ${briefId} was approved before briefs named a scope, so this session's scope is the whole repo. Sensitive files still get your card with their full diff; new briefs, written by FUSHI's brief writer, name their scope.`;
+
+/** A `push_branch` call's `widen` and `why`, checked; none: an empty list. */
+function widenOf(
+  widen: unknown,
+  why: unknown,
+): { ok: true; widen: string[]; why: string } | { ok: false; text: string } {
+  if (widen === undefined) return { ok: true, widen: [], why: "" };
+  if (
+    !Array.isArray(widen) ||
+    widen.length === 0 ||
+    widen.length > SCOPE_LIMITS.globs ||
+    widen.some((g) => typeof g !== "string")
+  )
+    return { ok: false, text: `\`widen\` is 1 to ${SCOPE_LIMITS.globs} path globs.` };
+  for (const g of widen as string[]) {
+    const p = globProblem(g);
+    if (p) return { ok: false, text: `\`widen\` ${JSON.stringify(g.slice(0, 80))}: ${p}.` };
+  }
+  const reason = typeof why === "string" ? why.trim() : "";
+  if (reason === "" || reason.length > 500)
+    return { ok: false, text: "`why` says, in up to 500 characters, why the change needs those paths." };
+  return { ok: true, widen: [...new Set(widen as string[])], why: reason };
 }

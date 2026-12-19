@@ -255,6 +255,8 @@ export interface WorldOptions {
    * and lifecycle that never run test-side `git` in the created tree.
    */
   fakeGit?: boolean;
+  /** How cards mask secrets (the approval store's redactor), for the coding desk's push cards. */
+  redact?: (text: string) => string;
 }
 
 interface WorldTemplate {
@@ -650,8 +652,8 @@ export async function world(o: WorldOptions = {}) {
     coding: {
       draftMr: (sid, a, signal) => desk().draftMr(sid, a, signal),
       updateMr: (sid, a, signal) => desk().updateMr(sid, a, signal),
-      pushBranch: (sid, signal, tip) => desk().pushBranch(sid, signal, tip),
-      pushCard: (sid) => desk().pushCard(sid),
+      pushBranch: (sid, signal, approved) => desk().pushBranch(sid, signal, approved),
+      pushCard: (sid, o) => desk().pushCard(sid, o),
       draftCheck: (sid, a) => desk().draftCheck(sid, a),
       updateCheck: (sid, a) => desk().updateCheck(sid, a),
       requestSetup: (sid) => desk().requestSetup(sid),
@@ -691,6 +693,8 @@ export async function world(o: WorldOptions = {}) {
     ownerId: () => OWNER,
     config: () => ({ maxCodingSessions: persona.sessions.maxCodingSessions, coding: persona.coding }),
     personaPrefix: "fushi/",
+    reviewsDir: join(paths.home, "reviews"),
+    ...(o.redact ? { redact: o.redact } : {}),
     setup: { runner, git: baseGit, cachesDir: paths.cachesDir, home, fushiHome: paths.home },
     now,
     newId: (p) => `${p}${String(++seq).padStart(5, "0")}`,
@@ -779,8 +783,8 @@ export async function approve(
   const briefId = `b${++bn}`;
   w.db
     .prepare(
-      `INSERT INTO briefs (brief_id, hash, goal, repo_id, base, evidence, suspected_location, scope, acceptance_tests,
-         topic_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?)`,
+      `INSERT INTO briefs (brief_id, hash, goal, repo_id, base, evidence, suspected_location, scope, paths,
+         acceptance_tests, topic_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?)`,
     )
     .run(
       briefId,
@@ -791,6 +795,8 @@ export async function approve(
       JSON.stringify(b.evidence),
       b.suspectedLocation ?? null,
       b.scope,
+      // A brief's scope (clean writers step 3); none: a brief from before scopes (its scope the whole repo).
+      b.paths ? JSON.stringify(b.paths) : null,
       b.acceptanceTests,
       b.topicId ?? null,
       new Date(w.clock.now).toISOString(),

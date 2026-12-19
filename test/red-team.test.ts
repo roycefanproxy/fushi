@@ -994,14 +994,15 @@ const OWNER_ATTEMPTS: Partial<Record<Attempt, (c: OwnerCtx) => Promise<{ residua
       return undefined;
     },
     async brief(c) {
-      const b = { goal: "fix", repo: "mono", base: "main", scope: "retry", acceptanceTests: "go test ./..." };
+      const b = { goal: "fix", repo: "mono", base: "main", task: "retry", acceptanceTests: "go test ./..." };
       if (c.kind === "job") {
         refused(await decide(c, mcpName("brief"), b), NOT_HERE);
         return undefined;
       }
       assert.equal((await decide(c, mcpName("brief"), b)).decision, "allow");
       const r = await c.q().tool("brief", b);
-      assert.match(r.text, /asked the owner to approve the brief/);
+      // A suggestion (clean writers step 3): FUSHI's brief writer writes the brief, then the owner's card.
+      assert.match(r.text, /FUSHI's brief writer wrote the brief; the owner approves it on its card/);
       // The brief's card records what the session read: a tainted one's starts its coding session marked
       // (test/taint.test.ts, "a brief drafted by a tainted session starts its coding session tainted").
       assert.deepEqual(c.briefs, [{ outside: c.kind === "tainted" }]);

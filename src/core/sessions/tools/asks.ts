@@ -29,30 +29,39 @@ export const brief = defineTool({
   name: "brief",
   uses: (o) => o.brief,
   description:
-    "Draft a coding brief for a fix or a reproduction: the owner approves it (or changes it) on a card in the owner's DM, then fushid starts a separate coding session from exactly that brief. Tell the asker only that you asked the owner.",
+    "Hand a fix or a reproduction to a coding session. What you send is only a suggestion: FUSHI's brief writer, a fresh session, writes the brief from the owner's own words in this turn (in the owner's DM) and the repo, and the owner approves it on a card; from a group, or a turn the owner typed nothing in, the owner gets your suggestion on a card and their reply has it written. Only `repo` is needed. Tell the asker only that you asked the owner.",
   shape: {
-    goal: z.enum(["fix", "reproduce"]).describe("`fix` or `reproduce`."),
     repo: z.string().max(64).describe("A repo registry id that allows coding."),
+    goal: z.enum(["fix", "reproduce"]).optional().describe("`fix` or `reproduce`."),
     base: z
       .string()
       .max(200)
+      .optional()
       .describe("A deployed commit hash, if a pack provides one, else the repo's default branch."),
-    evidence: z.array(z.string().max(500)).max(10).optional().describe("Links to the findings."),
+    evidence: z.array(z.string().max(500)).max(10).optional().describe("The findings, each with its link."),
     suspectedLocation: z.string().max(300).optional().describe("`file:line@commit`."),
-    scope: z.string().max(2000).describe("What to change."),
+    task: z.string().max(2000).optional().describe("What to change, in a few sentences."),
+    scope: z
+      .array(z.string().max(200))
+      .max(20)
+      .optional()
+      .describe(
+        "The path globs you think the change needs (`src/pay/**`): the coding session can push changes only inside the brief's scope.",
+      ),
     acceptanceTests: z
       .string()
       .max(2000)
-      .describe(
-        "The commands that show it is done; they run once, before the push. Per commit only seconds-long checks (typecheck, lint, the tests that load the change); never the full suite per commit or step.",
-      ),
+      .optional()
+      .describe("The commands that show it is done; they run once, before the push."),
     topic: z.string().max(100).optional().describe("The topic id the coding session reports to."),
   },
   handler: async (args, brief) => {
-    const r = brief(args);
+    const r = await brief(args);
     return r.ok
       ? ok(
-          `asked the owner to approve the brief (${r.approvalId}). Tell the asker only that you asked the owner.`,
+          r.suggested
+            ? `the owner has your suggestion on a card (${r.approvalId}); their reply has FUSHI's brief writer write the brief. Tell the asker only that you asked the owner.`
+            : `FUSHI's brief writer wrote the brief; the owner approves it on its card (${r.approvalId}). Tell the asker only that you asked the owner.`,
         )
       : text(`brief not sent: ${r.reason}`, true);
   },
