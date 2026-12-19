@@ -7,6 +7,7 @@
 // its links are handled after the core's pass, on the core's output.
 import type { ExtraDetector } from "./checks.ts";
 import { codeRanges, type Range } from "./coderanges.ts";
+import { ROOT_TLDS } from "./tlds.ts";
 
 /**
  * Where a URL with a scheme, or a bare `www.` host, starts in a word of the finders' copy (`shadowOf`); it
@@ -289,7 +290,8 @@ const ANY_LINK_AS_WRITTEN = new RegExp(
 );
 /**
  * Endings of file names, which look like bare hosts (`README.md`, `config.yaml`, `Node.js`): such a name with
- * no port or path is left alone. Any other bare host is held, with or without a path.
+ * no port or path is left alone, and with a line number where the ending is no top-level domain (`notALink`).
+ * Any other bare host is held, with or without a path, but for an identifier (`notALink`).
  */
 const FILE_ENDINGS = new Set(
   (
@@ -299,6 +301,111 @@ const FILE_ENDINGS = new Set(
     "ipynb mdx rst tex bak tmp diff patch plist"
   ).split(" "),
 );
+
+/**
+ * Names that look like bare hosts but are identifiers or file references, which no chat client links (owner
+ * decision 2026-12-20). The evidence is a live check on Lark the same day: a post's `md` element read back
+ * through the API, posts and plain text messages shown in Lark's web client, and a card's `markdown` element,
+ * which linked no bare host at all. Three shapes, with no port or path unless named:
+ * - a name glued after its last label to an identifier's `_` and then a letter or digit
+ *   (`acme.svc.core_conf`, `user.is_admin`): Lark linked neither `example.com_x` nor `acme.svc.com_conf`.
+ *   Markdown reads such a `_` as part of the word, never as emphasis closing; one that can close it can end a
+ *   link (`_a.example.com_` and `a.example.com_.` were linked);
+ * - a name holding a `_` whose last label is no top-level domain (`realTld`): `order_sync.sync.throughput`.
+ *   A `_` before a host hides nothing: Lark links a host right after one, and the `_` part with it
+ *   (`x_sync.sync.com`, `a_b.example.com`), but only on a top-level domain it knows;
+ * - a file name with a line number or range, `order_info.go:207-215`: a file name's ending (`FILE_ENDINGS`)
+ *   that is no top-level domain (`README.md:12` is held), a number where a port would be, and nothing after it
+ *   but a sentence's end (`FILE_REF_END`).
+ * Never a name where a client could end a host inside it: a `_` in it with no letter or digit on a side
+ * (`LOOSE_UNDERSCORE`), or a `-` after what may be a top-level domain (`example.com-x` linked `example.com`).
+ * Nor one with `www.` in it (an autolinker may link from there), one right after an `@` (a URL's user, or an
+ * email address), or one holding a character URL parsing drops; and in the first and third shapes, none
+ * ending in a dot (`a.example.com._x` was linked). `host` and `port` are what the reading `sh` found at
+ * `[at, headEnd)`, `pathed` whether a path, query or fragment follows.
+ */
+function notALink(
+  shown: string,
+  sh: Shadow,
+  at: number,
+  headEnd: number,
+  host: string,
+  port: string,
+  pathed: boolean,
+): boolean {
+  const p = sh.at(at);
+  if (/www\./i.test(host) || LOOSE_UNDERSCORE.test(host.replace(/^_+/, ""))) return false;
+  // A client can end a host at a `-` inside a label (Lark linked `example.com` of `example.com-x`): a label
+  // after a dot whose part before its first `-` may be a top-level domain (`a.example.com-b.cd_x`).
+  if (
+    host.split(".").some((l, i) => i > 0 && l.includes("-") && realTld(l.split("-")[0]?.toLowerCase() ?? ""))
+  )
+    return false;
+  if (INVISIBLE.test(shown.slice(p, sh.end(headEnd)))) return false;
+  if (USER_BEFORE.test(shown.slice(Math.max(0, p - 256), p))) return false;
+  const dotted = host.endsWith(".");
+  const tld = host.replace(/\.$/, "").split(".").at(-1)?.toLowerCase() ?? "";
+  if (port) {
+    // Not on an ending that is a top-level domain too (`.md`, `.py`, `.sh`): an autolinker links
+    // `secret.evil.md:12` with its port (markdown-it does), which the name alone isn't.
+    FILE_REF_END.lastIndex = headEnd;
+    const domain = ROOT_TLDS.has(tld) || PRIVATE_TLDS.has(tld);
+    return !dotted && !domain && FILE_ENDINGS.has(tld) && FILE_REF_END.test(sh.text);
+  }
+  if (!dotted && identifierAfter(shown, sh, headEnd)) return true;
+  // Its last label ends there: `x_a.throughput2` has none of letters alone.
+  const ends = !/[\p{L}\p{M}\p{N}]/u.test(sh.text[headEnd] ?? "");
+  return ends && !pathed && host.includes("_") && !realTld(tld);
+}
+
+/**
+ * Whether an identifier's `_` run and a letter or digit follow the reading `sh`'s position `headEnd`, in the
+ * reading and in `shown` as written, with no character URL parsing drops among them (a Hangul filler is a
+ * letter as written, but `a.example.com_<U+3164>` holds no letter for a URL).
+ */
+function identifierAfter(shown: string, sh: Shadow, headEnd: number): boolean {
+  IDENTIFIER_AFTER.lastIndex = headEnd;
+  if (!IDENTIFIER_AFTER.test(sh.text)) return false;
+  const from = sh.end(headEnd);
+  IDENTIFIER_AFTER.lastIndex = from;
+  return IDENTIFIER_AFTER.test(shown) && !INVISIBLE.test(shown.slice(from, IDENTIFIER_AFTER.lastIndex));
+}
+
+/** An identifier's `_` run right after a name, then a letter or digit. Sticky: read at a position. */
+const IDENTIFIER_AFTER = /_+[\p{L}\p{N}]/uy;
+
+/**
+ * A `_` run inside a name with anything but a letter or digit on a side (`a.example.com_-b`, `a_.b`): such a
+ * `_` can close emphasis (`_a.example.com_-b.cd_x` links `a.example.com`), and Lark may end a link there. A run
+ * at the name's start is read off first: it can only open emphasis, which ends no link inside the name.
+ */
+const LOOSE_UNDERSCORE = /(?:^|[^\p{L}\p{N}_])_|_(?:[^\p{L}\p{N}_]|$)/u;
+
+/**
+ * What may follow a file name's line number (`name.go:12`): `-` and the range's last line, then a sentence's
+ * marks, then the end, ASCII whitespace or closing punctuation. Sticky: read at a position.
+ */
+const FILE_REF_END = /(?:-\d{1,5})?[.:,;!?]*(?:$|[ \t\n\r)\]}'"`*~>|])/y;
+
+/**
+ * Names some resolver answers or a linkifier may know though the root zone doesn't hold them: the special-use
+ * names (`local` for multicast DNS, which Lark links, `localhost`, `onion`, `alt`, `internal`, and `test`,
+ * `example`, `invalid`) and common private ones.
+ */
+const PRIVATE_TLDS = new Set(
+  "local localhost localdomain onion alt internal test example invalid lan home corp intranet private".split(
+    " ",
+  ),
+);
+
+/**
+ * Whether a host's last label (in lower case) may be a top-level domain: two characters or fewer, anything but
+ * ASCII letters (an IDN's, its `xn--` form, a fullwidth `ｃｏｍ` that URL parsing maps to `com`), a root zone
+ * name (./tlds.ts) or a private one (`PRIVATE_TLDS`).
+ */
+function realTld(label: string): boolean {
+  return label.length <= 2 || !/^[a-z]+$/.test(label) || ROOT_TLDS.has(label) || PRIVATE_TLDS.has(label);
+}
 
 /**
  * A link that is a host alone (a scheme, a host and a port at most: no user, path, query or fragment) and
@@ -370,8 +477,8 @@ function defangAny(link: string): string {
 /**
  * A marked session's DM text with its links held to what it read: a markdown link as `text (URL)`, then
  * every link not in `read` (as `linkKey` gives them) defanged: any scheme, and bare hosts (a dotted name
- * that isn't a file name's ending, or with a port or path; an IP literal with a port or path), and the links
- * in a defanged link's path. Then each link `extra` (the adapter's) names in what is left, unless it is one
+ * that isn't a file name's ending, or with a port or path; an IP literal with a port or path; never an
+ * identifier or a file name's line, `notALink`), and the links in a defanged link's path. Then each link `extra` (the adapter's) names in what is left, unless it is one
  * the session read. How many links were changed.
  *
  * `linksInCode: false` (the adapter's capability, absent: `true`): the links the core finds inside code
@@ -832,6 +939,11 @@ function findHeld(
       // drops (one that does is a host: `a.example<U+3164>.md`).
       const ends = !/[\p{L}\p{M}\p{N}_-]/u.test(t[headEnd] ?? "");
       if (FILE_ENDINGS.has(tld) && ends && !INVISIBLE.test(shown.slice(sh.at(at), sh.end(headEnd)))) continue;
+    }
+    if (host !== undefined && notALink(shown, sh, at, headEnd, host, port ?? "", pathed)) {
+      // A file reference's line number may start the next link, as a port's digits may (below).
+      if (port) re.lastIndex = headEnd - port.length + 1;
+      continue;
     }
     // An IP literal alone is left, and the scan reads on from its next character: another may start inside
     // it (`80.5.6.7.8/x`, read from a port's digits, holds `5.6.7.8/x`, which main's finder held).

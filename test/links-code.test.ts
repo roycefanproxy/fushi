@@ -750,7 +750,9 @@ describe("links inside code (safeguards §2.5)", () => {
     // code left alone. A text is links, what goes between them, and code spans; a link's scheme, host and
     // ending are drawn apart, so each kind meets every other. Each query, host and IPv4 address is tagged
     // (`tagged`): a query main stripped is stripped, and what main's passes took (a tag no longer live) ours
-    // take too, outside the code of ours's finished text. Schemes are held to more than main: no `://` is left there but
+    // take too, outside the code of ours's finished text and the identifiers and file references the owner's
+    // decision of 2026-12-20 leaves as written (`identifierAt`; test/links-identifiers.test.ts holds those to a
+    // model of the client). Schemes are held to more than main: no `://` is left there but
     // hxxp(s) and a read link's (main defanged a read link that a longer "scheme" before it swallowed).
     const a = (n: number) => "a".repeat(n);
     const scheme = fc.constantFrom(
@@ -834,7 +836,8 @@ describe("links inside code (safeguards §2.5)", () => {
           const out = heldLinks(stripped, READ, undefined, { linksInCode }).text;
           const code = linksInCode ? [] : codeRanges(out);
           const why = `${JSON.stringify(t)} -> ${JSON.stringify(out)}`;
-          for (const tag of taken) assert.ok(!live(out, tag, code), `${why}: main took ${tag.source}`);
+          for (const tag of taken)
+            assert.ok(!live(out, tag, code, identifierAt), `${why}: main took ${tag.source}`);
           assert.deepEqual(rawSchemes(out, code), [], why);
         }
       }),
@@ -1587,15 +1590,57 @@ function tagged(t: string): { t: string; queries: string[]; links: RegExp[] } {
  * dot. Main's unbounded labels read a host through it (`201.2.3.4<60 letters>T2Z.E2Z.zqc`); the core, its
  * labels held to DNS's limit for speed, reads one only after it, and a long last label from its start.
  */
-function live(text: string, tag: RegExp, code: readonly { start: number; end: number }[] = []): boolean {
+function live(
+  text: string,
+  tag: RegExp,
+  code: readonly { start: number; end: number }[] = [],
+  spared: (text: string, at: number) => boolean = () => false,
+): boolean {
   for (const m of text.matchAll(tag)) {
     const end = m.index + m[0].length;
     if (code.some((r) => r.start <= m.index && end <= r.end)) continue;
+    if (spared(text, m.index)) continue;
     const run = /^[\p{L}\p{M}\p{N}_.-]*/u.exec(text.slice(end))?.[0] ?? "";
     if (run.split(".").some((l) => l.length > 63 && !/^\p{L}/u.test(l))) continue;
     return true;
   }
   return false;
+}
+
+/** Characters URL parsing drops, as links.ts reads them. */
+const DROPPED = /\p{Cf}|\p{Variation_Selector}|\u034F|\u17B4|\u17B5|[\u115F\u1160\u3164\uFFA0]/u;
+
+/** File names' endings that are top-level domains too: a line number on them is held. */
+const TLD_ENDING = /\.(?:md|py|rs|java|cc|pl|sh|fish|pub|zip|so)$/i;
+
+/** File names' endings, as links.ts reads them. */
+const FILE_ENDING =
+  /\.(?:md|txt|json|ya?ml|toml|ini|cfg|conf|log|[ct]sv|xml|html?|s?css|[mc]?js|jsx|tsx?|go|py|rb|rs|java|kt|swift|c|h|cc|cpp|hpp|cs|php|pl|sh|bash|zsh|fish|sql|lock|env|pem|pub|key|crt|png|jpe?g|gif|svg|webp|pdf|zip|t?gz|tar|bz2|xz|dmg|pkg|exe|dll|so|dylib|wasm|proto|graphql|vue|svelte|dart|lua|r|ipynb|mdx|rst|tex|bak|tmp|diff|patch|plist)$/i;
+
+/**
+ * Whether the label at `at` of a held text is in a name the owner's decision of 2026-12-20 leaves as written,
+ * where main defanged it (`notALink` in links.ts), never with `www.`, after an `@` or with a character URL
+ * parsing drops: read on from the label, a name glued to an identifier's `_`
+ * and a letter or digit after a label of letters (`T1Z.E1Z.zqa_x`); a name holding a `_`, ending in one of
+ * the made-up top-level domains drawn here (`zq<l>`, a run of `a`, with any letters glued on), with no port or path after it (`x_T1Z.E1Z.zqa`); or a file name, on an ending that is no top-level domain, with a
+ * line number and nothing after it but a sentence's end (`T1Z.E1Z.zqa.md:8080`).
+ */
+function identifierAt(text: string, at: number): boolean {
+  const name = /[\p{L}\p{M}\p{N}_.-]*$/u.exec(text.slice(0, at))?.[0] ?? "";
+  const rest = /^[\p{L}\p{M}\p{N}_.-]*/u.exec(text.slice(at))?.[0] ?? "";
+  const after = text.slice(at + rest.length);
+  const whole = name + rest;
+  // Never a name with `www.`, right after an `@`, or with a character URL parsing drops inside it.
+  if (/www\./i.test(whole) || /@\p{Cf}*$/u.test(text.slice(0, at - name.length))) return false;
+  if (DROPPED.test(whole.replace(/^[\p{M}\p{Cf}]+|[\p{M}\p{Cf}]+$/gu, ""))) return false;
+  if (/^(?:[\p{L}\p{M}\p{N}-]+\.)+\p{L}{2,}_+[\p{L}\p{N}]/u.test(rest)) return true;
+  const ref = /^:\d{1,5}(?:-\d{1,5})?[.:,;!?]*(?:$|[ \t\n\r)\]}'"`*~>|])/;
+  if (FILE_ENDING.test(whole) && !TLD_ENDING.test(whole) && ref.test(after)) return true;
+  // The made-up domain ends the name the finder takes; what follows it there is no port or path.
+  const tld = /\.(?:zq|a{10})[a-z]*(?![\p{L}\p{N}]|\.[\p{L}\p{N}_])/u.exec(whole);
+  if (!whole.includes("_") || !tld) return false;
+  const next = text.slice(at - name.length + tld.index + tld[0].length);
+  return !/^(?:\/|:\d|[?#][^\s<>"'`)\]])/.test(next);
 }
 
 /**
