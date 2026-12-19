@@ -15,9 +15,15 @@
 // two (`--token`, `<value>`), and, anywhere in a literal, a run of 32 or more hex digits, a UUID, a base64 or
 // base64url run of 24 or more characters mixing letters and digits, and a link's path segment or query
 // value of 20 or more `[A-Za-z0-9_-]` that looks random. Each is written `HIDDEN` in place. pack.yaml's fixed
-// environment for the tool's program (`programs.<p>.env`) is shown by its names only, each value `HIDDEN`;
-// the tool's own `env` holds names only (the values come from fushid's environment at run time). The rest is
-// written out as `visible` writes a card's text, so an invisible character shows as `\u{…}`.
+// environment for the tool's program (`programs.<p>.env`) is shown by the owner's classification (owner
+// decision 2026-12-19, clean writers step 1): an `editable` or `visible` value whole, a `secret` one, or one
+// no list names, `HIDDEN`; and a classified value that holds a FUSHI secret or looks like a credential
+// (`hides`) is `HIDDEN` too, with a warning that its classification looks wrong. The tool's own `env` holds
+// names only (the values come from fushid's environment at run time). The rest is written out as `visible`
+// writes a card's text, so an invisible character shows as `\u{…}`.
+//
+// `hideText` hides the same things in text a program printed (a pack's self-check's output, which reaches the
+// session that asked: ./install.ts), line by line and word by word.
 //
 // It is a heuristic: a secret written straight into a command literal in no shape it knows is still shown.
 // Pack authors keep secrets in a tool's `env` or a credential file, never in its command.
@@ -27,7 +33,7 @@
 // otherwise write the mark, or the escape's text, over the owner's value.
 import { stringify } from "yaml";
 import { holdsSecret } from "../knowledge/doc.ts";
-import { ToolSpec } from "../manifests/schema.ts";
+import { type EnvClass, ToolSpec } from "../manifests/schema.ts";
 import { CREDENTIAL_NAMES, secretValueReason } from "../process/envshape.ts";
 import { visible } from "./visible.ts";
 
@@ -187,8 +193,15 @@ export function hidesArg(item: string, prev: string | undefined, secrets: readon
 export interface ToolDefinition {
   /** The tool's entry as YAML. */
   yaml: string;
-  /** pack.yaml's fixed environment for the tool's program: its names, each value hidden, as YAML. */
+  /**
+   * pack.yaml's fixed environment for the tool's program, as YAML: each `editable` or `visible` value whole
+   * (unless FUSHI hides it), every other value hidden.
+   */
   programEnv?: string;
+  /** Its names by what the session may do with them: set (`editable`), read (`visible`), neither (hidden). */
+  programEnvNames?: { editable: string[]; visible: string[]; hidden: string[] };
+  /** A classified value FUSHI hid anyway (it holds a secret or looks like a credential): the class looks wrong. */
+  warnings: string[];
   /** How many strings were hidden (the program's environment values not counted). */
   hidden: number;
   /** Whether an invisible character was written out as `\u{…}`. */
@@ -198,11 +211,13 @@ export interface ToolDefinition {
 /**
  * Loaded tool `t` as a definition, or why it can't be shown: a key holds a value FUSHI hides (a key can't be
  * replaced by the mark), or the whole is over `DEFINITION_MAX_CHARS`. `secrets`: FUSHI's loaded secret
- * values, read now.
+ * values, read now. `classes`: the owner's classification of the program's fixed environment (pack.yaml
+ * `programs.<p>`'s lists); a name it doesn't give is `secret`.
  */
 export function toolDefinition(
   t: ToolSpec,
   secrets: readonly string[],
+  classes: Readonly<Record<string, EnvClass>> = {},
 ): ToolDefinition | { refused: string } {
   let hidden = 0;
   let writtenOut = false;
@@ -259,16 +274,69 @@ export function toolDefinition(
       refused: `tool \`${t.name}\`'s definition holds a value FUSHI hides where it can't be hidden (a key): FUSHI doesn't show it`,
     };
   const yaml = stringify(entry, { lineWidth: 0 });
-  const names = Object.keys(t.programEnv ?? {});
-  const programEnv =
-    names.length > 0
-      ? stringify(Object.fromEntries(names.map((n) => [visible(n), HIDDEN])), { lineWidth: 0 })
-      : undefined;
+  const env = t.programEnv ?? {};
+  const names = Object.keys(env);
+  const sorted: { editable: string[]; visible: string[]; hidden: string[] } = {
+    editable: [],
+    visible: [],
+    hidden: [],
+  };
+  const warnings: string[] = [];
+  const shown = names.map((n): [string, string] => {
+    const c = classes[n] ?? "secret";
+    const v = env[n] ?? "";
+    if (c === "secret") {
+      sorted.hidden.push(n);
+      return [visible(n), HIDDEN];
+    }
+    // The safety net: a value classified to be shown that holds or looks like a secret stays hidden.
+    if (hides(v, secrets)) {
+      sorted.hidden.push(n);
+      warnings.push(
+        `pack.yaml classifies \`${visible(n)}\` as ${c}, but its value holds one of FUSHI's secrets or looks like a credential, so FUSHI hides it: the classification looks wrong (the owner fixes it at the terminal)`,
+      );
+      return [visible(n), HIDDEN];
+    }
+    sorted[c].push(n);
+    return [visible(n), visible(v)];
+  });
+  const programEnv = names.length > 0 ? stringify(Object.fromEntries(shown), { lineWidth: 0 }) : undefined;
   if (yaml.length + (programEnv?.length ?? 0) > DEFINITION_MAX_CHARS)
     return {
       refused: `tool \`${t.name}\`'s definition is over ${DEFINITION_MAX_CHARS} characters: too long to show here`,
     };
-  return { yaml, ...(programEnv !== undefined ? { programEnv } : {}), hidden, writtenOut };
+  return {
+    yaml,
+    ...(programEnv !== undefined ? { programEnv, programEnvNames: sorted } : {}),
+    warnings,
+    hidden,
+    writtenOut,
+  };
+}
+
+/**
+ * Text a program printed, as a session may read it (a pack's self-check's output, owner decision 2026-12-19):
+ * each word that holds one of `secrets`, a `SECRET_PIECE`-character piece of one, or looks like a credential
+ * (`hides`) written `HIDDEN`; then what `maskArg` hides in a command's items, word by word (an option or key
+ * named like a credential, the word after `--token`, hex runs, UUIDs, random-looking base64 and link parts)
+ * and across each line (`password: …`); and a line that still holds such a thing across its words (a
+ * secret with a space in it, `Bearer …`, a PEM header), whole. Invisible characters are written out.
+ */
+export function hideText(text: string, secrets: readonly string[]): string {
+  return text
+    .split("\n")
+    .map((line) => {
+      let prev: string | undefined;
+      const words = line.split(/(\s+)/).map((w, i) => {
+        if (i % 2 === 1 || w === "") return w;
+        const out = hides(w, secrets) ? HIDDEN : maskArg(w, prev);
+        prev = w;
+        return out;
+      });
+      const masked = maskText(words.join(""));
+      return visible(hides(masked, secrets) ? HIDDEN : masked);
+    })
+    .join("\n");
 }
 
 /** A Markdown fence `text` can't close: one backtick longer than its longest run, at least three. */
