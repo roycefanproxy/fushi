@@ -122,7 +122,7 @@ Sessions: their network, trust, environment and limits.
 
 ### `coding`
 
-Coding sessions: the disk floor, idle cleanup and the draft change watch.
+Coding sessions: the disk floor, idle cleanup and the open change watch.
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
@@ -130,7 +130,7 @@ Coding sessions: the disk floor, idle cleanup and the draft change watch.
 | `coding.diskResumeGiB` | number, above 0, up to 10000 | `30` | It resumes at this many GiB free; above `diskPauseGiB`. |
 | `coding.idleCardDays` | number, above 0, up to 365 | `7` | A coding session idle this many days gets you a card asking whether to close it. |
 | `coding.idleCloseDays` | number, above 0, up to 365 | `3` | Unanswered this many more days, the idle session is closed. |
-| `coding.mrCheckMinutes` | integer, 1 to 1440 | `10` | Minutes between checks of open draft changes' state. |
+| `coding.mrCheckMinutes` | integer, 1 to 1440 | `10` | Minutes between checks of coding sessions' open changes' state. |
 
 ### `routing`
 
@@ -325,7 +325,7 @@ List of objects; default `[]`. The repos FUSHI reads, and codes in.
 | `repos[].branchPrefix` | text |  | The prefix of coding sessions' branches, ending in `/`. Default: the persona's ID and `/`, `fushi/`. |
 | `repos[].allow` | `read` or `code` | required | `read`: the code tools only. `code`: coding sessions too (never for a local remote). |
 | `repos[].readOwnerMemory` | `true` or `false` | `false` | Retired: coding sessions no longer read your own Claude Code memory. Still loads, and is ignored. |
-| `repos[].readsHome` | `true` or `false` |  | Its coding sessions read your home, for a toolchain `readable` can't serve. Every push and draft change of theirs then needs your tap. |
+| `repos[].readsHome` | `true` or `false` |  | Its coding sessions read your home, for a toolchain `readable` can't serve. Every push of theirs, and every change they open or edit, then needs your tap. |
 | `repos[].worktreeName` | text (up to 100 characters) |  | The coding tree folder's name, from `{prefix}` (the branch prefix without its slash) and `{subject}`. Default: `{prefix}-{subject}`. |
 | `repos[].writable` | list of texts (up to 10) | `[]` | Up to 10 absolute or `~/` folders this repo's build writes outside its tree (toolchain caches), added to its coding sessions' sandbox. Never the home, FUSHI's home, `~/.ssh`, `~/.claude`, LaunchAgents or another repo. |
 | `repos[].readable` | list of texts (up to 10) |  | Up to 10 absolute or `~/` folders in your home this repo's coding sessions may read besides their own places: a toolchain installed there (`~/.nvm`, `~/go/pkg/mod`). Never the home, `~/.ssh`, `~/.claude`, all of `~/Library`, FUSHI's home, another repo, or a folder holding a secret file. |

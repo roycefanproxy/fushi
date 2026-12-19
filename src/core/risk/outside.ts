@@ -166,7 +166,7 @@ const WEB_COMMANDS = new Set(["curl", "wget", "http", "https", "xh", "lynx", "w3
  *     `person_info` by the marks the facts and notes carry; `chat_history`, `view_image` by each message's
  *     sender and FUSHI's lines by their author session; the topic tools by titles and entries;
  *     `forget`, `undo`, `tidy` by the facts they show);
- *   - `outside`: what another system answered: the code host's (`push_branch`, `draft_mr`,
+ *   - `outside`: what another system answered: the code host's (`push_branch`, `draft_mr`, `update_mr`,
  *     `workspace_fetch`), an install's output (`workspace_request`), a describing model's (`sticker_update`),
  *     the quarantined researcher's summary of web pages (`research`).
  */
@@ -194,6 +194,7 @@ export const FUSHI_RESULTS: Readonly<Record<string, "local" | "self" | "outside"
   ask_owner: "local",
   brief: "local",
   draft_mr: "outside",
+  update_mr: "outside",
   push_branch: "outside",
   request_setup: "local",
   topic_read: "self",
