@@ -642,12 +642,12 @@ export const PersonaConfig = z
           .min(1)
           .max(1440)
           .default(10)
-          .describe("Minutes between checks of open draft changes' state."),
+          .describe("Minutes between checks of coding sessions' open changes' state."),
       })
       .strict()
       .refine((c) => c.diskResumeGiB > c.diskPauseGiB, "diskResumeGiB must be above diskPauseGiB")
       .prefault({})
-      .describe("Coding sessions: the disk floor, idle cleanup and the draft change watch."),
+      .describe("Coding sessions: the disk floor, idle cleanup and the open change watch."),
     // T6.
     routing: z
       .object({
@@ -1208,7 +1208,7 @@ export const RepoEntry = z
       .boolean()
       .optional()
       .describe(
-        "Its coding sessions read your home, for a toolchain `readable` can't serve. Every push and draft change of theirs then needs your tap.",
+        "Its coding sessions read your home, for a toolchain `readable` can't serve. Every push of theirs, and every change they open or edit, then needs your tap.",
       ),
     // T12.
     worktreeName: z

@@ -676,10 +676,17 @@ describe("outside content", () => {
   });
 
   it("judges fushid's own tools by their table: an unlisted one is outside content", () => {
-    const fushiTools = new Set(["mcp__fushi__reply", "mcp__fushi__push_branch", "mcp__fushi__new_tool"]);
+    const fushiTools = new Set([
+      "mcp__fushi__reply",
+      "mcp__fushi__push_branch",
+      "mcp__fushi__update_mr",
+      "mcp__fushi__new_tool",
+    ]);
     const src = (tool: string) => outsideSource({ kind: "tool", tool }, { fushiTools });
     assert.equal(src("mcp__fushi__reply").outside, false);
     assert.equal(src("mcp__fushi__push_branch").source, "result of push_branch");
+    // The code host's answer to a change of the session's MR.
+    assert.equal(src("mcp__fushi__update_mr").source, "result of update_mr");
     assert.equal(src("mcp__fushi__new_tool").source, "result of mcp__fushi__new_tool");
     // Not served by fushid's server: an unknown tool.
     assert.equal(outsideSource({ kind: "tool", tool: "mcp__fushi__reply" }).outside, true);

@@ -201,7 +201,7 @@ tools:
 | `okExitCodes`, `selectLines`, `fresh`, `window`, `replay` | exit codes that mean success (`[0, 1]` for grep); a line range from two int arguments; how fresh a repo's fetch must be; which arguments are the call's time window (for evals); how evals replay it, `live` (recorded) or `fixture` |
 | `errorTokens`, `retry`, `idempotent` | name a failure's error type by token, looked for in named fields of its output or its stderr; try again after a growing random wait when it names one of `retry.on`, within `timeoutMs`. `retry` needs `idempotent: true`, your promise that running it twice is harmless ([below](#retry-and-error-tokens)) |
 | `outputLinks` | `path` (a JSON path into the output) and `host` (a regex): where a successful call's output holds a link the tool made, such as a created doc's URL, which then stays clickable in replies ([below](#links-a-call-opens-or-makes)) |
-| `role` | `change_open_draft` or `change_status`: a code-host tool fushid runs itself for coding sessions' draft changes, with fixed arguments ([coding walkthrough](../m0/walkthroughs/coding.md)) |
+| `role` | `change_open_draft`, `change_status` or `change_update`: a code-host tool fushid runs itself for coding sessions' changes (MRs, pull requests), with fixed arguments ([below](#code-host-roles)) |
 | `check` | a fixed command that shows the tool works in its sandbox: `args` after the tool's own program (no placeholders), `timeoutMs` (1 to 30 s, default 10 s), `okExitCodes` (default `[0]`). Held to a command's rules: for git, git's own (a check can't name a repo, so a git tool has none), for a passthrough tool its argv rules, and no path in a pack. Not on a `risky` or `role` tool. Your promise: it only reads (`auth status`, `--version`, a small query). FUSHI runs it in the tool's own sandbox at load, after its program changes, to diagnose a failure, and when you ask; your card shows it ([below](#health-checks-and-diagnosis)) |
 
 Argument types:
@@ -446,6 +446,40 @@ FUSHI keeps each tool's health itself (owner decision 2026-12-10), so a failure 
 ### Passthrough tools
 
 A passthrough tool hands a credentialed CLI's read subcommands to owner sessions without giving their sandbox the CLI's hosts. It declares no `args`: the session passes an argv, which the runner checks against the declared global options, the `allow`ed subcommand paths and the `denyFlags` before it runs. A passthrough tool is for `owner` sessions only, `user-level` or `aggregate`, always write-scoped, and its output always marks the session. The rules, and how each is made sound against real option parsers, are in [skills §4a](../m0/walkthroughs/skills.md#4a-passthrough-tools).
+
+### Code-host roles
+
+A coding session opens and changes its MR only through fushid, which runs the code-host pack's role tools itself, on the owner's login, so the MR's author is the owner. A session is never offered a role tool, and names no repo, branch or MR: fushid fills them in. Each role takes fixed argument names, checked at load, and answers with one JSON object (a failed call may answer `{"error": "…"}`, which fushid quotes in its reason). At most one loaded tool serves a role. Every argument is required, except where the table says a tool may leave it out (fushid then doesn't pass it) or it is per-call.
+
+| Role | Arguments | Answer |
+|---|---|---|
+| `change_open_draft` | `branch` (pattern), `target` (pattern or string), `title` (string ≤ 120), `description` (string ≤ 8000), and may take `draft`, `repo`, `remotePath` | `url`, `sha` (the change's tip), `draft`, optionally `id` |
+| `change_status` | `url` (pattern ≤ 500), and may take `repo`, `remotePath` | `state` (`opened`, `merged` or `closed`), `draft`, `sha`; nothing else is read |
+| `change_update` | per-call `title`, `description` and `draft`, and may take `url`, `id`, `repo`, `remotePath` (it names the change with `url` or `id`) | `draft`, `sha` |
+
+- `repo` (type `repo`) is the repo's read path, for a CLI that finds the code host from a git folder; `remotePath` (pattern ≤ 300) is the repo's path on its code host from its `remote` (`acme/app` of `git@code.example:acme/app.git`), for a CLI that names the repo that way. A role tool declares at least one of them for `change_open_draft`.
+- `draft` is an `enum` of exactly `true` and `false`, no aliases. Pass the code host's draft flag with a guard: `'{if:draft=true}--draft'`. A `change_open_draft` tool without it opens drafts only, and a ready request is refused before it runs.
+- `id` is the `id` the open answer gave, as fushid recorded it; `url` is the change's URL.
+- A per-call argument is declared `optional: true` with no default, and passed only when the session changes that field: a default would change a field the session left alone (a ready MR back to a draft).
+- fushid records the change only when the answer says the draft state asked for. An answer without its `sha` or `draft` is read back with the `change_status` tool, when one is installed.
+- An answer is the tool's whole JSON output: no `output` shaping, no `selectLines`. Shape it with the CLI's own filter (a `--jq` option) instead, and keep review comments and pipeline logs out of it. No `check`, `retry` or `outputLinks` on a role tool.
+
+```yaml
+- name: mr_open
+  description: Open a merge request for a coding session's branch, a draft or ready.
+  role: change_open_draft
+  args:
+    remotePath: { type: pattern, regex: '[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+', maxLen: 300 }
+    branch: { type: pattern, regex: 'fushi/[a-z0-9._/-]+', maxLen: 200 }
+    target: { type: pattern, regex: '[A-Za-z0-9._/-]+', maxLen: 200 }
+    title: { type: string, maxLen: 120, noFileRef: true }
+    description: { type: string, maxLen: 8000, noNewlines: false, noFileRef: true }
+    draft: { type: enum, values: ['true', 'false'] }
+  command: [acme, --json, mr, create, '--repo={remotePath}', '--head={branch}', '--base={target}',
+    '--title={title}', '--body={description}', '{if:draft=true}--draft']
+```
+
+Details: [coding walkthrough §2.4](../m0/walkthroughs/coding.md#24-the-code-host-port-and-pack-roles).
 
 ### Data class and taint
 
