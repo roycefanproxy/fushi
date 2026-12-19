@@ -10,7 +10,7 @@
 // running turn may join it at its next tool call (follow-ups, docs/m0/walkthroughs/followups.md): the Gate
 // in `deliver` decides, a main-thread tool hook releases it into the input, and every message a turn takes
 // keeps its inbound row until the turn ends (Q2).
-import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { mkdirSync, readdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname } from "node:path";
 import {
@@ -165,7 +165,7 @@ import {
   UNSENT_NUDGE,
   upgradeNote,
 } from "./manager-types.ts";
-import { type PersonaMemory, seedHeld, snapshotDir } from "./memory.ts";
+import { heldSnapshot, type PersonaMemory, seedHeld, snapshotDir } from "./memory.ts";
 import {
   announcesMark,
   hasVariant,
@@ -1648,10 +1648,10 @@ export class SessionManager implements SessionsForRouter {
     if (live.coding && held !== undefined && def.sandbox.repoShared === "read") {
       try {
         seedHeld(held, live.coding.memoryDir);
+        if (live.turn) live.heldSnap ??= heldSnapshot(held);
       } catch (err) {
         this.#o.log?.(`session ${row.sessionId}: held memory not seeded: ${(err as Error).message}`);
       }
-      if (live.turn) live.heldSnap ??= snapshotDir(held);
     }
     const hooks = this.#hooks(live);
     live.input = input;
@@ -2023,8 +2023,16 @@ export class SessionManager implements SessionsForRouter {
         delete live.heldSnap;
       } else {
         delete live.memSnap;
-        if (held !== undefined && existsSync(held)) live.heldSnap = snapshotDir(held);
-        else delete live.heldSnap;
+        delete live.heldSnap;
+        // Its held copy as the turn starts, read where the session can't reach it (a missing or replaced one
+        // is made fresh first): what the turn changes there goes to the owner's card.
+        if (held !== undefined)
+          try {
+            seedHeld(held, live.coding.memoryDir);
+            live.heldSnap = heldSnapshot(held);
+          } catch (err) {
+            this.#o.log?.(`session ${row.sessionId}: held memory not read: ${(err as Error).message}`);
+          }
       }
       // Q6: docHosts changed since this process started: the next process gets the new network list.
       if (
@@ -3238,6 +3246,9 @@ export class SessionManager implements SessionsForRouter {
           );
       } catch (err) {
         this.#o.log?.(`session ${live.sessionId}: held memory not checked: ${(err as Error).message}`);
+        live.notes.push(
+          "your repo-memory changes this turn couldn't be checked, so none was kept: later sessions won't read them",
+        );
       }
     }
     if (!snap) return undefined;

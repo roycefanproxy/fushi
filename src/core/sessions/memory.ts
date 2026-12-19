@@ -830,12 +830,14 @@ export class PersonaMemory {
    * A marked coding session's repo-memory changes (clean writers step 4, owner decision 2026-12-19): what its
    * held copy (`heldDir`) holds now that `before` (the copy as its turn, or its process, began) didn't, put on
    * one card for the owner with each file's full new text. Nothing reaches FUSHI's repo memory folder
-   * (`sharedDir`, which later sessions read) before the owner's tap. Approved: each file is written there
-   * exactly as shown, as normal memory (owner-confirmed, no author mark), unless one of them changed there
-   * since the card (then none is). Denied, expired or cancelled: dropped, and each held file still as shown
-   * goes back to the shared folder's version, so the session sees it gone too. A session has at most one such
-   * card: a newer turn's changes replace it with one card of everything not yet approved, from its older
-   * base. Changes too long for the card, or that its masking would touch, are dropped the same way.
+   * (`sharedDir`, which later sessions read) before the owner's tap. fushid reads the held copy only where
+   * the session can't reach it (`withHeld`), and a held copy that is no plain folder any more is read not at
+   * all. Approved: the files are written there as the card shows them, all or none (none when one changed
+   * there since the card), as normal memory (owner-confirmed, no author mark). Denied, expired or
+   * cancelled: dropped, and each held file still as shown goes back to the shared folder's version, so the
+   * session sees it gone too. A session has at most one such card: a newer turn's changes replace it with one
+   * card of everything not yet approved, from its older base. Changes too long for the card, or that its
+   * masking would touch, are dropped the same way, only that turn's when an earlier card still waits.
    * Returns the changed files' names, and the card's approval or why there is none.
    */
   holdRepoChanges(
@@ -846,23 +848,56 @@ export class PersonaMemory {
     asker: Asker & { source?: string | undefined },
   ): { held: string[]; approvalId?: string; dropped?: string } {
     const pending = this.#held.get(asker.sessionId);
-    const base = pending?.base ?? before;
-    const now = snapshotDir(heldDir);
-    const shared = snapshotDir(sharedDir);
-    const files: HeldFile[] = [];
-    for (const file of [...new Set([...base.keys(), ...now.keys()])].sort()) {
-      const was = base.get(file);
-      const is = now.get(file);
-      if (was === is) continue;
-      const theirs = shared.get(file);
-      files.push({
-        file,
-        op: is === undefined ? "forget" : theirs === undefined ? "create" : "update",
-        text: is ?? "",
-        base: theirs === undefined ? "" : sha256(theirs),
+    const read = withHeld(heldDir, snapshotDir);
+    if (!read.ok && "tampered" in read) {
+      // The session put something else at its memory folder's path (a link out of it, a file): what it
+      // points at is no session's to show or keep. Removed (`withHeld`), nothing read, and any card dropped.
+      if (pending) {
+        this.#held.delete(asker.sessionId);
+        this.#o.approvals.supersede(pending.approvalId, "its memory folder was replaced", "fushid");
+      }
+      this.#o.audit?.write({
+        actor: asker.sessionId,
+        kind: "memory.held",
+        decision: "dropped",
+        reason: `the held folder was ${read.tampered}`,
+        refs: { scope: `repo:${repoId}` },
       });
+      return {
+        held: [],
+        dropped: `your memory folder was replaced by ${read.tampered}, so FUSHI read nothing in it and kept nothing`,
+      };
     }
+    const now = read.ok ? read.value : new Map<string, string>();
+    const shared = plainDir(sharedDir) ? snapshotDir(sharedDir) : new Map<string, string>();
+    const base = pending?.base ?? before;
+    const files = heldDiff(base, now, shared);
     const names = files.map((f) => f.file);
+    const refused = files.length === 0 ? undefined : heldRefusal(files, this.#o.redact);
+    if (refused !== undefined) {
+      // Only this turn's changes go: an earlier card that still waits keeps its own, as the owner sees them.
+      const turn = pending ? heldDiff(before, now, shared) : files;
+      this.#revertHeld(
+        heldDir,
+        turn.map((f) => ({
+          file: f.file,
+          expect: f.op === "forget" ? undefined : f.text,
+          to: pending ? before.get(f.file) : shared.get(f.file),
+        })),
+      );
+      this.#o.audit?.write({
+        actor: asker.sessionId,
+        kind: "memory.held",
+        decision: "dropped",
+        reason: refused.slice(0, 200),
+        refs: { scope: `repo:${repoId}`, files: turn.map((f) => f.file) },
+      });
+      return {
+        held: turn.map((f) => f.file),
+        dropped: refused,
+        ...(pending ? { approvalId: pending.approvalId } : {}),
+      };
+    }
     const replaced = pending?.approvalId;
     // The card it replaces goes first: its outcome is no longer this session's to act on.
     if (pending) {
@@ -874,18 +909,6 @@ export class PersonaMemory {
       );
     }
     if (files.length === 0) return { held: [] };
-    const refused = heldRefusal(files, this.#o.redact);
-    if (refused !== undefined) {
-      this.#dropHeld(heldDir, sharedDir, files);
-      this.#o.audit?.write({
-        actor: asker.sessionId,
-        kind: "memory.held",
-        decision: "dropped",
-        reason: refused.slice(0, 200),
-        refs: { scope: `repo:${repoId}`, files: names },
-      });
-      return { held: names, dropped: refused };
-    }
     const action = memoryWriteAction({
       scope: `repo:${repoId}`,
       factId: (files[0] as HeldFile).file.replace(/\.md$/, ""),
@@ -920,7 +943,15 @@ export class PersonaMemory {
       if (this.#held.get(asker.sessionId)?.approvalId !== approval.approvalId) return;
       this.#held.delete(asker.sessionId);
       if (o.status !== "approved") {
-        this.#dropHeld(heldDir, sharedDir, files);
+        const theirs = plainDir(sharedDir) ? snapshotDir(sharedDir) : new Map<string, string>();
+        this.#revertHeld(
+          heldDir,
+          files.map((f) => ({
+            file: f.file,
+            expect: f.op === "forget" ? undefined : f.text,
+            to: theirs.get(f.file),
+          })),
+        );
         this.#o.audit?.write({
           actor: asker.sessionId,
           kind: "memory.held",
@@ -945,13 +976,17 @@ export class PersonaMemory {
         asker.sessionId,
         r.ok
           ? `${approval.approvalId} was approved: your repo-memory changes (${names.join(", ")}) are in the memory later sessions read.`
-          : `${approval.approvalId} was approved, but nothing was written: ${r.reason}. Write them again if they still matter.`,
+          : `${approval.approvalId} was approved, but ${r.reason}. Write them again if they still matter.`,
       );
     });
     return { held: names, approvalId: approval.approvalId };
   }
 
-  /** The approved held changes, written to the shared folder: all of them, or none when one changed since. */
+  /**
+   * The approved held changes, written to the shared folder: all of them, or none when one changed there since
+   * the card. Each new text is first written beside its file (exclusively, a fresh name), then all are moved
+   * into place, so a write that fails leaves the folder as it was.
+   */
   #applyHeld(
     repoId: string,
     sharedDir: string,
@@ -959,26 +994,51 @@ export class PersonaMemory {
     sessionId: string,
   ): { ok: true } | { ok: false; reason: string } {
     const scope = `repo:${repoId}` as MemoryScope;
+    if (existsLink(sharedDir) && !plainDir(sharedDir))
+      return { ok: false, reason: "nothing was written: FUSHI's repo memory folder isn't a plain folder" };
     const nowText = new Map<string, string | undefined>();
     for (const f of files) {
       const t = readRegular(join(sharedDir, f.file));
       if ((t === undefined ? "" : sha256(t)) !== f.base)
-        return { ok: false, reason: `${f.file} changed in the shared memory since the card` };
+        return {
+          ok: false,
+          reason: `nothing was written: ${f.file} changed in the shared memory since the card`,
+        };
       nowText.set(f.file, t);
     }
+    const staged: Array<{ f: HeldFile; tmp?: string }> = [];
     try {
+      mkdirSync(sharedDir, { recursive: true, mode: 0o700 });
       for (const f of files) {
+        if (f.op === "forget") {
+          staged.push({ f });
+          continue;
+        }
+        const tmp = `${join(sharedDir, f.file)}.fushi-${randomUUID()}`;
+        writeFileSync(tmp, f.text, { mode: 0o600, flag: "wx" });
+        staged.push({ f, tmp });
+      }
+    } catch (err) {
+      for (const s of staged) if (s.tmp) rmSync(s.tmp, { force: true });
+      return {
+        ok: false,
+        reason: `nothing was written: fushid couldn't write it (${(err as Error).message.slice(0, 200)})`,
+      };
+    }
+    const done: string[] = [];
+    try {
+      for (const { f, tmp } of staged) {
         const target = join(sharedDir, f.file);
-        const was = nowText.get(f.file) ?? "";
-        if (f.op === "forget") rmSync(target, { force: true });
-        else safeWrite(target, f.text);
-        // Normal memory: the owner approved its full text, so it carries no author mark (a later session
-        // that starts with it isn't marked by it).
+        if (tmp === undefined) rmSync(target, { force: true });
+        else renameSync(tmp, target);
+        done.push(f.file);
+        // Normal memory: the owner approved its full text, so it carries no author mark, and it replaces
+        // what earlier writes marked (src/core/registry/carried.ts `factMark`).
         this.#record(
           scope,
           f.file.replace(/\.md$/, ""),
           f.op,
-          diff(was, f.op === "forget" ? "" : f.text, ["# held: approved"]),
+          diff(nowText.get(f.file) ?? "", f.op === "forget" ? "" : f.text, [HELD_APPROVED_HEADER]),
           sessionId,
           true,
           sessionId,
@@ -987,25 +1047,37 @@ export class PersonaMemory {
         );
       }
     } catch (err) {
-      return { ok: false, reason: `fushid couldn't write it: ${(err as Error).message.slice(0, 200)}` };
+      for (const s of staged) if (s.tmp) rmSync(s.tmp, { force: true });
+      return {
+        ok: false,
+        reason: `only ${done.length ? done.join(", ") : "none"} of them were written: ${(err as Error).message.slice(0, 200)}`,
+      };
     }
     return { ok: true };
   }
 
-  /** Dropped held changes: each held file still as shown goes back to the shared folder's version. */
-  #dropHeld(heldDir: string, sharedDir: string, files: readonly HeldFile[]): void {
-    for (const f of files) {
-      const target = join(heldDir, f.file);
-      try {
-        const cur = readRegular(target);
-        const exists = existsLink(target);
-        // Only a file the session hasn't changed since: anything else is its newer work, for a later card.
-        if (f.op === "forget" ? exists : cur !== f.text) continue;
-        const theirs = readRegular(join(sharedDir, f.file));
-        if (theirs === undefined) rmSync(target, { force: true });
-        else safeWrite(target, theirs);
-      } catch {}
-    }
+  /**
+   * Puts held files back (dropped changes), where the session can't reach them (`withHeld`): each file still
+   * as `expect` (undefined: still absent) becomes `to` (undefined: removed). A file the session changed since
+   * is its newer work, for a later card, and is left as it is.
+   */
+  #revertHeld(
+    heldDir: string,
+    items: ReadonlyArray<{ file: string; expect: string | undefined; to: string | undefined }>,
+  ): void {
+    if (items.length === 0) return;
+    try {
+      withHeld(heldDir, (dir) => {
+        for (const it of items) {
+          const target = join(dir, it.file);
+          try {
+            if (it.expect === undefined ? existsLink(target) : readRegular(target) !== it.expect) continue;
+            if (it.to === undefined) rmSync(target, { force: true });
+            else safeWrite(target, it.to);
+          } catch {}
+        }
+      });
+    } catch {}
   }
 
   /** Held changes still waiting for the owner, by session (one card each). */
@@ -1289,16 +1361,108 @@ function safeWrite(file: string, text: string): void {
   }
 }
 
+/** Whether `dir` is a plain folder: there, and no link. */
+export function plainDir(dir: string): boolean {
+  try {
+    return lstatSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Runs `fn` on a coding session's held memory folder where the session can't reach it (clean writers step 4).
+ * The session writes that folder's own path, so it could put a link there to anywhere fushid reads or
+ * writes. The folder is first renamed to a fresh name beside it, in the session's own folder, which no
+ * session writes (a rename moves a link itself, never what it points at), checked to be a plain folder,
+ * used, and put back (over whatever the session put at the path meanwhile). `missing`: nothing was there;
+ * `tampered`: what was there was no plain folder (a link, a file), and it is removed, nothing in it read.
+ */
+export function withHeld<T>(
+  heldDir: string,
+  fn: (dir: string) => T,
+): { ok: true; value: T } | { ok: false; missing: true } | { ok: false; tampered: string } {
+  const away = join(dirname(heldDir), `.fushi-held-${randomUUID()}`);
+  try {
+    renameSync(heldDir, away);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { ok: false, missing: true };
+    throw err;
+  }
+  try {
+    const st = lstatSync(away);
+    if (!st.isDirectory()) {
+      rmSync(away, { force: true });
+      return { ok: false, tampered: st.isSymbolicLink() ? "a link" : "something other than a folder" };
+    }
+    return { ok: true, value: fn(away) };
+  } finally {
+    if (existsLink(away)) putBack(away, heldDir);
+  }
+}
+
+/** The held folder back at its path; what the session put there meanwhile goes (a link unlinked, never followed). */
+function putBack(away: string, heldDir: string): void {
+  try {
+    renameSync(away, heldDir);
+    return;
+  } catch {}
+  try {
+    rmSync(heldDir, { recursive: true, force: true });
+    renameSync(away, heldDir);
+  } catch {
+    rmSync(away, { recursive: true, force: true });
+  }
+}
+
 /**
  * Seeds a coding session's held memory copy from FUSHI's repo memory folder (clean writers step 4), once: a
- * held copy that is there already is the session's own, kept across its processes. Only Markdown files,
- * regular ones. Returns whether it seeded now.
+ * held copy that is there already, a plain folder, is the session's own, kept across its processes. A fresh
+ * copy is made beside it and moved in whole; anything else at its path (a link, a file) is removed first.
+ * Only Markdown files, regular ones, from a shared folder that is a plain folder.
  */
-export function seedHeld(heldDir: string, sharedDir: string): boolean {
-  if (existsLink(heldDir)) return false;
-  mkdirSync(heldDir, { recursive: true, mode: 0o700 });
-  for (const [name, text] of snapshotDir(sharedDir)) safeWrite(join(heldDir, name), text);
-  return true;
+export function seedHeld(heldDir: string, sharedDir: string): "kept" | "seeded" | "replaced" {
+  const was = withHeld(heldDir, () => true);
+  if (was.ok) return "kept";
+  const fresh = join(dirname(heldDir), `.fushi-held-${randomUUID()}`);
+  mkdirSync(fresh, { recursive: true, mode: 0o700 });
+  if (plainDir(sharedDir))
+    for (const [name, text] of snapshotDir(sharedDir)) safeWrite(join(fresh, name), text);
+  putBack(fresh, heldDir);
+  return "missing" in was ? "seeded" : "replaced";
+}
+
+/** A held copy's Markdown files and their text, read where the session can't reach them; none when it has none. */
+export function heldSnapshot(heldDir: string): Map<string, string> {
+  const r = withHeld(heldDir, snapshotDir);
+  return r.ok ? r.value : new Map();
+}
+
+/** The first line of the diff fushid records for an approved held change (`factMark` reads it). */
+export const HELD_APPROVED_HEADER = "# held: approved";
+
+/** What changed between a held copy's `base` and `now`, against the shared folder as it is (`shared`). */
+function heldDiff(
+  base: ReadonlyMap<string, string>,
+  now: ReadonlyMap<string, string>,
+  shared: ReadonlyMap<string, string>,
+): HeldFile[] {
+  const files: HeldFile[] = [];
+  for (const file of [...new Set([...base.keys(), ...now.keys()])].sort()) {
+    const was = base.get(file);
+    const is = now.get(file);
+    if (was === is) continue;
+    const theirs = shared.get(file);
+    files.push({
+      file,
+      op: is === undefined ? "forget" : theirs === undefined ? "create" : "update",
+      text: is ?? "",
+      base: theirs === undefined ? "" : sha256(theirs),
+      // Later sessions' version isn't the one this session's copy started from: approving replaces it.
+      ...(theirs !== was ? { stale: true } : {}),
+    });
+  }
+  return files;
 }
 
 /** One file of a marked coding session's held repo-memory changes (clean writers step 4). */
@@ -1310,6 +1474,8 @@ export interface HeldFile {
   text: string;
   /** sha256 of the shared folder's version the card was made against; `""`: it had none. */
   base: string;
+  /** That version isn't the one the session's copy started from (another session changed it meanwhile). */
+  stale?: boolean;
 }
 
 /** A held change card's text, at most: the whole of it, never cut (the approval's detail is larger). */
@@ -1335,14 +1501,18 @@ function heldRefusal(files: readonly HeldFile[], redact?: (t: string) => string)
   return undefined;
 }
 
+/** A held file's warning when later sessions' version changed after this session's copy was made. */
+const STALE_LINE =
+  "\n⚠ Another session changed later sessions' version after this session's copy was made: approving replaces that version with this text.";
+
 /** A held change card's text: each file, whole, as the owner reads it. */
 export function renderHeld(files: readonly HeldFile[]): string {
   return files
     .map((f) =>
       f.op === "forget"
-        ? `**\`${f.file}\`**: removed`
+        ? `**\`${f.file}\`**: removed${f.stale ? STALE_LINE : ""}`
         : [
-            `**\`${f.file}\`** (${f.op === "create" ? "new" : "replaces the version later sessions read now"}), its full text:`,
+            `**\`${f.file}\`** (${f.op === "create" ? "new" : "replaces the version later sessions read now"}), its full text:${f.stale ? STALE_LINE : ""}`,
             "```",
             ...f.text
               .replace(/\n$/, "")

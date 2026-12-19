@@ -480,28 +480,36 @@ export function fushiToolsFor(
     // step 4: and for a marked one, by its mark now (an approval is taken once, for its exact text and commit).
     ...(has("draft_mr") && o.coding
       ? {
-          draftMr: (a: { title: string; description: string; draft?: boolean; tip?: string }) =>
-            takeApproved(live(), "draft_mr", a) !== undefined ||
-            !publishCardNeeded(coding, live().integrity.outside)
+          draftMr: (a: { title: string; description: string; draft?: boolean; tip?: string }) => {
+            const approvalId = takeApproved(live(), "draft_mr", a);
+            return approvalId !== undefined || !publishCardNeeded(coding, live().integrity.outside)
               ? (o.coding as CodingHooks)
-                  .draftMr(row.sessionId, a, live().turn?.tools.signal ?? new AbortController().signal)
+                  .draftMr(
+                    row.sessionId,
+                    a,
+                    live().turn?.tools.signal ?? new AbortController().signal,
+                    approvalId,
+                  )
                   .then((r) => publishAnswer(o, live(), r))
-              : Promise.resolve({ ok: false, text: NOT_APPROVED }),
+              : Promise.resolve({ ok: false, text: NOT_APPROVED });
+          },
         }
       : {}),
     ...(has("update_mr") && o.coding?.updateMr
       ? {
-          updateMr: (a: { title?: string; description?: string; draft?: boolean; tip?: string }) =>
-            takeApproved(live(), "update_mr", a) !== undefined ||
-            !publishCardNeeded(coding, live().integrity.outside)
+          updateMr: (a: { title?: string; description?: string; draft?: boolean; tip?: string }) => {
+            const approvalId = takeApproved(live(), "update_mr", a);
+            return approvalId !== undefined || !publishCardNeeded(coding, live().integrity.outside)
               ? (
                   o.coding?.updateMr?.(
                     row.sessionId,
                     a,
                     live().turn?.tools.signal ?? new AbortController().signal,
+                    approvalId,
                   ) ?? Promise.resolve({ ok: false, text: "fushid can't change this session's PR" })
                 ).then((r) => publishAnswer(o, live(), r))
-              : Promise.resolve({ ok: false, text: NOT_APPROVED }),
+              : Promise.resolve({ ok: false, text: NOT_APPROVED });
+          },
         }
       : {}),
     ...(has("push_branch") && o.coding?.pushBranch && coding?.layout === "clone"
@@ -1112,10 +1120,6 @@ export function newLive(
 }
 
 /**
- * A coding session's publish card (safeguards §2.3: its reads aren't restricted), or why it is refused
- * without one; undefined for any other tool.
- */
-/**
  * A publish tool's answer as the session reads it (clean writers step 4): the code host's or git's own words
  * in it mark the session first, before it reads them (`FUSHI_RESULTS`: `self`); fushid's never do.
  */
@@ -1133,6 +1137,10 @@ function markedBy(l: Live): string | undefined {
   return l.integrity.outside ? (l.integrity.sources[0] ?? "outside content") : undefined;
 }
 
+/**
+ * A coding session's publish card (safeguards §2.3: its reads aren't restricted; clean writers step 4: or it is
+ * marked, `marked` naming what marked it), or why it is refused without one; undefined for any other tool.
+ */
 async function publishHold(
   o: SessionManagerOptions,
   row: SessionRow,

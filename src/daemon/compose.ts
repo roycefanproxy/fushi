@@ -2501,8 +2501,8 @@ function sessionsAndRouting(
     // T12: coding sessions' `draft_mr` and `update_mr`, close hook, card lines, live web hosts and the repo's
     // own settings.
     coding: {
-      draftMr: (sessionId, a, signal) => coding.draftMr(sessionId, a, signal),
-      updateMr: (sessionId, a, signal) => coding.updateMr(sessionId, a, signal),
+      draftMr: (sessionId, a, signal, approvalId) => coding.draftMr(sessionId, a, signal, approvalId),
+      updateMr: (sessionId, a, signal, approvalId) => coding.updateMr(sessionId, a, signal, approvalId),
       pushBranch: (sessionId, signal, approved) => coding.pushBranch(sessionId, signal, approved),
       pushCard: (sessionId, o) => coding.pushCard(sessionId, o),
       mrCard: (sessionId) => coding.mrCard(sessionId),

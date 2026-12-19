@@ -902,16 +902,19 @@ export class Guard implements ToolHooks {
   }
 
   /**
-   * The target of a `Write` or `Edit` that names a path inside the coding session's repo memory folder (as
-   * named, after `..` is resolved), or undefined. Such a write skips only the classifier, whose floor covers
-   * FUSHI's home where that folder lives; `#memoryWrite` checks it like any other write.
+   * The coding session's repo memory folder now, or undefined (clean writers step 4: a marked session's is its
+   * held copy).
    */
-  /** The coding session's repo memory folder now, or undefined. */
   #memoryDir(): string | undefined {
     const d = this.#o.repoMemoryDir;
     return typeof d === "function" ? d() : d;
   }
 
+  /**
+   * The target of a `Write` or `Edit` that names a path inside the coding session's repo memory folder (as
+   * named, after `..` is resolved), or undefined. Such a write skips only the classifier, whose floor covers
+   * FUSHI's home where that folder lives; `#memoryWrite` checks it like any other write.
+   */
   #repoMemoryWrite(tool: string, input: Record<string, unknown>): string | undefined {
     const dir = this.#memoryDir();
     if (!dir || (tool !== "Write" && tool !== "Edit")) return undefined;

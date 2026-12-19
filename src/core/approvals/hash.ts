@@ -25,7 +25,13 @@ export interface MemoryWriteAction {
    * its removal) and the sha256 of the shared folder's version the card was made against (`""`: none). The
    * card shows `diff` (their text, whole); approved, fushid writes exactly these, as normal memory.
    */
-  held?: Array<{ file: string; op: "create" | "update" | "forget"; text: string; base: string }>;
+  held?: Array<{
+    file: string;
+    op: "create" | "update" | "forget";
+    text: string;
+    base: string;
+    stale?: boolean;
+  }>;
 }
 
 export const memoryWriteAction = (a: Omit<MemoryWriteAction, "kind">): MemoryWriteAction => ({

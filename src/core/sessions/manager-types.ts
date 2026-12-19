@@ -859,6 +859,8 @@ export interface CodingHooks {
     sessionId: string,
     a: { title: string; description: string; draft?: boolean; tip?: string },
     signal: AbortSignal,
+    /** The owner's approval of this call, when a card released it (the starter checks it in the record). */
+    approvalId?: string,
   ): Promise<PublishResult>;
   /**
    * `update_mr`: the code-host pack's `change_update` on the MR recorded for this session's own worktree,
@@ -868,6 +870,8 @@ export interface CodingHooks {
     sessionId: string,
     a: { title?: string; description?: string; draft?: boolean; tip?: string },
     signal: AbortSignal,
+    /** The owner's approval of this call, when a card released it (the starter checks it in the record). */
+    approvalId?: string,
   ): Promise<PublishResult>;
   /**
    * `push_branch`: fushid pushes the session's own branch from its tree (its sandbox can't reach the code
