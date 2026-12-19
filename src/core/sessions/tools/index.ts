@@ -40,6 +40,7 @@ export const CHAT_TOOLS: readonly ChatTool[] = [
   asks.brief,
   coding.draftMr,
   coding.pushBranch,
+  coding.updateMr,
   coding.requestSetup,
   topics.topicRead,
   topics.topicAdd,

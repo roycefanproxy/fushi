@@ -1,20 +1,51 @@
-// Coding sessions' tools (T12): fushid pushes the session's branch, opens its draft MR, and asks the owner
-// to run the repo's setup again; the sandbox reaches none of it.
+// Coding sessions' tools (T12): fushid pushes the session's branch, opens its MR (a draft or ready for
+// review), changes that MR's title, description or draft state, and asks the owner to run the repo's setup
+// again; the sandbox reaches none of it.
 import { z } from "zod";
 import { defineTool } from "./define.ts";
 import { text } from "./shared.ts";
+
+const TITLE = z.string().min(1).max(120);
+const DESCRIPTION = z.string().min(1).max(8000);
 
 export const draftMr = defineTool({
   name: "draft_mr",
   uses: (o) => o.draftMr,
   description:
-    "Open the draft merge request for your branch once it is pushed: fushid fills the repo, your branch and the target branch, and opens it as a draft through the code host's tool. Give only the title and the description.",
+    "Open the merge request for your branch once it is pushed: fushid fills the repo, your branch and the target branch, and opens it through the code host's tool, as a draft unless you give `draft: false` (ready for review). Give the title and the description. Change it later with update_mr.",
   shape: {
-    title: z.string().min(1).max(120).describe("The MR title, e.g. `fix: retry once on timeout`."),
-    description: z.string().min(1).max(8000).describe("What changed, why, and the tests that pass."),
+    title: TITLE.describe("The MR title, e.g. `fix: retry once on timeout`."),
+    description: DESCRIPTION.describe("What changed, why, and the tests that pass."),
+    draft: z
+      .boolean()
+      .optional()
+      .describe("false opens it ready for review; true or left out opens a draft."),
   },
   handler: async (args, draftMr) => {
-    const r = await draftMr(args);
+    const r = await draftMr(args as { title: string; description: string; draft?: boolean });
+    return text(r.text, !r.ok);
+  },
+});
+
+export const updateMr = defineTool({
+  name: "update_mr",
+  uses: (o) => o.updateMr,
+  description:
+    "Change your open merge request (the one draft_mr opened for your branch; fushid fills it in, you can't name another): its title, its description, or draft ↔ ready for review. Give at least one; the rest stays as it is. New commits reach it with push_branch, not this.",
+  shape: {
+    title: TITLE.optional().describe("The new title."),
+    description: DESCRIPTION.optional().describe("The new description, in full (it replaces the old one)."),
+    draft: z.boolean().optional().describe("false marks it ready for review; true marks it a draft again."),
+  },
+  handler: async (args, updateMr) => {
+    if (args.title === undefined && args.description === undefined && args.draft === undefined)
+      return text("update_mr needs at least one of a title, a description or draft.", true);
+    // Only these fields: the MR is the one fushid recorded, so nothing else the call carries goes on.
+    const r = await updateMr({
+      ...(args.title !== undefined ? { title: args.title } : {}),
+      ...(args.description !== undefined ? { description: args.description } : {}),
+      ...(args.draft !== undefined ? { draft: args.draft } : {}),
+    });
     return text(r.text, !r.ok);
   },
 });

@@ -39,7 +39,7 @@ A session's **profile** fixes its tools, sandbox, memory and network for its who
 | **owner** | the owner's DM | a shell and file tools in a sandbox, the web, memory, people notes, knowledge, topics, the pack tools that list `owner`, and the owner's skills |
 | **owner, tainted** | the owner's DM, once the session read outside content | the same profile narrowed: no network, no `WebFetch` or `WebSearch` (it uses the researcher instead), folder grants paused, FUSHI's basic environment only, and no way to post out. You send its text on yourself with `/fushi send` |
 | **group** | an allowlisted group | no shell, file or web tools; only typed tools that list `group`, the chat's own history, its topic's group-safe entries, and knowledge its audience may see |
-| **coding** | a coding session in the owner's DM, started by an approved brief | its own coding tree of FUSHI's clone of the repo, a sandbox that reads only its own places (unless the repo sets `readsHome`), `push_branch` and `draft_mr`; no chat history, people, knowledge or memory beyond the repo's own |
+| **coding** | a coding session in the owner's DM, started by an approved brief | its own coding tree of FUSHI's clone of the repo, a sandbox that reads only its own places (unless the repo sets `readsHome`), `push_branch`, `draft_mr` (a draft or ready) and `update_mr`; no chat history, people, knowledge or memory beyond the repo's own |
 
 A job run takes its destination's profile. Why each profile is shaped this way is the Rule of Two ([safeguards](m0/walkthroughs/safeguards.md#2-the-rule-of-two)). Coding sessions are in the [coding walkthrough](m0/walkthroughs/coding.md); FUSHI's own repo clones in [repo clones](m0/walkthroughs/repo-clones.md).
 

@@ -16,7 +16,7 @@
 //      expiry, stop or kill blocks it;
 //   4. anything else is allowed, and remembered by tool-use ID with its input's hash.
 // Before 2, a publish call (the `publish` hook, given only to a coding session whose reads aren't restricted,
-// safeguards §2.3: its `push_branch` and `draft_mr`) becomes an approval: the input fushid pinned is recorded
+// safeguards §2.3: its `push_branch`, `draft_mr` and `update_mr`) becomes an approval: the input fushid pinned is recorded
 // with the card's text (`ToolCallAction.publish`), and on approval exactly that input runs. Under the Rule of
 // Two no other outflow has a card (`refuse` closes a tainted owner session's). A job run's publish is denied
 // (it asks the owner nothing). A coding session's repo-memory write skips only
@@ -162,8 +162,8 @@ export interface GuardOptions {
    */
   refuse?(tool: string, input: Record<string, unknown>): string | undefined | Promise<string | undefined>;
   /**
-   * Publishing (safeguards §2.3: a coding session whose reads aren't restricted, its `push_branch` and
-   * `draft_mr`): for such a tool, the input to record (pinned by fushid) and the card's text, or why the call
+   * Publishing (safeguards §2.3: a coding session whose reads aren't restricted, its `push_branch`,
+   * `draft_mr` and `update_mr`): for such a tool, the input to record (pinned by fushid) and the card's text, or why the call
    * is refused without a card; undefined for any other tool.
    */
   publish?(

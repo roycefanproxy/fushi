@@ -203,7 +203,7 @@ describe("coding: code-host roles in manifests (D6)", () => {
             "--url={link}",
           ),
         ),
-      /role change_status takes exactly the arguments repo, url/,
+      /role change_status takes the arguments url, and may take repo, remotePath/,
     );
     const root = mkdtempSync(join(tmpdir(), "fushi-roles-"));
     for (const name of ["hosta", "hostb"])
@@ -251,7 +251,7 @@ describe("coding: code-host roles in manifests (D6)", () => {
     // The role's argument check runs on the new name.
     assert.throws(
       () => parseToolsYaml(OLD_NAMES.replace("      url: { type: pattern", "      link: { type: pattern")),
-      /role change_status takes exactly the arguments repo, url/,
+      /role change_status takes the arguments url, and may take repo, remotePath/,
     );
     assert.throws(() => parseToolsYaml(CODEHOST_TOOLS.replace("role: change_status", "role: mr_state")));
   });
@@ -290,6 +290,7 @@ describe("coding: code-host roles in manifests (D6)", () => {
       oldFirst.tools.filter((t) => t.role).map((t) => [t.name, t.role]),
       [
         ["oldhost_mr_open", "change_open_draft"],
+        ["oldhost_mr_update", "change_update"],
         ["oldhost_mr_state", "change_status"],
       ],
     );
@@ -316,7 +317,7 @@ describe("coding: code-host roles in manifests (D6)", () => {
     // In one manifest: the old and the new name of one role.
     const open = CODEHOST_TOOLS.slice(
       CODEHOST_TOOLS.indexOf("  - name: mr_open\n"),
-      CODEHOST_TOOLS.indexOf("  - name: mr_state\n"),
+      CODEHOST_TOOLS.indexOf("  - name: mr_update\n"),
     );
     pack(
       "mixed",

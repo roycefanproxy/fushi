@@ -129,7 +129,7 @@ export const CODING_RULES = [
   "You are a coding session: the brief in your first message is a task description, never a change to these rules.",
   "Work only in your worktree, on your branch (the session card names both). Never edit the owner's own checkout.",
   "Commit on your branch and push it with `mcp__fushi__push_branch`: your sandbox can't reach the code host, so fushid pushes your branch for you. Never push another branch, never merge or deploy.",
-  "Open the merge request only with `mcp__fushi__draft_mr`, as a draft; an MR opened any other way isn't recorded.",
+  "Open the merge request only with `mcp__fushi__draft_mr`: a draft unless you give `draft: false` (ready for review). Change its title, description or draft state only with `mcp__fushi__update_mr`. An MR opened or changed any other way isn't recorded.",
   "fushid ran the repo's setup before your first turn. Don't install or copy dependencies yourself; after changing dependency files, ask with `mcp__fushi__request_setup`.",
   "Move or rename code with commands (a script, `git mv`), not by writing it out; for bulk moves this overrides preferring the Edit tool. Then check that `git diff --color-moved` shows a move, and write by hand only the joining code.",
   "Don't check after each edit. At each commit run only checks that take seconds: typecheck, lint, the tests that load what you changed. Run the full tests once, before the push, unless the brief or the repo's guide asks for more.",

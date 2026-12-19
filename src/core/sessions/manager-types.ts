@@ -838,10 +838,22 @@ export interface Live {
 
 /** What the session manager asks of the coding side (T12, src/core/workspace/starter.ts). */
 export interface CodingHooks {
-  /** `draft_mr`: the code-host pack's `change_open_draft` for this session's own branch. */
+  /**
+   * `draft_mr`: the code-host pack's `change_open_draft` for this session's own branch, a draft unless
+   * `draft` is false.
+   */
   draftMr(
     sessionId: string,
-    a: { title: string; description: string },
+    a: { title: string; description: string; draft?: boolean },
+    signal: AbortSignal,
+  ): Promise<{ ok: boolean; text: string }>;
+  /**
+   * `update_mr`: the code-host pack's `change_update` on the MR recorded for this session's own worktree,
+   * changing only the fields given. Optional: without it the tool isn't offered.
+   */
+  updateMr?(
+    sessionId: string,
+    a: { title?: string; description?: string; draft?: boolean },
     signal: AbortSignal,
   ): Promise<{ ok: boolean; text: string }>;
   /**
@@ -861,7 +873,15 @@ export interface CodingHooks {
    * Before `draft_mr`'s card (safeguards §2.3): what the call says when it would open no MR, so no card is
    * made; undefined when it would. Optional: without it every call gets its card.
    */
-  draftCheck?(sessionId: string): Promise<string | undefined>;
+  draftCheck?(sessionId: string, a?: { draft?: boolean }): Promise<string | undefined>;
+  /**
+   * Before `update_mr`'s card (safeguards §2.3): what the call says when it would change nothing (no open
+   * MR, nothing to change, no update tool), so no card is made; undefined when it would run.
+   */
+  updateCheck?(
+    sessionId: string,
+    a: { title?: string; description?: string; draft?: boolean },
+  ): Promise<string | undefined>;
   /** `request_setup`: a [Run setup] card for the owner. Optional: without it the tool isn't offered. */
   requestSetup?(sessionId: string): Promise<{ ok: boolean; text: string }>;
   /** A coding session closed, by any path (`/fushi coding close`, Kill, an episode close): its cleanup. */
