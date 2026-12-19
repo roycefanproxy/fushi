@@ -107,6 +107,7 @@ import {
   publishTool,
   pushHold,
   takeApproved,
+  updateMrHold,
 } from "./publish.ts";
 import { grantsPaused, outflowRefusal, restartRefusal, taintedRefusal, typedUrls } from "./ruleoftwo.ts";
 import { markCarried, markRead, ownTranscriptDir, toolMark } from "./taint.ts";
@@ -461,13 +462,25 @@ export function fushiToolsFor(
     // Safeguards §2.3: a card only for a session whose reads aren't restricted (`publishNeedsCard`).
     ...(has("draft_mr") && o.coding
       ? {
-          draftMr: (a: { title: string; description: string }) =>
+          draftMr: (a: { title: string; description: string; draft?: boolean }) =>
             !publishNeedsCard(coding) || takeApproved(live(), "draft_mr", a)
               ? (o.coding as CodingHooks).draftMr(
                   row.sessionId,
                   a,
                   live().turn?.tools.signal ?? new AbortController().signal,
                 )
+              : Promise.resolve({ ok: false, text: NOT_APPROVED }),
+        }
+      : {}),
+    ...(has("update_mr") && o.coding?.updateMr
+      ? {
+          updateMr: (a: { title?: string; description?: string; draft?: boolean }) =>
+            !publishNeedsCard(coding) || takeApproved(live(), "update_mr", a)
+              ? (o.coding?.updateMr?.(
+                  row.sessionId,
+                  a,
+                  live().turn?.tools.signal ?? new AbortController().signal,
+                ) ?? Promise.resolve({ ok: false, text: "fushid can't change this session's PR" }))
               : Promise.resolve({ ok: false, text: NOT_APPROVED }),
         }
       : {}),
@@ -904,7 +917,8 @@ export function guardFor(
       : {}),
     // Safeguards §2.3: only a coding session whose reads aren't restricted gets publish cards. Synchronous for
     // every other tool: the guard's decision stays in the same tick.
-    ...((offers(profile, "push_branch") || offers(profile, "draft_mr")) && publishNeedsCard(coding)
+    ...((offers(profile, "push_branch") || offers(profile, "draft_mr") || offers(profile, "update_mr")) &&
+    publishNeedsCard(coding)
       ? {
           publish: (tool: string, input: Record<string, unknown>) =>
             publishTool(tool) === undefined ? undefined : publishHold(o, row, coding, tool, input),
@@ -981,7 +995,10 @@ export function guardFor(
       const l = live();
       const url = (input as { url?: unknown } | undefined)?.url;
       if (!failed && tool === "WebFetch" && typeof url === "string") l.know?.([url], "fetched");
-      if (!failed && (tool === mcpName("draft_mr") || tool === mcpName("push_branch")))
+      if (
+        !failed &&
+        (tool === mcpName("draft_mr") || tool === mcpName("push_branch") || tool === mcpName("update_mr"))
+      )
         l.know?.(typedUrls(resultText(response)), "fushid");
       toolResult(build.reads, l, tool, failed, response);
     },
@@ -1068,8 +1085,20 @@ async function publishHold(
   if (p === undefined) return undefined;
   switch (p) {
     case "draft_mr": {
-      const no = await o.coding?.draftCheck?.(row.sessionId);
+      const no = await o.coding?.draftCheck?.(
+        row.sessionId,
+        typeof input.draft === "boolean" ? { draft: input.draft } : {},
+      );
       return no !== undefined ? { refused: no } : draftMrHold(input);
+    }
+    case "update_mr": {
+      if (!o.coding?.updateMr) return { refused: "fushid can't change this session's PR" };
+      const no = await o.coding.updateCheck?.(row.sessionId, {
+        ...(typeof input.title === "string" ? { title: input.title } : {}),
+        ...(typeof input.description === "string" ? { description: input.description } : {}),
+        ...(typeof input.draft === "boolean" ? { draft: input.draft } : {}),
+      });
+      return no !== undefined ? { refused: no } : updateMrHold(input);
     }
     case "push_branch": {
       if (!o.coding?.pushCard || coding?.layout !== "clone")

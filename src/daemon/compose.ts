@@ -2447,12 +2447,15 @@ function sessionsAndRouting(
     configRequests,
     packRequests,
     groupAsks: desk,
-    // T12: coding sessions' `draft_mr`, close hook, card lines, live web hosts and the repo's own settings.
+    // T12: coding sessions' `draft_mr` and `update_mr`, close hook, card lines, live web hosts and the repo's
+    // own settings.
     coding: {
       draftMr: (sessionId, a, signal) => coding.draftMr(sessionId, a, signal),
+      updateMr: (sessionId, a, signal) => coding.updateMr(sessionId, a, signal),
       pushBranch: (sessionId, signal, tip) => coding.pushBranch(sessionId, signal, tip),
       pushCard: (sessionId) => coding.pushCard(sessionId),
-      draftCheck: (sessionId) => coding.draftCheck(sessionId),
+      draftCheck: (sessionId, a) => coding.draftCheck(sessionId, a),
+      updateCheck: (sessionId, a) => coding.updateCheck(sessionId, a),
       requestSetup: (sessionId) => coding.requestSetup(sessionId),
       closed: (sessionId, by) => coding.closed(sessionId, by),
       cardLines: (sessionId) => coding.cardLines(sessionId),

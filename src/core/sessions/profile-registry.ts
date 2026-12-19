@@ -462,16 +462,18 @@ const CODING: ProfileDef = {
   tools: {
     builtin: OWNER_BUILTINS.filter((t) => t !== "WebSearch"),
     // Coding sessions (T12) write progress to their topic (they never read it), push their branch with
-    // `push_branch` (fushid pushes from the tree: the sandbox can't reach the code host) and open their
-    // draft MR with `draft_mr` (fushid runs the code-host pack's `change_open_draft` tool, D6);
-    // `request_setup` asks the owner to run the repo's setup again (a card bound to the dependency files
-    // the session changed).
+    // `push_branch` (fushid pushes from the tree: the sandbox can't reach the code host), open their MR
+    // with `draft_mr` (fushid runs the code-host pack's `change_open_draft` tool, D6; a draft, or ready for
+    // review when the session asks, owner decision 2026-12-19) and change it with `update_mr` (its
+    // `change_update` tool, on the session's own recorded MR only); `request_setup` asks the owner to run
+    // the repo's setup again (a card bound to the dependency files the session changed).
     fushi: [
       "reply",
       "session_note",
       "topic_add",
       "push_branch",
       "draft_mr",
+      "update_mr",
       "request_setup",
       // 2026-11-18: its own repo and tree, live; a fetch of its repo's clone.
       "workspace",
@@ -510,8 +512,9 @@ const CODING: ProfileDef = {
   replies: "progress",
   ruleOfTwo: {
     without: "privateData",
-    // Safeguards §2.3: its branch and its draft MR (a card each where its reads aren't restricted).
-    outflows: ["push_branch", "draft_mr"],
+    // Safeguards §2.3: its branch, its MR and the MR's changes (a card each where its reads aren't
+    // restricted).
+    outflows: ["push_branch", "draft_mr", "update_mr"],
   },
   // Safeguards §5 offers the researcher to group and owner sessions; a coding session has its doc hosts.
   research: "none",

@@ -90,9 +90,24 @@ export interface FushiToolsOptions {
   brief?(args: unknown): AskResult;
   /**
    * `draft_mr` (coding sessions, T12): fushid fills the repo, the session's own branch and the target, runs
-   * the code-host pack's `change_open_draft` tool, and records the MR only when its answer says draft.
+   * the code-host pack's `change_open_draft` tool (a draft unless `draft` is false, owner decision
+   * 2026-12-19), and records the MR only when its answer says the draft state asked for.
    */
-  draftMr?(args: { title: string; description: string }): Promise<{ ok: boolean; text: string }>;
+  draftMr?(args: {
+    title: string;
+    description: string;
+    draft?: boolean;
+  }): Promise<{ ok: boolean; text: string }>;
+  /**
+   * `update_mr` (coding sessions): fushid fills the repo and the MR recorded for the session's own worktree,
+   * runs the code-host pack's `change_update` tool with the fields given (title, description, draft), and
+   * records the draft state the answer says.
+   */
+  updateMr?(args: {
+    title?: string;
+    description?: string;
+    draft?: boolean;
+  }): Promise<{ ok: boolean; text: string }>;
   /**
    * `push_branch` (clone-layout coding sessions): fushid pushes the session's own branch from its tree to the
    * code host, outside the sandbox; no force, no other branch. `tip` is the commit a card pinned, when the

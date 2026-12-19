@@ -7,7 +7,9 @@
 //     per-session clone borrowing from FUSHI's clone (Trees, Q1); posts the header in the owner's DM, opens episode `origin: coding`
 //     rooted at it (linked to the brief's topic when it names one) and starts the session with exactly
 //     the rendered brief as its first turn;
-//   - runs `draft_mr` through the code-host pack's `change_open_draft` tool and watches the MR with
+//   - runs `draft_mr` through the code-host pack's `change_open_draft` tool (a draft, or ready for review when
+//     the session asks: owner decision 2026-12-19), `update_mr` through its `change_update` tool (the title,
+//     the description, draft or ready, of the session's own recorded MR only), and watches the MR with
 //     `change_status` (Q10); a merged or closed MR writes the topic's group-safe note, closes the session
 //     and removes the worktree when it is clean and pushed (else a card);
 //   - pauses coding work below the disk floor and resumes it above the resume mark (Q3);
@@ -59,7 +61,7 @@ import type { ComposedTurn } from "../sessions/prompt.ts";
 import { appendEntry, finalTopic } from "../topics/store.ts";
 import { Serial } from "../util/serial.ts";
 import { type Clones, keepRef, ago as since } from "./clones.ts";
-import type { CodeHost } from "./codehost.ts";
+import { type CodeHost, remotePathOf } from "./codehost.ts";
 import { type DiskGuard, gib } from "./disk.ts";
 import { within } from "./repos.ts";
 import {
@@ -1002,22 +1004,31 @@ export class CodingDesk implements CodingStarter {
 
   // ---- The session's tools and hooks ----
 
-  /** `draft_mr` of a coding session: the pack's `change_open_draft`, recorded only when it says draft. */
-  draftMr(sessionId: string, a: { title: string; description: string }, signal: AbortSignal) {
+  /**
+   * `draft_mr` of a coding session: the pack's `change_open_draft`, a draft unless the session asks for a
+   * ready PR (owner decision 2026-12-19), recorded only when the answer says the state it asked for.
+   */
+  draftMr(
+    sessionId: string,
+    a: { title: string; description: string; draft?: boolean },
+    signal: AbortSignal,
+  ) {
     return this.#serial.run(() => this.#draftMr(sessionId, a, signal));
   }
 
   /**
    * Before `draft_mr`'s card (safeguards §2.3, a repo marked `readsHome`): what the call says when it would open no MR (no worktree, the
-   * MR already open, a reproduce brief, no MR tool: the owner is told to open it), so no card asks for
-   * nothing; undefined when it would open one.
+   * MR already open, a reproduce brief, no MR tool: the owner is told to open it; a ready PR from a tool
+   * that opens drafts only), so no card asks for nothing; undefined when it would open one.
    */
-  draftCheck(sessionId: string): Promise<string | undefined> {
+  draftCheck(sessionId: string, a?: { draft?: boolean }): Promise<string | undefined> {
     return this.#serial.run(async () => {
       const row = worktreeOfSession(this.#o.db, sessionId);
       if (!row || !this.#o.repos.get(row.repoId)) return "this session has no recorded worktree";
-      if (row.mrState === "opened" && row.mrUrl) return `The draft PR is already open: ${row.mrUrl}`;
-      if (this.#brief(row.briefId)?.goal === "reproduce" || !this.#o.host.tool("change_open_draft"))
+      if (row.mrState === "opened" && row.mrUrl) return alreadyOpen(row.mrUrl);
+      const tool = this.#o.host.tool("change_open_draft");
+      if (a?.draft === false && tool && !Object.hasOwn(tool.args, "draft")) return draftsOnly();
+      if (this.#brief(row.briefId)?.goal === "reproduce" || !tool)
         return (await this.#draftMr(sessionId, { title: "", description: "" }, new AbortController().signal))
           .text;
       return undefined;
@@ -1026,15 +1037,15 @@ export class CodingDesk implements CodingStarter {
 
   async #draftMr(
     sessionId: string,
-    a: { title: string; description: string },
+    a: { title: string; description: string; draft?: boolean },
     signal: AbortSignal,
   ): Promise<{ ok: boolean; text: string }> {
     const row = worktreeOfSession(this.#o.db, sessionId);
     const repo = row ? this.#o.repos.get(row.repoId) : undefined;
     if (!row || !repo) return { ok: false, text: "this session has no recorded worktree" };
-    if (row.mrState === "opened" && row.mrUrl)
-      return { ok: true, text: `The draft PR is already open: ${row.mrUrl}` };
+    if (row.mrState === "opened" && row.mrUrl) return { ok: true, text: alreadyOpen(row.mrUrl) };
     const refs = { worktreeId: row.worktreeId, sessionId };
+    const draft = a.draft ?? true;
     // Reproducing a bug changes no code: a `reproduce` brief ends with a report, never an MR.
     if (this.#brief(row.briefId)?.goal === "reproduce") {
       this.#audit("mr.refused", "reproduce", refs);
@@ -1048,30 +1059,37 @@ export class CodingDesk implements CodingStarter {
       this.#audit("mr.no_tool", "none", refs);
       const n = this.#number(row.worktreeId);
       await this.#o.dmLine(
-        `This session pushed \`${row.branch}\`; no PR tool is installed, so open the draft PR yourself and send me its link with \`/fushi coding mr ${n} <url>\`.`,
+        `This session pushed \`${row.branch}\`; no PR tool is installed, so open the ${draft ? "draft " : ""}PR yourself and send me its link with \`/fushi coding mr ${n} <url>\`.`,
         root,
       );
       return { ok: false, text: "No PR tool is installed: the branch is pushed; tell the owner." };
     }
     const tip = await this.#tip(row, repo);
-    const r = await this.#o.host.openDraft(
+    const r = await this.#o.host.open(
       {
         repo: repo.id,
+        remotePath: remotePathOf(repo.remote),
         branch: row.branch,
         target: repo.defaultBranch,
         title: a.title,
         description: a.description,
+        draft,
       },
       { sessionId, signal },
     );
     if (!r.ok) {
       this.#audit("mr.refused", r.kind, { ...refs, ...(r.url ? { url: r.url } : {}) }, r.reason);
+      if (r.kind === "unsupported")
+        return {
+          ok: false,
+          text: draft ? `The PR wasn't opened: ${r.reason}; tell the owner.` : draftsOnly(),
+        };
       if (r.kind === "refused")
         await this.#o.dmLine(
-          `The PR tool's answer isn't a draft PR (${r.reason}), so I didn't record it${r.url ? `: check ${r.url} on the code host` : ""}.`,
+          `The PR tool's answer isn't the ${draft ? "draft" : "ready"} PR asked for (${r.reason}), so I didn't record it${r.url ? `: check ${r.url} on the code host` : ""}.`,
           root,
         );
-      return { ok: false, text: `The draft PR wasn't recorded: ${r.reason}.` };
+      return { ok: false, text: `The PR wasn't recorded: ${r.reason}.` };
     }
     if (!tip || !(r.value.sha === tip || tip.startsWith(r.value.sha))) {
       this.#audit("mr.refused", "tip", { ...refs, url: r.value.url }, "the PR's tip isn't the branch's");
@@ -1086,16 +1104,114 @@ export class CodingDesk implements CodingStarter {
       mrId: r.value.id ?? null,
       mrState: "opened",
       mrSha: r.value.sha,
+      mrDraft: r.value.draft,
       mrCheckedAt: now,
       lastActivityAt: now,
     });
-    this.#audit("mr.opened", "opened", { ...refs, url: r.value.url });
-    await this.#o.dmLine(`Draft PR opened: ${r.value.url} (${row.branch} → ${repo.defaultBranch}).`, root);
+    this.#audit("mr.opened", r.value.draft ? "draft" : "ready", { ...refs, url: r.value.url });
+    const opened = `PR opened (${r.value.draft ? "draft" : "ready for review"})`;
+    await this.#o.dmLine(`${opened}: ${r.value.url} (${row.branch} → ${repo.defaultBranch}).`, root);
     this.#topicNote(sessionId, `Fix PR opened: ${r.value.url}`, r.value.url);
     return {
       ok: true,
-      text: `Draft PR opened: ${r.value.url}. fushid watches it; tell the owner in your reply.`,
+      text: `${opened}: ${r.value.url}. fushid watches it; tell the owner in your reply.`,
     };
+  }
+
+  /**
+   * `update_mr` of a coding session: the pack's `change_update` on the MR recorded for its own worktree
+   * (never one the session names), changing only the fields given: the title, the description, draft or
+   * ready (owner decision 2026-12-19). New commits reach the MR with `push_branch`.
+   */
+  updateMr(
+    sessionId: string,
+    a: { title?: string; description?: string; draft?: boolean },
+    signal: AbortSignal,
+  ): Promise<{ ok: boolean; text: string }> {
+    return this.#serial.run(() => this.#updateMr(sessionId, a, signal));
+  }
+
+  /**
+   * Before `update_mr`'s card (safeguards §2.3): what the call says when it would change nothing (no
+   * worktree, no open MR, nothing to change, no update tool), so no card asks for nothing; undefined when it
+   * would run.
+   */
+  updateCheck(
+    sessionId: string,
+    a: { title?: string; description?: string; draft?: boolean },
+  ): Promise<string | undefined> {
+    return this.#serial.run(async () => this.#updateRefusal(sessionId, a)?.text);
+  }
+
+  #updateRefusal(
+    sessionId: string,
+    a: { title?: string; description?: string; draft?: boolean },
+  ): { text: string; audit?: string } | undefined {
+    const row = worktreeOfSession(this.#o.db, sessionId);
+    if (!row || !this.#o.repos.get(row.repoId)) return { text: "this session has no recorded worktree" };
+    if (!row.mrUrl) return { text: "This session has no PR yet: open it with draft_mr first." };
+    if (row.mrState !== "opened")
+      return { text: `This session's PR (${row.mrUrl}) is ${row.mrState}: it can't be changed.` };
+    if (changed(a).length === 0)
+      return { text: "update_mr needs at least one of a title, a description or draft." };
+    if (!this.#o.host.tool("change_update"))
+      return {
+        text: `No PR update tool is installed, so fushid can't change ${row.mrUrl}: tell the owner in your reply what to change (they change it on the code host).`,
+        audit: "none",
+      };
+    return undefined;
+  }
+
+  async #updateMr(
+    sessionId: string,
+    a: { title?: string; description?: string; draft?: boolean },
+    signal: AbortSignal,
+  ): Promise<{ ok: boolean; text: string }> {
+    const no = this.#updateRefusal(sessionId, a);
+    const row = worktreeOfSession(this.#o.db, sessionId);
+    const repo = row ? this.#o.repos.get(row.repoId) : undefined;
+    if (no || !row?.mrUrl || !repo) {
+      if (no?.audit && row) this.#audit("mr.no_tool", "update", { worktreeId: row.worktreeId, sessionId });
+      return { ok: false, text: no?.text ?? "this session has no recorded worktree" };
+    }
+    const url = row.mrUrl;
+    const refs = { worktreeId: row.worktreeId, sessionId, url };
+    const what = changed(a).join(", ");
+    const root = this.#root(sessionId);
+    const r = await this.#o.host.update(
+      {
+        repo: repo.id,
+        remotePath: remotePathOf(repo.remote),
+        url,
+        ...(row.mrId !== undefined ? { id: row.mrId } : {}),
+        ...(a.title !== undefined ? { title: a.title } : {}),
+        ...(a.description !== undefined ? { description: a.description } : {}),
+        ...(a.draft !== undefined ? { draft: a.draft } : {}),
+      },
+      { sessionId, signal },
+    );
+    if (!r.ok) {
+      this.#audit("mr.update_refused", r.kind, refs, r.reason);
+      if (r.kind === "refused")
+        await this.#o.dmLine(
+          `The PR tool's answer to this session's change of ${url} (${what}) isn't what was asked (${r.reason}), so I didn't record it: check it on the code host.`,
+          root,
+        );
+      return {
+        ok: false,
+        text: `The PR ${r.kind === "refused" ? "change wasn't recorded" : "wasn't changed"}: ${r.reason}.`,
+      };
+    }
+    updateWorktree(this.#o.db, row.worktreeId, {
+      ...(r.value.draft !== undefined ? { mrDraft: r.value.draft } : {}),
+      ...(r.value.sha !== undefined ? { mrSha: r.value.sha } : {}),
+      lastActivityAt: this.#now().toISOString(),
+    });
+    this.#audit("mr.updated", what, refs);
+    const now =
+      r.value.draft === undefined ? "" : `; it is ${r.value.draft ? "a draft" : "ready for review"}`;
+    await this.#o.dmLine(`PR updated (${what}): ${url}${now}.`, root);
+    return { ok: true, text: `PR updated (${what}): ${url}${now}. Tell the owner in your reply.` };
   }
 
   /**
@@ -1271,7 +1387,9 @@ export class CodingDesk implements CodingStarter {
     if (!row) return [];
     const lines = [`Base commit: ${row.baseCommit ?? row.base}`];
     lines.push(
-      row.mrUrl ? `PR: ${row.mrUrl} (${row.mrState ?? "opened"})` : "PR: none yet (open it with draft_mr)",
+      row.mrUrl
+        ? `PR: ${row.mrUrl} (${row.mrState ?? "opened"}${(row.mrState ?? "opened") === "opened" && row.mrDraft !== undefined ? (row.mrDraft ? ", draft" : ", ready for review") : ""})`
+        : "PR: none yet (open it with draft_mr)",
     );
     return lines;
   }
@@ -1428,7 +1546,7 @@ export class CodingDesk implements CodingStarter {
     const repo = this.#o.repos.get(row.repoId);
     if (!repo || !row.mrUrl || !row.sessionId) return;
     const r = await this.#o.host.status(
-      { repo: repo.id, url: row.mrUrl },
+      { repo: repo.id, remotePath: remotePathOf(repo.remote), url: row.mrUrl },
       { sessionId: row.sessionId, signal: new AbortController().signal },
     );
     const at = this.#now().toISOString();
@@ -1440,6 +1558,7 @@ export class CodingDesk implements CodingStarter {
     const after = updateWorktree(this.#o.db, row.worktreeId, {
       mrCheckedAt: at,
       ...(r.value.sha ? { mrSha: r.value.sha } : {}),
+      ...(r.value.draft !== undefined ? { mrDraft: r.value.draft } : {}),
       ...(r.value.state !== "opened" ? { mrState: r.value.state } : {}),
     });
     if (r.value.state === "opened") return;
@@ -2069,3 +2188,20 @@ const codeLine = (l: string): string => `\`${l.replace(/`/g, "'").slice(0, 200)}
 
 const secs = (ms: number): string =>
   ms < 60_000 ? `${Math.max(1, Math.round(ms / 1000))} s` : `${Math.round(ms / 60_000)} min`;
+
+/** What `draft_mr` says when the session's PR is already open. */
+const alreadyOpen = (url: string): string =>
+  `The PR is already open: ${url}. Change its title, description or draft state with update_mr; new commits reach it with push_branch.`;
+
+/** What `draft_mr` says for a ready PR when the installed PR tool opens drafts only. */
+const draftsOnly = (): string =>
+  "The PR wasn't opened: the installed PR tool opens drafts only. Call draft_mr again without `draft: false` to open a draft, and tell the owner.";
+
+/** The fields an `update_mr` call changes, in words. */
+function changed(a: { title?: string; description?: string; draft?: boolean }): string[] {
+  return [
+    ...(a.title !== undefined ? ["title"] : []),
+    ...(a.description !== undefined ? ["description"] : []),
+    ...(a.draft !== undefined ? [a.draft ? "back to draft" : "ready for review"] : []),
+  ];
+}

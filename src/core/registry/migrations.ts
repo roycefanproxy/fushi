@@ -2015,6 +2015,14 @@ const v38 = `
 ALTER TABLE sessions ADD COLUMN fushi_version TEXT;
 `;
 
+// Migration 39 (owner decision 2026-12-19, walkthrough coding.md §2.4): a coding session's MR is a draft or
+// ready for review, as it asked when it opened it, as it changed it since (`update_mr`), and as the MR watch
+// last read it: 1 a draft, 0 ready, NULL not known (an MR recorded before the column, or by hand). Additive:
+// a nullable column an older release never reads.
+const v39 = `
+ALTER TABLE worktrees ADD COLUMN mr_draft INTEGER CHECK (mr_draft IS NULL OR mr_draft IN (0, 1));
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, sql: v1 },
   { version: 2, sql: v2 },
@@ -2080,4 +2088,5 @@ export const MIGRATIONS: readonly Migration[] = [
   },
   { version: 37, sql: v37, kind: "expand", name: "the links a conversation knows" },
   { version: 38, sql: v38, kind: "expand", name: "the release a session last ran on" },
+  { version: 39, sql: v39, kind: "expand", name: "a coding session's MR is a draft or ready" },
 ];
