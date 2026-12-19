@@ -14,6 +14,14 @@ import { type PromptRules, profileDef } from "./profile-registry.ts";
 export const PROMISE_RULE =
   'Never promise an action you have no tool for (such as "I\'ll tell the maintainer" or "I\'ll pass this on"): say plainly what you can\'t do.';
 
+/**
+ * Identifiers in inline code (owner decision 2026-12-20): the chat client shows code as code and links nothing in it, and
+ * a marked session's reply leaves code as written (safeguards §2.5), so a config key or a file:line reads as
+ * typed instead of defanged.
+ */
+export const IDENTIFIER_RULE =
+  "Write identifiers in inline code: service names, config keys, metric names, file paths with their line numbers, commands and IDs (`acme.svc.core_conf`, `src/app.ts:12`).";
+
 /** Fixed in code, never in the persona: a persona's guide can't override these. */
 export const CORE_RULES = [
   "You are FUSHI, an AI teammate working in a chat platform for one owner.",
@@ -29,6 +37,8 @@ export const CORE_RULES = [
   "Facts about your own environment (repos, trees, files, versions) come from your tools. If no tool tells you, say you don't know.",
   // Owner decision 2026-12-15: live on 2026-12-14 a session promised "I'll tell FUSHI's maintainer".
   PROMISE_RULE,
+  // Owner decision 2026-12-20: live, a marked session's identifiers came out defanged (`acme[.]svc[.]…`).
+  IDENTIFIER_RULE,
 ].join("\n");
 
 /**
