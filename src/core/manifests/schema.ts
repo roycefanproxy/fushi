@@ -1045,6 +1045,12 @@ export type ToolsFile = z.infer<typeof ToolsFile>;
 /** A program as a tool's `command[0]` names it: a bare name, or an absolute path. */
 const PROGRAM_KEY = /^(?:[A-Za-z0-9_][A-Za-z0-9._+-]{0,127}|\/[^{}\s"\\]{1,499})$/;
 
+/** `programs.<program>.env`: at most this many variables, each value this long, all of them this long. */
+export const PROGRAM_ENV_MAX = 16;
+export const PROGRAM_ENV_VALUE_MAX = 8192;
+export const PROGRAM_ENV_TOTAL_MAX = 16_384;
+const PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
+
 /**
  * How fushid reads the version of a program the pack's tools run (owner decision 2026-12-01, CLI version
  * drift): the arguments of its version probe (default `--version`), how its output is read, and the
@@ -1130,6 +1136,16 @@ export const ProgramSpec = z
           });
       })
       .optional(),
+    /**
+     * The owner's classification of `env`'s names (owner decision 2026-12-19, clean writers step 1): `editable`
+     * values are shown to an owner session reading a tool's definition, and a session's pack change may set
+     * one, whole, as a string; `visible` values are shown, never changed from a chat; `secret` values are
+     * hidden. A name no list names is read as `secret`. Each name goes in one list at most, and only a name
+     * `env` sets.
+     */
+    editable: envNameList("editable").optional(),
+    visible: envNameList("visible").optional(),
+    secret: envNameList("secret").optional(),
   })
   .strict()
   .refine(
@@ -1139,14 +1155,57 @@ export const ProgramSpec = z
       p.expect !== undefined ||
       (p.env !== undefined && Object.keys(p.env).length > 0),
     "set at least one of versionArgs, versionPattern, expect, env",
-  );
+  )
+  .superRefine((p, ctx) => {
+    const env = p.env ?? {};
+    const seen = new Map<string, EnvClass>();
+    for (const c of ENV_CLASSES)
+      for (const [i, name] of (p[c] ?? []).entries()) {
+        const had = seen.get(name);
+        if (had !== undefined)
+          ctx.addIssue({
+            code: "custom",
+            message:
+              had === c
+                ? `${name}: listed twice in ${c}`
+                : `${name}: classified twice (in ${had} and ${c}): each name goes in one list`,
+            path: [c, i],
+          });
+        else if (!Object.hasOwn(env, name))
+          ctx.addIssue({
+            code: "custom",
+            message: `${name}: in ${c}, but env sets no ${name}: a list names env's own names only`,
+            path: [c, i],
+          });
+        seen.set(name, c);
+      }
+  });
 export type ProgramSpec = z.infer<typeof ProgramSpec>;
 
-/** `programs.<program>.env`: at most this many variables, each value this long, all of them this long. */
-export const PROGRAM_ENV_MAX = 16;
-export const PROGRAM_ENV_VALUE_MAX = 8192;
-export const PROGRAM_ENV_TOTAL_MAX = 16_384;
-const PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
+/**
+ * How the owner classifies a program's fixed environment value (`ProgramSpec`'s `editable`, `visible`,
+ * `secret`): what an owner session sees of it, and whether a session's pack change may set it.
+ */
+export const ENV_CLASSES = ["editable", "visible", "secret"] as const;
+export type EnvClass = (typeof ENV_CLASSES)[number];
+
+/** One of `ProgramSpec`'s classification lists: env names, upper case. */
+function envNameList(which: EnvClass) {
+  return z
+    .array(z.string().regex(ENV_VAR, "environment variable name, upper case"))
+    .max(PROGRAM_ENV_MAX, `at most ${PROGRAM_ENV_MAX} names in ${which}`);
+}
+
+/** `env` name `name`'s class in `spec`: the list naming it, `secret` when none does. */
+export function envClassOf(spec: Pick<ProgramSpec, EnvClass> | undefined, name: string): EnvClass {
+  for (const c of ENV_CLASSES) if (spec?.[c]?.includes(name)) return c;
+  return "secret";
+}
+
+/** Each of `spec`'s `env` names with its class (`envClassOf`). */
+export function envClasses(spec: ProgramSpec | undefined): Record<string, EnvClass> {
+  return Object.fromEntries(Object.keys(spec?.env ?? {}).map((n) => [n, envClassOf(spec, n)]));
+}
 
 /**
  * Programs whose own variables are a runtime's, a package manager's, a shell's or a tool's that change how

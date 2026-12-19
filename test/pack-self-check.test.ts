@@ -240,7 +240,7 @@ describe("pack requests: a pack's self-check runs on every candidate before its 
     assert.deepEqual(w.told, []);
   });
 
-  it("fails: refused with no card; the session hears how, the owner gets its first lines, secrets hidden", async () => {
+  it("fails: refused with no card; the session hears how and its first lines, hidden; the owner gets them, redacted", async () => {
     const lines = Array.from({ length: 25 }, (_, i) => `missing allow rule: logs search${i}`);
     const r = fakeRunner({
       exitCode: 1,
@@ -251,9 +251,11 @@ describe("pack requests: a pack's self-check runs on every candidate before its 
     const w = world({ source: withCheck(), run: r.run, secrets: ["tok-live-7f3a9c2e"] });
     const p = await w.requests.plan(install);
     assert.ok(!p.ok);
-    assert.equal(
+    assert.ok(
+      p.reason.startsWith(
+        `the pack's own self-check (pack.yaml \`selfCheck\`) fails on this version: it exited 1. ${DETAIL_TO_OWNER}\n\nWhat the self-check printed (its first 20 lines, at most 2048 characters;`,
+      ),
       p.reason,
-      `the pack's own self-check (pack.yaml \`selfCheck\`) fails on this version: it exited 1. ${DETAIL_TO_OWNER}`,
     );
     assert.equal(w.told.length, 1);
     const d = w.told[0]?.detail ?? "";
@@ -263,12 +265,15 @@ describe("pack requests: a pack's self-check runs on every candidate before its 
     assert.match(d, /^missing allow rule: logs search18$/m);
     // Its first 20 lines: the label and 19 of stderr's.
     assert.doesNotMatch(d, /logs search19|checked 2 lists/);
-    // The owner's notice quotes it, fenced; the session's reason never does.
+    // The owner's notice quotes it, fenced; since 2026-12-19 the session's reason does too, the same first
+    // lines, with FUSHI's secrets written <hidden>.
     assert.match(
       refusalNotice(w.told[0] as NonNullable<(typeof w.told)[0]>),
       /```\n.*\nstderr:\nmissing allow rule: logs search0\n/s,
     );
-    assert.doesNotMatch(p.reason, /logs search/);
+    assert.match(p.reason, /\nstderr:\nmissing allow rule: logs search0\n/);
+    assert.match(p.reason, /^missing allow rule: logs search18$/m);
+    assert.doesNotMatch(p.reason, /logs search19|checked 2 lists|tok-live-7f3a9c2e/);
     assert.deepEqual(
       w.rows.map((x) => [x.kind, x.decision, x.reason, x.refs?.exitCode, x.refs?.timedOut]),
       [[SELF_CHECK_AUDIT_KIND, "failed", "exited 1", 1, false]],

@@ -22,6 +22,11 @@
 // only, risky, replay fixture. `remove_tool` deletes a tool's entry. The planner then holds the result to the
 // rules for a session-written tool (./authored.ts). A session's `change` never lowers a user-level tool's
 // class: that is the owner's own edit.
+//
+// pack.yaml's `programs.<p>.env` (owner decision 2026-12-19, clean writers step 1): a session changes only a
+// value the owner classified `editable`, set whole, as a string (`programsProblem`, on what the edit does, not
+// on the operations' paths). A `visible`, `secret` or unclassified value, a name added or removed, and the
+// classification lists themselves are the owner's, at the terminal.
 import { lstatSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -51,8 +56,9 @@ import {
   readOp,
   valueProblem,
 } from "../config/requests.ts";
-import { isPackVersion, TOOL_NAME, ToolSpec } from "../manifests/schema.ts";
+import { ENV_CLASSES, envClassOf, isPackVersion, TOOL_NAME, ToolSpec } from "../manifests/schema.ts";
 import { editScript } from "./card.ts";
+import { visibleName } from "./visible.ts";
 
 /** The files a `file` operation names; a tool's fields are named by `tool`. */
 export const PACK_CHANGE_FILES = ["pack.yaml", "policy.yaml"] as const;
@@ -276,6 +282,14 @@ export function readPackOps(raw: unknown): PackOp[] | { refused: string } {
       return {
         refused: `${which}: pack.yaml's \`${top}\` isn't changed this way${top === "version" ? " (fushid bumps the version itself)" : top === "selfCheck" ? " (the pack's own check on every version: the owner edits it)" : ""}`,
       };
+    const list = r.op.path[2];
+    if (
+      file === "pack.yaml" &&
+      top === "programs" &&
+      typeof list === "string" &&
+      (ENV_CLASSES as readonly string[]).includes(list)
+    )
+      return { refused: `${which}: ${classificationIsOwners(String(r.op.path[1]), list)}` };
     out.push({ ...r.op, file: file as PackChangeFile });
   }
   return opsTogether(out) ?? out;
@@ -488,6 +502,11 @@ export function editPack(files: ReadonlyMap<string, Buffer>, ops: readonly PackO
   const changed = [...before].filter(([f, raw]) => !isDeepStrictEqual(raw, afterOf.get(f)));
   if (changed.length === 0)
     return { ok: false, reason: "nothing to change: the pack's source already says so" };
+  // A program's fixed environment: only an editable value changes, whatever the operations' paths.
+  if (before.has("pack.yaml")) {
+    const why = programsProblem(before.get("pack.yaml"), afterOf.get("pack.yaml"));
+    if (why) return { ok: false, reason: why };
+  }
   // Effects, not only the operations' paths: everything that changed must be under a place an operation
   // named (a YAML alias shares one node between places).
   for (const [f, raw] of changed) {
@@ -555,6 +574,60 @@ export function editPack(files: ReadonlyMap<string, Buffer>, ops: readonly PackO
       bySession: bySession.has(name),
     })),
   };
+}
+
+/** Why a session doesn't change program `program`'s classification list `list`. */
+function classificationIsOwners(program: string, list: string): string {
+  return `pack.yaml's \`programs.${visibleName(program)}.${list}\` is the owner's classification of the program's settings: only the owner changes it, at the terminal`;
+}
+
+/**
+ * Why pack.yaml's edit, `before` to `after` (each the file as plain JSON), changes a program's fixed
+ * environment beyond what a session may (owner decision 2026-12-19), or undefined: a classification list
+ * changed; a name added or removed; a value changed that the owner didn't classify `editable` (as the source
+ * says before the edit), or set to anything but a string. A program's key renamed is a name removed and one
+ * added. Its other settings (`versionArgs`, `versionPattern`, `expect`) aren't this rule's.
+ */
+export function programsProblem(before: unknown, after: unknown): string | undefined {
+  const programsOf = (doc: unknown): Record<string, Record<string, unknown>> => {
+    const p = (doc as { programs?: unknown } | undefined)?.programs;
+    return typeof p === "object" && p !== null && !Array.isArray(p)
+      ? (p as Record<string, Record<string, unknown>>)
+      : {};
+  };
+  const asMap = (x: unknown): Record<string, unknown> =>
+    typeof x === "object" && x !== null && !Array.isArray(x) ? (x as Record<string, unknown>) : {};
+  const a = programsOf(before);
+  const b = programsOf(after);
+  for (const program of [...new Set([...Object.keys(a), ...Object.keys(b)])].sort()) {
+    const pa = asMap(a[program]);
+    const pb = asMap(b[program]);
+    for (const list of ENV_CLASSES)
+      if (!isDeepStrictEqual(pa[list], pb[list])) return classificationIsOwners(program, list);
+    const ea = asMap(pa.env);
+    const eb = asMap(pb.env);
+    const where = (n: string) => `\`programs.${visibleName(program)}.env.${visibleName(n)}\``;
+    for (const n of [...new Set([...Object.keys(ea), ...Object.keys(eb)])].sort()) {
+      if (isDeepStrictEqual(ea[n], eb[n])) continue;
+      if (!Object.hasOwn(ea, n))
+        return `pack.yaml's ${where(n)} would be a new setting: only the owner adds one (and classifies it), at the terminal`;
+      if (!Object.hasOwn(eb, n))
+        return `pack.yaml's ${where(n)} would go: only the owner removes a setting, at the terminal (a session sets an editable one to a new value)`;
+      const c = envClassOf(
+        {
+          editable: Array.isArray(pa.editable) ? (pa.editable as string[]) : undefined,
+          visible: Array.isArray(pa.visible) ? (pa.visible as string[]) : undefined,
+          secret: Array.isArray(pa.secret) ? (pa.secret as string[]) : undefined,
+        },
+        n,
+      );
+      if (c !== "editable")
+        return `pack.yaml's ${where(n)} is ${c === "visible" ? "`visible`" : Array.isArray(pa.secret) && (pa.secret as string[]).includes(n) ? "`secret`" : "not classified (so `secret`)"}: a session changes only a value the owner classified \`editable\`; this one, and the classification, are the owner's to change, at the terminal`;
+      if (typeof eb[n] !== "string")
+        return `pack.yaml's ${where(n)} is set whole, as a string: quote a number or a boolean ("true", "30")`;
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -814,7 +887,14 @@ export function keepLayout(original: string, r0: string, r1: string): string {
     const r0 = R0.slice(pj + 1, j);
     const r1 = R1.slice(pk + 1, k);
     if (isDeepStrictEqual(r0, r1)) out.push(...a);
-    else if (a.length !== r0.length) out.push(...r1);
+    else if (a.length !== r0.length)
+      // One value the original folds over several lines and the writer writes on one (a long policy string):
+      // only its changed part is replaced, so its folds stay and the card's diff is that part's lines.
+      out.push(
+        ...((r0.length === 1 && r1.length === 1
+          ? foldedSplice(a, r0[0] as string, r1[0] as string)
+          : undefined) ?? r1),
+      );
     else {
       // Line for line (the writer reformats a line, it doesn't move one): a line the edit kept is the
       // original's at its place; only the lines the edit removed or added are the writer's.
@@ -840,6 +920,49 @@ export function keepLayout(original: string, r0: string, r1: string): string {
   }
   gap(A.length, R0.length, R1.length);
   return out.join("\n");
+}
+
+/**
+ * The original's lines `a`, which fold to the writer's one line `r0` (each line's spaces at its ends dropped,
+ * the first one's indentation kept, the lines joined by one space: a flow scalar, plain or quoted, written
+ * over several lines, with its key), with only the part where `r0` and the edited line `r1` differ replaced
+ * by `r1`'s text there. A changed part that starts at a fold starts at the line break; one that ends at a fold
+ * keeps it. Undefined when `a` doesn't fold to exactly `r0` (a blank line, a comment, an escaped line end).
+ * `render` keeps the result only if it parses exactly as the writer's.
+ */
+export function foldedSplice(a: readonly string[], r0: string, r1: string): string[] | undefined {
+  if (a.length < 2) return undefined;
+  const text = a.join("\n");
+  // Each character of the folded line, by its offset in `text`; a fold's space at the line break before it.
+  const at: number[] = [];
+  let folded = "";
+  let offset = 0;
+  let end = 0;
+  for (const [i, line] of a.entries()) {
+    const body = i === 0 ? line.trimEnd() : line.trim();
+    if (i > 0 && body === "") return undefined;
+    const lead = i === 0 ? 0 : line.length - line.trimStart().length;
+    if (i > 0) {
+      folded += " ";
+      at.push(end);
+    }
+    for (let k = 0; k < body.length; k++) at.push(offset + lead + k);
+    folded += body;
+    end = offset + lead + body.length;
+    offset += line.length + 1;
+  }
+  if (folded !== r0) return undefined;
+  const most = Math.min(r0.length, r1.length);
+  let start = 0;
+  while (start < most && r0[start] === r1[start]) start++;
+  let tail = 0;
+  while (tail < most - start && r0[r0.length - 1 - tail] === r1[r1.length - 1 - tail]) tail++;
+  const offsetOf = (i: number) => (i < r0.length ? (at[i] as number) : end);
+  return (
+    text.slice(0, offsetOf(start)) +
+    r1.slice(start, r1.length - tail) +
+    text.slice(offsetOf(r0.length - tail))
+  ).split("\n");
 }
 
 /** The kept lines of the edit script from `a` to `b`: by `b`'s index (`side` "b") or `a`'s, the other's. */

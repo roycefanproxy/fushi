@@ -108,8 +108,10 @@ import { unchangedSince, writeBackupBeside, writeFileAtomic } from "../config/wr
 import { manifestHash, taintHash } from "../manifests/hash.ts";
 import { type ProbeOptions, runProbe } from "../manifests/run.ts";
 import {
+  envClasses,
   isPackVersion,
   PACK_VERSION_MAX,
+  type ProgramSpec,
   programBase,
   TOOL_NAME,
   type ToolSpec,
@@ -161,7 +163,7 @@ import {
   type PackGit,
   repoName,
 } from "./commit.ts";
-import { fenceFor, HIDDEN, hidesArg, toolDefinition } from "./definition.ts";
+import { fenceFor, HIDDEN, hidesArg, hideText, toolDefinition } from "./definition.ts";
 import { draftProblems, draftRefusal } from "./draft.ts";
 import type { ToolHealth } from "./health.ts";
 import {
@@ -497,7 +499,8 @@ export interface PackRequestsOptions {
   /**
    * FUSHI's loaded secret values, read at each `show` of a tool's definition (owner decision 2026-12-14): a
    * string holding one is shown as `<hidden>` (./definition.ts). Without it, only credential-looking strings
-   * and environment values are hidden. A failed self-check's output is redacted with them, too.
+   * and environment values no session reads are hidden. A failed self-check's output is hidden with them, too:
+   * redacted for the owner's notice, written `<hidden>` for the session.
    */
   secrets?: () => Iterable<string>;
   /**
@@ -631,7 +634,19 @@ export function selfCheckRunner(o: HelpRunnerOptions): SelfCheckRunner {
  * `asIs`: a `change` refused because the source doesn't load as it is, before the change (owner decision
  * 2026-12-14): the owner's notice says the problem is the source's, not the conversation's draft.
  */
-type Refusal = { ok: false; reason: string; detail?: string; kind?: "fushi"; asIs?: true };
+type Refusal = {
+  ok: false;
+  reason: string;
+  detail?: string;
+  kind?: "fushi";
+  asIs?: true;
+  /**
+   * What a failed self-check printed, as the session may read it (owner decision 2026-12-19): its first lines,
+   * hidden as a tool's definition hides (`hideText`), fenced. The session hears it after the line about the
+   * owner's notice; the owner's notice has the detail, as before.
+   */
+  output?: string;
+};
 
 /**
  * `owner`: the owner's own command asked (`/fushi fix`, src/core/commands/fix.ts), not a session: a refusal's
@@ -875,6 +890,27 @@ export class PackRequests {
           ? [`- … and ${changeable.length - SHOW_MAX_TOOLS} more, not listed.`]
           : []),
       );
+    // The program settings the owner classified `editable` (owner decision 2026-12-19): names only here; the
+    // value is in the definition of a tool that runs the program.
+    const settings = live.packs
+      .filter(
+        (x) => !x.bundled && c.packSources[x.name] !== undefined && "dir" in (c.packSources[x.name] ?? {}),
+      )
+      .flatMap((x) =>
+        Object.entries(x.programs).flatMap(([program, spec]) => {
+          const t = x.tools.find((y) => programBase(y.command[0] ?? "") === programBase(program));
+          return (spec.editable ?? []).map(
+            (n) =>
+              `- ${code(`programs.${visibleName(program)}.env.${n}`)} (pack ${x.name})${t ? `: its value is in ${code(t.name)}'s definition` : ""}`,
+          );
+        }),
+      );
+    if (settings.length > 0)
+      out.push(
+        "",
+        "Program settings in pack.yaml the owner made editable from a chat (a `change` sets one whole, as a string; every other setting, and which ones are editable, stay the owner's):",
+        ...settings,
+      );
     return { ok: true, text: out.join("\n") };
   }
 
@@ -925,34 +961,62 @@ export class PackRequests {
           ? "To change it, propose `change` naming the tool, with `set` on the key paths shown here (a list or an argument is set whole: copy it from here and change only what the owner asked), or `add`/`drop` for one item of a list; never ask the owner to paste it."
           : "`change` doesn't edit it: its source is a skills source, pinned by the lock (a change goes upstream).";
     }
-    const d = toolDefinition(t, [...(this.#o.secrets?.() ?? [])]);
-    if ("refused" in d) return { ok: false, text: d.refused };
-    const version = isPackVersion(p.version) ? p.version : "(version unknown)";
-    const fence = fenceFor(d.yaml + (d.programEnv ?? ""));
     const program = t.command[0] ?? "";
     const envKey = Object.keys(p.programs).find(
       (k) => programBase(k) === programBase(program) && Object.keys(p.programs[k]?.env ?? {}).length > 0,
     );
+    // The owner's classification of the program's fixed environment (owner decision 2026-12-19): editable
+    // and visible values are shown, the rest hidden.
+    const d = toolDefinition(
+      t,
+      [...(this.#o.secrets?.() ?? [])],
+      envClasses(envKey !== undefined ? p.programs[envKey] : undefined),
+    );
+    if ("refused" in d) return { ok: false, text: d.refused };
+    const version = isPackVersion(p.version) ? p.version : "(version unknown)";
+    const fence = fenceFor(d.yaml + (d.programEnv ?? ""));
     const out = [
       `Tool \`${t.name}\` of pack ${p.name} ${version}, as FUSHI loaded it (${origin}). Its tools.yaml declares ${declaredFields(t).join(", ")}; every other field shows the default FUSHI loaded it with.`,
       `${fence}yaml`,
       d.yaml.trimEnd(),
       fence,
     ];
-    if (d.programEnv !== undefined)
+    if (d.programEnv !== undefined && d.programEnvNames !== undefined) {
+      const at = visibleName(envKey ?? programBase(program));
+      const names = d.programEnvNames;
+      const list = (xs: readonly string[]) => xs.map((n) => code(visibleName(n))).join(", ");
+      const shown = names.editable.length + names.visible.length > 0;
       out.push(
-        `FUSHI also sets this for it from pack.yaml's \`programs.${visibleName(envKey ?? programBase(program))}.env\` (names only):`,
+        shown
+          ? `FUSHI also sets this for it from pack.yaml's \`programs.${at}.env\`, each value as the owner classified it (\`editable\` and \`visible\` values shown, \`secret\` and unclassified ones hidden):`
+          : `FUSHI also sets this for it from pack.yaml's \`programs.${at}.env\` (names only):`,
         `${fence}yaml`,
         d.programEnv.trimEnd(),
         fence,
       );
+      const folder = !p.bundled && "dir" in (c.packSources[pack] ?? {});
+      if (names.editable.length > 0)
+        out.push(
+          folder
+            ? `Editable from a chat: ${list(names.editable)}. A \`change\` sets one whole, as a string: ${code(JSON.stringify({ op: "set", file: "pack.yaml", path: ["programs", envKey ?? programBase(program), "env", names.editable[0]], value: "<the whole new value>" }))}; copy the value from here and change only what the owner asked. The owner's card shows the changed part.`
+            : `Marked editable: ${list(names.editable)} (this pack's source isn't a folder, so \`change\` doesn't edit it).`,
+        );
+      if (names.visible.length > 0) out.push(`Shown, never changed from a chat: ${list(names.visible)}.`);
+      if (shown && names.hidden.length > 0)
+        out.push(`Hidden (\`secret\`, or not classified): ${list(names.hidden)}.`);
+      if (shown)
+        out.push(
+          "Every other value, a new name, and the classification itself (pack.yaml's `editable`, `visible` and `secret` lists) are the owner's to change, at the terminal: a `change` to them is refused.",
+        );
+      for (const w of d.warnings) out.push(`⚠ ${w}.`);
+    }
     if (t.env.length > 0)
       out.push(
         "`env` names variables FUSHI passes from its own environment at run time; their values are never shown.",
       );
-    if (d.hidden > 0 || d.programEnv !== undefined)
+    if (d.hidden > 0 || (d.programEnvNames?.hidden.length ?? 0) > 0)
       out.push(
-        `Where it reads \`${HIDDEN}\`, FUSHI hid a value (an environment value, or text that holds one of FUSHI's secrets or looks like a credential): a \`change\` that writes \`${HIDDEN}\` is refused, so leave that place to the owner.`,
+        `Where it reads \`${HIDDEN}\`, FUSHI hid a value (a \`secret\` or unclassified environment value, or text that holds one of FUSHI's secrets or looks like a credential): a \`change\` that writes \`${HIDDEN}\` is refused, so leave that place to the owner.`,
       );
     if (d.writtenOut)
       out.push(
@@ -1245,9 +1309,13 @@ export class PackRequests {
    * their write bits; on macOS the sandbox lets it write only its own temp folder), with no network, no
    * credentials and no Keychain. Passed: the card says so (`passed`, the command). Failed (an exit but 0, its
    * time limit, not starting, the sandbox refusing it, or no runner here): refused before any card. The
-   * session hears how it failed in fixed words; the owner's notice quotes the command and the start of what
-   * it printed (`SELF_CHECK_EXCERPT`), FUSHI's secrets and credential-looking values redacted. Each run is a
-   * `pack.self_check` audit row (passed or failed, never its output). No `selfCheck`: nothing runs.
+   * session hears how it failed in fixed words, then (owner decision 2026-12-19, so it fixes its change
+   * instead of guessing) the same start of what it printed, hidden as a tool's definition hides (`hideText`):
+   * FUSHI's secrets, the pack's own environment values no session reads (`secret` or unclassified, in this
+   * version or the installed one), and anything that looks like a credential. The owner's notice quotes the
+   * command and that start (`SELF_CHECK_EXCERPT`), FUSHI's secrets and credential-looking values redacted.
+   * Each run is a `pack.self_check` audit row (passed or failed, never its output). No `selfCheck`: nothing
+   * runs.
    */
   async #selfCheck(
     p: Planned,
@@ -1342,12 +1410,32 @@ export class PackRequests {
       said.length > 0
         ? `It printed (its first lines, secrets hidden):\n${hide(excerpt)}`
         : "It printed nothing.";
+    // The session's copy: the same lines, hidden from it as a tool's definition is (`hideText`), with the
+    // pack's own values no session reads (in either version) counted as secrets.
+    const forSession = hideText(scrub(excerpt), [
+      ...(this.#o.secrets?.() ?? []),
+      ...hiddenEnvValues(p.next.programs),
+      ...hiddenEnvValues(p.prev?.programs ?? {}),
+    ]);
+    const fence = fenceFor(forSession);
     return {
       ok: false,
       reason: `the pack's own self-check (pack.yaml \`selfCheck\`) fails on ${on}: it ${how}`,
       detail: scrub(
         `the pack's self-check \`${hide(command)}\` ${how} on ${on === "this version" ? `version ${p.next.version}` : on}; it runs on every version before its card, in a read-only copy of its folder, with no network and no credentials. ${shown}`,
       ),
+      output:
+        said.length > 0
+          ? [
+              `What the self-check printed (its first ${SELF_CHECK_EXCERPT.lines} lines, at most ${SELF_CHECK_EXCERPT.chars} characters; FUSHI's secrets, the pack's hidden settings and anything that looks like a credential written \`${HIDDEN}\`):`,
+              fence,
+              forSession,
+              fence,
+              action === "change"
+                ? "If your change is what it refuses, fix the change and send it again."
+                : "If the pack's files are what it refuses, the owner fixes them in its source.",
+            ].join("\n")
+          : "The self-check printed nothing.",
     };
   }
 
@@ -1421,7 +1509,7 @@ export class PackRequests {
       clearTimeout(timer);
     }
     const line = told === "late" ? DETAIL_SENDING : told ? DETAIL_TO_OWNER : DETAIL_NOT_SENT;
-    return { ...r, reason: `${r.reason}. ${line}` };
+    return { ...r, reason: `${r.reason}. ${line}${r.output !== undefined ? `\n\n${r.output}` : ""}` };
   }
 
   /**
@@ -3013,6 +3101,17 @@ function runsLine(t: ToolSpec, secrets: readonly string[]): string {
       !x.split(" ").some((y, j, a) => hidesArg(y, a[j - 1], secrets)),
   );
   return `runs ${code([base, ...words].join(" "))}${ids.length > 0 ? `, acting as ${ids.map(code).join(" ")}` : ""}`;
+}
+
+/**
+ * The values of `programs`' fixed environments a session never reads (owner decision 2026-12-19): each
+ * classified `secret`, or not classified. A failed self-check's output hides them from the session.
+ */
+function hiddenEnvValues(programs: Readonly<Record<string, ProgramSpec>>): string[] {
+  return Object.values(programs).flatMap((spec) => {
+    const classes = envClasses(spec);
+    return Object.entries(spec.env ?? {}).flatMap(([n, v]) => (classes[n] === "secret" ? [v] : []));
+  });
 }
 
 /** A value from a pack inline on the card, as code: no backtick of its own can end it. */
