@@ -28,10 +28,8 @@ import {
 /** One of FUSHI's loaded secrets. */
 const SECRET = "s3cr3t-Value-42";
 const JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJlLXZhbHVl";
-const RULES = Array.from(
-  { length: 30 },
-  (_, i) => `{"id":"r${i}","command":"logs search${i}","action":"allow"}`,
-);
+const rule = (i: number) => `{"id":"r${i}","command":"logs search${i}","action":"allow"}`;
+const RULES = Array.from({ length: 30 }, (_, i) => rule(i));
 const NEW_RULE = '{"id":"r-new","command":"logs tail","action":"allow"}';
 /** The policy as the loader reads it: the folded lines joined by one space. */
 const POLICY = `[${RULES.join(", ")}]`;
@@ -46,7 +44,11 @@ const POLICY_PATH = ["programs", "acme-cli", "env", "ACME_CLI_POLICY"];
  * acme with a tool that runs acme-cli, and its fixed environment: a long policy folded over lines (editable),
  * a switch (visible), a profile (secret) and a mode no list names.
  */
-function files(classes: readonly string[] = CLASSES, o: { mode?: string; selfCheck?: boolean } = {}) {
+function files(
+  classes: readonly string[] = CLASSES,
+  o: { mode?: string; selfCheck?: boolean; rules?: readonly string[] } = {},
+) {
+  const rules = o.rules ?? RULES;
   const f = acmeFiles();
   f["pack.yaml"] = [
     "schemaVersion: 1",
@@ -58,9 +60,9 @@ function files(classes: readonly string[] = CLASSES, o: { mode?: string; selfChe
     "    env:",
     '      ACME_CLI_ENABLED: "true"',
     "      ACME_CLI_POLICY:",
-    `        '[${RULES[0]},`,
-    ...RULES.slice(1, -1).map((r) => `          ${r},`),
-    `          ${RULES.at(-1)}]'`,
+    `        '[${rules[0]},`,
+    ...rules.slice(1, -1).map((r) => `          ${r},`),
+    `          ${rules.at(-1)}]'`,
     "      ACME_CLI_PROFILE: team-alpha",
     `      ACME_CLI_MODE: ${o.mode ?? "strict-reads"}`,
     ...classes,
@@ -254,6 +256,41 @@ describe("a session's change to the program's environment: editable values only"
     const written = parseYaml(readFileSync(join(w.sourceDir, "pack.yaml"), "utf8"));
     assert.equal(written.programs["acme-cli"].env.ACME_CLI_POLICY, value);
     assert.deepEqual(written.programs["acme-cli"].editable, ["ACME_CLI_POLICY"]);
+  });
+
+  it("a policy past an operation's usual 4,000 characters: set whole up to the env value's own limit, 8,192", async () => {
+    // The real case (2026-12-19): a CLI's command policy of 4,753 characters, 5,427 as JSON, couldn't be set
+    // at all: an operation's value was capped at 4,000 characters as JSON.
+    const many = Array.from({ length: 90 }, (_, i) => rule(i));
+    const policy = `[${many.join(", ")}]`;
+    assert.ok(JSON.stringify(policy).length > 6_000 && policy.length < 8_192, `${policy.length}`);
+    const w = world({ source: files(CLASSES, { rules: many }) });
+    const value = policy.replace(`${many[40]}, `, `${many[40]}, ${NEW_RULE}, `);
+    const p = await w.requests.plan(setPolicy(value));
+    assert.ok(p.ok, !p.ok ? p.reason : "");
+    const d = p.plan.shown.detail;
+    assert.match(d, /^`pack\.yaml` \(\+2 −2\):$/m);
+    assert.ok(d.length <= PACK_DETAIL_MAX_CHARS, `${d.length}`);
+    const run = await w.requests.run(p.plan.input, { approvalId: "a1", sessionId: "s1" });
+    assert.equal(run.ok, true, run.text);
+    const written = parseYaml(readFileSync(join(w.sourceDir, "pack.yaml"), "utf8"));
+    assert.equal(written.programs["acme-cli"].env.ACME_CLI_POLICY, value);
+    // Past the env value's own limit: refused before the source is read, naming that limit.
+    const over = asPackRequest({
+      action: "change",
+      pack: "acme",
+      ops: [{ op: "set", file: "pack.yaml", path: POLICY_PATH, value: "x".repeat(8_193) }],
+    });
+    assert.ok("refused" in over);
+    assert.match(over.refused, /operation 1: a program's environment value is at most 8192 characters/);
+    // Anywhere else the operation's limit stands.
+    const other = asPackRequest({
+      action: "change",
+      pack: "acme",
+      ops: [{ op: "set", file: "pack.yaml", path: ["description"], value: "x".repeat(4_001) }],
+    });
+    assert.ok("refused" in other);
+    assert.match(other.refused, /the value is over 4000 characters/);
   });
 
   it("refused, in FUSHI's words and to the session only: a visible, secret or unclassified value, a new or removed name, a non-string, the lists", async () => {

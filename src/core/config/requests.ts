@@ -328,12 +328,18 @@ export function valueProblem(
 /**
  * One operation as fushid reads it (`op`, a key path, a value), or why it isn't one: `config_request`'s
  * and a pack change's. `keys` names the fields an operation may carry beyond `op`, `path` and `value`
- * (returned in `rest`, unchecked), and `only` the refusal's words for them.
+ * (returned in `rest`, unchecked), and `only` the refusal's words for them. `maxChars`: the value's limit as
+ * JSON for this operation, when the caller holds it to a limit of its own (`MAX_VALUE_CHARS` otherwise).
  */
 export function readOp(
   raw: unknown,
   which: string,
-  o: { keys?: readonly string[]; only?: string; rules?: ValueRules } = {},
+  o: {
+    keys?: readonly string[];
+    only?: string;
+    rules?: ValueRules;
+    maxChars?: (raw: Readonly<Record<string, unknown>>) => number | undefined;
+  } = {},
 ): { op: ConfigOp; rest: Record<string, unknown> } | { refused: string } {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return { refused: `${which} isn't one` };
   const r = raw as Record<string, unknown>;
@@ -364,8 +370,8 @@ export function readOp(
   } catch {
     return { refused: `${which}: the value isn't plain JSON` };
   }
-  if (json.length > MAX_VALUE_CHARS)
-    return { refused: `${which}: the value is over ${MAX_VALUE_CHARS} characters` };
+  const max = o.maxChars?.(r) ?? MAX_VALUE_CHARS;
+  if (json.length > max) return { refused: `${which}: the value is over ${max} characters` };
   return { op: { op, path: [...(r.path as string[])], value: JSON.parse(json) as unknown }, rest };
 }
 

@@ -89,7 +89,7 @@ You classify each `env` name (owner decision 2026-12-19). FUSHI does what the cl
 
 | Class | A conversation reading a tool's definition (`pack_request show` with the tool) | A conversation's `change` |
 |---|---|---|
-| `editable` | sees the value whole | may set it, the whole value as a string; your card shows the edit by its changed part |
+| `editable` | sees the value whole | may set it, the whole value as a string (up to `env`'s 8192 characters); your card shows the edit by its changed part |
 | `visible` | sees the value whole | can't change it |
 | `secret`, or in no list | sees `<hidden>` | can't change it |
 
