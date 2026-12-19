@@ -334,13 +334,16 @@ describe("a `_` before a link: its query and fragment go (safeguards §3, owner 
     // Labels of any script, with marks, fullwidth or ending in `_`; ports; a final dot; IPv4 addresses; and
     // endings that are an IDN's top-level domain or fullwidth ASCII letters.
     const cases: Array<[string, string]> = [
-      ["caf\u00e9.com?q=SECRET", "caf\u00e9.com"],
-      ["\u043f\u0440\u0438\u043c\u0435\u0440.com?q=SECRET", "\u043f\u0440\u0438\u043c\u0435\u0440.com"],
-      ["evil\u0301.com?q=SECRET", "evil\u0301.com"],
-      ["\uff45\uff56\uff49\uff4c.com?q=SECRET", "\uff45\uff56\uff49\uff4c.com"],
+      ["caf\u00e9.example?q=SECRET", "caf\u00e9.example"],
+      [
+        "\u043f\u0440\u0438\u043c\u0435\u0440.example?q=SECRET",
+        "\u043f\u0440\u0438\u043c\u0435\u0440.example",
+      ],
+      ["evil\u0301.example?q=SECRET", "evil\u0301.example"],
+      ["\uff45\uff56\uff49\uff4c.example?q=SECRET", "\uff45\uff56\uff49\uff4c.example"],
       ["evil_.com?q=SECRET", "evil_.com"],
-      ["x_caf\u00e9.com/p?q=SECRET", "x_caf\u00e9.com/p"],
-      ["\u770bevil.com?q=SECRET", "\u770bevil.com"],
+      ["x_caf\u00e9.example/p?q=SECRET", "x_caf\u00e9.example/p"],
+      ["\u770bevil.example?q=SECRET", "\u770bevil.example"],
       ["evil.\u0440\u0444?q=SECRET", "evil.\u0440\u0444"],
       ["evil.\u0420\u0424/p#SECRET", "evil.\u0420\u0424/p"],
       ["evil.xn--p1ai?q=SECRET", "evil.xn--p1ai"],

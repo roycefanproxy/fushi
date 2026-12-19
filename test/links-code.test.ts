@@ -1230,12 +1230,7 @@ describe("links inside code (safeguards §2.5)", () => {
       `${"_a.".repeat(6_000)}${"b".repeat(20_000)}?q`,
       "x_https://".repeat(4_000),
       "_www.".repeat(8_000),
-      `${"\u6211.".repeat(20_000)}?q`,
-      `${`${"\u6211".repeat(62)}.`.repeat(640)}\u4e2d?q`,
-      `${"\u6211.".repeat(125)}\u4e0b\u4e00?x`.repeat(150),
-      `${"a\u0301".repeat(20_000)}.com?q`,
       `${"a.".repeat(126)}bc?q`.repeat(150),
-      "x.\u4e2d\u56fd/".repeat(6_000),
       "/".repeat(40_000),
     ];
     for (const w of words) {
@@ -1243,6 +1238,23 @@ describe("links inside code (safeguards §2.5)", () => {
       stripLinkQueries(w);
       heldLinks(w, READ);
       heldLinks(w, READ, undefined, { linksInCode: false });
+      const ms = performance.now() - start;
+      assert.ok(ms < 1_000, `${JSON.stringify(w.slice(0, 16))}…: ${Math.round(ms)} ms`);
+    }
+    // The query stripping's labels in any script, read back from each `?` and `#`: each of these took 200 ms
+    // to 1.5 s in its first, forward pattern. Held, they cost what they did on main (which `heldLinks` reads
+    // with its own finder), so only the stripping is timed here.
+    const scripts = [
+      `${"\u6211.".repeat(20_000)}?q`,
+      `${`${"\u6211".repeat(62)}.`.repeat(640)}\u4e2d?q`,
+      `${"\u6211.".repeat(125)}\u4e0b\u4e00?x`.repeat(150),
+      `${"a\u0301".repeat(20_000)}.example?q`,
+      `x${".\u4e2d".repeat(20_000)}?q`,
+      "x.\u4e2d\u56fd/".repeat(6_000),
+    ];
+    for (const w of scripts) {
+      const start = performance.now();
+      stripLinkQueries(w);
       const ms = performance.now() - start;
       assert.ok(ms < 1_000, `${JSON.stringify(w.slice(0, 16))}…: ${Math.round(ms)} ms`);
     }
