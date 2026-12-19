@@ -287,6 +287,88 @@ describe("identifiers and file references (safeguards §2.5, owner decision 2026
   });
 });
 
+describe("a `_` before a link: its query and fragment go (safeguards §3, owner decision 2026-12-20)", () => {
+  /** The text as a group reply goes out: every link's query string and fragment stripped. */
+  const strip = (t: string) => stripLinkQueries(t).text;
+
+  it("a host, a scheme or `www.` right after a `_` loses its query and fragment", () => {
+    // The live check: Lark linked a host right after a `_` (`x_example.com`, `a_b.example.com`), and
+    // `x_example.com?q=…` and `x_https://…?q=…` with their queries. `\b` reads a `_` as part of a word, so
+    // both finders passed these over. The first four were cut where the bare-host finder starts again at a
+    // later label; the rest have no later label it can read (one dot, a port, an IP literal, an IDN, a `_`).
+    const cases: Array<[string, string]> = [
+      ["x_evil.example?q=SECRET", "x_evil.example"],
+      ["x_https://evil.example/p?q=SECRET", "x_https://evil.example/p"],
+      ["a_www.evil.example?q=SECRET", "a_www.evil.example"],
+      ["a_b.evil.example/p#frag", "a_b.evil.example/p"],
+      ["a_b.example/p#frag", "a_b.example/p"],
+      ["see x_example.com?q=SECRET.", "see x_example.com"],
+      ["x__1_evil.example#SECRET", "x__1_evil.example"],
+      ["x_-evil.example?q=SECRET", "x_-evil.example"],
+      ["x_https://evil.example:8443/p?q=SECRET", "x_https://evil.example:8443/p"],
+      ["x_https://1.2.3.4/p?q=SECRET", "x_https://1.2.3.4/p"],
+      ["x_https://a_b.example/p?q=SECRET", "x_https://a_b.example/p"],
+      ["x_https://evil.\u0440\u0444/p?q=SECRET", "x_https://evil.\u0440\u0444/p"],
+      ["x_HTTP://intranet#SECRET", "x_HTTP://intranet"],
+      ["a_www.evil.example:8080/p?q=SECRET", "a_www.evil.example:8080/p"],
+      ["a_www.evil?q=SECRET", "a_www.evil"],
+      // A character URL parsing drops, on either side of the `_` or inside the host.
+      ["x_\u200bhttps://1.2.3.4/p?q=SECRET", "x_\u200bhttps://1.2.3.4/p"],
+      ["x\u200b_https://1.2.3.4/p?q=SECRET", "x\u200b_https://1.2.3.4/p"],
+      ["x_evil\u00ad.example?q=SECRET", "x_evil\u00ad.example"],
+      // A fullwidth letter before the `_`, and marks the bare-host finder already started after.
+      ["\uff58_evil.example?q=SECRET", "\uff58_evil.example"],
+      ["x\u0301_evil.example?q=SECRET", "x\u0301_evil.example"],
+      ["x\u00b7evil.example?q=SECRET x%evil.example#f", "x\u00b7evil.example x%evil.example"],
+    ];
+    for (const [input, want] of cases) assert.equal(strip(input), want, input);
+    // A marked session's DM: stripped, then held.
+    assert.equal(held("x_evil.example?q=SECRET"), "x_evil[.]example");
+    assert.equal(held("x_https://1.2.3.4/p?q=SECRET"), "x_hxxps://1[.]2[.]3[.]4/p");
+  });
+
+  it("what stays: a question's `?`, and an identifier with no query", () => {
+    const same = [
+      "is it config.yaml?",
+      "is it a_config.yaml?",
+      "what about x_evil.example?",
+      "acme.svc.core_conf and user.is_admin",
+      "see order_info.go:207-215.",
+    ];
+    for (const t of same) assert.equal(strip(t), t, t);
+  });
+
+  it("property: identifier-like text glued before a host or scheme with a query never keeps the query", () => {
+    const label = fc.stringMatching(/^[a-z0-9](?:[a-z0-9_-]{0,8}[a-z0-9])?$/);
+    const tld = fc.stringMatching(/^[a-z]{2,8}$/);
+    const name = fc
+      .tuple(fc.array(label, { minLength: 1, maxLength: 3 }), tld)
+      .map(([ls, t]) => [...ls, t].join("."));
+    const port = fc.constantFrom("", "", ":8080", ":1");
+    const path = fc.constantFrom("", "", "/", "/p", "/a_b", "/p.html", "/x/y");
+    const bare = fc.tuple(name, path).map(([n, p]) => `${n}${p}`);
+    // After a scheme or `www.`, any host: an IP literal, a dotless name, an IDN, with a port or not.
+    const anyHost = fc.oneof(name, label, fc.constantFrom("1.2.3.4", "evil.\u0440\u0444", "intranet"));
+    const schemed = fc
+      .tuple(fc.constantFrom("https://", "http://", "HTTPS://", "www."), anyHost, port, path)
+      .map((p) => p.join(""));
+    const prefix = fc.stringMatching(/^[A-Za-z0-9_]{0,10}_$/);
+    const glue = fc.constantFrom("", "", "\u200b", "\u00ad");
+    const before = fc.constantFrom("", " ", "see ", "(", "\n");
+    const query = fc
+      .tuple(fc.constantFrom("?", "#"), fc.stringMatching(/^[A-Za-z0-9=&_.-]{1,12}$/))
+      .map((p) => p.join(""));
+    fc.assert(
+      fc.property(before, prefix, glue, fc.oneof(bare, schemed), query, (b, p, g, link, q) => {
+        const t = `${b}${p}${g}${link}${q}`;
+        const out = strip(t);
+        assert.equal(out, `${b}${p}${g}${link}`, `${JSON.stringify(t)} -> ${JSON.stringify(out)}`);
+      }),
+      { numRuns: 4000 },
+    );
+  });
+});
+
 /**
  * The links a model of Lark's client makes in `text` outside `code`, conservative, from the live check of
  * 2026-12-20: a dotted name of labels of letters, digits, marks, `_` and inner `-` (Lark linked `a_b.example.com` whole, and the

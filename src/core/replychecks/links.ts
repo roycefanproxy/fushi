@@ -11,8 +11,8 @@ import { ROOT_TLDS } from "./tlds.ts";
 
 /**
  * Where a URL with a scheme, or a bare `www.` host, starts in a word of the finders' copy (`shadowOf`); it
- * runs to the word's end. Only where a word boundary stands before it in the text itself (`linkIn`): the copy
- * joins `x<U+200B>https://` into one word, but the text has a link there.
+ * runs to the word's end. Only where no ASCII letter or digit stands before it in the text itself (`linkIn`):
+ * the copy joins `x<U+200B>https://` into one word, but the text has a link there.
  */
 const LINK_HEAD = /(?:https?:\/\/|www\.)(?=[^\s<>"'`)\]])/gi;
 /**
@@ -21,10 +21,12 @@ const LINK_HEAD = /(?:https?:\/\/|www\.)(?=[^\s<>"'`)\]])/gi;
  * and their count are held to DNS's limits, and the path is taken whole (a lookahead and a backreference,
  * as JS has no atomic group), so a long word costs time in proportion to its length. As main's pattern did,
  * it takes a last label of any length, and a host may start after 63 label characters (a run past DNS's
- * limit, which no label can be, hides none).
+ * limit, which no label can be, hides none). Otherwise it starts where no label character stands before it:
+ * after a `_` too, which `\b` reads as part of a word but a chat client links a host right after
+ * (`x_evil.example?q=…`, owner decision 2026-12-20). No ending is checked: losing a query costs nothing.
  */
 const BARE =
-  /(?:\b|(?<=[a-z0-9-]{63}))((?:[a-z0-9-]{1,63}\.){1,126}[a-z]{2,}(?:(?=(\/[^\s<>"'`)\]?#]*))\2)?)([?#][^\s<>"'`)\]]+)/gi;
+  /(?:(?<![a-z0-9-])|(?<=[a-z0-9-]{63}))((?:[a-z0-9-]{1,63}\.){1,126}[a-z]{2,}(?:(?=(\/[^\s<>"'`)\]?#]*))\2)?)([?#][^\s<>"'`)\]]+)/gi;
 
 /**
  * `text` with every link's query string and fragment removed, and how many links were changed: the core's
@@ -103,12 +105,14 @@ function stripCuts(text: string, sh: Shadow, cuts: Range[]): number {
 
 /**
  * Where the first link (`LINK_HEAD`) starts in `word`, the word of the finders' copy at `at`, or -1: a start
- * with a word boundary before it in `text`, as `\b` reads one (no ASCII letter, digit or `_`).
+ * with no ASCII letter or digit before it in `text`. A `_` is no word's part here, as it is to `\b`: a chat
+ * client links `x_https://…` and `a_www.…` from the scheme or `www.`, query and all (owner decision
+ * 2026-12-20).
  */
 function linkIn(word: string, at: number, text: string, sh: Shadow): number {
   LINK_HEAD.lastIndex = 0;
   for (let m = LINK_HEAD.exec(word); m; m = LINK_HEAD.exec(word)) {
-    if (!/\w/.test(text[sh.at(at + m.index) - 1] ?? "")) return m.index;
+    if (!/[a-z0-9]/i.test(text[sh.at(at + m.index) - 1] ?? "")) return m.index;
     LINK_HEAD.lastIndex = m.index + 1;
   }
   return -1;

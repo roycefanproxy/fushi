@@ -1216,6 +1216,15 @@ describe("links inside code (safeguards §2.5)", () => {
       "x\u200bwww.".repeat(8_000),
       "1.https://".repeat(4_000),
       "?\ufeff".repeat(20_000),
+      // A link may start after a `_` (owner decision 2026-12-20), and a bare host at a `-`.
+      "x_".repeat(20_000),
+      `${"a_b.".repeat(10_000)}?q`,
+      `${"_a.".repeat(13_000)}?q`,
+      `${"_".repeat(40_000)}a.b?q`,
+      `${"-a.".repeat(13_000)}?q`,
+      `${"_a.".repeat(6_000)}${"b".repeat(20_000)}?q`,
+      "x_https://".repeat(4_000),
+      "_www.".repeat(8_000),
     ];
     for (const w of words) {
       const start = performance.now();
