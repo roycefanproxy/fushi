@@ -12,6 +12,7 @@ import { cutAt, visibleName } from "../packs/card.ts";
 import { getSession, type SessionProfile, type SessionRow, updateSession } from "../registry/index.ts";
 import { READ_TOOLS, responseText, type SessionReads } from "../replychecks/reads.ts";
 import type { TopicToolCtx } from "../topics/linker.ts";
+import { ownerTypedWords } from "../writers/inputs.ts";
 import { summaryOf } from "./manager-helpers.ts";
 import type { Live, SessionManagerOptions } from "./manager-types.ts";
 import type { OwnerTurn } from "./memory.ts";
@@ -286,6 +287,46 @@ export function groupAsk(
     kind: "session.group_ask",
     decision: r.ok ? "asked" : "refused",
     ...(r.ok ? {} : { reason: r.reason }),
+    refs: r.ok ? { approvalId: r.approvalId } : {},
+  });
+  return r;
+}
+
+/**
+ * An owner session's `brief` (clean writers step 3): a suggestion that FUSHI's brief writer writes into a
+ * brief from the owner's own typed words in this turn (`ownerTypedWords`); the call waits for it. Audited as
+ * a group's ask is.
+ */
+export async function ownerBriefAsk(
+  o: ToolOptions,
+  live: Live,
+  row: SessionRow,
+  ask: (
+    from: AskFrom,
+    owner: readonly string[],
+    signal: AbortSignal | undefined,
+  ) => Promise<AskResult> | undefined,
+): Promise<AskResult> {
+  const t = live.turn;
+  const last = t?.messages.at(-1);
+  const from: AskFrom = {
+    sessionId: row.sessionId,
+    chatId: row.chatId,
+    ...(last?.sender ? { requestedBy: last.sender } : {}),
+    ...(last?.messageId ? { messageId: last.messageId } : {}),
+    outside: live.integrity.outside,
+  };
+  const owner = ownerTypedWords(t?.messages ?? []);
+  if (owner.length > 0) t?.progress?.headline("FUSHI's brief writer is writing the brief");
+  const r = (await ask(from, owner, t?.tools.signal)) ?? {
+    ok: false as const,
+    reason: "approvals are not available",
+  };
+  o.audit.write({
+    actor: row.sessionId,
+    kind: "session.group_ask",
+    decision: r.ok ? (r.suggested ? "suggested" : "asked") : "refused",
+    ...(r.ok ? {} : { reason: r.reason.slice(0, 300) }),
     refs: r.ok ? { approvalId: r.approvalId } : {},
   });
   return r;

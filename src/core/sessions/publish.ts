@@ -12,7 +12,8 @@
 // take only a call the owner approved (`approvedPublish`, each used once), so a call that bypassed the guard
 // publishes nothing.
 import { actionHash } from "../approvals/hash.ts";
-import type { PublishHold } from "./guard.ts";
+import type { PushPlan } from "../workspace/starter.ts";
+import { PUBLISH_REASON, type PublishHold } from "./guard.ts";
 import { mcpName } from "./profiles.ts";
 
 export const PUBLISH_TOOLS = ["push_branch", "draft_mr", "update_mr"] as const;
@@ -20,7 +21,7 @@ export type PublishTool = (typeof PUBLISH_TOOLS)[number];
 
 /** The input fields each publish tool's identity covers. */
 const FIELDS: Record<PublishTool, readonly string[]> = {
-  push_branch: ["tip"],
+  push_branch: ["tip", "widen", "why"],
   draft_mr: ["title", "description", "draft"],
   update_mr: ["title", "description", "draft"],
 };
@@ -39,20 +40,33 @@ export function publishKey(tool: PublishTool, input: Record<string, unknown>): s
   return actionHash({ tool, fields });
 }
 
-/** The approved publish calls of one session, each taken once. */
+/** The approved publish calls of one session, each taken once, with their approvals. */
 export interface ApprovedPublish {
-  approvedPublish?: Set<string>;
+  approvedPublish?: Map<string, string>;
 }
 
-/** Records a call the owner approved. */
-export function approvePublish(l: ApprovedPublish, tool: PublishTool, input: Record<string, unknown>): void {
-  l.approvedPublish ??= new Set();
-  l.approvedPublish.add(publishKey(tool, input));
+/** Records a call the owner approved (`approvalId`: that approval). */
+export function approvePublish(
+  l: ApprovedPublish,
+  tool: PublishTool,
+  input: Record<string, unknown>,
+  approvalId = "",
+): void {
+  l.approvedPublish ??= new Map();
+  l.approvedPublish.set(publishKey(tool, input), approvalId);
 }
 
-/** Takes an approved call: true once per approval. */
-export function takeApproved(l: ApprovedPublish, tool: PublishTool, input: Record<string, unknown>): boolean {
-  return l.approvedPublish?.delete(publishKey(tool, input)) === true;
+/** Takes an approved call, once per approval: its approval's ID (`""` when not known), or undefined. */
+export function takeApproved(
+  l: ApprovedPublish,
+  tool: PublishTool,
+  input: Record<string, unknown>,
+): string | undefined {
+  const key = publishKey(tool, input);
+  const id = l.approvedPublish?.get(key);
+  if (id === undefined) return undefined;
+  l.approvedPublish?.delete(key);
+  return id;
 }
 
 /** What a publish tool says when it is called without the owner's approval. */
@@ -132,22 +146,22 @@ export function updateMrHold(input: Record<string, unknown>): PublishHold {
   };
 }
 
-/** `push_branch`'s card, from the starter's look at the branch (its pinned commit and what it carries). */
-export function pushHold(
-  p: { ok: true; branch: string; tip: string; detail: string } | { ok: false; text: string },
-): PublishHold {
+/**
+ * `push_branch`'s card from the starter's review of the branch (its pinned commit, what it carries, and what
+ * it asks), none when the push needs none, or why it is refused.
+ */
+export function pushHold(p: PushPlan): PublishHold | undefined {
   if (!p.ok) return { refused: p.text };
+  if (!p.card) return undefined;
   return {
-    input: { tip: p.tip },
-    shown: {
-      title: `Push \`${p.branch}\` to the code host?`,
-      summary: `Push ${p.branch} at ${p.tip.slice(0, 7)}`,
-      detail: p.detail,
-      run: "Push",
-    },
+    input: { tip: p.tip, ...(p.widen.length > 0 ? { widen: p.widen, why: p.why } : {}) },
+    shown: { title: p.title, summary: p.summary, detail: p.detail, run: "Push" },
     reasons: [
       `Only the commit shown (${p.tip.slice(0, 7)}) is pushed: if the branch moves first, the session asks again.`,
+      ...p.reasons,
     ],
+    // The `readsHome` reason leads only a card that is there for it.
+    lead: p.readsHome ? [PUBLISH_REASON] : [],
   };
 }
 

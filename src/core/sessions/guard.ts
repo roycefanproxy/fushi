@@ -229,6 +229,11 @@ export type PublishHold =
       shown: PublishShown;
       /** Extra lines for the card (why else it needs the owner). */
       reasons: string[];
+      /**
+       * A publish card's leading reasons (default `PUBLISH_REASON`): a push card that is there for a sensitive
+       * file or a scope widening, not for `readsHome`, gives none (clean writers step 3).
+       */
+      lead?: string[];
     }
   | { refused: string };
 
@@ -533,7 +538,7 @@ export class Guard implements ToolHooks {
       return this.#askShown(
         tool,
         pub,
-        [PUBLISH_REASON],
+        pub.lead ?? [PUBLISH_REASON],
         "guard.publish",
         toolUseId,
         sent,

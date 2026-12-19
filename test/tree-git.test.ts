@@ -192,7 +192,13 @@ describe("fushid's git in a coding tree: a planted .git/commondir", () => {
       const calls = w.calls.length;
 
       const changes = await w.trees.changes(w.tree);
-      const push = await w.trees.pushTree({ tree: w.tree, root: w.root, remote: w.remote, branch: BRANCH });
+      const push = await w.trees.pushTree({
+        tree: w.tree,
+        root: w.root,
+        remote: w.remote,
+        branch: BRANCH,
+        tip: w.commit,
+      });
       const deps = await dependencyChanges(w.exec, w.tree, w.commit, w.trees.refused);
       const commits = await w.trees.treeCommitsSince(w.tree, w.commit);
       const tip = await w.trees.treeTip(w.tree, BRANCH);
@@ -226,7 +232,13 @@ describe("fushid's git in a coding tree: a planted .git/commondir", () => {
           writeFileSync(join(w.tree, ".gitattributes"), "* filter=mark\n");
         } else plant(w, how);
         assert.equal(await w.trees.changes(w.tree), undefined, how);
-        const push = await w.trees.pushTree({ tree: w.tree, root: w.root, remote: w.remote, branch: BRANCH });
+        const push = await w.trees.pushTree({
+          tree: w.tree,
+          root: w.root,
+          remote: w.remote,
+          branch: BRANCH,
+          tip: w.commit,
+        });
         assert.equal(push.ok, false, how);
         assert.deepEqual(w.marked(), [], how);
         assert.equal(await w.onOrigin(), false, how);
@@ -244,7 +256,15 @@ describe("fushid's git in a coding tree: a planted .git/commondir", () => {
   it("a whole tree pushes as before: by the registered URL, pinned to its own .git", async () => {
     const w = await world();
     try {
-      const push = await w.trees.pushTree({ tree: w.tree, root: w.root, remote: w.remote, branch: BRANCH });
+      const tip = await w.trees.treeTip(w.tree, BRANCH);
+      assert.ok(tip);
+      const push = await w.trees.pushTree({
+        tree: w.tree,
+        root: w.root,
+        remote: w.remote,
+        branch: BRANCH,
+        tip,
+      });
       assert.equal(push.ok, true, push.ok ? "" : push.reason);
       assert.equal(await w.onOrigin(), true);
       const last = w.calls.at(-1);
@@ -270,7 +290,13 @@ describe("fushid's git in a coding tree: a planted .git/commondir", () => {
     try {
       for (const remote of [w.origin, `file://${w.origin}`]) {
         const calls = w.calls.length;
-        const push = await w.trees.pushTree({ tree: w.tree, root: w.root, remote, branch: BRANCH });
+        const push = await w.trees.pushTree({
+          tree: w.tree,
+          root: w.root,
+          remote,
+          branch: BRANCH,
+          tip: w.commit,
+        });
         assert.deepEqual(push, { ok: false, reason: LOCAL_PUSH_REFUSED }, remote);
         assert.equal(w.calls.length, calls, `no git ran (${remote})`);
       }

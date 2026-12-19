@@ -37,6 +37,7 @@ import {
 } from "../core/adapter/membership.ts";
 import { OwnerDm } from "../core/adapter/owner.ts";
 import { RegistryAdapterStore } from "../core/adapter/store.ts";
+import { BriefWriter } from "../core/approvals/brief-writer.ts";
 import { ApprovalDesk, Approvals, OsNotifier, redactor } from "../core/approvals/index.ts";
 import { type AuditEntry, AuditLog } from "../core/audit/index.ts";
 import { auditNotices, type OnceNotices } from "../core/audit/once.ts";
@@ -200,6 +201,7 @@ import {
   Trees,
   withGateNote,
 } from "../core/workspace/index.ts";
+import { gitRepoReader } from "../core/workspace/repo-reader.ts";
 import { Workspace } from "../core/workspace/workspace.ts";
 import type { WriterModel } from "../core/writers/model.ts";
 import { adapterNames, type Modules, neverPassedOf, pickAdapter } from "./adapters.ts";
@@ -1928,8 +1930,26 @@ function sessionsAndRouting(
   });
   notices.answer("scheduler.builtin", (q) => usageReports.run(q.slot));
   // T10: approval cards in the owner's DM, the OS notification when they can't go, group asks and briefs.
+  // FUSHI's brief writer (owner decision 2026-12-19, clean writers step 3): every coding brief, written by a
+  // fresh writer session from the owner's own words, the repo at its default branch in FUSHI's clone, and its
+  // agent docs.
+  const briefWriter = new BriefWriter({
+    model: writerModel,
+    reader: async (repo) => {
+      const gitDir = clones.path(repo.id);
+      if (!gitDir || repo.clone?.state !== "ready") return { refused: "FUSHI's clone of it isn't ready yet" };
+      const commit = await clones.remoteTip(repo.id, repo.defaultBranch);
+      if (!commit) return { refused: `its clone has no ${repo.defaultBranch}` };
+      return gitRepoReader(repoGit, gitDir, commit);
+    },
+    topicExists: (id) => db.prepare("SELECT 1 FROM topics WHERE topic_id = ?").get(id) !== undefined,
+    audit,
+    log,
+    ...(b.now ? { now: b.now } : {}),
+  });
   const desk = new ApprovalDesk({
     ...(b.now ? { now: b.now } : {}),
+    briefWriter,
     db,
     approvals,
     audit,
@@ -2482,8 +2502,8 @@ function sessionsAndRouting(
     coding: {
       draftMr: (sessionId, a, signal) => coding.draftMr(sessionId, a, signal),
       updateMr: (sessionId, a, signal) => coding.updateMr(sessionId, a, signal),
-      pushBranch: (sessionId, signal, tip) => coding.pushBranch(sessionId, signal, tip),
-      pushCard: (sessionId) => coding.pushCard(sessionId),
+      pushBranch: (sessionId, signal, approved) => coding.pushBranch(sessionId, signal, approved),
+      pushCard: (sessionId, o) => coding.pushCard(sessionId, o),
       draftCheck: (sessionId, a) => coding.draftCheck(sessionId, a),
       updateCheck: (sessionId, a) => coding.updateCheck(sessionId, a),
       requestSetup: (sessionId) => coding.requestSetup(sessionId),
@@ -2599,6 +2619,9 @@ function sessionsAndRouting(
       return { maxCodingSessions: p.sessions.maxCodingSessions, coding: p.coding };
     },
     personaPrefix: `${paths.persona}/`,
+    // Clean writers step 3: a sensitive diff too long for its card, written where no session writes.
+    reviewsDir: join(paths.home, "reviews"),
+    redact,
     // Setup (coordinator §2.9): steps under their own write-limited sandbox (macOS only in M0).
     setup: {
       runner: platformSetupRunner({ secrets: () => lifecycle.secrets }),

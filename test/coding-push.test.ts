@@ -101,8 +101,11 @@ describe("coding: fushid pushes the session's own branch (push_branch, owner dec
       "--no-verify",
       "--receive-pack=git-receive-pack",
       w.remote,
-      `refs/heads/${row.branch}:refs/heads/${row.branch}`,
+      // The commit fushid reviewed, by its ID (clean writers step 3): never whatever the branch says later.
+      `${tip}:refs/heads/${row.branch}`,
     ]);
+    // No replace refs or commit-graph a session could plant decide what is sent.
+    assert.ok(push.args.includes("--no-replace-objects") && push.args.includes("core.commitGraph=false"));
     assert.ok(
       !push.args.some((a) => /^(-f|--force|--delete|--mirror|--all|--tags)/.test(a) || a.startsWith("+")),
     );
@@ -287,7 +290,7 @@ describe("coding: fushid pushes the session's own branch (push_branch, owner dec
     assert.equal(out.permissionDecision, "allow");
     const r = await q.tool("push_branch", out.updatedInput);
     assert.equal(r.isError, true);
-    assert.match(r.text, /moved since the owner's card/);
+    assert.match(r.text, /moved since fushid checked it/);
     // Straight to the tool, or with a tip of its own: refused before git runs.
     assert.match((await q.tool("push_branch", {})).text, /runs only from the owner's card/);
     const forged = await q.tool("push_branch", { tip: "a".repeat(40) });

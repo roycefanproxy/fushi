@@ -67,6 +67,7 @@ import {
 import {
   builtinsFor,
   groupAsk,
+  ownerBriefAsk,
   ownerTurn,
   postTarget,
   runManifest,
@@ -454,9 +455,14 @@ export function fushiToolsFor(
         }
       : {}),
     // T12 G1: the owner's DM drafts a brief through the same desk path; the card still needs the tap.
+    // Clean writers step 3: what it sends is a suggestion; FUSHI's brief writer writes the brief from the
+    // owner's own typed words in this turn (the call waits), or the suggestion goes to the owner on a card.
     ...(has("brief") && !othersAsk(def) && o.groupAsks?.ownerBrief && !job
       ? {
-          brief: (a: unknown) => groupAsk(o, live(), row, (from) => o.groupAsks?.ownerBrief?.(from, a)),
+          brief: (a: unknown) =>
+            ownerBriefAsk(o, live(), row, (from, owner, signal) =>
+              o.groupAsks?.ownerBrief?.(from, a, { owner, ...(signal ? { signal } : {}) }),
+            ),
         }
       : {}),
     // Safeguards §2.3: a card only for a session whose reads aren't restricted (`publishNeedsCard`).
@@ -486,14 +492,27 @@ export function fushiToolsFor(
       : {}),
     ...(has("push_branch") && o.coding?.pushBranch && coding?.layout === "clone"
       ? {
-          pushBranch: async (a: { tip?: string | undefined }) => {
-            const card = publishNeedsCard(coding);
-            if (card && !takeApproved(live(), "push_branch", a)) return { ok: false, text: NOT_APPROVED };
+          pushBranch: async (a: {
+            tip?: string | undefined;
+            widen?: string[] | undefined;
+            why?: string | undefined;
+          }) => {
+            // The owner's card pinned the commit and the globs a widening adds: only an approved call carries
+            // them (clean writers step 3); fushid reviews every push itself, card or not (the starter).
+            const approvalId = takeApproved(live(), "push_branch", a);
+            if (approvalId === undefined && (publishNeedsCard(coding) || a.widen !== undefined))
+              return { ok: false, text: NOT_APPROVED };
             const turn = live().turn;
             const r = await (o.coding as Required<CodingHooks>).pushBranch(
               row.sessionId,
               turn?.tools.signal ?? new AbortController().signal,
-              card ? a.tip : undefined,
+              approvalId !== undefined
+                ? {
+                    tip: a.tip,
+                    ...(a.widen ? { widen: a.widen } : {}),
+                    ...(approvalId ? { approvalId } : {}),
+                  }
+                : undefined,
             );
             // The turn's summary names the push (owner decision 2026-11-17).
             if (turn) turn.push = r.ok ? "pushed" : "failed";
@@ -915,10 +934,11 @@ export function guardFor(
                     : undefined,
         }
       : {}),
-    // Safeguards §2.3: only a coding session whose reads aren't restricted gets publish cards. Synchronous for
-    // every other tool: the guard's decision stays in the same tick.
+    // Safeguards §2.3: a coding session whose reads aren't restricted gets publish cards; clean writers step 3:
+    // every coding session's push gets one when it changes a sensitive file or asks to widen its scope.
+    // Synchronous for every other tool: the guard's decision stays in the same tick.
     ...((offers(profile, "push_branch") || offers(profile, "draft_mr") || offers(profile, "update_mr")) &&
-    publishNeedsCard(coding)
+    (publishNeedsCard(coding) || coding?.layout === "clone")
       ? {
           publish: (tool: string, input: Record<string, unknown>) =>
             publishTool(tool) === undefined ? undefined : publishHold(o, row, coding, tool, input),
@@ -952,7 +972,7 @@ export function guardFor(
         return;
       }
       const p = publishTool(tool);
-      if (p) approvePublish(l, p, input);
+      if (p) approvePublish(l, p, input, approvalId);
     },
     waiting: () => calls.setTurn(live(), "waiting_approval"),
     resumed: () => {
@@ -1083,6 +1103,9 @@ async function publishHold(
 ): Promise<PublishHold | undefined> {
   const p = publishTool(tool);
   if (p === undefined) return undefined;
+  // A session whose reads are restricted gets a card only for a push that needs one (the starter decides).
+  const card = publishNeedsCard(coding);
+  if (!card && p !== "push_branch") return undefined;
   switch (p) {
     case "draft_mr": {
       const no = await o.coding?.draftCheck?.(
@@ -1103,7 +1126,7 @@ async function publishHold(
     case "push_branch": {
       if (!o.coding?.pushCard || coding?.layout !== "clone")
         return { refused: "fushid can't push this session's branch" };
-      return pushHold(await o.coding.pushCard(row.sessionId));
+      return pushHold(await o.coding.pushCard(row.sessionId, { widen: input.widen, why: input.why, card }));
     }
   }
 }
