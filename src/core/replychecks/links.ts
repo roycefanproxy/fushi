@@ -5,26 +5,51 @@
 // stays is the scheme, host and path: the page a person can open. The finders here are the core's own and
 // conservative; an adapter may add links its renderer makes (`ChatAdapter.extraLinks`), never remove one:
 // its links are handled after the core's pass, on the core's output.
+import { domainToUnicode } from "node:url";
 import type { ExtraDetector } from "./checks.ts";
 import { codeRanges, type Range } from "./coderanges.ts";
-import { ROOT_TLDS } from "./tlds.ts";
+import { IDN_TLDS, ROOT_TLDS } from "./tlds.ts";
 
 /**
  * Where a URL with a scheme, or a bare `www.` host, starts in a word of the finders' copy (`shadowOf`); it
- * runs to the word's end. Only where a word boundary stands before it in the text itself (`linkIn`): the copy
+ * runs to the word's end. Only where no ASCII letter stands before it in the text itself (`linkIn`): the copy
  * joins `x<U+200B>https://` into one word, but the text has a link there.
  */
 const LINK_HEAD = /(?:https?:\/\/|www\.)(?=[^\s<>"'`)\]])/gi;
+/** A character of a bare host's label, as the query stripping reads one (`BARE`). */
+const BARE_LABEL = String.raw`[\p{L}\p{M}\p{N}_-]`;
 /**
- * A bare `host.tld/path?query` or `host.tld?query` (chat clients link these too). The query must be
- * non-empty and the host must have a dot, so `config.yaml?` at the end of a question stays as it is. Labels
- * and their count are held to DNS's limits, and the path is taken whole (a lookahead and a backreference,
- * as JS has no atomic group), so a long word costs time in proportion to its length. As main's pattern did,
- * it takes a last label of any length, and a host may start after 63 label characters (a run past DNS's
- * limit, which no label can be, hides none).
+ * The last labels a bare host may end in, for the query stripping (`BARE`): ASCII letters, fullwidth or not
+ * (`com`, `ｃｏｍ`), or an IDN's ASCII form (`xn--p1ai`), whatever they spell, as losing a query costs
+ * nothing; and in another script only a top-level domain (`IDN_TLDS`, as written: `рф`, `中国`), since prose
+ * in a script written without spaces may hold `.` and `?` (`已合并.要发布吗?我觉得可以`).
  */
-const BARE =
-  /(?:\b|(?<=[a-z0-9-]{63}))((?:[a-z0-9-]{1,63}\.){1,126}[a-z]{2,}(?:(?=(\/[^\s<>"'`)\]?#]*))\2)?)([?#][^\s<>"'`)\]]+)/gi;
+const BARE_ENDING = [
+  "xn--[a-z0-9-]{1,59}",
+  "[a-z\\uFF21-\\uFF3A\\uFF41-\\uFF5A]{2,}",
+  ...new Set(
+    [...IDN_TLDS].flatMap((t) => {
+      const u = domainToUnicode(t);
+      return u === "" || u === t ? [] : [u.normalize("NFC"), u.normalize("NFD")];
+    }),
+  ),
+].join("|");
+/**
+ * Where a bare link's query string or fragment starts: a `?` or `#` with something after it, right after a
+ * `host.tld`, a `host.tld/path`, either with a port (`evil.com:8080/p`), or an IPv4 address with a port, a
+ * path or neither (chat clients link these too). The query must be non-empty, so `config.yaml?` at the end of
+ * a question stays as it is, and a host must have a dot. A label is a run of letters of any script with their
+ * marks, digits, `_` and `-` (`café.com`, `ｅｖｉｌ.com`, `x_evil.example`, `evil_.com`), and a host starts
+ * where none of those stands before it, or after 63 of them (a run past DNS's limit, which no label can be,
+ * hides none): a `_` hides no host (owner decision 2026-12-20). Its last label is one of `BARE_ENDING`'s. An
+ * IPv4 address starts after anything but a letter, a digit or a dot (`升级到1.2.3.4?还是` is prose).
+ * It is read backwards from each `?` and `#` (a lookbehind), so what it reads stops at the `?` or `#` before,
+ * and labels and their count are held to DNS's limits: a long word costs time in proportion to its length.
+ */
+const BARE = new RegExp(
+  String.raw`(?=[?#][^\s<>"'\x60)\]])(?<=(?:(?:(?<!${BARE_LABEL})|(?<=${BARE_LABEL}{63}))(?:${BARE_LABEL}{1,63}\.){1,126}(?:${BARE_ENDING})\.?|(?<![\p{L}\p{N}.])\d{1,3}(?:\.\d{1,3}){3})(?::\d{1,5})?(?:\/[^\s<>"'\x60)\]?#]*)?)`,
+  "giu",
+);
 
 /**
  * `text` with every link's query string and fragment removed, and how many links were changed: the core's
@@ -103,12 +128,14 @@ function stripCuts(text: string, sh: Shadow, cuts: Range[]): number {
 
 /**
  * Where the first link (`LINK_HEAD`) starts in `word`, the word of the finders' copy at `at`, or -1: a start
- * with a word boundary before it in `text`, as `\b` reads one (no ASCII letter, digit or `_`).
+ * with no ASCII letter before it in `text`, as a marked reply's scheme starts (`SCHEME_HEAD`). A `_` or a
+ * digit ends a word here, though not for `\b`: a chat client links `x_https://…` and `a_www.…` from the
+ * scheme or `www.`, query and all (owner decision 2026-12-20).
  */
 function linkIn(word: string, at: number, text: string, sh: Shadow): number {
   LINK_HEAD.lastIndex = 0;
   for (let m = LINK_HEAD.exec(word); m; m = LINK_HEAD.exec(word)) {
-    if (!/\w/.test(text[sh.at(at + m.index) - 1] ?? "")) return m.index;
+    if (!/[a-z]/i.test(text[sh.at(at + m.index) - 1] ?? "")) return m.index;
     LINK_HEAD.lastIndex = m.index + 1;
   }
   return -1;
@@ -185,20 +212,13 @@ function asWritten(text: string): Shadow {
 const WORD = /[^\s<>"'`)\]]+/g;
 
 /**
- * `word` without the query string and fragment of the bare link in it (`BARE`), if any. `BARE`'s query runs
- * to the word's end, so a word holds at most one, and it can only start before the word's last `?` or `#`
- * that has something after it: the pattern is tried on the word up to that point and one character more,
- * so a word with many hosts in it costs time in proportion to its length.
+ * `word` without the query string and fragment of the bare link in it (`BARE`), if any. The query runs to
+ * the word's end, so a word holds at most one: from the first `?` or `#` a bare link ends at.
  */
 function stripBare(word: string): string {
-  let q = -1;
-  for (let i = word.length - 2; i >= 0 && q < 0; i--) if (word[i] === "?" || word[i] === "#") q = i;
-  if (q < 0) return word;
   BARE.lastIndex = 0;
-  const m = BARE.exec(word.slice(0, q + 2));
-  const base = m?.[1];
-  if (!m || base === undefined || /^\d+(\.\d+)+$/.test(base)) return word;
-  return word.slice(0, m.index) + base;
+  const m = BARE.exec(word);
+  return m ? word.slice(0, m.index) : word;
 }
 
 /**

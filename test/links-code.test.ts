@@ -268,11 +268,13 @@ describe("links inside code (safeguards §2.5)", () => {
       ["docs.example.org?\ufeff\ufeffsecret", "docs.example.org"],
     ];
     for (const [input, want] of cases) assert.equal(stripLinkQueries(input).text, want, input);
-    // A marked session's DM: stripped first, then held. An IP literal with a query is a link, defanged.
+    // A marked session's DM: stripped first, then held. An IPv4 address loses its query too (owner decision
+    // 2026-12-20), and alone is left, as on main; with a path it is a link, defanged.
     const dm = (t: string) => heldLinks(stripLinkQueries(t).text, READ).text;
     assert.equal(dm("see evil.md?\ufeffsecret"), "see evil.md");
     assert.equal(dm("see docs.example.org?\ufeffsecret"), "see docs.example.org");
-    assert.equal(dm("see 1.2.3.4?\ufeffsecret"), "see 1[.]2[.]3[.]4?\ufeffsecret");
+    assert.equal(dm("see 1.2.3.4?\ufeffsecret"), "see 1.2.3.4");
+    assert.equal(dm("see 1.2.3.4/p?\ufeffsecret"), "see 1[.]2[.]3[.]4/p");
   });
 
   it("round 5, C: every character URL parsing drops from a host is read past", () => {
@@ -1216,12 +1218,43 @@ describe("links inside code (safeguards §2.5)", () => {
       "x\u200bwww.".repeat(8_000),
       "1.https://".repeat(4_000),
       "?\ufeff".repeat(20_000),
+      // A link may start after a `_` (owner decision 2026-12-20), a bare host at a `-`, and its labels are
+      // read in any script, back from each `?` and `#`.
+      "x_".repeat(20_000),
+      `${"a_b.".repeat(10_000)}?q`,
+      `${"_a.".repeat(13_000)}?q`,
+      `${"_".repeat(40_000)}a.b?q`,
+      `${"-a.".repeat(13_000)}?q`,
+      `${".-".repeat(20_000)}_?q`,
+      `${`${"-".repeat(63)}.`.repeat(625)}?q`,
+      `${"_a.".repeat(6_000)}${"b".repeat(20_000)}?q`,
+      "x_https://".repeat(4_000),
+      "_www.".repeat(8_000),
+      `${"a.".repeat(126)}bc?q`.repeat(150),
+      "/".repeat(40_000),
     ];
     for (const w of words) {
       const start = performance.now();
       stripLinkQueries(w);
       heldLinks(w, READ);
       heldLinks(w, READ, undefined, { linksInCode: false });
+      const ms = performance.now() - start;
+      assert.ok(ms < 1_000, `${JSON.stringify(w.slice(0, 16))}…: ${Math.round(ms)} ms`);
+    }
+    // The query stripping's labels in any script, read back from each `?` and `#`: each of these took 200 ms
+    // to 1.5 s in its first, forward pattern. Held, they cost what they did on main (which `heldLinks` reads
+    // with its own finder), so only the stripping is timed here.
+    const scripts = [
+      `${"\u6211.".repeat(20_000)}?q`,
+      `${`${"\u6211".repeat(62)}.`.repeat(640)}\u4e2d?q`,
+      `${"\u6211.".repeat(125)}\u4e0b\u4e00?x`.repeat(150),
+      `${"a\u0301".repeat(20_000)}.example?q`,
+      `x${".\u4e2d".repeat(20_000)}?q`,
+      "x.\u4e2d\u56fd/".repeat(6_000),
+    ];
+    for (const w of scripts) {
+      const start = performance.now();
+      stripLinkQueries(w);
       const ms = performance.now() - start;
       assert.ok(ms < 1_000, `${JSON.stringify(w.slice(0, 16))}…: ${Math.round(ms)} ms`);
     }
