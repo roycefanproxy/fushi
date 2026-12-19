@@ -66,6 +66,7 @@ const TABLES = [
   "alert_poll_cursors",
   "approvals",
   "audit",
+  "brief_scope",
   "briefs",
   "card_tokens",
   "chat_cursors",
@@ -1041,6 +1042,8 @@ describe("registry: squashed baseline", () => {
       "trust_cards",
       // Migration 37: the links a conversation knows.
       "session_links",
+      // Migration 40: a brief's scope widenings.
+      "brief_scope",
     ];
     assert.deepEqual(
       Object.keys(got.tables).sort(),

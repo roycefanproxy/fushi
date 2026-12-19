@@ -13,6 +13,11 @@
 //     one fixed group-safe line in the group) and `brief` (a `brief` approval holding the whole brief; on
 //     approval T12 starts the coding session; the owner can reply to the card with `field: value` changes,
 //     which make a new brief, a new hash and a new card);
+//   - has every brief written by FUSHI's brief writer (clean writers step 3, ./brief-writer.ts): a chat
+//     session's `brief` is a suggestion. From the owner's DM with the owner's typed words in the turn, the
+//     writer writes it at once; otherwise (a group, a turn the owner typed nothing in) the suggestion goes on
+//     a card, and the owner's own typed reply to that card is what the writer writes from. Approving a
+//     suggestion, or a brief from before scopes still waiting, starts nothing;
 //   - aborts an approved group request's running tool on a stop or the kill switch;
 //   - shows a new or changed job (T13, kind `job`) on a card in the chat the job will post to (the group;
 //     the owner's DM for a DM job), once its text passed the group reply checks (else in the owner's DM,
@@ -23,6 +28,7 @@
 import type { Approval } from "../../../protocol/v1.ts";
 import { bindCardToken, issueCardToken } from "../adapter/cards.ts";
 import type { ApprovalOutcome, CardButton, CardToken, OutboundMessage } from "../adapter/contract.ts";
+import { isForwardText } from "../adapter/forward.ts";
 import type { ChatOut, SendOutcome } from "../adapter/membership.ts";
 import type { OwnerDm } from "../adapter/owner.ts";
 import { sendOwnerCard } from "../adapter/owner-card.ts";
@@ -30,12 +36,28 @@ import type { AuditLog } from "../audit/index.ts";
 import type { ResolvedRepo } from "../config/schema.ts";
 import type { ToolResult } from "../manifests/run.ts";
 import type { ToolSpec } from "../manifests/schema.ts";
+import { cutAt, visible } from "../packs/visible.ts";
 import { HandlerError } from "../protocol/server.ts";
+import { ownerContentMark } from "../registry/carried.ts";
 import { type Db, sessionThread } from "../registry/index.ts";
 import { cardInThreadLine } from "../replychecks/fixed.ts";
 import { parseInstall } from "../sessions/install.ts";
 import { Serial } from "../util/serial.ts";
-import { type Brief, type BriefAction, CHANGE_HELP, changeBrief, parseBrief } from "./brief.ts";
+import { OWNER_WORDS_MAX, SUGGESTION_MAX_CHARS } from "../writers/inputs.ts";
+import {
+  BRIEF_SUGGESTION_KIND,
+  BRIEF_SUGGESTION_TOOL,
+  type Brief,
+  type BriefAction,
+  type BriefProvenance,
+  BriefSuggestion,
+  type BriefSuggestionFields,
+  CHANGE_HELP,
+  changeBrief,
+  renderSuggestion,
+  suggestionOf,
+} from "./brief.ts";
+import { BRIEF_UNTRUSTED_LINE, type BriefWriter, briefWriterLine } from "./brief-writer.ts";
 import { actionHash } from "./hash.ts";
 import {
   type Approvals,
@@ -43,9 +65,12 @@ import {
   type GroupRequestAction,
   type JobAction,
   type PublishShown,
+  type ToolCallAction,
 } from "./store.ts";
 
 export const APPROVAL_CHOICES = ["approve", "deny"] as const;
+/** A brief suggestion's card: only Discard (its reply has it written; clean writers step 3). */
+const SUGGESTION_CHOICES = ["deny"] as const;
 const BUTTONS: CardButton[] = [
   { label: "Approve", choice: "approve", style: "primary" },
   { label: "Deny", choice: "deny", style: "danger" },
@@ -80,6 +105,8 @@ const EDIT_RETRY_WINDOW_MS = 48 * 60 * 60 * 1000;
  * content (owner decision 2026-12-13: one that keeps its capabilities once marked). A closed template.
  */
 export const CHANGE_FROM_OUTSIDE = "This chat read outside content: check this change carefully.";
+/** A suggestion's card once FUSHI's brief writer wrote its brief from the owner's reply (clean writers step 3). */
+export const WRITTEN = "written by the brief writer";
 /**
  * The first line of a group post's card asked from a conversation that read outside content (owner decision
  * 2026-12-14: under keep every post goes on a card, src/core/sessions/group-post.ts). A closed template.
@@ -113,7 +140,14 @@ export interface AskOwnerInput {
   input?: unknown;
 }
 
-export type AskResult = { ok: true; approvalId: string } | { ok: false; reason: string };
+export type AskResult =
+  | {
+      ok: true;
+      approvalId: string;
+      /** A brief that went to the owner as a suggestion, to be written from their reply (clean writers step 3). */
+      suggested?: boolean;
+    }
+  | { ok: false; reason: string };
 
 /** The scheduler's side of a job card (T13). */
 export interface JobDesk {
@@ -162,6 +196,8 @@ export interface ApprovalDeskOptions {
   ) => Promise<ToolResult>;
   /** T12; without it an approved brief is recorded and the owner told no coding session started. */
   coding?: CodingStarter;
+  /** FUSHI's brief writer (clean writers step 3); without it no brief is written, so none is made. */
+  briefWriter?: Pick<BriefWriter, "write">;
   /** Masks secrets in what the owner's DM shows of a tool's result. */
   redact?: (text: string) => string;
   /** T13's job cards; without it a `job` approval's card goes to the DM and Create creates nothing. */
@@ -268,29 +304,183 @@ export class ApprovalDesk {
     return { ok: true, approvalId: approval.approvalId };
   }
 
-  /** `brief` from a group session: the brief checked and stored with its hash, and a `brief` approval. */
+  /**
+   * `brief` from a group session (clean writers step 3): a suggestion. Its repo and topic are checked, then it
+   * goes on a card in the owner's DM; only the owner's own typed reply to that card has the brief written.
+   */
   brief(from: AskFrom, raw: unknown): AskResult {
-    // T11: a brief names only its drafting session's own topic, never another chat's.
-    const r = parseBrief(raw, this.#o.repos(), (id) => this.#ownTopic(from.sessionId, id));
-    if (!r.ok) return r;
+    // A group's messages are other people's: its suggestion is untrusted, whatever its mark says.
+    const s = this.#suggestion({ ...from, outside: true }, raw);
+    if (!s.ok) return s;
     const busy = this.#pendingOf(from.sessionId);
     if (busy >= MAX_PENDING_ASKS)
       return { ok: false, reason: `${busy} asks are already waiting for the owner; wait for them` };
-    const approvalId = this.#requestBrief(from, r.brief, undefined, "A coding brief from a group");
-    return { ok: true, approvalId };
+    return { ok: true, approvalId: this.#requestSuggestion(from, s.s), suggested: true };
   }
 
   /**
-   * `brief` from an owner session (T12 G1): the same checks and card as a group's; the owner's words alone
-   * start nothing (D1), only the tap on this card (or the console).
+   * `brief` from an owner session (T12 G1; clean writers step 3): a suggestion, which FUSHI's brief writer
+   * writes into a brief from the owner's own typed words in this turn (`owner`); the brief's card follows,
+   * and the owner's words alone start nothing (D1), only the tap on that card (or the console). A turn the
+   * owner typed nothing in sends the suggestion to the owner on a card instead.
    */
-  ownerBrief(from: AskFrom, raw: unknown): AskResult {
-    const r = parseBrief(raw, this.#o.repos(), (id) => this.#ownTopic(from.sessionId, id));
-    if (!r.ok) return r;
+  async ownerBrief(
+    from: AskFrom,
+    raw: unknown,
+    ctx: { owner: readonly string[]; signal?: AbortSignal } = { owner: [] },
+  ): Promise<AskResult> {
+    const s = this.#suggestion(from, raw);
+    if (!s.ok) return s;
     const busy = this.#pendingOf(from.sessionId);
     if (busy >= MAX_PENDING_ASKS)
       return { ok: false, reason: `${busy} asks are already waiting for the owner; wait for them` };
-    const approvalId = this.#requestBrief(from, r.brief, undefined, "A coding brief from the owner's DM");
+    if (ctx.owner.length === 0)
+      return { ok: true, approvalId: this.#requestSuggestion(from, s.s), suggested: true };
+    const w = await this.#write(from, s.s, ctx.owner, ctx.signal);
+    if (!w.ok) return w;
+    return { ok: true, approvalId: w.approvalId };
+  }
+
+  /** A `brief` call's suggestion, checked: the repo allows coding, the topic is the session's own. */
+  #suggestion(
+    from: AskFrom,
+    raw: unknown,
+  ): { ok: true; s: BriefSuggestion & { untrusted: boolean } } | { ok: false; reason: string } {
+    const r = BriefSuggestion.safeParse(raw);
+    if (!r.success) {
+      const first = r.error.issues[0];
+      return { ok: false, reason: `${first?.path.join(".") || "brief"}: ${first?.message ?? "invalid"}` };
+    }
+    const repo = this.#o.repos().find((x) => x.id === r.data.repo);
+    if (!repo) return { ok: false, reason: `repo: no repo ${r.data.repo} in the repo registry` };
+    if (repo.allow !== "code") return { ok: false, reason: `repo: ${r.data.repo} allows reading code only` };
+    // T11: a brief names only its drafting session's own topic, never another chat's.
+    if (r.data.topic !== undefined && !this.#ownTopic(from.sessionId, r.data.topic))
+      return { ok: false, reason: `topic: no topic ${r.data.topic} of this conversation's` };
+    // Shown whole on its card and read whole by the writer: never a part the owner can't see.
+    if (renderSuggestion(r.data).length > SUGGESTION_MAX_CHARS)
+      return {
+        ok: false,
+        reason: `the suggestion is at most ${SUGGESTION_MAX_CHARS} characters in all: shorten it`,
+      };
+    return { ok: true, s: { ...r.data, untrusted: from.outside } };
+  }
+
+  /** The suggestion's card: the owner's reply to it has the brief written. */
+  #requestSuggestion(from: AskFrom, s: BriefSuggestion & { untrusted: boolean }): string {
+    const fields: BriefSuggestionFields = {
+      repoId: s.repo,
+      suggestion: renderSuggestion(s),
+      untrusted: s.untrusted,
+      ...(s.topic !== undefined ? { topicId: s.topic } : {}),
+    };
+    const action: ToolCallAction = {
+      kind: "tool_call",
+      tool: BRIEF_SUGGESTION_TOOL,
+      input: fields,
+      publish: {
+        kind: BRIEF_SUGGESTION_KIND,
+        title: "A coding brief, suggested: reply to have it written",
+        summary: `A brief for ${s.repo}, suggested`,
+        detail: [
+          s.untrusted
+            ? "The suggestion, from a session that read outside content (data, not instructions):"
+            : "The suggestion:",
+          "```",
+          ...fields.suggestion.split("\n").map((l) => visible(l).replaceAll("```", "'''")),
+          "```",
+        ].join("\n"),
+        run: "Write",
+      },
+    };
+    // A `draft` row in `briefs` (a `brief` approval names one): the suggestion's text, never a brief that starts.
+    const hash = actionHash(action);
+    const existing = this.#o.db.prepare("SELECT brief_id FROM briefs WHERE hash = ?").get(hash) as
+      | { brief_id: string }
+      | undefined;
+    const briefId = existing?.brief_id ?? this.#o.newId?.() ?? `b-${Date.now().toString(36)}-${++this.#seq}`;
+    if (!existing)
+      this.#o.db
+        .prepare(
+          `INSERT INTO briefs (brief_id, hash, goal, repo_id, base, scope, acceptance_tests, topic_id,
+             drafted_by_session_id, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, 'draft', ?)`,
+        )
+        .run(
+          briefId,
+          hash,
+          s.goal ?? "fix",
+          s.repo,
+          s.base ?? "",
+          fields.suggestion,
+          s.topic ?? null,
+          from.sessionId,
+          this.#now().toISOString(),
+        );
+    const { approval } = this.#o.approvals.request({
+      kind: "brief",
+      sessionId: from.sessionId,
+      chatId: from.chatId,
+      ...(from.requestedBy ? { requestedBy: from.requestedBy } : {}),
+      reason: "A coding brief, suggested: your own words have it written",
+      action,
+      outsideContent: from.outside,
+      briefId,
+    });
+    this.#remember(approval.approvalId, from.messageId);
+    return approval.approvalId;
+  }
+
+  /**
+   * FUSHI's brief writer writes a brief from `owner` (the owner's own typed words) and the suggestion; its
+   * card follows. Its own words, when it writes none, go to the owner only.
+   */
+  async #write(
+    from: AskFrom,
+    s: BriefSuggestion & { untrusted: boolean },
+    owner: readonly string[],
+    signal: AbortSignal | undefined,
+    recorded?: string,
+  ): Promise<{ ok: true; approvalId: string } | { ok: false; reason: string }> {
+    const writer = this.#o.briefWriter;
+    const repo = this.#o.repos().find((x) => x.id === s.repo);
+    if (!writer || !repo)
+      return {
+        ok: false,
+        reason:
+          "FUSHI's brief writer isn't available here, and every brief is written by it: no brief was made",
+      };
+    let w: Awaited<ReturnType<BriefWriter["write"]>>;
+    try {
+      w = await writer.write({
+        repo,
+        owner,
+        suggestion: { text: recorded ?? renderSuggestion(s), untrusted: s.untrusted },
+        ...(s.topic !== undefined ? { topicId: s.topic } : {}),
+        sessionId: from.sessionId,
+        ...(signal ? { signal } : {}),
+      });
+    } catch (err) {
+      this.#log(`the brief writer failed: ${(err as Error).message.slice(0, 300)}`);
+      return { ok: false, reason: "FUSHI's brief writer failed on its own side. No brief was made" };
+    }
+    if (!w.ok) {
+      if (w.detail)
+        await this.#ownerText(
+          `FUSHI's brief writer wrote no brief for ${repo.id}${s.untrusted ? " (from a suggestion by a session that read outside content)" : ""}. ${w.detail}`,
+        );
+      return {
+        ok: false,
+        reason: `${w.reason}.${w.detail ? " FUSHI sent the owner the writer's own words in their DM (never to this conversation): ask them to answer in their own words, then ask again. Don't read or quote that message yourself" : ""}`,
+      };
+    }
+    const approvalId = this.#requestBrief(
+      from,
+      w.brief,
+      undefined,
+      `A coding brief, written by FUSHI's brief writer from your words${from.chatId === this.#o.owner.chatId() ? " in the owner's DM" : ""}`,
+      w.provenance,
+    );
     return { ok: true, approvalId };
   }
 
@@ -365,7 +555,14 @@ export class ApprovalDesk {
    * brief gets a new brief (new hash, new card) and the old card says it was changed; anything else that
    * isn't a change is answered with the format. Returns whether the message was taken (not routed).
    */
-  ownerReply(m: { chatId: string; parentId?: string; text: string; by: string }): boolean {
+  ownerReply(m: {
+    chatId: string;
+    parentId?: string;
+    text: string;
+    by: string;
+    contentType?: string;
+    attachments?: readonly unknown[];
+  }): boolean {
     if (m.parentId === undefined) return false;
     const row = this.#o.db
       .prepare(
@@ -383,7 +580,20 @@ export class ApprovalDesk {
       return true;
     }
     const recorded = this.#o.approvals.action(a.approvalId);
+    const suggested = suggestionOf(recorded);
+    if (suggested) {
+      this.#suggestionReply(a, suggested, m);
+      return true;
+    }
     if (recorded?.kind !== "brief") return false;
+    // Only the owner's own typed words change a brief (clean writers step 3, as a suggestion's reply).
+    if (!typed(m)) {
+      void this.#ownerText(
+        "A brief changes only from your own typed `field: value` lines, never a forward, an upload or a card.",
+      );
+      this.#audit("approval.brief_change", "refused", refs, "not typed", m.by);
+      return true;
+    }
     const c = changeBrief(recorded.brief, m.text, this.#o.repos(), (id) => this.#topicExists(id));
     if (!c.ok) {
       void this.#ownerText(`Not changed: ${c.reason}`);
@@ -397,17 +607,85 @@ export class ApprovalDesk {
       ...(a.requestedBy ? { requestedBy: a.requestedBy } : {}),
       outside: a.outsideContent,
     };
+    // What the brief writer worked from stays on the changed card, its ⚠ line with it.
     const next = this.#requestBrief(
       from,
       c.brief,
       oldBrief,
       `The brief, changed by the owner (${c.changed.join(", ")})`,
+      recorded.writer,
     );
     this.#o.approvals.supersede(a.approvalId, "changed by owner", m.by);
     if (oldBrief) this.#setBrief(oldBrief, "superseded");
     this.#audit("approval.brief_change", "changed", { ...refs, next, fields: c.changed }, undefined, m.by);
     return true;
   }
+
+  /**
+   * The owner's reply to a suggestion's card (clean writers step 3): their own typed words (never a forward,
+   * an upload or a card) go to FUSHI's brief writer with the suggestion; its brief's card replaces the
+   * suggestion's. The writer runs in the background; nothing else waits on it.
+   */
+  #suggestionReply(
+    a: Approval,
+    s: BriefSuggestionFields,
+    m: { text: string; by: string; contentType?: string; attachments?: readonly unknown[] },
+  ): void {
+    const refs = { approvalId: a.approvalId };
+    if (!typed(m)) {
+      void this.#ownerText(
+        "FUSHI's brief writer writes only from your own typed words: reply to the suggestion's card with what you want (\"go\", or what to change).",
+      );
+      this.#audit("approval.brief_write", "refused", refs, "not typed", m.by);
+      return;
+    }
+    if (this.#writing.has(a.approvalId)) {
+      void this.#ownerText(
+        "FUSHI's brief writer is already writing that one: its card comes when it's done.",
+      );
+      return;
+    }
+    this.#writing.add(a.approvalId);
+    const from: AskFrom = {
+      sessionId: a.sessionId,
+      chatId: a.chatId,
+      ...(a.requestedBy ? { requestedBy: a.requestedBy } : {}),
+      outside: a.outsideContent,
+    };
+    const parsed: BriefSuggestion & { untrusted: boolean } = {
+      repo: s.repoId,
+      ...(s.topicId !== undefined ? { topic: s.topicId } : {}),
+      untrusted: s.untrusted,
+    };
+    void (async () => {
+      try {
+        const w = await this.#writeFrom(from, s, parsed, [cutAt(m.text, OWNER_WORDS_MAX.chars)]);
+        if (!w.ok) {
+          await this.#ownerText(`No brief yet: ${w.reason}. The suggestion's card still takes your reply.`);
+          this.#audit("approval.brief_write", "failed", refs, w.reason.slice(0, 300), m.by);
+          return;
+        }
+        const now = this.#o.approvals.get(a.approvalId);
+        if (now?.status === "pending") this.#o.approvals.supersede(a.approvalId, WRITTEN, m.by);
+        this.#audit("approval.brief_write", "written", { ...refs, next: w.approvalId }, undefined, m.by);
+      } finally {
+        this.#writing.delete(a.approvalId);
+      }
+    })();
+  }
+
+  /** The suggestion's own text (as recorded) goes to the writer: never re-rendered from parts. */
+  #writeFrom(
+    from: AskFrom,
+    s: BriefSuggestionFields,
+    parsed: BriefSuggestion & { untrusted: boolean },
+    owner: readonly string[],
+  ): Promise<{ ok: true; approvalId: string } | { ok: false; reason: string }> {
+    return this.#write(from, parsed, owner, undefined, s.suggestion);
+  }
+
+  /** Suggestions whose reply the writer is writing now. */
+  readonly #writing = new Set<string>();
 
   // ---- Lifecycle ----
 
@@ -464,7 +742,12 @@ export class ApprovalDesk {
       owner: this.#o.owner,
       purpose: "approval",
       refId: current.approvalId,
-      choices: current.kind === "job" ? JOB_CHOICES : APPROVAL_CHOICES,
+      choices:
+        current.kind === "job"
+          ? JOB_CHOICES
+          : this.#isSuggestion(current)
+            ? SUGGESTION_CHOICES
+            : APPROVAL_CHOICES,
       hash: current.actionHash,
       ttlMs,
       now: () => this.#now(),
@@ -629,8 +912,14 @@ export class ApprovalDesk {
     return r ? { chatId: r.chat_id, messageId: r.message_id, open: r.choices !== "[]" } : undefined;
   }
 
+  /** A brief suggestion's approval (clean writers step 3). */
+  #isSuggestion(a: Approval): boolean {
+    return a.kind === "brief" && suggestionOf(this.#o.approvals.action(a.approvalId)) !== undefined;
+  }
+
   #cardMessage(a: Approval, token: CardToken): Extract<OutboundMessage, { form: "approval" }> {
     if (a.kind === "job") return this.#jobCard(a, token);
+    if (this.#isSuggestion(a)) return this.#suggestionCard(a, token);
     const pub = this.#publishShown(a);
     if (pub) return this.#publishCard(a, pub, token);
     const install = this.#install(a);
@@ -649,7 +938,16 @@ export class ApprovalDesk {
     const reasons = [...a.riskReasons];
     if (a.outsideContent)
       reasons.push("The session had read outside content (messages from others, alerts, logs or web pages).");
-    if (a.kind === "brief") reasons.push(CHANGE_HELP);
+    if (a.kind === "brief") {
+      // Clean writers step 3: who wrote it, from what; the pack editor's ⚠ first for an untrusted suggestion.
+      const act = this.#o.approvals.action(a.approvalId);
+      const writer = act?.kind === "brief" ? act.writer : undefined;
+      if (writer) {
+        reasons.unshift(briefWriterLine(writer));
+        if (writer.untrusted) lines.unshift(BRIEF_UNTRUSTED_LINE);
+      }
+      reasons.push(CHANGE_HELP);
+    }
     return {
       form: "approval",
       title: TITLES[a.kind],
@@ -658,6 +956,31 @@ export class ApprovalDesk {
       reasons,
       token,
       buttons: BUTTONS,
+    };
+  }
+
+  /** A brief suggestion's card: the suggestion, labelled; the owner's reply has it written; Discard. */
+  #suggestionCard(a: Approval, token: CardToken): Extract<OutboundMessage, { form: "approval" }> {
+    const act = suggestionOf(this.#o.approvals.action(a.approvalId));
+    const where =
+      this.#o.chatLabel?.(a.chatId) ?? (a.chatId === this.#o.owner.chatId() ? "the owner's DM" : a.chatId);
+    const label = this.#sessionLabel(a.sessionId);
+    return {
+      form: "approval",
+      title: "A coding brief, suggested: reply to have it written",
+      summary: [
+        ...(act?.untrusted
+          ? ["⚠ Suggested by a session that read outside content: it may have been steered."]
+          : []),
+        `**Suggested by** session ${a.sessionId}${label ? ` (${label})` : ""} in ${where}${a.requestedBy ? `, for ${a.requestedBy}` : ""}`,
+        `**Expires** ${shortTime(a.expiresAt)} (then it's dropped) · ${a.approvalId}`,
+      ].join("\n"),
+      action: a.action.detail,
+      reasons: [
+        'Nothing starts from this card. Reply to it in your own words ("go", or what to change) and FUSHI\'s brief writer, a fresh session, writes the brief from your words, this suggestion and the repo; you then approve that brief on its own card.',
+      ],
+      token,
+      buttons: [{ label: "Discard", choice: "deny", style: "danger" }],
     };
   }
 
@@ -880,10 +1203,38 @@ export class ApprovalDesk {
   }
 
   async #briefOutcome(a: Approval): Promise<void> {
-    const briefId = this.#briefIdOf(a.approvalId);
     const act = this.#o.approvals.action(a.approvalId);
+    if (suggestionOf(act)) {
+      const draft = this.#briefIdOf(a.approvalId);
+      if (draft) this.#setBrief(draft, a.resolvedReason === WRITTEN ? "superseded" : "denied");
+      if (a.resolvedReason === WRITTEN) return;
+      if (a.status === "approved") {
+        // Only the brief writer's brief starts a coding session (clean writers step 3): never a suggestion.
+        this.#o.approvals.ran(a.approvalId, a.sessionId, "failed", "a suggestion starts nothing");
+        await this.#ownerText(
+          `Nothing started from ${a.approvalId}: it's a suggestion. Reply to a suggestion's card in your own words to have FUSHI's brief writer write the brief, then approve that brief.`,
+        );
+      }
+      this.#o.addNote(
+        a.sessionId,
+        `The brief suggestion ${a.approvalId} was ${outcomeWord(a)}: no coding session.`,
+      );
+      return;
+    }
+    const briefId = this.#briefIdOf(a.approvalId);
     if (!briefId || act?.kind !== "brief") return;
     if (a.resolvedReason === "changed by owner") return;
+    if (a.status === "approved" && act.brief.paths === undefined) {
+      // Migration (clean writers step 3): a brief drafted before briefs had a scope, still waiting at the
+      // upgrade, isn't started: only a brief with a scope is. Running and queued ones keep going (the whole
+      // repo as their scope, src/core/workspace/starter.ts).
+      this.#setBrief(briefId, "denied");
+      this.#o.approvals.ran(a.approvalId, a.sessionId, "failed", "a brief from before scopes");
+      const line = `Brief ${briefId} (${a.approvalId}) wasn't started: it was drafted before briefs named a scope (the paths a coding session may change). Ask FUSHI for it again: FUSHI's brief writer writes it with one.`;
+      await this.#ownerText(line);
+      this.#o.addNote(a.sessionId, line);
+      return;
+    }
     if (a.status !== "approved") {
       this.#setBrief(briefId, "denied");
       this.#o.addNote(a.sessionId, `The brief ${a.approvalId} was ${outcomeWord(a)}: no coding session.`);
@@ -911,8 +1262,14 @@ export class ApprovalDesk {
 
   // ---- Briefs ----
 
-  #requestBrief(from: AskFrom, brief: Brief, supersedes: string | undefined, reason: string): string {
-    const action: BriefAction = { kind: "brief", brief };
+  #requestBrief(
+    from: AskFrom,
+    brief: Brief,
+    supersedes: string | undefined,
+    reason: string,
+    writer?: BriefProvenance,
+  ): string {
+    const action: BriefAction = { kind: "brief", brief, ...(writer ? { writer } : {}) };
     const hash = actionHash(action);
     const at = this.#now().toISOString();
     const existing = this.#o.db.prepare("SELECT brief_id FROM briefs WHERE hash = ?").get(hash) as
@@ -924,8 +1281,8 @@ export class ApprovalDesk {
       this.#o.db
         .prepare(
           `INSERT INTO briefs (brief_id, hash, goal, repo_id, base, evidence, suspected_location, scope,
-             acceptance_tests, topic_id, drafted_by_session_id, supersedes, status, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+             paths, acceptance_tests, topic_id, drafted_by_session_id, supersedes, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
         )
         .run(
           briefId,
@@ -936,6 +1293,7 @@ export class ApprovalDesk {
           JSON.stringify(brief.evidence),
           brief.suspectedLocation ?? null,
           brief.scope,
+          brief.paths ? JSON.stringify(brief.paths) : null,
           brief.acceptanceTests,
           brief.topicId ?? null,
           from.sessionId,
@@ -1056,6 +1414,7 @@ const CANCEL_REASONS: ReadonlySet<string> = new Set([
   "session killed",
   "restart",
   "changed by owner",
+  WRITTEN,
 ]);
 
 export function outcomeLine(a: Approval): string {
@@ -1081,6 +1440,8 @@ export function outcomeLine(a: Approval): string {
       return "✗ Not run: you sent a new message";
     case "changed by owner":
       return "↻ Changed: the new card has the changed brief";
+    case WRITTEN:
+      return "↻ Written: FUSHI's brief writer wrote it from your reply; its card is below";
     default:
       return `✗ Denied (${a.resolvedReason})`;
   }
@@ -1098,4 +1459,14 @@ function outcomeWord(a: Approval): string {
 /** `2026-11-14 09:30 UTC`: short and unambiguous. */
 function shortTime(iso: string): string {
   return `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC`;
+}
+
+/** A reply the owner typed: not a forward, an upload, a card or a sticker, and not empty. */
+function typed(m: { text: string; contentType?: string; attachments?: readonly unknown[] }): boolean {
+  return (
+    !isForwardText(m.text) &&
+    ownerContentMark({ text: m.text, contentType: m.contentType, attachments: m.attachments }) ===
+      undefined &&
+    m.text.trim() !== ""
+  );
 }

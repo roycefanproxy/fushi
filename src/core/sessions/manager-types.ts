@@ -44,6 +44,7 @@ import type { AgentRuntime, RuntimeSession, TurnContent, TurnInput } from "../ru
 import type { Secrets } from "../secrets/file.ts";
 import type { StickerUpdates } from "../stickers/update.ts";
 import type { TopicLinker } from "../topics/linker.ts";
+import type { PushPlan } from "../workspace/starter.ts";
 import type { Workspace } from "../workspace/workspace.ts";
 import type { GroupEntry } from "./groups.ts";
 import type { Guard } from "./guard.ts";
@@ -740,7 +741,7 @@ export interface Live {
    * A coding session's publish calls the owner approved on their cards (safeguards §2.3: its reads aren't
    * restricted), by `publishKey`, each used once.
    */
-  approvedPublish?: Set<string>;
+  approvedPublish?: Map<string, string>;
   /**
    * `workspace_request`, `skills_request` and `config_request` calls the owner approved (their input's key,
    * by tool → the approval), each run once.
@@ -865,17 +866,25 @@ export interface CodingHooks {
   ): Promise<{ ok: boolean; text: string }>;
   /**
    * `push_branch`: fushid pushes the session's own branch from its tree (its sandbox can't reach the code
-   * host). Optional: without it the tool isn't offered.
+   * host), only within its brief's scope (clean writers step 3). `approved`: what the owner's card pinned (the
+   * commit, the globs its tap adds to the scope) and its approval. Optional: without it the tool isn't offered.
    */
-  pushBranch?(sessionId: string, signal: AbortSignal, tip?: string): Promise<{ ok: boolean; text: string }>;
-  /**
-   * `push_branch`'s card (safeguards §2.3, a session whose reads aren't restricted): the branch, its tip (the commit the push will send, pinned) and
-   * what it carries (commits, diffstat, new and binary files, large literal additions); or why fushid won't
-   * push it. Optional: without it `push_branch` is refused.
-   */
-  pushCard?(
+  pushBranch?(
     sessionId: string,
-  ): Promise<{ ok: true; branch: string; tip: string; detail: string } | { ok: false; text: string }>;
+    signal: AbortSignal,
+    approved?: {
+      tip?: string | undefined;
+      widen?: readonly string[] | undefined;
+      approvalId?: string | undefined;
+    },
+  ): Promise<{ ok: boolean; text: string }>;
+  /**
+   * `push_branch`'s card, or none (clean writers step 3; safeguards §2.3): a card for a session whose reads
+   * aren't restricted (`card`), a push changing a sensitive file, or one asking to widen the scope (`widen`,
+   * `why`), pinned to the commit it sends; or why fushid won't push it (a path outside the scope among
+   * them). Optional: without it `push_branch` is refused.
+   */
+  pushCard?(sessionId: string, o: { widen?: unknown; why?: unknown; card?: boolean }): Promise<PushPlan>;
   /**
    * Before `draft_mr`'s card (safeguards §2.3): what the call says when it would open no MR, so no card is
    * made; undefined when it would. Optional: without it every call gets its card.

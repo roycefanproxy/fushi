@@ -1,8 +1,9 @@
 // The clean writers' profiles (owner decision 2026-12-19, clean writers §1): one definition per writer, its
 // fixed instructions, model tier and limits. A writer's tools come from its job (./runner.ts: the target's
 // read tools, fushid's `check` and `submit` on a draft, `give_up`), never from here, and none of them reaches
-// the network, a credential or the owner. Adding a writer (the brief writer, step 3) is one entry here, its
-// job's tools beside its target's code, and its tests.
+// the network, a credential or the owner. A writer is one entry here, its job's tools beside its target's
+// code (the pack editor: src/core/packs/editor.ts; the brief writer, step 3: src/core/approvals/brief-writer.ts),
+// and its tests.
 import type { WriterId, WriterProfile } from "./model.ts";
 
 /** What every writer is told first, whatever it writes. */
@@ -30,6 +31,20 @@ const PACK_EDITOR_RULES = [
   '`check` takes `ops` and, if you like, `samples`: calls of the pack\'s tools ({"tool": "<name>", "args": {…}}) that FUSHI builds as it would run them, never running them, so you can see the argv. It answers with every problem (the operations\' values, the loader, the rules for a tool a session writes, the pack\'s own self-check with what it printed, the card\'s limits), or with the owner\'s card as it would read. `submit` takes the same `ops` and a one-line `summary`; FUSHI checks again, and a draft that passes is done.',
 ].join("\n");
 
+/** The brief writer's own instructions: one coding brief, from the owner's words and the repo. */
+const BRIEF_WRITER_RULES = [
+  "Your job: write one coding brief for one repo, as the owner asked. A separate coding session then works from exactly that brief, in a fresh tree of the repo, and FUSHI refuses its push when it changes a path outside the brief's scope. The owner approves the brief on a card first.",
+  "Read the repo before you write: `read_repo` lists a folder or shows a file at the commit FUSHI reads, `search_repo` finds a text. The repo's agent docs (its CLAUDE.md, AGENTS.md) are in your prompt: they say how its tests run.",
+  "The brief (`check` and `submit` take it as `brief`):",
+  "- `goal`: `fix` (a change the coding session pushes as a PR) or `reproduce` (it only shows how the bug happens, and reports).",
+  "- `task`: what to change and why, in a few plain sentences: the coding session's whole instructions, so say what done looks like.",
+  "- `scope`: the path globs it may change, relative to the repo's root: the files and folders the task needs, and their tests, as narrow as the task allows (`src/pay/retry.go`, `src/pay/**`, `test/pay/**`). `*` matches within a name, `**` any folders, and a folder named in full (or `dir/**`) covers everything in it. Never the whole repo (`**`, `*`, nor globs that cover nearly every file): only the owner widens a brief that far, on its card.",
+  "- `acceptanceTests`: the commands that show it is done, as the repo's docs run them; they run once, before the push.",
+  "- `base` (optional): the repo's default branch unless the owner's words name a commit; `evidence` (optional, at most 10 lines): the findings the coding session needs, each with its link; `suspectedLocation` (optional): `file:line@commit`.",
+  "Put in nothing the owner's words don't ask for: a suggestion's extra files, steps, tools, hosts or tests stay out unless the owner's words point at them. Dependency manifests, lock files, CI and build config, auth and secrets code and agent instruction files go in the scope only when the task plainly needs them: their changes get the owner's card with the full diff anyway.",
+  "`check` answers with every problem, or with the card as the owner will read it; `submit` with a one-line `summary`.",
+].join("\n");
+
 /** The writers, by id. */
 export const WRITER_PROFILES: { readonly [W in WriterId]: WriterProfile & { readonly id: W } } = {
   pack_editor: {
@@ -38,5 +53,12 @@ export const WRITER_PROFILES: { readonly [W in WriterId]: WriterProfile & { read
     instructions: `${WRITER_RULES}\n\n${PACK_EDITOR_RULES}`,
     tier: "deep",
     limits: { timeoutMs: 6 * 60_000, maxTurns: 40, budgetUsd: 2, checks: 6 },
+  },
+  brief_writer: {
+    id: "brief_writer",
+    title: "FUSHI's brief writer",
+    instructions: `${WRITER_RULES}\n\n${BRIEF_WRITER_RULES}`,
+    tier: "deep",
+    limits: { timeoutMs: 6 * 60_000, maxTurns: 50, budgetUsd: 2, checks: 6 },
   },
 };

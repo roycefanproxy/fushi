@@ -10,6 +10,7 @@
 import { randomUUID } from "node:crypto";
 import { type Approval, error, type Params } from "../../../protocol/v1.ts";
 import type { AuditLog } from "../audit/index.ts";
+import { cutAt, visible } from "../packs/visible.ts";
 import type { Emit, EventHub } from "../protocol/hub.ts";
 import type { Keyed } from "../protocol/page.ts";
 import { HandlerError } from "../protocol/server.ts";
@@ -23,6 +24,47 @@ export const APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
 /** An approval's action shows at most this many characters (a card that must show it whole checks first). */
 export const APPROVAL_DETAIL_MAX = 8000;
 const DETAIL_MAX = APPROVAL_DETAIL_MAX;
+/** How much of the owner's words, and of a suggestion, a brief's card shows (as the pack editor's). */
+export const WRITER_WORDS_SHOWN = { owner: 600, suggestion: 4000 } as const;
+
+/**
+ * A brief's card text: the brief, then what FUSHI's brief writer worked from (clean writers step 3): the
+ * owner's words (cut, saying so, past `WRITER_WORDS_SHOWN.owner`) and the suggestion it was given, whole (a
+ * suggestion is at most 4,000 characters). The brief writer's check keeps the whole within the card.
+ */
+export function briefDetail(action: BriefAction): string {
+  const w = action.writer;
+  const cut = (t: string, max: number) =>
+    t.length <= max ? t : `${cutAt(t, max)}\n… (cut here: ${t.length - max} more characters)`;
+  const from = w
+    ? [
+        "",
+        "Your words it worked from:",
+        fence(cut(w.owner.join("\n"), WRITER_WORDS_SHOWN.owner)),
+        ...(w.suggestion !== undefined
+          ? [
+              w.untrusted
+                ? "The suggestion it was given, from a session that read outside content:"
+                : "FUSHI's suggestion it was given:",
+              fence(cut(w.suggestion, WRITER_WORDS_SHOWN.suggestion)),
+            ]
+          : []),
+      ]
+    : [];
+  return [renderBrief(action.brief), ...from].join("\n");
+}
+
+/** `text` at most `max` characters; a longer one is cut with a line saying so, within `max`. */
+function cutMarked(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const keep = cutAt(text, max - 80);
+  return `${keep}\n… (cut here: ${text.length - keep.length} more characters didn't fit on the card)`;
+}
+
+/** Text in a code block, as a card shows it: invisible characters written out, a fence of its own broken. */
+function fence(text: string): string {
+  return ["```", ...text.split("\n").map((l) => visible(l).replaceAll("```", "'''")), "```"].join("\n");
+}
 
 /** A risky tool call exactly as the session proposed it: the hash covers the tool and its whole input. */
 export interface ToolCallAction {
@@ -527,7 +569,8 @@ export function describe(
   const shown = (a: Approval["action"]): Approval["action"] => ({
     kind: a.kind,
     summary: redact(a.summary).slice(0, 300),
-    detail: redact(a.detail).slice(0, DETAIL_MAX),
+    // Never a silent cut (clean writers step 3, independent review): a cut says so.
+    detail: cutMarked(redact(a.detail), DETAIL_MAX),
   });
   if (action.kind === "memory_write") {
     const title = action.title ?? action.factId;
@@ -568,7 +611,7 @@ export function describe(
     return shown({
       kind: "brief",
       summary: `${b.goal === "fix" ? "Fix" : "Reproduce"} in ${b.repoId}: ${(b.scope.split("\n")[0] ?? "").trim()}`,
-      detail: renderBrief(b),
+      detail: briefDetail(action),
     });
   }
   if (action.publish)

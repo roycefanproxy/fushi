@@ -54,13 +54,22 @@ export const pushBranch = defineTool({
   name: "push_branch",
   uses: (o) => o.pushBranch,
   description:
-    "Push your branch to the code host: your sandbox can't reach it, so fushid pushes it from your worktree. Commit first. Only your own branch, never a force-push or a delete.",
+    "Push your branch to the code host: your sandbox can't reach it, so fushid pushes it from your worktree. Commit first. Only your own branch, never a force-push or a delete, and only within your brief's scope: a push changing a path outside it is refused, naming the paths. To need one, ask the owner to widen the scope: `widen` (the globs to add) and `why`; their tap on that card adds them and pushes. A push changing a sensitive file (dependency manifests and lock files, CI and build config, auth and secrets code, agent instruction files) waits for the owner's card with its full diff.",
   shape: {
     tip: z
       .string()
       .regex(/^[0-9a-f]{40}$/)
       .optional()
       .describe("Leave out: fushid fills it in when the push needs the owner's card."),
+    widen: z
+      .array(z.string().min(1).max(200))
+      .min(1)
+      .max(20)
+      .optional()
+      .describe(
+        "Path globs to add to your brief's scope, on the owner's tap (`docs/retry.md`, `test/pay/**`).",
+      ),
+    why: z.string().min(1).max(500).optional().describe("With `widen`: why the change needs those paths."),
   },
   handler: async (args, pushBranch) => {
     const r = await pushBranch(args);

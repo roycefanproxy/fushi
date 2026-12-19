@@ -1,9 +1,11 @@
 // Config file schemas (T3): the persona's ACL, the persona config and the repo registry. Unknown fields
 // are refused.
+
 import { z } from "zod";
 import { checkHostPattern, coveredBy, hostPatternArray, hostPatternList } from "../network/hosts.ts";
 import { GITHUB_REPO } from "../upgrade/github.ts";
 import { UPSTREAM } from "../upgrade/upstream.ts";
+import { globProblem, SENSITIVE_MAX } from "../workspace/scope.ts";
 import { FIELD_PATH } from "./fieldpath.ts";
 import { internalId } from "./ids.ts";
 
@@ -1252,6 +1254,19 @@ export const RepoEntry = z
       .optional()
       .describe(
         "The repo's own skills folder, relative to its root (`skills`). A coding session gets a snapshot of it at its base commit, filtered by the lock's `coding/<repo>` list.",
+      ),
+    // Clean writers step 3 (owner decision 2026-12-19, design decision 3).
+    sensitive: z
+      .array(
+        z.string().superRefine((g, ctx) => {
+          const why = globProblem(g);
+          if (why) ctx.addIssue({ code: "custom", message: why });
+        }),
+      )
+      .max(SENSITIVE_MAX)
+      .optional()
+      .describe(
+        "Up to 50 path globs of this repo's sensitive files, added to FUSHI's defaults (dependency manifests and lock files, CI and build config, auth and secrets code, agent instruction files, FUSHI's own files, and every symlink and submodule): a push that changes one, from any coding session and in its scope or not, waits for your card with the file's full diff. The defaults always apply. `*` matches within a name, `**` any folders, and a folder covers what's in it.",
       ),
     // Knowledge walkthrough §2.8.
     services: z

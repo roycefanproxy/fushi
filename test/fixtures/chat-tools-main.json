@@ -1282,31 +1282,31 @@
       "alwaysLoad": true
     },
     "brief": {
-      "description": "Draft a coding brief for a fix or a reproduction: the owner approves it (or changes it) on a card in the owner's DM, then fushid starts a separate coding session from exactly that brief. Tell the asker only that you asked the owner.",
+      "description": "Hand a fix or a reproduction to a coding session. What you send is only a suggestion: FUSHI's brief writer, a fresh session, writes the brief from the owner's own words in this turn (in the owner's DM) and the repo, and the owner approves it on a card; from a group, or a turn the owner typed nothing in, the owner gets your suggestion on a card and their reply has it written. Only `repo` is needed. Tell the asker only that you asked the owner.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
-          "goal": {
-            "type": "string",
-            "enum": [
-              "fix",
-              "reproduce"
-            ],
-            "description": "`fix` or `reproduce`."
-          },
           "repo": {
             "type": "string",
             "maxLength": 64,
             "description": "A repo registry id that allows coding."
           },
-          "base": {
+          "goal": {
+            "description": "`fix` or `reproduce`.",
             "type": "string",
-            "maxLength": 200,
-            "description": "A deployed commit hash, if a pack provides one, else the repo's default branch."
+            "enum": [
+              "fix",
+              "reproduce"
+            ]
+          },
+          "base": {
+            "description": "A deployed commit hash, if a pack provides one, else the repo's default branch.",
+            "type": "string",
+            "maxLength": 200
           },
           "evidence": {
-            "description": "Links to the findings.",
+            "description": "The findings, each with its link.",
             "maxItems": 10,
             "type": "array",
             "items": {
@@ -1319,15 +1319,24 @@
             "type": "string",
             "maxLength": 300
           },
-          "scope": {
+          "task": {
+            "description": "What to change, in a few sentences.",
             "type": "string",
-            "maxLength": 2000,
-            "description": "What to change."
+            "maxLength": 2000
+          },
+          "scope": {
+            "description": "The path globs you think the change needs (`src/pay/**`): the coding session can push changes only inside the brief's scope.",
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 200
+            }
           },
           "acceptanceTests": {
+            "description": "The commands that show it is done; they run once, before the push.",
             "type": "string",
-            "maxLength": 2000,
-            "description": "The commands that show it is done; they run once, before the push. Per commit only seconds-long checks (typecheck, lint, the tests that load the change); never the full suite per commit or step."
+            "maxLength": 2000
           },
           "topic": {
             "description": "The topic id the coding session reports to.",
@@ -1336,11 +1345,7 @@
           }
         },
         "required": [
-          "goal",
-          "repo",
-          "base",
-          "scope",
-          "acceptanceTests"
+          "repo"
         ]
       },
       "alwaysLoad": true
@@ -2630,7 +2635,7 @@
       "alwaysLoad": true
     },
     "push_branch": {
-      "description": "Push your branch to the code host: your sandbox can't reach it, so fushid pushes it from your worktree. Commit first. Only your own branch, never a force-push or a delete.",
+      "description": "Push your branch to the code host: your sandbox can't reach it, so fushid pushes it from your worktree. Commit first. Only your own branch, never a force-push or a delete, and only within your brief's scope: a push changing a path outside it is refused, naming the paths. To need one, ask the owner to widen the scope: `widen` (the globs to add) and `why`; their tap on that card adds them and pushes. A push changing a sensitive file (dependency manifests and lock files, CI and build config, auth and secrets code, agent instruction files) waits for the owner's card with its full diff.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -2639,6 +2644,23 @@
             "description": "Leave out: fushid fills it in when the push needs the owner's card.",
             "type": "string",
             "pattern": "^[0-9a-f]{40}$"
+          },
+          "widen": {
+            "description": "Path globs to add to your brief's scope, on the owner's tap (`docs/retry.md`, `test/pay/**`).",
+            "minItems": 1,
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "why": {
+            "description": "With `widen`: why the change needs those paths.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
           }
         }
       },
@@ -2891,18 +2913,18 @@
     "misrouted bare all": {"calls":[{"call":"misrouted","on":"options","args":["why"]}],"failed":[],"result":{"content":[{"type":"text","text":"misrouted (bare)"}]}},
     "misrouted throws none": {"calls":[{"call":"misrouted","on":"options","args":["<undefined>"]}],"failed":[["misrouted","misrouted threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
     "misrouted throws all": {"calls":[{"call":"misrouted","on":"options","args":["why"]}],"failed":[["misrouted","misrouted threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
-    "brief ok none": {"calls":[{"call":"brief","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"asked the owner to approve the brief (a1). Tell the asker only that you asked the owner."}]}},
-    "brief ok all": {"calls":[{"call":"brief","on":"unbound","args":[{"goal":"fix","repo":"r1","base":"main","evidence":["https://example.com/e"],"suspectedLocation":"f.ts:1@abc","scope":"sc","acceptanceTests":"pnpm test","topic":"tp1"}]}],"failed":[],"result":{"content":[{"type":"text","text":"asked the owner to approve the brief (a1). Tell the asker only that you asked the owner."}]}},
-    "brief alt none": {"calls":[{"call":"brief","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"asked the owner to approve the brief (a2). Tell the asker only that you asked the owner."}]}},
-    "brief alt all": {"calls":[{"call":"brief","on":"unbound","args":[{"goal":"fix","repo":"r1","base":"main","evidence":["https://example.com/e"],"suspectedLocation":"f.ts:1@abc","scope":"sc","acceptanceTests":"pnpm test","topic":"tp1"}]}],"failed":[],"result":{"content":[{"type":"text","text":"asked the owner to approve the brief (a2). Tell the asker only that you asked the owner."}]}},
-    "brief empty none": {"calls":[{"call":"brief","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"asked the owner to approve the brief (undefined). Tell the asker only that you asked the owner."}]}},
-    "brief empty all": {"calls":[{"call":"brief","on":"unbound","args":[{"goal":"fix","repo":"r1","base":"main","evidence":["https://example.com/e"],"suspectedLocation":"f.ts:1@abc","scope":"sc","acceptanceTests":"pnpm test","topic":"tp1"}]}],"failed":[],"result":{"content":[{"type":"text","text":"asked the owner to approve the brief (undefined). Tell the asker only that you asked the owner."}]}},
+    "brief ok none": {"calls":[{"call":"brief","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"FUSHI's brief writer wrote the brief; the owner approves it on its card (a1). Tell the asker only that you asked the owner."}]}},
+    "brief ok all": {"calls":[{"call":"brief","on":"unbound","args":[{"repo":"r1","goal":"fix","base":"main","evidence":["https://example.com/e"],"suspectedLocation":"f.ts:1@abc","task":"tk","scope":"sc","acceptanceTests":"pnpm test","topic":"tp1"}]}],"failed":[],"result":{"content":[{"type":"text","text":"FUSHI's brief writer wrote the brief; the owner approves it on its card (a1). Tell the asker only that you asked the owner."}]}},
+    "brief alt none": {"calls":[{"call":"brief","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"FUSHI's brief writer wrote the brief; the owner approves it on its card (a2). Tell the asker only that you asked the owner."}]}},
+    "brief alt all": {"calls":[{"call":"brief","on":"unbound","args":[{"repo":"r1","goal":"fix","base":"main","evidence":["https://example.com/e"],"suspectedLocation":"f.ts:1@abc","task":"tk","scope":"sc","acceptanceTests":"pnpm test","topic":"tp1"}]}],"failed":[],"result":{"content":[{"type":"text","text":"FUSHI's brief writer wrote the brief; the owner approves it on its card (a2). Tell the asker only that you asked the owner."}]}},
+    "brief empty none": {"calls":[{"call":"brief","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"FUSHI's brief writer wrote the brief; the owner approves it on its card (undefined). Tell the asker only that you asked the owner."}]}},
+    "brief empty all": {"calls":[{"call":"brief","on":"unbound","args":[{"repo":"r1","goal":"fix","base":"main","evidence":["https://example.com/e"],"suspectedLocation":"f.ts:1@abc","task":"tk","scope":"sc","acceptanceTests":"pnpm test","topic":"tp1"}]}],"failed":[],"result":{"content":[{"type":"text","text":"FUSHI's brief writer wrote the brief; the owner approves it on its card (undefined). Tell the asker only that you asked the owner."}]}},
     "brief refused none": {"calls":[{"call":"brief","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"brief not sent: R"}],"isError":true}},
-    "brief refused all": {"calls":[{"call":"brief","on":"unbound","args":[{"goal":"fix","repo":"r1","base":"main","evidence":["https://example.com/e"],"suspectedLocation":"f.ts:1@abc","scope":"sc","acceptanceTests":"pnpm test","topic":"tp1"}]}],"failed":[],"result":{"content":[{"type":"text","text":"brief not sent: R"}],"isError":true}},
+    "brief refused all": {"calls":[{"call":"brief","on":"unbound","args":[{"repo":"r1","goal":"fix","base":"main","evidence":["https://example.com/e"],"suspectedLocation":"f.ts:1@abc","task":"tk","scope":"sc","acceptanceTests":"pnpm test","topic":"tp1"}]}],"failed":[],"result":{"content":[{"type":"text","text":"brief not sent: R"}],"isError":true}},
     "brief bare none": {"calls":[{"call":"brief","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"brief not sent: R2"}],"isError":true}},
-    "brief bare all": {"calls":[{"call":"brief","on":"unbound","args":[{"goal":"fix","repo":"r1","base":"main","evidence":["https://example.com/e"],"suspectedLocation":"f.ts:1@abc","scope":"sc","acceptanceTests":"pnpm test","topic":"tp1"}]}],"failed":[],"result":{"content":[{"type":"text","text":"brief not sent: R2"}],"isError":true}},
+    "brief bare all": {"calls":[{"call":"brief","on":"unbound","args":[{"repo":"r1","goal":"fix","base":"main","evidence":["https://example.com/e"],"suspectedLocation":"f.ts:1@abc","task":"tk","scope":"sc","acceptanceTests":"pnpm test","topic":"tp1"}]}],"failed":[],"result":{"content":[{"type":"text","text":"brief not sent: R2"}],"isError":true}},
     "brief throws none": {"calls":[{"call":"brief","on":"unbound","args":[{}]}],"failed":[["brief","brief threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
-    "brief throws all": {"calls":[{"call":"brief","on":"unbound","args":[{"goal":"fix","repo":"r1","base":"main","evidence":["https://example.com/e"],"suspectedLocation":"f.ts:1@abc","scope":"sc","acceptanceTests":"pnpm test","topic":"tp1"}]}],"failed":[["brief","brief threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
+    "brief throws all": {"calls":[{"call":"brief","on":"unbound","args":[{"repo":"r1","goal":"fix","base":"main","evidence":["https://example.com/e"],"suspectedLocation":"f.ts:1@abc","task":"tk","scope":"sc","acceptanceTests":"pnpm test","topic":"tp1"}]}],"failed":[["brief","brief threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
     "topic_read ok none": {"calls":[{"call":"topics.read","on":"topics","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
     "topic_read ok all": {"calls":[{"call":"topics.read","on":"topics","args":[{"topicId":"t1","before":"m0","limit":5}]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
     "topic_read alt none": {"calls":[{"call":"topics.read","on":"topics","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"T2"}]}},
@@ -3288,17 +3310,17 @@
     "draft_mr throws none": {"calls":[{"call":"draftMr","on":"unbound","args":[{}]}],"failed":[["draft_mr","draftMr threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
     "draft_mr throws all": {"calls":[{"call":"draftMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false}]}],"failed":[["draft_mr","draftMr threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
     "push_branch ok none": {"calls":[{"call":"pushBranch","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
-    "push_branch ok all": {"calls":[{"call":"pushBranch","on":"unbound","args":[{"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
+    "push_branch ok all": {"calls":[{"call":"pushBranch","on":"unbound","args":[{"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","why":"wy"}]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
     "push_branch alt none": {"calls":[{"call":"pushBranch","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"T2"}]}},
-    "push_branch alt all": {"calls":[{"call":"pushBranch","on":"unbound","args":[{"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}],"failed":[],"result":{"content":[{"type":"text","text":"T2"}]}},
+    "push_branch alt all": {"calls":[{"call":"pushBranch","on":"unbound","args":[{"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","why":"wy"}]}],"failed":[],"result":{"content":[{"type":"text","text":"T2"}]}},
     "push_branch empty none": {"calls":[{"call":"pushBranch","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":""}]}},
-    "push_branch empty all": {"calls":[{"call":"pushBranch","on":"unbound","args":[{"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}],"failed":[],"result":{"content":[{"type":"text","text":""}]}},
+    "push_branch empty all": {"calls":[{"call":"pushBranch","on":"unbound","args":[{"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","why":"wy"}]}],"failed":[],"result":{"content":[{"type":"text","text":""}]}},
     "push_branch refused none": {"calls":[{"call":"pushBranch","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
-    "push_branch refused all": {"calls":[{"call":"pushBranch","on":"unbound","args":[{"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
+    "push_branch refused all": {"calls":[{"call":"pushBranch","on":"unbound","args":[{"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","why":"wy"}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
     "push_branch bare none": {"calls":[{"call":"pushBranch","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
-    "push_branch bare all": {"calls":[{"call":"pushBranch","on":"unbound","args":[{"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
+    "push_branch bare all": {"calls":[{"call":"pushBranch","on":"unbound","args":[{"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","why":"wy"}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
     "push_branch throws none": {"calls":[{"call":"pushBranch","on":"unbound","args":[{}]}],"failed":[["push_branch","pushBranch threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
-    "push_branch throws all": {"calls":[{"call":"pushBranch","on":"unbound","args":[{"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}],"failed":[["push_branch","pushBranch threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
+    "push_branch throws all": {"calls":[{"call":"pushBranch","on":"unbound","args":[{"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","why":"wy"}]}],"failed":[["push_branch","pushBranch threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
     "update_mr ok none": {"calls":[],"failed":[],"result":{"content":[{"type":"text","text":"update_mr needs at least one of a title, a description or draft."}],"isError":true}},
     "update_mr ok all": {"calls":[{"call":"updateMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false}]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
     "update_mr alt none": {"calls":[],"failed":[],"result":{"content":[{"type":"text","text":"update_mr needs at least one of a title, a description or draft."}],"isError":true}},
