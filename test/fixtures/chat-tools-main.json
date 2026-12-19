@@ -598,6 +598,7 @@
         "session_note (owner)",
         "draft_mr",
         "push_branch",
+        "update_mr",
         "request_setup",
         "topic_add",
         "workspace",
@@ -611,6 +612,7 @@
         "mcp__fushi__topic_add",
         "mcp__fushi__push_branch",
         "mcp__fushi__draft_mr",
+        "mcp__fushi__update_mr",
         "mcp__fushi__request_setup",
         "mcp__fushi__workspace",
         "mcp__fushi__workspace_fetch",
@@ -648,6 +650,7 @@
         "session_note (owner)",
         "draft_mr",
         "push_branch",
+        "update_mr",
         "request_setup",
         "topic_add",
         "workspace",
@@ -662,6 +665,7 @@
         "mcp__fushi__topic_add",
         "mcp__fushi__push_branch",
         "mcp__fushi__draft_mr",
+        "mcp__fushi__update_mr",
         "mcp__fushi__request_setup",
         "mcp__fushi__workspace",
         "mcp__fushi__workspace_fetch",
@@ -700,6 +704,7 @@
         "session_note (owner)",
         "draft_mr",
         "push_branch",
+        "update_mr",
         "request_setup",
         "topic_add",
         "workspace",
@@ -713,6 +718,7 @@
         "mcp__fushi__topic_add",
         "mcp__fushi__push_branch",
         "mcp__fushi__draft_mr",
+        "mcp__fushi__update_mr",
         "mcp__fushi__request_setup",
         "mcp__fushi__workspace",
         "mcp__fushi__workspace_fetch",
@@ -2578,7 +2584,7 @@
       "alwaysLoad": true
     },
     "draft_mr": {
-      "description": "Open the draft merge request for your branch once it is pushed: fushid fills the repo, your branch and the target branch, and opens it as a draft through the code host's tool. Give only the title and the description.",
+      "description": "Open the merge request for your branch once it is pushed: fushid fills the repo, your branch and the target branch, and opens it through the code host's tool, as a draft unless you give `draft: false` (ready for review). Give the title and the description. Change it later with update_mr.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -2594,6 +2600,10 @@
             "minLength": 1,
             "maxLength": 8000,
             "description": "What changed, why, and the tests that pass."
+          },
+          "draft": {
+            "description": "false opens it ready for review; true or left out opens a draft.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -2613,6 +2623,32 @@
             "description": "Leave out: fushid fills it in when the push needs the owner's card.",
             "type": "string",
             "pattern": "^[0-9a-f]{40}$"
+          }
+        }
+      },
+      "alwaysLoad": true
+    },
+    "update_mr": {
+      "description": "Change your open merge request (the one draft_mr opened for your branch; fushid fills it in, you can't name another): its title, its description, or draft ↔ ready for review. Give at least one; the rest stays as it is. New commits reach it with push_branch, not this.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "title": {
+            "description": "The new title.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "description": {
+            "description": "The new description, in full (it replaces the old one).",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8000
+          },
+          "draft": {
+            "description": "false marks it ready for review; true marks it a draft again.",
+            "type": "boolean"
           }
         }
       },
@@ -3224,17 +3260,17 @@
     "reply (coding) throws none": {"calls":[{"call":"reply","on":"options","args":[{}]}],"failed":[["reply","reply threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
     "reply (coding) throws all": {"calls":[{"call":"reply","on":"options","args":[{"form":"details","edit":"last","text":"hello","title":"Ti","sections":[{"title":"s","body":"b"}],"emoji":"agree","on":"m1","sticker":"st1"}]}],"failed":[["reply","reply threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
     "draft_mr ok none": {"calls":[{"call":"draftMr","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
-    "draft_mr ok all": {"calls":[{"call":"draftMr","on":"unbound","args":[{"title":"Ti","description":"d"}]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
+    "draft_mr ok all": {"calls":[{"call":"draftMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false}]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
     "draft_mr alt none": {"calls":[{"call":"draftMr","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"T2"}]}},
-    "draft_mr alt all": {"calls":[{"call":"draftMr","on":"unbound","args":[{"title":"Ti","description":"d"}]}],"failed":[],"result":{"content":[{"type":"text","text":"T2"}]}},
+    "draft_mr alt all": {"calls":[{"call":"draftMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false}]}],"failed":[],"result":{"content":[{"type":"text","text":"T2"}]}},
     "draft_mr empty none": {"calls":[{"call":"draftMr","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":""}]}},
-    "draft_mr empty all": {"calls":[{"call":"draftMr","on":"unbound","args":[{"title":"Ti","description":"d"}]}],"failed":[],"result":{"content":[{"type":"text","text":""}]}},
+    "draft_mr empty all": {"calls":[{"call":"draftMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false}]}],"failed":[],"result":{"content":[{"type":"text","text":""}]}},
     "draft_mr refused none": {"calls":[{"call":"draftMr","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
-    "draft_mr refused all": {"calls":[{"call":"draftMr","on":"unbound","args":[{"title":"Ti","description":"d"}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
+    "draft_mr refused all": {"calls":[{"call":"draftMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
     "draft_mr bare none": {"calls":[{"call":"draftMr","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
-    "draft_mr bare all": {"calls":[{"call":"draftMr","on":"unbound","args":[{"title":"Ti","description":"d"}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
+    "draft_mr bare all": {"calls":[{"call":"draftMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
     "draft_mr throws none": {"calls":[{"call":"draftMr","on":"unbound","args":[{}]}],"failed":[["draft_mr","draftMr threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
-    "draft_mr throws all": {"calls":[{"call":"draftMr","on":"unbound","args":[{"title":"Ti","description":"d"}]}],"failed":[["draft_mr","draftMr threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
+    "draft_mr throws all": {"calls":[{"call":"draftMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false}]}],"failed":[["draft_mr","draftMr threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
     "push_branch ok none": {"calls":[{"call":"pushBranch","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
     "push_branch ok all": {"calls":[{"call":"pushBranch","on":"unbound","args":[{"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
     "push_branch alt none": {"calls":[{"call":"pushBranch","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"T2"}]}},
@@ -3247,6 +3283,18 @@
     "push_branch bare all": {"calls":[{"call":"pushBranch","on":"unbound","args":[{"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
     "push_branch throws none": {"calls":[{"call":"pushBranch","on":"unbound","args":[{}]}],"failed":[["push_branch","pushBranch threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
     "push_branch throws all": {"calls":[{"call":"pushBranch","on":"unbound","args":[{"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}],"failed":[["push_branch","pushBranch threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
+    "update_mr ok none": {"calls":[],"failed":[],"result":{"content":[{"type":"text","text":"update_mr needs at least one of a title, a description or draft."}],"isError":true}},
+    "update_mr ok all": {"calls":[{"call":"updateMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false}]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
+    "update_mr alt none": {"calls":[],"failed":[],"result":{"content":[{"type":"text","text":"update_mr needs at least one of a title, a description or draft."}],"isError":true}},
+    "update_mr alt all": {"calls":[{"call":"updateMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false}]}],"failed":[],"result":{"content":[{"type":"text","text":"T2"}]}},
+    "update_mr empty none": {"calls":[],"failed":[],"result":{"content":[{"type":"text","text":"update_mr needs at least one of a title, a description or draft."}],"isError":true}},
+    "update_mr empty all": {"calls":[{"call":"updateMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false}]}],"failed":[],"result":{"content":[{"type":"text","text":""}]}},
+    "update_mr refused none": {"calls":[],"failed":[],"result":{"content":[{"type":"text","text":"update_mr needs at least one of a title, a description or draft."}],"isError":true}},
+    "update_mr refused all": {"calls":[{"call":"updateMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
+    "update_mr bare none": {"calls":[],"failed":[],"result":{"content":[{"type":"text","text":"update_mr needs at least one of a title, a description or draft."}],"isError":true}},
+    "update_mr bare all": {"calls":[{"call":"updateMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
+    "update_mr throws none": {"calls":[],"failed":[],"result":{"content":[{"type":"text","text":"update_mr needs at least one of a title, a description or draft."}],"isError":true}},
+    "update_mr throws all": {"calls":[{"call":"updateMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false}]}],"failed":[["update_mr","updateMr threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
     "request_setup ok none": {"calls":[{"call":"requestSetup","on":"unbound","args":[]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
     "request_setup ok all": {"calls":[{"call":"requestSetup","on":"unbound","args":[]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
     "request_setup alt none": {"calls":[{"call":"requestSetup","on":"unbound","args":[]}],"failed":[],"result":{"content":[{"type":"text","text":"T2"}]}},

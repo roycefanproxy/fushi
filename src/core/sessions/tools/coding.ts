@@ -22,11 +22,7 @@ export const draftMr = defineTool({
       .describe("false opens it ready for review; true or left out opens a draft."),
   },
   handler: async (args, draftMr) => {
-    const r = await draftMr({
-      title: args.title,
-      description: args.description,
-      ...(args.draft !== undefined ? { draft: args.draft } : {}),
-    });
+    const r = await draftMr(args as { title: string; description: string; draft?: boolean });
     return text(r.text, !r.ok);
   },
 });
@@ -44,6 +40,7 @@ export const updateMr = defineTool({
   handler: async (args, updateMr) => {
     if (args.title === undefined && args.description === undefined && args.draft === undefined)
       return text("update_mr needs at least one of a title, a description or draft.", true);
+    // Only these fields: the MR is the one fushid recorded, so nothing else the call carries goes on.
     const r = await updateMr({
       ...(args.title !== undefined ? { title: args.title } : {}),
       ...(args.description !== undefined ? { description: args.description } : {}),

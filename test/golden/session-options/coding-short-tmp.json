@@ -514,7 +514,8 @@
         "reply",
         "request_setup",
         "session_note",
-        "topic_add"
+        "topic_add",
+        "update_mr"
       ]
     }
   },
