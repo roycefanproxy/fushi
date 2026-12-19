@@ -2625,6 +2625,11 @@
           "draft": {
             "description": "false opens it ready for review; true or left out opens a draft.",
             "type": "boolean"
+          },
+          "tip": {
+            "description": "Leave out: fushid fills it in when the call needs the owner's card.",
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
           }
         },
         "required": [
@@ -2687,6 +2692,11 @@
           "draft": {
             "description": "false marks it ready for review; true marks it a draft again.",
             "type": "boolean"
+          },
+          "tip": {
+            "description": "Leave out: fushid fills it in when the call needs the owner's card.",
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
           }
         }
       },
@@ -3298,17 +3308,17 @@
     "reply (coding) throws none": {"calls":[{"call":"reply","on":"options","args":[{}]}],"failed":[["reply","reply threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
     "reply (coding) throws all": {"calls":[{"call":"reply","on":"options","args":[{"form":"details","edit":"last","text":"hello","title":"Ti","sections":[{"title":"s","body":"b"}],"emoji":"agree","on":"m1","sticker":"st1"}]}],"failed":[["reply","reply threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
     "draft_mr ok none": {"calls":[{"call":"draftMr","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
-    "draft_mr ok all": {"calls":[{"call":"draftMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false}]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
+    "draft_mr ok all": {"calls":[{"call":"draftMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false,"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
     "draft_mr alt none": {"calls":[{"call":"draftMr","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"T2"}]}},
-    "draft_mr alt all": {"calls":[{"call":"draftMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false}]}],"failed":[],"result":{"content":[{"type":"text","text":"T2"}]}},
+    "draft_mr alt all": {"calls":[{"call":"draftMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false,"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}],"failed":[],"result":{"content":[{"type":"text","text":"T2"}]}},
     "draft_mr empty none": {"calls":[{"call":"draftMr","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":""}]}},
-    "draft_mr empty all": {"calls":[{"call":"draftMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false}]}],"failed":[],"result":{"content":[{"type":"text","text":""}]}},
+    "draft_mr empty all": {"calls":[{"call":"draftMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false,"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}],"failed":[],"result":{"content":[{"type":"text","text":""}]}},
     "draft_mr refused none": {"calls":[{"call":"draftMr","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
-    "draft_mr refused all": {"calls":[{"call":"draftMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
+    "draft_mr refused all": {"calls":[{"call":"draftMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false,"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
     "draft_mr bare none": {"calls":[{"call":"draftMr","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
-    "draft_mr bare all": {"calls":[{"call":"draftMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
+    "draft_mr bare all": {"calls":[{"call":"draftMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false,"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
     "draft_mr throws none": {"calls":[{"call":"draftMr","on":"unbound","args":[{}]}],"failed":[["draft_mr","draftMr threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
-    "draft_mr throws all": {"calls":[{"call":"draftMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false}]}],"failed":[["draft_mr","draftMr threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
+    "draft_mr throws all": {"calls":[{"call":"draftMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false,"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}],"failed":[["draft_mr","draftMr threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
     "push_branch ok none": {"calls":[{"call":"pushBranch","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
     "push_branch ok all": {"calls":[{"call":"pushBranch","on":"unbound","args":[{"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","why":"wy"}]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
     "push_branch alt none": {"calls":[{"call":"pushBranch","on":"unbound","args":[{}]}],"failed":[],"result":{"content":[{"type":"text","text":"T2"}]}},
@@ -3322,17 +3332,17 @@
     "push_branch throws none": {"calls":[{"call":"pushBranch","on":"unbound","args":[{}]}],"failed":[["push_branch","pushBranch threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
     "push_branch throws all": {"calls":[{"call":"pushBranch","on":"unbound","args":[{"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","why":"wy"}]}],"failed":[["push_branch","pushBranch threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
     "update_mr ok none": {"calls":[],"failed":[],"result":{"content":[{"type":"text","text":"update_mr needs at least one of a title, a description or draft."}],"isError":true}},
-    "update_mr ok all": {"calls":[{"call":"updateMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false}]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
+    "update_mr ok all": {"calls":[{"call":"updateMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false,"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
     "update_mr alt none": {"calls":[],"failed":[],"result":{"content":[{"type":"text","text":"update_mr needs at least one of a title, a description or draft."}],"isError":true}},
-    "update_mr alt all": {"calls":[{"call":"updateMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false}]}],"failed":[],"result":{"content":[{"type":"text","text":"T2"}]}},
+    "update_mr alt all": {"calls":[{"call":"updateMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false,"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}],"failed":[],"result":{"content":[{"type":"text","text":"T2"}]}},
     "update_mr empty none": {"calls":[],"failed":[],"result":{"content":[{"type":"text","text":"update_mr needs at least one of a title, a description or draft."}],"isError":true}},
-    "update_mr empty all": {"calls":[{"call":"updateMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false}]}],"failed":[],"result":{"content":[{"type":"text","text":""}]}},
+    "update_mr empty all": {"calls":[{"call":"updateMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false,"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}],"failed":[],"result":{"content":[{"type":"text","text":""}]}},
     "update_mr refused none": {"calls":[],"failed":[],"result":{"content":[{"type":"text","text":"update_mr needs at least one of a title, a description or draft."}],"isError":true}},
-    "update_mr refused all": {"calls":[{"call":"updateMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
+    "update_mr refused all": {"calls":[{"call":"updateMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false,"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
     "update_mr bare none": {"calls":[],"failed":[],"result":{"content":[{"type":"text","text":"update_mr needs at least one of a title, a description or draft."}],"isError":true}},
-    "update_mr bare all": {"calls":[{"call":"updateMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
+    "update_mr bare all": {"calls":[{"call":"updateMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false,"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
     "update_mr throws none": {"calls":[],"failed":[],"result":{"content":[{"type":"text","text":"update_mr needs at least one of a title, a description or draft."}],"isError":true}},
-    "update_mr throws all": {"calls":[{"call":"updateMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false}]}],"failed":[["update_mr","updateMr threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
+    "update_mr throws all": {"calls":[{"call":"updateMr","on":"unbound","args":[{"title":"Ti","description":"d","draft":false,"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}],"failed":[["update_mr","updateMr threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
     "request_setup ok none": {"calls":[{"call":"requestSetup","on":"unbound","args":[]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
     "request_setup ok all": {"calls":[{"call":"requestSetup","on":"unbound","args":[]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
     "request_setup alt none": {"calls":[{"call":"requestSetup","on":"unbound","args":[]}],"failed":[],"result":{"content":[{"type":"text","text":"T2"}]}},

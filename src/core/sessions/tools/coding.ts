@@ -7,6 +7,12 @@ import { text } from "./shared.ts";
 
 const TITLE = z.string().min(1).max(120);
 const DESCRIPTION = z.string().min(1).max(8000);
+/** The branch's commit an MR card was made at (clean writers step 4): fushid's to fill in, never the session's. */
+const TIP = z
+  .string()
+  .regex(/^[0-9a-f]{40}$/)
+  .optional()
+  .describe("Leave out: fushid fills it in when the call needs the owner's card.");
 
 export const draftMr = defineTool({
   name: "draft_mr",
@@ -20,9 +26,10 @@ export const draftMr = defineTool({
       .boolean()
       .optional()
       .describe("false opens it ready for review; true or left out opens a draft."),
+    tip: TIP,
   },
   handler: async (args, draftMr) => {
-    const r = await draftMr(args as { title: string; description: string; draft?: boolean });
+    const r = await draftMr(args as { title: string; description: string; draft?: boolean; tip?: string });
     return text(r.text, !r.ok);
   },
 });
@@ -36,6 +43,7 @@ export const updateMr = defineTool({
     title: TITLE.optional().describe("The new title."),
     description: DESCRIPTION.optional().describe("The new description, in full (it replaces the old one)."),
     draft: z.boolean().optional().describe("false marks it ready for review; true marks it a draft again."),
+    tip: TIP,
   },
   handler: async (args, updateMr) => {
     if (args.title === undefined && args.description === undefined && args.draft === undefined)
@@ -45,6 +53,7 @@ export const updateMr = defineTool({
       ...(args.title !== undefined ? { title: args.title } : {}),
       ...(args.description !== undefined ? { description: args.description } : {}),
       ...(args.draft !== undefined ? { draft: args.draft } : {}),
+      ...(args.tip !== undefined ? { tip: args.tip } : {}),
     });
     return text(r.text, !r.ok);
   },

@@ -169,8 +169,17 @@ export interface CodingPlace {
    * skills come from git objects at the base commit).
    */
   checkout?: string;
-  /** FUSHI's memory for this repo: the session's `autoMemoryDirectory`. */
+  /**
+   * FUSHI's memory for this repo, which every later coding session of the repo reads: a clean session's
+   * `autoMemoryDirectory` (`memoryPlace`).
+   */
   memoryDir: string;
+  /**
+   * The session's own held copy of its repo memory (clean writers step 4): a marked session's
+   * `autoMemoryDirectory`, seeded from `memoryDir` as each of its processes opens; its changes reach
+   * `memoryDir` only on the owner's tap. Absent: a marked session gets no repo memory.
+   */
+  heldMemoryDir?: string;
   /**
    * Safeguards §2.3: the repo's sessions read the owner's home (`readsHome`, for a toolchain the read
    * restriction can't serve); then each push and MR needs the owner's card. Otherwise a clone-layout tree's
@@ -191,6 +200,18 @@ export interface CodingPlace {
    * but not the files in it that move where git reads (gitDenies).
    */
   ownAdmin?: string;
+}
+
+/**
+ * The repo memory folder a coding session's process reads and writes (clean writers step 4): FUSHI's repo
+ * memory folder while it writes the places its repo's sessions share, else its own held copy (undefined when
+ * it has none: then no repo memory).
+ */
+export function memoryPlace(
+  c: Pick<CodingPlace, "memoryDir" | "heldMemoryDir">,
+  sandbox: Pick<ProfileDef["sandbox"], "repoShared">,
+): string | undefined {
+  return sandbox.repoShared === "write" ? c.memoryDir : c.heldMemoryDir;
 }
 
 /**
@@ -430,6 +451,9 @@ export function sandboxFilesystem(i: FilesystemInput, home: string): SandboxFile
         // A granted folder's git folders: their hooks and config would run as the owner.
         ...grants.flatMap((g) => (i.gitDirs ?? gitDirsUnder)(g)),
         ...(c ? gitDenies(c) : []),
+        // Clean writers step 4: a marked coding session never writes what later sessions of its repo read,
+        // whatever else its lists allow (a deny wins).
+        ...(c && d.repoShared === "read" ? [c.memoryDir, ...(c.writable ?? [])] : []),
         ...checkout,
         // Safeguards §4: the owner's trusted folders. What a session wrote there would read as trusted.
         ...(i.trusted ?? []),
@@ -536,7 +560,8 @@ export function codingCliTmp(
  * `readsHome`).
  */
 export function codingReads(
-  i: Pick<FilesystemInput, "paths" | "scratch" | "coding" | "packDirs">,
+  i: Pick<FilesystemInput, "paths" | "scratch" | "coding" | "packDirs"> &
+    Partial<Pick<FilesystemInput, "profile" | "outside" | "keep">>,
   home: string,
 ): { deny: string[]; allow: string[] } | undefined {
   const c = i.coding;
@@ -550,7 +575,15 @@ export function codingReads(
       join(i.paths.reposDir, c.repoId),
       i.scratch,
       bashTmpdir(i.paths, i.scratch),
+      // Its repo memory, and once it is marked its held copy too (clean writers step 4: reading either is
+      // harmless; which one it writes is `writable`'s).
       c.memoryDir,
+      ...(c.heldMemoryDir !== undefined &&
+      i.profile !== undefined &&
+      profileDef(i.profile, markOfInput({ outside: i.outside ?? false, ...(i.keep ? { keep: i.keep } : {}) }))
+        .sandbox.repoShared === "read"
+        ? [c.heldMemoryDir]
+        : []),
       ...(c.writable ?? []),
       ...(c.readable ?? []),
       i.paths.cachesDir,
@@ -641,13 +674,16 @@ function writable(i: FilesystemInput, _home: string): string[] {
       if (!c) return [];
       // A clone-layout tree holds its own `.git`; a checkout-layout worktree writes the owner's `.git` (T12).
       const git = c.layout === "checkout" ? [c.gitDir] : [];
+      // A marked coding session (clean writers step 4) writes its held memory copy, and neither FUSHI's
+      // repo memory folder nor the repo's `writable` folders: later sessions read those.
+      const memory = memoryPlace(c, d);
       return [
         c.worktree,
         ...git,
         i.scratch,
         bashTmpdir(i.paths, i.scratch),
-        c.memoryDir,
-        ...(c.writable ?? []),
+        ...(memory !== undefined ? [memory] : []),
+        ...(d.repoShared === "write" ? (c.writable ?? []) : []),
       ];
     }
     default: {

@@ -731,7 +731,7 @@ export class Trees {
      */
     tip: string;
     signal?: AbortSignal;
-  }): Promise<{ ok: true; tip: string; upToDate: boolean } | { ok: false; reason: string }> {
+  }): Promise<{ ok: true; tip: string; upToDate: boolean } | { ok: false; reason: string; fromGit?: true }> {
     if (!insideDir(o.tree, o.root) || o.tree === o.root)
       return { ok: false, reason: `the tree must sit inside ${o.root}` };
     if (!BRANCH.test(o.branch) || o.branch.split("/").some((p) => p === "" || p.startsWith(".")))
@@ -785,14 +785,15 @@ export class Trees {
     );
     if (r.code !== 0) {
       const rejected = /\[rejected\]|non-fast-forward|fetch first/i.test(`${r.stdout}\n${r.stderr}`);
-      return {
-        ok: false,
-        reason: rejected
-          ? `the code host has commits on ${o.branch} that your branch doesn't (rejected, non-fast-forward)`
-          : r.timedOut
-            ? "the push timed out after 5 minutes"
-            : firstLine(r.stderr),
-      };
+      return rejected
+        ? {
+            ok: false,
+            reason: `the code host has commits on ${o.branch} that your branch doesn't (rejected, non-fast-forward)`,
+          }
+        : r.timedOut
+          ? { ok: false, reason: "the push timed out after 5 minutes" }
+          : // git's own line, which may quote the code host's (`remote:`): it marks a session that reads it.
+            { ok: false, reason: firstLine(r.stderr), fromGit: true };
     }
     return { ok: true, tip, upToDate: /\[up to date\]/.test(r.stdout) };
   }

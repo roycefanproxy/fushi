@@ -20,14 +20,18 @@ import { getSession, kindsOf, MARKED_NOW_SQL, sessionMarkNow, trustedInEpisode }
 /**
  * Why a memory fact is outside content (safeguards §4; migration 21's `author_outside`): a write since the
  * fact was last forgotten by a session marked at the time, or, for a write from before the column, by a
- * session marked now. The owner's tap on a marked session's write doesn't clean it: the text is still the
- * marked session's. A write no session made (the owner at the terminal) is clean.
+ * session marked now. The owner's tap on a marked session's persona fact doesn't clean it: the text is still
+ * the marked session's. A write no session made (the owner at the terminal) is clean. Repo memory the owner
+ * approved from a marked coding session's held copy (clean writers step 4) is different: the card showed the
+ * file's whole text, and the owner's tap vouched for it, so it starts the file afresh, as a forget does.
  */
 export function factMark(db: Db, scope: string, factId: string): string | undefined {
+  // `# held: approved`: src/core/sessions/memory.ts `HELD_APPROVED_HEADER`, the first line of such a write.
   const rows = db
     .prepare(
       `SELECT session_id, author_outside FROM memory_writes WHERE scope = ? AND fact_id = ? AND write_id > coalesce(
-         (SELECT max(write_id) FROM memory_writes WHERE scope = ? AND fact_id = ? AND op = 'forget'), 0)
+         (SELECT max(write_id) FROM memory_writes WHERE scope = ? AND fact_id = ? AND (op = 'forget' OR (
+           scope LIKE 'repo:%' AND owner_confirmed = 1 AND author_outside = 0 AND diff LIKE '# held: approved%'))), 0)
        ORDER BY write_id`,
     )
     .all(scope, factId, scope, factId) as Array<{ session_id: string | null; author_outside: number | null }>;

@@ -99,6 +99,8 @@ export interface FushiToolsOptions {
     title: string;
     description: string;
     draft?: boolean;
+    /** The branch's commit the owner's card was made at (clean writers step 4); fushid's, when a card pinned it. */
+    tip?: string;
   }): Promise<{ ok: boolean; text: string }>;
   /**
    * `update_mr` (coding sessions): fushid fills the repo and the MR recorded for the session's own worktree,
@@ -109,6 +111,8 @@ export interface FushiToolsOptions {
     title?: string;
     description?: string;
     draft?: boolean;
+    /** The branch's commit the owner's card was made at (clean writers step 4); fushid's, when a card pinned it. */
+    tip?: string;
   }): Promise<{ ok: boolean; text: string }>;
   /**
    * `push_branch` (clone-layout coding sessions): fushid pushes the session's own branch from its tree to the

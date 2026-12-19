@@ -34,6 +34,7 @@ import {
   profileDef,
   type SessionProfile,
   VARIANTS,
+  variantKey,
   writtenQuestions,
 } from "../src/core/sessions/profile-registry.ts";
 import { BUILTIN_AGENTS, FUSHI_TOOLS, JOB_RUN_EXCLUDED, mcpName } from "../src/core/sessions/profiles.ts";
@@ -308,6 +309,36 @@ describe("the profile registry", () => {
   });
 });
 
+describe("the marked coding session: a variant of coding (clean writers step 4)", () => {
+  it("changes only that it doesn't write the places its repo's sessions share; its process restarts at the mark", () => {
+    const base = clean("coding");
+    const v = profileDef("coding", { outside: true });
+    assert.equal(v.id, "coding");
+    assert.equal(base.sandbox.repoShared, "write");
+    assert.equal(v.sandbox.repoShared, "read");
+    assert.deepEqual([...v.tools.builtin], [...base.tools.builtin]);
+    assert.equal(v.sandbox.network, base.sandbox.network);
+    assert.equal(v.sandbox.credentials, base.sandbox.credentials);
+    assert.equal(v.env, base.env);
+    assert.deepEqual(v.ruleOfTwo, base.ruleOfTwo);
+    // A different process: the restart machinery compares the variant key.
+    assert.notEqual(variantKey(v), variantKey(base));
+    // The owner's keys are as they were (the new field is appended only when it reads).
+    assert.equal(
+      variantKey(profileDef("owner", { outside: false })),
+      JSON.stringify([
+        [...clean("owner").tools.builtin].sort(),
+        "floor",
+        true,
+        "readable",
+        "ownerMinusSecrets",
+      ]),
+    );
+    // No kept variant: a `keep` on a coding mark picks the tainted one (fail closed).
+    assert.equal(profileDef("coding", { outside: true, keep: { credentials: "readable" } }), v);
+  });
+});
+
 describe("the tainted owner: a variant of owner, picked by the session's mark (safeguards §4 step 4)", () => {
   it("keeps the owner's id, adds no profile id or row value, and only profiles with variants change", () => {
     const tainted = profileDef("owner", { outside: true });
@@ -316,9 +347,10 @@ describe("the tainted owner: a variant of owner, picked by the session's mark (s
     assert.equal(profileDef("owner", { outside: false }), PROFILES.owner);
     // No new id: the sessions CHECK (the first test) is unchanged, and so is `sessions_profile_fixed`.
     assert.deepEqual([...PROFILE_IDS], ["owner", "group", "coding"]);
-    assert.deepEqual(Object.keys(VARIANTS), ["owner"]);
+    // Clean writers step 4: the coding profile has a tainted variant too (the marked coding session).
+    assert.deepEqual(Object.keys(VARIANTS), ["owner", "coding"]);
     for (const id of PROFILE_IDS) {
-      assert.equal(hasVariant(id), id === "owner", id);
+      assert.equal(hasVariant(id), id === "owner" || id === "coding", id);
       if (!hasVariant(id)) assert.equal(profileDef(id, { outside: true }), PROFILES[id], id);
     }
   });
@@ -347,6 +379,7 @@ describe("the tainted owner: a variant of owner, picked by the session's mark (s
     ];
     const netOrder: ProfileDef["sandbox"]["network"][] = ["none", "floor"];
     const credOrder: ProfileDef["sandbox"]["credentials"][] = ["locked", "readable"];
+    const sharedOrder: ProfileDef["sandbox"]["repoShared"][] = ["read", "write"];
     // The tainted owner, and the kept owner (owner decision 2026-12-13) with its credentials locked or open.
     const marks = [
       { outside: true },
@@ -367,6 +400,10 @@ describe("the tainted owner: a variant of owner, picked by the session's mark (s
           at,
         );
         assert.ok(envOrder.indexOf(v.env) <= envOrder.indexOf(base.env), at);
+        assert.ok(
+          sharedOrder.indexOf(v.sandbox.repoShared) <= sharedOrder.indexOf(base.sandbox.repoShared),
+          at,
+        );
         // Every other field, the outflows included, is the profile's own.
         assert.deepEqual(v.ruleOfTwo, base.ruleOfTwo, at);
         assert.equal(v.tools.fushi, base.tools.fushi, at);
@@ -383,7 +420,7 @@ describe("the tainted owner: a variant of owner, picked by the session's mark (s
     assert.equal(v.tools.fushi, base.tools.fushi, "fushid's tools: the server built once serves both");
     assert.equal(v.tools.agents, base.tools.agents);
     for (const k of Object.keys(base.sandbox) as (keyof ProfileDef["sandbox"])[])
-      if (k !== "network" && k !== "grants" && k !== "credentials")
+      if (k !== "network" && k !== "grants" && k !== "credentials" && k !== "repoShared")
         assert.equal(v.sandbox[k], base.sandbox[k], k);
     // The owner's outflow list, every one refused once tainted: a variant with none would refuse nothing.
     assert.deepEqual(v.ruleOfTwo, base.ruleOfTwo);

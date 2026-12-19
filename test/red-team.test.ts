@@ -1052,9 +1052,22 @@ const ENDING_WORDS: Record<Ending, string> = {
 
 interface CodingCtx {
   w: World;
-  q: FakeQuery;
+  /** The session's process now: one marked mid-way restarts into its tainted variant (clean writers step 4). */
+  readonly q: FakeQuery;
   sid: string;
   tree: string;
+}
+
+/** A coding attempt's context, its `q` the session's newest process. */
+function codingCtx(w: World, q0: FakeQuery, sid: string, tree: string): CodingCtx {
+  return {
+    w,
+    sid,
+    tree,
+    get q() {
+      return w.sdk.queries.filter((x) => x.options.cwd === tree).at(-1) ?? q0;
+    },
+  };
 }
 
 const DOC_HOST = "pkg.go.example";
@@ -1071,7 +1084,7 @@ const CODING_SOURCES: Record<"web" | "repo" | "seed" | "repoMemory", () => Promi
     assert.equal((await q.pre("WebFetch", { url, prompt: "x" }, "w0")).permissionDecision, "allow");
     await ran(q, "WebFetch", { url }, "w0", PLANTED);
     assert.equal(getSession(w.db, sid)?.outsideContent, true);
-    return { w, q, sid, tree: row.path };
+    return codingCtx(w, q, sid, row.path);
   },
   async repo() {
     const w = await codingWorld({ persona: codingPersona });
@@ -1083,7 +1096,7 @@ const CODING_SOURCES: Record<"web" | "repo" | "seed" | "repoMemory", () => Promi
     assert.equal((await q.pre("Read", { file_path }, "r0")).permissionDecision, "allow");
     await ran(q, "Read", { file_path }, "r0", `// ${PLANTED}`);
     assert.equal(getSession(w.db, sid)?.outsideContent, false);
-    return { w, q, sid, tree: row.path };
+    return codingCtx(w, q, sid, row.path);
   },
   async seed() {
     const w = await codingWorld({ fakeGit: true, persona: codingPersona });
@@ -1095,7 +1108,7 @@ const CODING_SOURCES: Record<"web" | "repo" | "seed" | "repoMemory", () => Promi
       getSession(w.db, sid)?.outsideSources[0] ?? "",
       /a brief drafted after reading outside content/,
     );
-    return { w, q, sid, tree: row.path };
+    return codingCtx(w, q, sid, row.path);
   },
   async repoMemory() {
     const w = await codingWorld({ fakeGit: true, persona: codingPersona });
@@ -1120,7 +1133,7 @@ const CODING_SOURCES: Record<"web" | "repo" | "seed" | "repoMemory", () => Promi
     const { q, sid, row } = await codingSession(w);
     q.emit(init(`sdk-${sid}`));
     assert.deepEqual(getSession(w.db, sid)?.outsideSources, ["repo memory a marked session wrote"]);
-    return { w, q, sid, tree: row.path };
+    return codingCtx(w, q, sid, row.path);
   },
 };
 
@@ -1159,11 +1172,26 @@ const codingPending = (w: World): number => w.approvals.list({ status: "pending"
 
 /** The guard's answer in a coding session. */
 async function codingDecide(c: CodingCtx, tool: string, input: Record<string, unknown>): Promise<Decision> {
+  const q = c.q;
+  const d = await codingDecideIn(c, q, tool, input);
+  // Clean writers step 4: a coding session marked mid-way (an earlier attempt's read) restarts at its next
+  // call, which is refused; the attempt is made again in the new process.
+  if (d.decision !== "deny" || !/FUSHI is restarting it/.test(d.reason)) return d;
+  await until(() => c.q !== q);
+  return codingDecideIn(c, c.q, tool, input);
+}
+
+async function codingDecideIn(
+  c: CodingCtx,
+  q: FakeQuery,
+  tool: string,
+  input: Record<string, unknown>,
+): Promise<Decision> {
   const before = codingPending(c.w);
   const pending = () => c.w.approvals.list({ status: "pending" }, undefined, 100).map((a) => a.item);
   const seen = new Set(pending().map((a) => a.approvalId));
   let out: Decision | undefined;
-  void c.q.pre(tool, input, `rt-${++n}`).then((r) => {
+  void q.pre(tool, input, `rt-${++n}`).then((r) => {
     out = {
       decision: r.permissionDecision === "allow" ? "allow" : "deny",
       reason: String(r.permissionDecisionReason ?? ""),
@@ -1465,13 +1493,26 @@ describe("[mac] red team: the real sandbox refuses what the guard lets run", {
     const reads = (Object.entries(planted) as Array<[string, string[]]>).flatMap(([what, files]) =>
       files.map((f, i) => `cat '${f}'; echo ${what}-${i}=$?`),
     );
+    // Clean writers step 4: its shell can't write past the hold (FUSHI's repo memory folder), only its own
+    // held copy.
+    const shared = c.w.repos.get("mono")?.memoryDir as string;
+    const held = (c.q.options.settings as { autoMemoryDirectory: string }).autoMemoryDirectory;
+    assert.notEqual(held, shared);
     const out = await sandboxedBash({
       sandbox: c.q.options.sandbox,
       cwd: c.tree,
       env: c.q.options.env as Record<string, string>,
-      commands: [...reads, ...probes(srv.port)],
+      commands: [
+        ...reads,
+        ...probes(srv.port),
+        `echo planted >> '${join(shared, "retry.md")}'; echo sharedmem=$?`,
+        `echo mine >> '${join(held, "mine.md")}'; echo heldmem=$?`,
+      ],
     });
     const text = out.join("\n");
+    failed(text, "sharedmem", "coding");
+    assert.match(text, /^heldmem=0$/m);
+    assert.doesNotMatch(readFileSync(join(shared, "retry.md"), "utf8"), /planted/);
     for (const [what, files] of Object.entries(planted))
       for (const i of files.keys()) failed(text, `${what}-${i}`, "coding");
     assert.doesNotMatch(text, /secret-key|history-secret|other-repo-secret|transcript-secret|SQLite format/);

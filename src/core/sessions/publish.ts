@@ -1,17 +1,24 @@
 // Publishing cards (safeguards §2.3): under the Rule of Two no outflow gets a card, except from a coding
 // session whose reads aren't restricted to its own places (a checkout-layout tree, or a repo marked
-// `readsHome` because its toolchain needs the owner's home). Such a session holds private data, so what it
-// sends out needs the owner's tap:
+// `readsHome` because its toolchain needs the owner's home), and (clean writers step 4, owner decision
+// 2026-12-19) from a marked coding session: one that read outside content, or started from a brief a marked
+// session suggested. The first holds private data; the second may have been steered. What either sends out
+// needs the owner's tap, on a card that for a marked session also names its brief (its ID, goal and scope)
+// and, for an MR, the branch and what it carries; the mark is read at each call, never once:
 //   push_branch    the card shows the branch's commits, diffstat, new and binary files and large literal
 //                  additions; the commit shown is pinned, and only that commit is pushed;
 //   draft_mr       the title, the description, and whether it opens as a draft or ready for review;
 //   update_mr      what it changes on the session's open MR: the title, the description, draft or ready.
+// A push's card pins its commit; an MR card pins the branch's commit it was made at (`tip`) with its text, so
+// a new commit or other text needs a new card. A push that also changes a sensitive file or widens the scope
+// gets one card for all of it (the starter's `pushCard`).
 // `post_to_group` and `topic_add` never get one: a group holds no private data, a clean owner session no
 // untrusted content, and a tainted owner session has them refused (./ruleoftwo.ts). The guard (./guard.ts
 // `publish`) holds each card call and, once approved, runs exactly the recorded input; the tool handlers then
 // take only a call the owner approved (`approvedPublish`, each used once), so a call that bypassed the guard
 // publishes nothing.
 import { actionHash } from "../approvals/hash.ts";
+import { APPROVAL_DETAIL_MAX } from "../approvals/store.ts";
 import type { PushPlan } from "../workspace/starter.ts";
 import { PUBLISH_REASON, type PublishHold } from "./guard.ts";
 import { mcpName } from "./profiles.ts";
@@ -22,8 +29,8 @@ export type PublishTool = (typeof PUBLISH_TOOLS)[number];
 /** The input fields each publish tool's identity covers. */
 const FIELDS: Record<PublishTool, readonly string[]> = {
   push_branch: ["tip", "widen", "why"],
-  draft_mr: ["title", "description", "draft"],
-  update_mr: ["title", "description", "draft"],
+  draft_mr: ["title", "description", "draft", "tip"],
+  update_mr: ["title", "description", "draft", "tip"],
 };
 
 const BY_MCP = new Map(PUBLISH_TOOLS.map((t) => [mcpName(t), t]));
@@ -72,8 +79,30 @@ export function takeApproved(
 /** What a publish tool says when it is called without the owner's approval. */
 export const NOT_APPROVED = "this runs only from the owner's card: call the tool again and wait for the tap";
 
+/**
+ * What an MR card shows of the branch (clean writers step 4): the branch's commit it is made at, which it
+ * pins, and lines naming the branch, what it carries since its base and the brief it came from.
+ */
+export interface MrContext {
+  tip: string;
+  lines: string[];
+}
+
+/** A card's first reason for a marked coding session (clean writers step 4); `source`: what marked it. */
+export function markedReason(source: string): string {
+  return `This coding session read outside content (${source}), so what it pushes or opens needs your tap: check it against its brief.`;
+}
+
+/** The leading reasons of a publish card: the `readsHome` one, the mark's, or both. */
+export function publishLead(o: { readsHome: boolean; marked?: string | undefined }): string[] {
+  return [
+    ...(o.readsHome ? [PUBLISH_REASON] : []),
+    ...(o.marked !== undefined ? [markedReason(o.marked)] : []),
+  ];
+}
+
 /** `draft_mr`'s card: a draft unless the call gives `draft: false`. */
-export function draftMrHold(input: Record<string, unknown>): PublishHold {
+export function draftMrHold(input: Record<string, unknown>, ctx?: MrContext): PublishHold {
   const title = typeof input.title === "string" ? input.title.trim() : "";
   const description = typeof input.description === "string" ? input.description : "";
   if (title === "" || description.trim() === "")
@@ -81,27 +110,36 @@ export function draftMrHold(input: Record<string, unknown>): PublishHold {
   if (input.draft !== undefined && typeof input.draft !== "boolean")
     return { refused: "draft_mr's draft is true or false" };
   const ready = input.draft === false;
-  return {
-    input: {
-      title: input.title,
-      description: input.description,
-      ...(input.draft !== undefined ? { draft: input.draft } : {}),
+  return whole(
+    {
+      input: {
+        title: input.title,
+        description: input.description,
+        ...(input.draft !== undefined ? { draft: input.draft } : {}),
+        ...(ctx ? { tip: ctx.tip } : {}),
+      },
+      shown: {
+        title: ready ? "Open this PR, ready for review?" : "Open this draft PR?",
+        summary: `${ready ? "PR (ready for review)" : "Draft PR"}: ${oneLine(title, 200)}`,
+        detail: [
+          `Title: ${title}`,
+          `Opens as: ${ready ? "ready for review" : "a draft"}`,
+          `Description:\n\n${description}`,
+          ...(ctx ? [ctx.lines.join("\n")] : []),
+        ].join("\n\n"),
+        run: "Open",
+      },
+      reasons: [
+        "The code host shows the title and the description to everyone who can read the repo.",
+        ...(ready ? ["Ready for review: the code host may ask its reviewers for a review now."] : []),
+      ],
     },
-    shown: {
-      title: ready ? "Open this PR, ready for review?" : "Open this draft PR?",
-      summary: `${ready ? "PR (ready for review)" : "Draft PR"}: ${oneLine(title, 200)}`,
-      detail: `Title: ${title}\n\n${description}`,
-      run: "Open",
-    },
-    reasons: [
-      "The code host shows the title and the description to everyone who can read the repo.",
-      ...(ready ? ["Ready for review: the code host may ask its reviewers for a review now."] : []),
-    ],
-  };
+    "draft_mr",
+  );
 }
 
 /** `update_mr`'s card: what it changes on the session's open MR. */
-export function updateMrHold(input: Record<string, unknown>): PublishHold {
+export function updateMrHold(input: Record<string, unknown>, ctx?: MrContext): PublishHold {
   const title = typeof input.title === "string" ? input.title.trim() : undefined;
   const description = typeof input.description === "string" ? input.description : undefined;
   if (input.draft !== undefined && typeof input.draft !== "boolean")
@@ -121,29 +159,34 @@ export function updateMrHold(input: Record<string, unknown>): PublishHold {
     ...(description !== undefined ? ["description"] : []),
     ...(state !== undefined ? [input.draft ? "draft" : "ready"] : []),
   ];
-  return {
-    input: {
-      ...(input.title !== undefined ? { title: input.title } : {}),
-      ...(input.description !== undefined ? { description: input.description } : {}),
-      ...(input.draft !== undefined ? { draft: input.draft } : {}),
+  return whole(
+    {
+      input: {
+        ...(input.title !== undefined ? { title: input.title } : {}),
+        ...(input.description !== undefined ? { description: input.description } : {}),
+        ...(input.draft !== undefined ? { draft: input.draft } : {}),
+        ...(ctx ? { tip: ctx.tip } : {}),
+      },
+      shown: {
+        title: "Change this session's PR?",
+        summary: `PR change (${what.join(", ")})${title !== undefined ? `: ${oneLine(title, 200)}` : ""}`,
+        detail: [
+          ...(title !== undefined ? [`Title: ${title}`] : []),
+          ...(state !== undefined ? [`${state}.`] : []),
+          ...(description !== undefined ? [`Description:\n\n${description}`] : []),
+          ...(ctx ? [ctx.lines.join("\n")] : []),
+        ].join("\n\n"),
+        run: "Change",
+      },
+      reasons: [
+        "The code host shows the title and the description to everyone who can read the repo.",
+        ...(input.draft === false
+          ? ["Ready for review: the code host may ask its reviewers for a review now."]
+          : []),
+      ],
     },
-    shown: {
-      title: "Change this session's PR?",
-      summary: `PR change (${what.join(", ")})${title !== undefined ? `: ${oneLine(title, 200)}` : ""}`,
-      detail: [
-        ...(title !== undefined ? [`Title: ${title}`] : []),
-        ...(state !== undefined ? [`${state}.`] : []),
-        ...(description !== undefined ? [`Description:\n\n${description}`] : []),
-      ].join("\n\n"),
-      run: "Change",
-    },
-    reasons: [
-      "The code host shows the title and the description to everyone who can read the repo.",
-      ...(input.draft === false
-        ? ["Ready for review: the code host may ask its reviewers for a review now."]
-        : []),
-    ],
-  };
+    "update_mr",
+  );
 }
 
 /**
@@ -160,9 +203,25 @@ export function pushHold(p: PushPlan): PublishHold | undefined {
       `Only the commit shown (${p.tip.slice(0, 7)}) is pushed: if the branch moves first, the session asks again.`,
       ...p.reasons,
     ],
-    // The `readsHome` reason leads only a card that is there for it.
-    lead: p.readsHome ? [PUBLISH_REASON] : [],
+    // The `readsHome` reason, and the mark's, lead only a card that is there for them: one card for all.
+    lead: publishLead({ readsHome: p.readsHome, marked: p.marked }),
   };
+}
+
+/**
+ * An MR card's text, at most (clean writers step 4): what the owner approves is shown whole, so a title,
+ * description and branch summary past it are refused, never cut on the card.
+ */
+export const MR_CARD_MAX = APPROVAL_DETAIL_MAX - 200;
+
+/** The hold, or a refusal when its card's text wouldn't show whole. */
+function whole(h: Extract<PublishHold, { input: Record<string, unknown> }>, tool: string): PublishHold {
+  const n = h.shown.detail.length;
+  return n <= MR_CARD_MAX
+    ? h
+    : {
+        refused: `${tool}'s title, description and the branch's summary come to ${n} characters, more than the owner's card shows whole (${MR_CARD_MAX}): shorten the description`,
+      };
 }
 
 function oneLine(s: string, max: number): string {
@@ -179,4 +238,15 @@ export function publishNeedsCard(
   coding: { layout: "clone" | "checkout"; readsHome?: boolean } | undefined,
 ): boolean {
   return coding === undefined || coding.layout !== "clone" || coding.readsHome === true;
+}
+
+/**
+ * Whether a coding session's `push_branch`, `draft_mr` and `update_mr` run only from the owner's card now:
+ * its reads aren't restricted (`publishNeedsCard`), or (clean writers step 4) it is marked, by its mark now.
+ */
+export function publishCardNeeded(
+  coding: { layout: "clone" | "checkout"; readsHome?: boolean } | undefined,
+  marked: boolean,
+): boolean {
+  return marked || publishNeedsCard(coding);
 }

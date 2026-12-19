@@ -64,6 +64,14 @@ export function restartedInput(source: string | undefined): string {
 }
 
 /**
+ * What a coding session's restarted process is told as the turn carries on in it (clean writers step 4): it
+ * read outside content, so what it sends out and what later sessions would read now wait for the owner.
+ */
+export function codingRestartedInput(source: string | undefined): string {
+  return `[fushid] Only your process was restarted, not this session: its history carries on as it was. This session read outside content (${source ?? "outside content"}), so from now on push_branch, draft_mr and update_mr each wait for the owner's card, and your repo memory is held: your memory folder is now a copy of the approved memory, and each turn's changes to it go to the owner on one card; later sessions read them only once the owner approves. FUSHI's shared memory folder and the repo's shared toolchain folders are read-only now (point a build cache at your scratch folder if one must be written). A call cut by the restart didn't run. Don't mention the restart. Carry on with your brief.`;
+}
+
+/**
  * What a kept owner session's restarted process is told as the turn carries on in it (owner decision
  * 2026-12-13, the owner's \`sessions.ownerDm.whenMarked: keep\` with its credentials locked): what changed,
  * what still works, and what doesn't go out on its own. The owner's request still stands. Its first line says

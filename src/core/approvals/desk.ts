@@ -114,6 +114,16 @@ export const WRITTEN = "written by the brief writer";
 export const POST_FROM_OUTSIDE =
   "This chat read outside content: check this post carefully before it goes to the group.";
 
+/** A marked coding session's held repo-memory card (clean writers step 4). */
+export const HELD_TITLE = "Let later coding sessions read this repo memory?";
+
+/** The held files of a recorded `memory_write` action, when it holds a coding session's held changes. */
+function heldOf(act: unknown): Array<{ file: string }> | undefined {
+  const a = act as { kind?: unknown; held?: unknown } | undefined;
+  if (a?.kind !== "memory_write" || !Array.isArray(a.held) || a.held.length === 0) return undefined;
+  return (a.held as Array<{ file?: unknown }>).map((f) => ({ file: String(f.file) }));
+}
+
 const TITLES: Record<Approval["kind"], string> = {
   risky_action: "Approve this action?",
   beyond_group_profile: "A group asks for more than the group profile allows",
@@ -934,7 +944,15 @@ export class ApprovalDesk {
       `**Why it needs you:** ${a.reason}`,
       `**Expires** ${shortTime(a.expiresAt)} (then it's denied) · ${a.approvalId}`,
     ];
-    if (a.memory) lines.splice(1, 0, `**Memory:** ${a.memory.scope}, fact \`${a.memory.factId}\``);
+    // Clean writers step 4: a marked coding session's held repo memory names every file it holds.
+    const held = a.kind === "memory_write" ? heldOf(this.#o.approvals.action(a.approvalId)) : undefined;
+    if (held)
+      lines.splice(
+        1,
+        0,
+        `**Memory:** ${a.memory?.scope ?? "repo"}, ${held.map((f) => `\`${f.file}\``).join(", ")}`,
+      );
+    else if (a.memory) lines.splice(1, 0, `**Memory:** ${a.memory.scope}, fact \`${a.memory.factId}\``);
     const reasons = [...a.riskReasons];
     if (a.outsideContent)
       reasons.push("The session had read outside content (messages from others, alerts, logs or web pages).");
@@ -950,7 +968,7 @@ export class ApprovalDesk {
     }
     return {
       form: "approval",
-      title: TITLES[a.kind],
+      title: held ? HELD_TITLE : TITLES[a.kind],
       summary: lines.join("\n"),
       action: a.action.detail,
       reasons,

@@ -20,6 +20,18 @@ export interface MemoryWriteAction {
   title?: string;
   /** A repo-memory file's change as the card shows it (T12 Q7): the exact diff against the file now. */
   diff?: string;
+  /**
+   * A marked coding session's held repo-memory changes (clean writers step 4): each file's full new text (or
+   * its removal) and the sha256 of the shared folder's version the card was made against (`""`: none). The
+   * card shows `diff` (their text, whole); approved, fushid writes exactly these, as normal memory.
+   */
+  held?: Array<{
+    file: string;
+    op: "create" | "update" | "forget";
+    text: string;
+    base: string;
+    stale?: boolean;
+  }>;
 }
 
 export const memoryWriteAction = (a: Omit<MemoryWriteAction, "kind">): MemoryWriteAction => ({

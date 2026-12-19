@@ -162,12 +162,13 @@ const WEB_COMMANDS = new Set(["curl", "wget", "http", "https", "xh", "lynx", "w3
  *     docs bundled with a pack are trusted); an approval's ID; FUSHI's own state (`workspace`, whose one
  *     line from outside, a failed fetch's error, marks it in the tool itself);
  *   - `self`: the tool marks the session itself by what it returns, before it returns (`groups_list` by the
- *     group names it shows; `recall` and
+ *     group names it shows; `push_branch`, `draft_mr` and `update_mr` by the code host's or git's own words
+ *     in a failure: their other answers are fushid's words, with paths, a commit and a URL it checked (clean
+ *     writers step 4, src/core/sessions/manager-live.ts `publishAnswer`); `recall` and
  *     `person_info` by the marks the facts and notes carry; `chat_history`, `view_image` by each message's
  *     sender and FUSHI's lines by their author session; the topic tools by titles and entries;
  *     `forget`, `undo`, `tidy` by the facts they show);
- *   - `outside`: what another system answered: the code host's (`push_branch`, `draft_mr`, `update_mr`,
- *     `workspace_fetch`), an install's output (`workspace_request`), a describing model's (`sticker_update`),
+ *   - `outside`: what another system answered: a fetch's (`workspace_fetch`), an install's output (`workspace_request`), a describing model's (`sticker_update`),
  *     the quarantined researcher's summary of web pages (`research`).
  */
 export const FUSHI_RESULTS: Readonly<Record<string, "local" | "self" | "outside">> = {
@@ -193,9 +194,10 @@ export const FUSHI_RESULTS: Readonly<Record<string, "local" | "self" | "outside"
   misrouted: "local",
   ask_owner: "local",
   brief: "local",
-  draft_mr: "outside",
-  update_mr: "outside",
-  push_branch: "outside",
+  // Clean writers step 4: the code host's and git's own words mark (`publishAnswer`); fushid's don't.
+  draft_mr: "self",
+  update_mr: "self",
+  push_branch: "self",
   request_setup: "local",
   topic_read: "self",
   topic_add: "local",

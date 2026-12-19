@@ -684,9 +684,10 @@ describe("outside content", () => {
     ]);
     const src = (tool: string) => outsideSource({ kind: "tool", tool }, { fushiTools });
     assert.equal(src("mcp__fushi__reply").outside, false);
-    assert.equal(src("mcp__fushi__push_branch").source, "result of push_branch");
-    // The code host's answer to a change of the session's MR.
-    assert.equal(src("mcp__fushi__update_mr").source, "result of update_mr");
+    // Clean writers step 4: the publish tools mark the session themselves, only when their answer carries
+    // the code host's or git's own words (src/core/sessions/manager-live.ts `publishAnswer`).
+    assert.equal(src("mcp__fushi__push_branch").outside, false);
+    assert.equal(src("mcp__fushi__update_mr").outside, false);
     assert.equal(src("mcp__fushi__new_tool").source, "result of mcp__fushi__new_tool");
     // Not served by fushid's server: an unknown tool.
     assert.equal(outsideSource({ kind: "tool", tool: "mcp__fushi__reply" }).outside, true);
