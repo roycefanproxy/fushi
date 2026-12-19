@@ -481,7 +481,8 @@
         "draft_mr",
         "reply",
         "session_note",
-        "topic_add"
+        "topic_add",
+        "update_mr"
       ]
     }
   },
