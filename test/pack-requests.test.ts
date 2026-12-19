@@ -250,7 +250,7 @@ describe("pack requests: reading a request", () => {
     assert.match(refused({ action: "wipe" }), /show, schema, help, install, change or diagnose/);
     assert.match(
       refused({ action: "install", pack: "acme", path: "/tmp/x" }),
-      /only `action`, `pack`, `ops`, `tool`, `words` and `pinned`/,
+      /only `action`, `pack`, `suggestion`, `ops`, `tool`, `words` and `pinned`/,
     );
     assert.match(refused({ action: "install", pack: "acme", ops: [] }), /`ops` is for `change`/);
     assert.match(refused({ action: "install", pack: "../x" }), /a pack name/);

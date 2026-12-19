@@ -48,9 +48,15 @@ export interface RefusalDetail {
   pack: string;
   where?: string;
   detail: string;
-  kind?: "source" | "fushi";
+  /**
+   * `editor` (owner decision 2026-12-19, ./editor.ts): FUSHI's pack editor wrote no change; the detail is its
+   * own reason, or its last check's problems.
+   */
+  kind?: "source" | "fushi" | "editor";
   action?: "install" | "change";
   asIs?: boolean;
+  /** For `editor`: it worked from a suggestion of a session that had read outside content. */
+  untrusted?: boolean;
 }
 
 interface Told {
@@ -128,6 +134,13 @@ export const NOTICE_NOT_TO_FUSHI =
 /** The owner's notice: what was refused, then the detail as the source's words, fenced and bounded. */
 export function refusalNotice(r: RefusalDetail): string {
   const from = r.where ? ` from ${r.where}` : "";
+  if (r.kind === "editor")
+    return [
+      `Pack ${r.pack}: FUSHI's pack editor didn't write the change you asked for in a conversation${r.untrusted ? ", working from FUSHI's suggestion from a session that read outside content" : ""}. The conversation was told only that; what the editor said, which can quote the pack's files:`,
+      ...fenced(r.detail),
+      "Answer it in the conversation in your own words, then ask again, or change the pack's source yourself. Nothing was changed or installed.",
+      NOTICE_NOT_TO_FUSHI,
+    ].join("\n");
   const fushi = r.kind === "fushi";
   const change = r.action === "change";
   const did = change ? `change it${r.where ? ` (its source is ${r.where})` : ""}` : `install it${from}`;

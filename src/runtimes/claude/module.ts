@@ -6,6 +6,7 @@ import { researchOptions, SdkResearchModel } from "./research-model.ts";
 import { ROUTER_MODEL, routerOptions, SdkRouteModel, summaryModelOptions } from "./route-model.ts";
 import { claudeRuntime } from "./session.ts";
 import { SdkStickerModel, stickerModelOptions } from "./sticker-model.ts";
+import { SdkWriterModel, writerOptions } from "./writer-model.ts";
 
 const hostInput = (i: SmallModelInput) => ({
   secrets: i.secrets(),
@@ -27,5 +28,6 @@ export const claudeModule: RuntimeModule = {
   stickerModel: (i) => new SdkStickerModel({ options: () => stickerModelOptions(hostInput(i)), cwd: i.cwd }),
   judge: (i) => new SdkJudgeModel({ options: () => judgeOptions(hostInput(i)), cwd: i.cwd }),
   researchModel: (i) => new SdkResearchModel({ options: () => researchOptions(hostInput(i)), cwd: i.cwd }),
+  writerModel: (i) => new SdkWriterModel({ options: () => writerOptions(hostInput(i)), cwd: i.cwd }),
   routerModel: ROUTER_MODEL,
 };

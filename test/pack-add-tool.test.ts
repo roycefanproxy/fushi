@@ -1465,9 +1465,13 @@ describe("a risky tool's per-call card (every risky manifest tool)", () => {
 });
 
 describe("add_tool: who may ask (f)", () => {
-  /** One gate (`packRefusal`) decides an install, a change and an add_tool alike. */
-  const asks = {
-    install: { action: "install", pack: "acme" },
+  /**
+   * One gate (`packRefusal`) decides an install and a change alike. Since the pack editor (owner decision
+   * 2026-12-19) a session's change names the pack only, and the editor writes it, an add_tool too.
+   */
+  const install = { action: "install", pack: "acme" };
+  const editor = { action: "change", pack: "acme", suggestion: "a doc-edit tool like doc_read" };
+  const own = {
     change: { action: "change", pack: "acme", ops: KEYCHAIN },
     add_tool: { action: "change", pack: "acme", ops: [addOp()] },
   };
@@ -1482,31 +1486,64 @@ describe("add_tool: who may ask (f)", () => {
       },
     }) as unknown as Live;
 
-  it("an install, a change, an add_tool: each refused in a job run, from a conversation that read outside content, and off the owner's own message", () => {
+  it("an install: refused in a job run, from a conversation that read outside content, and off the owner's own message", () => {
     const w = world();
     const o = { audit: { write: () => {} }, packRequests: w.requests } as never;
-    for (const [name, ask] of Object.entries(asks)) {
-      assert.equal(
-        packRefusal(o, live({ job: true }), row, ask),
-        "job runs don't install or change packs",
-        name,
-      );
-      assert.match(
-        packRefusal(o, live({ outside: true }), row, ask) ?? "",
-        /read outside content.*installed or changed only from a clean one.*`\/fushi new`/,
-        name,
-      );
-      assert.match(
-        packRefusal(o, live({ owner: false }), row, ask) ?? "",
-        /only on the owner's own message/,
-        name,
-      );
-      assert.equal(packRefusal(o, live({}), row, ask), undefined, name);
+    assert.equal(packRefusal(o, live({ job: true }), row, install), "job runs don't install or change packs");
+    assert.match(
+      packRefusal(o, live({ outside: true }), row, install) ?? "",
+      /read outside content.*installed only from a clean one.*`\/fushi new`/,
+    );
+    assert.match(
+      packRefusal(o, live({ owner: false }), row, install) ?? "",
+      /only on the owner's own message/,
+    );
+    assert.equal(packRefusal(o, live({}), row, install), undefined);
+  });
+
+  it("a change for the pack editor: refused in a job run and off the owner's own message, asked in any session state", () => {
+    const w = world();
+    const o = {
+      audit: { write: () => {} },
+      packRequests: w.requests,
+      packEditor: { edit: async () => ({ ok: false, reason: "not run" }) },
+    } as never;
+    assert.equal(packRefusal(o, live({ job: true }), row, editor), "job runs don't install or change packs");
+    assert.equal(packRefusal(o, live({ outside: true }), row, editor), undefined);
+    assert.match(
+      packRefusal(o, live({ owner: false }), row, editor) ?? "",
+      /only on the owner's own message/,
+    );
+    assert.equal(packRefusal(o, live({}), row, editor), undefined);
+    // No pack editor here: no change at all.
+    const none = { audit: { write: () => {} }, packRequests: w.requests } as never;
+    assert.match(packRefusal(none, live({}), row, editor) ?? "", /pack editor isn't available here/);
+  });
+
+  it("a session's own change or add_tool: refused in every state", () => {
+    const w = world();
+    const o = {
+      audit: { write: () => {} },
+      packRequests: w.requests,
+      packEditor: { edit: async () => ({ ok: false, reason: "not run" }) },
+    } as never;
+    for (const [name, ask] of Object.entries(own)) {
+      assert.equal(packRefusal(o, live({ job: true }), row, ask), "job runs don't install or change packs");
+      for (const state of [{}, { outside: true }, { owner: false }])
+        assert.match(
+          packRefusal(o, live(state), row, ask) ?? "",
+          /a conversation doesn't write a pack change: FUSHI's pack editor does/,
+          name,
+        );
     }
   });
 
-  it("the owner sessions are told how to propose one, and never to edit a pack by hand", () => {
-    assert.match(OWNER_RULES, /`add_tool`.*`like`.*same pack/);
+  it("the owner sessions are told to ask the pack editor for a new tool, and never to edit a pack by hand", () => {
+    assert.match(
+      OWNER_RULES,
+      /or for a tool a pack lacks \(or to take one away\), send `change` with that pack, never a hand edit/,
+    );
+    assert.match(OWNER_RULES, /A new tool runs an existing tool's program, asks the owner on every call/);
   });
 });
 

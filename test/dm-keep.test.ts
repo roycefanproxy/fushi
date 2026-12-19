@@ -276,7 +276,8 @@ describe("whenMarked: keep, credentialsWhenMarked: open", () => {
 
 describe("the owner rules under keep (owner decision 2026-12-13)", () => {
   const append = (q: FakeQuery) => (q.options.systemPrompt as { append: string }).append;
-  const BLOCKS = "which blocks both tools until the owner sends `/fushi new`";
+  // Since the pack editor (owner decision 2026-12-19) a marked conversation's pack change isn't blocked.
+  const BLOCKS = "which blocks `install` and `config_request` changes until the owner sends `/fushi new`";
 
   it("a keep session isn't told that reading a pack folder blocks pack changes until /fushi new", async () => {
     for (const credentialsWhenMarked of ["locked", "open"]) {

@@ -911,7 +911,7 @@ export function guardFor(
                 : tool === CONFIG_REQUEST && has("config_request") && o.configRequests
                   ? configPinned(o, input)
                   : tool === PACK_REQUEST && has("pack_request") && o.packRequests
-                    ? packPinned(o, input)
+                    ? packPinned(o, live(), input)
                     : undefined,
         }
       : {}),

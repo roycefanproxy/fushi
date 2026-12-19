@@ -232,7 +232,7 @@ describe("pack_request show with a tool: its full definition", () => {
     // `show`'s list says where to read it.
     assert.match(
       w.requests.show().text,
-      /To change a tool's values \(its command, a fixed text in it, its arguments\), read its definition first \(`show` with `pack` and `tool`: every field as installed, secret values hidden\), then set them\./,
+      /What you worked out goes in `suggestion`: a tool's definition \(`show` with `pack` and `tool`: every field as installed, secret values hidden\)/,
     );
     const r = w.requests.definition("acme", "acme_ask_access");
     assert.equal(r.ok, true, r.text);
@@ -272,7 +272,7 @@ describe("pack_request show with a tool: its full definition", () => {
     // How to change it: `set` on these key paths, a list whole, never asking the owner.
     assert.match(
       r.text,
-      /To change it, propose `change` naming the tool, with `set` on the key paths shown here \(a list or an argument is set whole: copy it from here and change only what the owner asked\)/,
+      /To change it, send `change` with its pack: FUSHI's pack editor writes the change from the owner's own words; put the exact edit you worked out from this definition in `suggestion`\./,
     );
     assert.doesNotMatch(r.text, /<hidden>/);
   });
@@ -695,11 +695,11 @@ describe("pack_request show with a tool in an owner DM session", () => {
     );
   });
 
-  it("the owner prompt: read a tool's definition before changing it, never ask the owner to paste its command", () => {
+  it("the owner prompt: read a tool's definition before suggesting a change, never ask the owner to paste its command", () => {
     for (const rules of [OWNER_RULES, OWNER_RULES_KEPT])
       assert.match(
         rules,
-        /To change a tool \(its command, a fixed text in it, its arguments or description\), first read its definition \(`pack_request` `show` with `pack` and `tool`: the tool as installed, secret values hidden\), then propose the exact `change`; never ask the owner to paste a tool's command or definition\./,
+        /To suggest a change to a tool \(its command, a fixed text in it, its arguments or description\), read its definition first \(`pack_request` `show` with `pack` and `tool`: the tool as installed, secret values hidden\); never ask the owner to paste a tool's command or definition\./,
       );
   });
 });

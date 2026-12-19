@@ -27,6 +27,11 @@
 // value the owner classified `editable`, set whole, as a string (`programsProblem`, on what the edit does, not
 // on the operations' paths). A `visible`, `secret` or unclassified value, a name added or removed, and the
 // classification lists themselves are the owner's, at the terminal.
+//
+// A knowledge doc (owner decision 2026-12-19, clean writers step 2: the pack editor changes a pack's knowledge
+// docs too): `edit_doc` replaces one exact text in an existing doc under `knowledge/` (`find`, which must occur
+// there exactly once, by `value`), so the rest of the doc stays byte for byte, the text FUSHI hides when it
+// shows the doc included. A new or removed doc file stays the owner's own edit.
 import { lstatSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -127,11 +132,50 @@ export interface RemoveToolOp {
   tool: string;
 }
 
-export type PackOp = FieldOp | AddToolOp | RemoveToolOp;
+/**
+ * One exact text in an existing knowledge doc replaced (owner decision 2026-12-19): `find` occurs there
+ * exactly once, as the doc stands after the request's earlier operations.
+ */
+export interface EditDocOp {
+  op: "edit_doc";
+  /** The doc's path in the pack: `knowledge/…/<name>.md`. */
+  doc: string;
+  find: string;
+  /** What replaces it (empty: it goes). */
+  value: string;
+}
 
-/** Whether `o` is a key path's operation (`set`, `unset`, `add`, `drop`), not a tool added or removed. */
+export type PackOp = FieldOp | AddToolOp | RemoveToolOp | EditDocOp;
+
+/** A knowledge doc's path in a pack, as `edit_doc` names it: under `knowledge/`, a `.md` file. */
+export const DOC_PATH = /^knowledge\/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*\/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.md$/;
+
+/**
+ * Whether `o` is a key path's operation (`set`, `unset`, `add`, `drop`), not a tool added or removed or a doc
+ * edited.
+ */
 export function isFieldOp(o: PackOp): o is FieldOp {
-  return o.op !== "add_tool" && o.op !== "remove_tool";
+  return o.op !== "add_tool" && o.op !== "remove_tool" && o.op !== "edit_doc";
+}
+
+/** `edit_doc` as fushid reads it, or why it isn't one. */
+function readEditDoc(r: Record<string, unknown>, which: string): EditDocOp | { refused: string } {
+  if (Object.keys(r).some((k) => !["op", "doc", "find", "value"].includes(k)))
+    return { refused: `${which}: \`edit_doc\` takes only \`op\`, \`doc\`, \`find\` and \`value\`` };
+  if (typeof r.doc !== "string" || r.doc.includes("..") || !DOC_PATH.test(r.doc))
+    return {
+      refused: `${which}: \`doc\` is a knowledge doc's path in the pack, such as knowledge/runbooks/retries.md`,
+    };
+  if (typeof r.find !== "string" || r.find === "")
+    return { refused: `${which}: \`find\` is the exact text to replace, as the doc has it, not empty` };
+  if (typeof r.value !== "string") return { refused: `${which}: \`value\` is the text that replaces it` };
+  for (const [k, v] of [
+    ["find", r.find],
+    ["value", r.value],
+  ] as const)
+    if (v.length > MAX_VALUE_CHARS)
+      return { refused: `${which}: \`${k}\` is over ${MAX_VALUE_CHARS} characters: split the edit` };
+  return { op: "edit_doc", doc: r.doc, find: r.find, value: r.value };
 }
 
 /**
@@ -249,6 +293,12 @@ export function readPackOps(raw: unknown): PackOp[] | { refused: string } {
       out.push(a);
       continue;
     }
+    if (kind === "edit_doc") {
+      const d = readEditDoc(x as Record<string, unknown>, which);
+      if ("refused" in d) return d;
+      out.push(d);
+      continue;
+    }
     if (kind === "remove_tool") {
       const r = x as Record<string, unknown>;
       if (Object.keys(r).some((k) => k !== "op" && k !== "tool"))
@@ -319,10 +369,10 @@ function opsTogether(ops: readonly PackOp[]): { refused: string } | undefined {
   const adds = ops.filter((o): o is AddToolOp => o.op === "add_tool");
   if (adds.length > 1) return { refused: "one `add_tool` per request: one new tool per card" };
   const add = adds[0];
-  if (add && ops.some(isFieldOp))
+  if (add && ops.some((o) => isFieldOp(o) || o.op === "edit_doc"))
     return {
       refused:
-        "an `add_tool` goes only with `remove_tool` operations: change other tools in a request of their own",
+        "an `add_tool` goes only with `remove_tool` operations: change other tools and docs in a request of their own",
     };
   const removed = new Set<string>();
   for (const [n, o] of ops.entries()) {
@@ -340,6 +390,7 @@ const VERB: Record<ConfigOpName, string> = { set: "set", unset: "remove", add: "
 
 /** Where an operation is, in words: `tools[acme_stats].keychain`, `policy.yaml id_patterns`, `tools[x]`. */
 export function opWhere(o: PackOp): string {
+  if (o.op === "edit_doc") return o.doc;
   if (!isFieldOp(o)) return `tools[${o.tool}]`;
   return o.tool !== undefined ? `tools[${o.tool}].${o.path.join(".")}` : `${o.file} ${o.path.join(".")}`;
 }
@@ -355,7 +406,9 @@ export function packOpsPaths(ops: readonly PackOp[]): string {
         ? `add_tool ${o.tool} like ${o.like}`
         : o.op === "remove_tool"
           ? `remove_tool ${o.tool}`
-          : `${VERB[o.op]} ${opWhere(o)}`,
+          : o.op === "edit_doc"
+            ? `edit_doc ${o.doc}`
+            : `${VERB[o.op]} ${opWhere(o)}`,
     )
     .join("; ");
 }
@@ -364,6 +417,7 @@ export function packOpsPaths(ops: readonly PackOp[]): string {
 export function packOpInput(o: PackOp): PackOp {
   if (o.op === "add_tool") return { op: o.op, tool: o.tool, like: o.like, copy: [...o.copy], value: o.value };
   if (o.op === "remove_tool") return { op: o.op, tool: o.tool };
+  if (o.op === "edit_doc") return { op: o.op, doc: o.doc, find: o.find, value: o.value };
   return {
     op: o.op,
     ...(o.tool !== undefined ? { tool: o.tool } : o.file !== undefined ? { file: o.file } : {}),
@@ -472,7 +526,14 @@ export function editPack(files: ReadonlyMap<string, Buffer>, ops: readonly PackO
   const fieldTools = new Map<string, string>();
   /** The tools key path operations name that a session wrote. */
   const bySession = new Set<string>();
+  /** Each knowledge doc an `edit_doc` changes, its text as the edit stands. */
+  const texts = new Map<string, string>();
   for (const [n, o] of ops.entries()) {
+    if (o.op === "edit_doc") {
+      const why = editDoc(files, texts, o);
+      if (why) return { ok: false, reason: `operation ${n + 1} (\`edit_doc ${o.doc}\`): ${why}` };
+      continue;
+    }
     if (!isFieldOp(o)) {
       const t = o.op === "add_tool" ? addTool(o, locate, declared, open) : removeTool(o, declared, open);
       if ("ok" in t) return t;
@@ -516,7 +577,8 @@ export function editPack(files: ReadonlyMap<string, Buffer>, ops: readonly PackO
     afterOf.set(f, a.value);
   }
   const changed = [...before].filter(([f, raw]) => !isDeepStrictEqual(raw, afterOf.get(f)));
-  if (changed.length === 0)
+  const docsChanged = [...texts].filter(([f, t]) => t !== (files.get(f) as Buffer).toString("utf8"));
+  if (changed.length === 0 && docsChanged.length === 0)
     return { ok: false, reason: "nothing to change: the pack's source already says so" };
   // A program's fixed environment: only an editable value changes, whatever the operations' paths.
   if (before.has("pack.yaml")) {
@@ -573,6 +635,11 @@ export function editPack(files: ReadonlyMap<string, Buffer>, ops: readonly PackO
     edits.push({ path: f, before: files.get(f) as Buffer, after: buf });
     out.set(f, buf);
   }
+  for (const [f, t] of docsChanged) {
+    const buf = Buffer.from(t, "utf8");
+    edits.push({ path: f, before: files.get(f) as Buffer, after: buf });
+    out.set(f, buf);
+  }
   edits.sort((a, b) => rankTools(a.path, b.path));
   const entry = (doc: unknown, name: string) =>
     ((doc as { tools?: unknown } | undefined)?.tools as Array<Record<string, unknown>> | undefined)?.find(
@@ -590,6 +657,32 @@ export function editPack(files: ReadonlyMap<string, Buffer>, ops: readonly PackO
       bySession: bySession.has(name),
     })),
   };
+}
+
+/**
+ * `edit_doc` on the docs as the edit stands (`texts`, else the source's file): its `find` replaced, or why
+ * not, in fushid's words (the session's own path and counts, never the doc's text).
+ */
+function editDoc(
+  files: ReadonlyMap<string, Buffer>,
+  texts: Map<string, string>,
+  o: EditDocOp,
+): string | undefined {
+  let text = texts.get(o.doc);
+  if (text === undefined) {
+    const buf = files.get(o.doc);
+    if (buf === undefined)
+      return "the pack has no such doc: a new or removed doc file is the owner's own edit";
+    text = buf.toString("utf8");
+    if (!Buffer.from(text, "utf8").equals(buf)) return "that doc isn't UTF-8 text, so FUSHI doesn't edit it";
+  }
+  const at = text.indexOf(o.find);
+  if (at < 0)
+    return "its `find` text isn't in the doc as it stands (FUSHI shows a doc with credential-looking text written <hidden>: pick text without any)";
+  if (text.indexOf(o.find, at + 1) >= 0)
+    return "its `find` text occurs more than once in the doc: make it longer, so it names one place";
+  texts.set(o.doc, text.slice(0, at) + o.value + text.slice(at + o.find.length));
+  return undefined;
 }
 
 /** The string an operation sets at pack.yaml's `programs.<p>.env.<NAME>`, if that is what it is. */

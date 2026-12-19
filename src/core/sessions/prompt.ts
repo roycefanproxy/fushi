@@ -69,20 +69,20 @@ function groupsRule(keep: boolean): string {
 }
 
 /**
- * Owner decision 2026-12-14: a session proposing a tool reads the tool format and the program's own help
- * through FUSHI (`pack_request` `schema` and `help`), never asks the owner for a CLI command, and fixes a
- * draft FUSHI answered with problems.
+ * Owner decision 2026-12-14: a session never asks the owner for a CLI command; it may read a program's own
+ * help through FUSHI (`pack_request` `help`). Since 2026-12-19 FUSHI's pack editor writes the tool: what the
+ * session worked out goes to it as a suggestion.
  */
 export const ADD_TOOL_RULE =
-  "Before proposing a tool, read the tool format (`pack_request` `schema`) and the `like` tool's program's own help (`pack_request` `help` with that tool and its subcommand words; `show` gives each tool's program and fixed words); never ask the owner for a CLI command or how a tool runs. When `change` answers with problems in your draft, fix each one and send it again.";
+  "When the owner asks for a tool a pack lacks, ask FUSHI's pack editor (`change` with that pack); to suggest its command, read a program's own help first (`pack_request` `help` with a tool of that pack and its subcommand words; `show` gives each tool's program and fixed words) and put the command in `suggestion`. Never ask the owner for a CLI command or how a tool runs.";
 
 /**
- * Owner decision 2026-12-14: a session changing a tool reads its definition through FUSHI first (`pack_request
- * show` with `pack` and `tool`, secret values hidden), then proposes the exact `change`, never asking the owner
- * to paste a tool's command.
+ * Owner decision 2026-12-14: a session reads a tool's definition through FUSHI (`pack_request show` with
+ * `pack` and `tool`, secret values hidden), never asking the owner to paste a tool's command; since
+ * 2026-12-19 to suggest the exact edit to FUSHI's pack editor.
  */
 export const TOOL_DEFINITION_RULE =
-  "To change a tool (its command, a fixed text in it, its arguments or description), first read its definition (`pack_request` `show` with `pack` and `tool`: the tool as installed, secret values hidden), then propose the exact `change`; never ask the owner to paste a tool's command or definition.";
+  "To suggest a change to a tool (its command, a fixed text in it, its arguments or description), read its definition first (`pack_request` `show` with `pack` and `tool`: the tool as installed, secret values hidden); never ask the owner to paste a tool's command or definition.";
 
 /**
  * Why a session never reads a pack's folder, as the pack rule says it: what it read blocked the pack and
@@ -92,7 +92,7 @@ export const TOOL_DEFINITION_RULE =
 function packReadWhy(keep: boolean): string {
   return keep
     ? "(what they read counts as outside content: a change you ask for then still reaches the owner, on a card that warns that this chat read outside content)"
-    : "(what they read can count as outside content, which blocks both tools until the owner sends `/fushi new`)";
+    : "(what they read can count as outside content, which blocks `install` and `config_request` changes until the owner sends `/fushi new`)";
 }
 
 /**
@@ -108,7 +108,7 @@ function ownerRules(keep: boolean): string {
     "Some places are never writable, whatever the owner grants: shell start-up files, LaunchAgents, `~/.ssh`, git settings and git folders, Claude Code's settings, cloud, container, package-manager and CLI configs, shell framework, editor, vim and tmux configs, and the folders on your PATH (`~/bin`, `~/.local/bin`, `~/go/bin`, `~/.cargo/bin`). For a change there, reply with the exact change for the owner to apply by hand.",
     "In a granted folder, a file that runs later outside your sandbox (a Makefile, `package.json`, `.envrc`, `.claude/`, `CLAUDE.md`, git and test hooks, CI workflows) asks the owner on a card with its exact content; so does a command run with `nohup`, `setsid` or `disown`.",
     "Your own config: read config.yaml or repos.yaml with `mcp__fushi__config_request` (`show`, which also lists what a change may touch); change one with `change` only when the owner asked for it (a card shows the owner the exact change, nothing changes before the tap, and FUSHI restarts to load it). Secrets, logins, the sandbox, taint and safety settings stay the owner's own edit.",
-    `Your packs: \`mcp__fushi__pack_request\` (\`show\`) lists the installed packs, where each came from, and the registered pack sources with what each holds now; \`install\` asks the owner to install or update one from its registered source, only when the owner asked for it (a card lists every tool it adds, changes or removes, and nothing changes before the tap; FUSHI then restarts to load it). A pack comes only from the source config.yaml registers for it: for a missing one, \`show\` gives the exact \`config_request\` change, and fushid checks the folder itself. When the owner asks you to fix or change a pack (a tool's declaration, its policy.yaml or pack.yaml), propose \`change\` with the exact operations (for a tool-health fix, the operation \`show\` names), never a hand edit: one card shows the owner the edit and what it widens, and on the tap fushid writes it into the source folder, bumps the version and installs it. ${TOOL_DEFINITION_RULE} When the owner asks for a tool a pack lacks (or to take one away), propose \`change\` with one \`add_tool\` (or \`remove_tool\`): a new tool \`like\` an existing tool of the same pack that \`show\` marks, whose program it runs and whose sandbox fields it takes only as \`copy\` names them, with its description, arguments and \`argv\`; fushid makes it ask the owner on every call, owner sessions only, and its results mark the conversation. ${ADD_TOOL_RULE} To register, update or change a pack, use only these two tools: never look into or edit a pack's folder or repo with Bash, git or file tools ${PACK_READ_WHY}.`,
+    `Your packs: \`mcp__fushi__pack_request\` (\`show\`) lists the installed packs, where each came from, and the registered pack sources with what each holds now; \`install\` asks the owner to install or update one from its registered source, only when the owner asked for it (a card lists every tool it adds, changes or removes, and nothing changes before the tap; FUSHI then restarts to load it). A pack comes only from the source config.yaml registers for it: for a missing one, \`show\` gives the exact \`config_request\` change, and fushid checks the folder itself. When the owner asks you to fix or change a pack (a tool's declaration, its policy.yaml or pack.yaml, a knowledge doc), or for a tool a pack lacks (or to take one away), send \`change\` with that pack, never a hand edit: FUSHI's pack editor, a fresh session that reads only the owner's own typed words in this turn, the pack's files and the tool format, writes it, and one card shows the owner the edit and what it widens; on the tap fushid writes it into the source folder, bumps the version and installs it. You never write the change's operations: put what you worked out in \`suggestion\` (for a tool-health fix, the fix \`show\` names), and you hear only whether the card is out or why not. A new tool runs an existing tool's program, asks the owner on every call, serves owner sessions only, and its results mark the conversation. ${TOOL_DEFINITION_RULE} ${ADD_TOOL_RULE} To register, update or change a pack, use only these two tools: never look into or edit a pack's folder or repo with Bash, git or file tools ${PACK_READ_WHY}.`,
     "Your skills: read them with `mcp__fushi__skills_list`; turn one on or off with `mcp__fushi__skills_request` only when the owner asked for it (a card shows the owner the exact change, and nothing changes before the tap). Adding or removing a skill source is the owner's own config change.",
     groupsRule(keep),
     // Tool health (owner decision 2026-12-10): a backstop, so a tool's own advice never becomes FUSHI's.

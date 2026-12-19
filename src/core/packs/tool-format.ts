@@ -227,8 +227,11 @@ export function argKeys(): Array<{ type: string; key: string }> {
   });
 }
 
-/** The tool format as `pack_request schema` answers it. */
-export function toolFormatText(): string {
+/**
+ * The tool format as `pack_request schema` answers it; `editor`: as the pack editor reads it in its prompt
+ * (owner decision 2026-12-19), which names its possible `like` tools in its target and has no `help`.
+ */
+export function toolFormatText(o: { editor?: boolean } = {}): string {
   const shape = ToolSpec.shape as Record<string, z.ZodType>;
   const common = json(ArgSpec.options[0] as z.ZodType).properties as Record<string, Json>;
   const valueLines = ADD_VALUE_KEYS.map((k) => {
@@ -245,7 +248,7 @@ export function toolFormatText(): string {
   return [
     "FUSHI's tool format, for `add_tool` (made from the schema FUSHI loads tools with).",
     "",
-    `An \`add_tool\` operation: {"op": "add_tool", "tool": "<the new name, lower_snake_case>", "like": "<a tool \`show\` marks as a possible like, in the same pack>", "copy": [<which of the like tool's ${COPY_FIELDS.join(", ")} the new tool takes, each whole>], "value": {…}}. FUSHI writes the entry: the like tool's program, then your argv; dataClass user-level, profiles [owner], risky true (each call asks the owner), replay fixture; and the fields copy names. One add_tool per request, beside remove_tool operations only; at most ${MAX_OPS} operations; the value at most ${MAX_VALUE_CHARS} characters as JSON.`,
+    `An \`add_tool\` operation: {"op": "add_tool", "tool": "<the new name, lower_snake_case>", "like": "<a tool ${o.editor ? "the target lists" : "`show` marks"} as a possible like, in the same pack>", "copy": [<which of the like tool's ${COPY_FIELDS.join(", ")} the new tool takes, each whole>], "value": {…}}. FUSHI writes the entry: the like tool's program, then your argv; dataClass user-level, profiles [owner], risky true (each call asks the owner), replay fixture; and the fields copy names. One add_tool per request, beside remove_tool operations only; at most ${MAX_OPS} operations; the value at most ${MAX_VALUE_CHARS} characters as JSON.`,
     "",
     "`value` takes only these keys:",
     ...valueLines,
@@ -269,7 +272,13 @@ export function toolFormatText(): string {
     "- Its name isn't a loaded tool's or FUSHI's own, nor within 2 letters of one, nor holding fushi or mcp.",
     "- No description names another tool, holds mcp__, or holds a bracketed tag ([…]).",
     "",
-    'Before writing argv, read the like tool\'s program\'s own help: `pack_request` with action `help`, `tool` (the like tool) and `words` (subcommand words: [] for the program\'s own help, then e.g. ["notes"], then ["notes", "+create"]). `show` lists each tool\'s program and its fixed words. Never ask the owner for a command.',
+    ...(o.editor
+      ? [
+          "Write argv from the like tool's own command and the owner's words (or a suggestion they point at): an option you can't see used there or named by the owner is a guess, and a guess is a reason to give up and ask.",
+        ]
+      : [
+          'Before writing argv, read the like tool\'s program\'s own help: `pack_request` with action `help`, `tool` (the like tool) and `words` (subcommand words: [] for the program\'s own help, then e.g. ["notes"], then ["notes", "+create"]). `show` lists each tool\'s program and its fixed words. Never ask the owner for a command.',
+        ]),
     "",
     "A worked example (a made-up docs CLI; tool note_read, in pack acme, runs `docs-cli notes +read --as=bot` and is a possible like):",
     JSON.stringify(WORKED_EXAMPLE),

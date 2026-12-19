@@ -7,6 +7,7 @@ import type { ResearchModel } from "../research/model.ts";
 import type { RouteModel } from "../routing/model.ts";
 import type { Secrets } from "../secrets/file.ts";
 import type { StickerModel } from "../stickers/describe.ts";
+import type { WriterModel } from "../writers/model.ts";
 import type { AgentRuntime } from "./port.ts";
 
 /** What each small model is made with. */
@@ -44,6 +45,11 @@ export interface RuntimeModule {
    * search and fetch, each call through fushid's gate. Absent: no session is offered `research`.
    */
   researchModel?(i: SmallModelInput): ResearchModel;
+  /**
+   * The clean writers (owner decision 2026-12-19): one throwaway run per job with only that job's tools,
+   * fushid's own handlers. Absent: no pack editor, so a conversation can't change a pack.
+   */
+  writerModel?(i: SmallModelInput): WriterModel;
   /** The routing model's name, for an eval run's report. */
   readonly routerModel: string;
 }

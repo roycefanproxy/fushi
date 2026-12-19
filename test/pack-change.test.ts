@@ -13,6 +13,7 @@ import { describe, it } from "node:test";
 import type { OutboundMessage } from "../src/core/adapter/contract.ts";
 import { changeRecordFile, readChangeRecord, rollbackAtStart } from "../src/core/config/trial.ts";
 import { bumpPatch, keepLayout } from "../src/core/packs/change.ts";
+import { EDITOR_GAVE_UP, PackEditor } from "../src/core/packs/editor.ts";
 import { asPackRequest, DETAIL_TO_OWNER, packRequestKey } from "../src/core/packs/install.ts";
 import { packDirHash } from "../src/core/packs/load.ts";
 import type { SnapshotInfo } from "../src/core/packs/sources.ts";
@@ -32,6 +33,7 @@ import {
 } from "./support/packs.ts";
 import { audits } from "./support/registry.ts";
 import { dm, type Harness, harness, OWNER, started, withDesk } from "./support/sessions-world.ts";
+import { FakeWriter, type WriterScript } from "./support/writers.ts";
 
 const TOOL = "mcp__fushi__pack_request";
 
@@ -291,11 +293,15 @@ describe("pack change: refused before any card", () => {
     assert.match(refused([]), /`change` needs `ops`/);
     // The guard: no card for any of them.
     const w = world();
-    const hold = await packPinned({ audit: { write: () => {} }, packRequests: w.requests } as never, {
-      action: "change",
-      pack: "acme",
-      ops: [{ op: "set", file: "run.sh", path: ["x"], value: 1 }],
-    });
+    const hold = await packPinned(
+      { audit: { write: () => {} }, packRequests: w.requests } as never,
+      {} as never,
+      {
+        action: "change",
+        pack: "acme",
+        ops: [{ op: "set", file: "run.sh", path: ["x"], value: 1 }],
+      },
+    );
     assert.ok(hold && "refused" in hold);
     assert.match(hold.refused, /^not asked: operation 1: `file` is pack\.yaml or policy\.yaml/);
     // The key a tap is remembered by: the parsed request, canonical.
@@ -557,7 +563,10 @@ describe("pack change: show names what a change can edit", () => {
       r.text,
       /^- `acme_stats` \(pack acme\): runs `metrics-cli query`; fields args, cap, command, dataClass, description, profiles, timeoutMs$/m,
     );
-    assert.match(r.text, /propose `change` with typed operations, naming a tool by its name/);
+    assert.match(
+      r.text,
+      /send `change` with the pack: FUSHI's pack editor writes it from the owner's own words/,
+    );
     assert.match(r.text, /Never edit a pack's files or tell the owner to edit them by hand/);
     // The program and the plain words its command starts with (owner decision 2026-12-14), no other value: no
     // option, placeholder, description or limit.
@@ -574,10 +583,15 @@ describe("pack change: show names what a change can edit", () => {
     assert.doesNotMatch(s.requests.show().text, /Tools `change` can edit/);
   });
 
-  it("the owner sessions are told to propose `change` for a pack fix, never a hand edit", () => {
+  it("the owner sessions are told to ask the pack editor for a pack fix, never a hand edit", () => {
+    // Owner decision 2026-12-19: FUSHI's pack editor writes the change; the session never writes operations.
     assert.match(
       OWNER_RULES,
-      /When the owner asks you to fix or change a pack .*propose `change` with the exact operations \(for a tool-health fix, the operation `show` names\), never a hand edit/,
+      /When the owner asks you to fix or change a pack .*send `change` with that pack, never a hand edit: FUSHI's pack editor, a fresh session that reads only the owner's own typed words in this turn/,
+    );
+    assert.match(
+      OWNER_RULES,
+      /You never write the change's operations: put what you worked out in `suggestion` \(for a tool-health fix, the fix `show` names\)/,
     );
     assert.match(
       OWNER_RULES,
@@ -586,23 +600,33 @@ describe("pack change: show names what a change can edit", () => {
   });
 });
 
-/** The owner's DM with the approval desk, as pack-requests.test.ts's. */
-function sessionWorld(o: { manifest?: string; source?: Record<string, string> } = {}) {
+/**
+ * The owner's DM with the approval desk, as pack-requests.test.ts's, and FUSHI's pack editor (owner decision
+ * 2026-12-19) on a scripted writer.
+ */
+function sessionWorld(o: { manifest?: string; source?: Record<string, string>; script?: WriterScript } = {}) {
   const w = world(o.source ? { source: o.source } : {});
+  const writer = new FakeWriter(o.script);
+  const editor = new PackEditor({ requests: w.requests, model: writer, tellOwner: () => true });
   const h: Harness = harness({
     ...(o.manifest ? { manifest: o.manifest } : {}),
-    extra: { packRequests: w.requests },
+    extra: { packRequests: w.requests, packEditor: editor },
   });
   const { cards, pending } = withDesk(h);
   const rows = (kind: string) => audits(h.db, kind, "actor", "decision", "reason", "refs");
-  return { w, h, cards, pending, rows };
+  return { w, h, cards, pending, rows, writer };
 }
 
 describe("pack_request change in an owner DM session: the guard, the card, the tap", () => {
-  const ask = { action: "change", pack: "acme", ops: KEYCHAIN };
+  // Owner decision 2026-12-19: the session names the pack; FUSHI's pack editor writes the operations.
+  const ask = { action: "change", pack: "acme" };
 
   it("held for the owner's tap on one card; the tap writes and installs once; the audit keeps key paths", async () => {
-    const { w, h, cards, pending, rows } = sessionWorld();
+    const { w, h, cards, pending, rows } = sessionWorld({
+      script: async (call) => {
+        await call("submit", { ops: KEYCHAIN, summary: "keychain" });
+      },
+    });
     const { q, sid } = await started(h, "e1", dm("give acme_stats the keychain"));
     const d = q.pre(TOOL, ask, "t1");
     await until(() => pending().length === 1 && cards.length === 1);
@@ -645,22 +669,29 @@ describe("pack_request change in an owner DM session: the guard, the card, the t
     await until(() => getSession(h.db, sid)?.turn === "finished");
   });
 
-  it("unset of a node a YAML alias names: the guard refuses with the alias refusal; no audit row holds the YAML error", async () => {
-    const { w, h, pending, rows } = sessionWorld({ source: aliased() });
+  it("unset of a node a YAML alias names: the editor's check gets the alias refusal; the guard refuses; no audit row holds the YAML error", async () => {
+    const answers: string[] = [];
+    const { w, h, pending, rows } = sessionWorld({
+      source: aliased(),
+      script: async (call) => {
+        for (const op of [
+          { op: "unset", tool: "acme_a", path: ["hosts"] },
+          { op: "set", tool: "acme_a", path: ["hosts"], value: ["z.example.com"] },
+        ])
+          answers.push((await call("check", { ops: [op] })).text);
+        await call("give_up", { reason: "acme_a shares its hosts with acme_b through a YAML alias" });
+      },
+    });
     const before = packDirHash(w.sourceDir);
     const { q } = await started(h, "e1", dm("drop acme_a's hosts"));
-    for (const [n, op] of [
-      { op: "unset", tool: "acme_a", path: ["hosts"] },
-      { op: "set", tool: "acme_a", path: ["hosts"], value: ["z.example.com"] },
-    ].entries()) {
-      const r = await soon(q.pre(TOOL, { action: "change", pack: "acme", ops: [op] }, `t${n}`));
-      assert.equal(r.permissionDecision, "deny");
+    const r = await soon(q.pre(TOOL, { action: "change", pack: "acme" }, "t0"));
+    assert.equal(r.permissionDecision, "deny");
+    assert.equal(String(r.permissionDecisionReason), `not asked: ${EDITOR_GAVE_UP}`);
+    for (const a of answers)
       assert.match(
-        String(r.permissionDecisionReason),
+        a,
         /the change would also change places in a tools\.yaml that no operation names \(the file shares them through a YAML alias\)/,
       );
-      assert.doesNotMatch(String(r.permissionDecisionReason), YAML_ALIAS_ERROR);
-    }
     assert.equal(rows("guard.error").length, 0, "not a guard failure");
     const all = h.db.prepare("SELECT kind, reason, refs FROM audit").all() as Array<Record<string, unknown>>;
     assert.ok(
@@ -669,6 +700,8 @@ describe("pack_request change in an owner DM session: the guard, the card, the t
     );
     assert.equal(pending().length, 0);
     assert.equal(packDirHash(w.sourceDir), before, "nothing written");
-    assert.match(w.told.at(-1)?.detail ?? "", YAML_ALIAS_ERROR);
+    // The editor's check reads the pack's own words; the owner gets no notice of a draft.
+    assert.match(answers[0] ?? "", YAML_ALIAS_ERROR);
+    assert.deepEqual(w.told, []);
   });
 });

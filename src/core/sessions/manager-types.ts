@@ -22,6 +22,7 @@ import type { ArgAliases } from "../manifests/aliases.ts";
 import type { RunRecord, runTool } from "../manifests/run.ts";
 import type { ToolSpec } from "../manifests/schema.ts";
 import type { HostReachability } from "../network/reachability.ts";
+import type { PackEditor } from "../packs/editor.ts";
 import type { ToolHealth } from "../packs/health.ts";
 import type { PackRequests } from "../packs/install.ts";
 import type { SkillRequests } from "../packs/requests.ts";
@@ -360,6 +361,12 @@ export interface SessionManagerOptions {
    * isn't offered.
    */
   packRequests?: Pick<PackRequests, "show" | "definition" | "plan" | "run" | "diagnose" | "schema" | "help">;
+  /**
+   * FUSHI's pack editor (owner decision 2026-12-19, src/core/packs/editor.ts): an owner DM session's
+   * `pack_request change`, written by a fresh writer session from the owner's own words. Without it a
+   * session's `change` is refused.
+   */
+  packEditor?: Pick<PackEditor, "edit">;
   /** Homebrew's absolute path for the install action (tests); found in its usual places by default. */
   brew?: () => string | undefined;
   /** npm's or pnpm's absolute path for the install action (tests); found on the owner's PATH by default. */
