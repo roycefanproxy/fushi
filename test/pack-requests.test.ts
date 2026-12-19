@@ -1097,7 +1097,12 @@ describe("pack requests: what a version changes is never invisible", () => {
     );
     assert.match(rd, /^\+ passthrough: \{.*"allow":\[\["logs","search"\]\].*\}$/m);
     assert.match(rd, /⚠ New tool `[a-z_]+`: runs .*, serves the role `change_open_draft`, /);
-    assert.match(rd, /⚠ First tools that can change things outside FUSHI: `acme_cli`, `[a-z_]+`\./);
+    assert.match(rd, /⚠ New tool `mr_update`: runs .*, serves the role `change_update`, /);
+    // Opening an MR and changing one both write on the code host.
+    assert.match(
+      rd,
+      /⚠ First tools that can change things outside FUSHI: `acme_cli`, `mr_open`, `mr_update`\./,
+    );
   });
 
   it("one long command keeps the full card; a summary keeps every tool's identity, env and profiles", async () => {
