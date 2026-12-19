@@ -52,7 +52,13 @@ import { lstatSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { Approval } from "../../../protocol/v1.ts";
 import { actionHash } from "../approvals/hash.ts";
-import type { ApprovalOutcome, Approvals, PublishShown } from "../approvals/store.ts";
+import {
+  type ApprovalOutcome,
+  type Approvals,
+  DISCARD_REASON,
+  type PublishShown,
+  SEND_BACK_REASON,
+} from "../approvals/store.ts";
 import type { AuditLog } from "../audit/index.ts";
 import { isLoopbackHost } from "../network/hosts.ts";
 import { bashResultText, blockedHosts } from "../network/violations.ts";
@@ -238,6 +244,11 @@ export type PublishHold =
        * file or a scope widening, not for `readsHome`, gives none (clean writers step 3).
        */
       lead?: string[];
+      /**
+       * What the session reads when the owner sends the call back (`sendBack`: a PR step FUSHI's reviewer
+       * blocked, with its findings; clean writers step 5) or discards it (`denied`), in place of the plain denial.
+       */
+      answers?: { sendBack?: string; denied?: string };
     }
   | { refused: string };
 
@@ -536,6 +547,9 @@ export class Guard implements ToolHooks {
     // Every round: a call decided again (below) is still a publish call.
     const pub0 = this.#o.publish?.(tool, input);
     const pub = pub0 instanceof Promise ? await pub0 : pub0;
+    // A call stopped while its hold was made (a PR step's review takes minutes, clean writers step 5) asks
+    // the owner nothing.
+    if (pub !== undefined && pub0 instanceof Promise && signal.aborted) return deny("Stopped.");
     if (pub !== undefined) {
       if ("refused" in pub) {
         this.#audit("guard.publish", "deny", pub.refused.slice(0, 300), { tool, ...who });
@@ -655,7 +669,7 @@ export class Guard implements ToolHooks {
       riskReasons: reasons,
       outsideContent: s.outside(),
     });
-    return this.#hold(approval, decided, toolUseId, tool, sent, signal, again);
+    return this.#hold(approval, decided, toolUseId, tool, sent, signal, again, false, hold.answers);
   }
 
   /**
@@ -672,6 +686,7 @@ export class Guard implements ToolHooks {
     signal: AbortSignal,
     again: () => Promise<ToolAllow | ToolDeny | ToolWait>,
     outlives = false,
+    answers?: { sendBack?: string; denied?: string },
   ): ToolWait {
     this.#o.waiting(approval.approvalId);
     const outcome = (async (): Promise<ToolAllow | ToolDeny> => {
@@ -683,6 +698,14 @@ export class Guard implements ToolHooks {
       const result = await Promise.race([decided, aborted]);
       this.#o.resumed(approval.approvalId);
       if (result.status !== "approved") {
+        // Clean writers step 5: a reviewed PR step sent back carries its findings; a discarded one says so.
+        const answered =
+          result.status === "denied" && result.reason === SEND_BACK_REASON
+            ? answers?.sendBack
+            : result.status === "denied" && result.reason === DISCARD_REASON
+              ? answers?.denied
+              : undefined;
+        if (answered !== undefined) return deny(answered);
         const why =
           result.reason === "stopped"
             ? "Stopped."

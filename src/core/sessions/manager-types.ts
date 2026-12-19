@@ -44,7 +44,7 @@ import type { AgentRuntime, RuntimeSession, TurnContent, TurnInput } from "../ru
 import type { Secrets } from "../secrets/file.ts";
 import type { StickerUpdates } from "../stickers/update.ts";
 import type { TopicLinker } from "../topics/linker.ts";
-import type { PushPlan } from "../workspace/starter.ts";
+import type { MrReview, PushPlan } from "../workspace/starter.ts";
 import type { Workspace } from "../workspace/workspace.ts";
 import type { GroupEntry } from "./groups.ts";
 import type { Guard } from "./guard.ts";
@@ -905,6 +905,13 @@ export interface CodingHooks {
   mrCard?(
     sessionId: string,
   ): Promise<{ ok: true; tip: string; lines: string[] } | { ok: false; text: string }>;
+  /**
+   * The independent review before a PR step (clean writers step 5): FUSHI's reviewer on the brief and the
+   * branch's diff, and fushid's decision on its findings (clean, advisory or blocking, with the card's part);
+   * or why there is nothing to review. `again`: a failed review runs again. Optional: without it every
+   * `draft_mr` and `update_mr` is refused before a card (the starter refuses one its reviewer didn't review).
+   */
+  mrReview?(sessionId: string, tool: "draft_mr" | "update_mr", o?: { again?: boolean }): Promise<MrReview>;
   /**
    * Before `draft_mr`'s card (safeguards §2.3): what the call says when it would open no MR, so no card is
    * made; undefined when it would. Optional: without it every call gets its card.

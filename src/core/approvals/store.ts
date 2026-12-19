@@ -95,7 +95,19 @@ export interface PublishShown {
   detail: string;
   /** The Approve button's word, e.g. `Push`. */
   run: string;
+  /**
+   * A PR step FUSHI's reviewer blocked (clean writers step 5): the card's buttons are the approve word (Open
+   * anyway), Send back when `sendBack` (the session gets the findings and tries again) and Discard.
+   */
+  review?: { sendBack: boolean };
 }
+
+/**
+ * Why a reviewed PR step's card was denied (clean writers step 5): the owner sent it back to the session with
+ * the findings, or discarded the step. Recorded as the approval's resolved reason.
+ */
+export const SEND_BACK_REASON = "sent back";
+export const DISCARD_REASON = "discarded";
 
 /**
  * A group's request beyond the group profile: what was asked and why, and, when it names one, the owner
@@ -363,6 +375,37 @@ export class Approvals {
     const status = decision === "approve" ? "approved" : "denied";
     return commit((emit) => {
       this.#resolve(emit, approvalId, status, via, undefined, by);
+      return this.get(approvalId) as Approval;
+    });
+  }
+
+  /**
+   * The owner's tap on a reviewed PR step's Send back or Discard (clean writers step 5): a denial with that
+   * reason, quoting the hash as `decide` does.
+   */
+  denyWith(
+    approvalId: string,
+    hash: string,
+    reason: typeof SEND_BACK_REASON | typeof DISCARD_REASON,
+    by: string,
+  ): Approval {
+    const before = this.get(approvalId);
+    if (!before) throw new HandlerError(error("not_found", `no approval ${approvalId}`));
+    if (before.actionHash !== hash)
+      throw new HandlerError(
+        error("conflict", "actionHash does not match the recorded action", {
+          reason: "action_hash_mismatch",
+        }),
+      );
+    if (before.status !== "pending")
+      throw new HandlerError(
+        error("conflict", `approval ${approvalId} is already ${before.status}`, {
+          reason: "already_decided",
+          status: before.status,
+        }),
+      );
+    return this.#o.hub.transaction((emit) => {
+      this.#resolve(emit, approvalId, "denied", "chat", reason, by);
       return this.get(approvalId) as Approval;
     });
   }

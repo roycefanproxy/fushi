@@ -148,7 +148,9 @@ describe("clean writers step 4: a marked coding session's push and PR wait for t
     );
     // The approval was taken once: the same call again isn't approved.
     assert.match((await s.q.tool("draft_mr", input)).text, /runs only from the owner's card/);
-    // A new card, at the commit now: its approval runs neither other text nor another commit.
+    // A new card, at the commit now (pushed: the PR shows what the code host has, and that is what FUSHI's
+    // reviewer reviews, clean writers step 5): its approval runs neither other text nor another commit.
+    await git(["-C", s.row.path, "push", "-q", "origin", `HEAD:refs/heads/${s.row.branch}`]);
     const h2 = s.q.pre("mcp__fushi__draft_mr", { title: "fix", description: "Retry once." }, "d2");
     await waitUntil(() => pending(w).length === 1);
     const [c2] = pending(w) as [Approval];

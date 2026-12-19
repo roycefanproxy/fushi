@@ -118,6 +118,7 @@ import {
   publishNeedsCard,
   publishTool,
   pushHold,
+  type ReviewShown,
   takeApproved,
   updateMrHold,
 } from "./publish.ts";
@@ -1152,11 +1153,19 @@ async function publishHold(
   const p = publishTool(tool);
   if (p === undefined) return undefined;
   // A session whose reads are restricted, and that is clean, gets a card only for a push that needs one (the
-  // starter decides). Clean writers step 4: a marked one gets one for each push and MR call.
+  // starter decides), and (clean writers step 5) for a PR step its review blocks. Clean writers step 4: a
+  // marked one gets one for each push and PR call; a PR step's review joins that card, never a second one.
   const readsHome = publishNeedsCard(coding);
   const card = readsHome || marked !== undefined;
-  if (!card && p !== "push_branch") return undefined;
   const lead = publishLead({ readsHome, marked });
+  // Clean writers step 5: the independent review before any PR step, card or not (it runs once: the call
+  // that follows reuses its verdict). Without the hook, no PR step goes.
+  const review = async (t: "draft_mr" | "update_mr"): Promise<ReviewShown | { refused: string }> => {
+    if (!o.coding?.mrReview)
+      return { refused: "fushid can't review this session's branch, so no PR step goes" };
+    const r = await o.coding.mrReview(row.sessionId, t, { again: true });
+    return r.ok ? r : { refused: r.text };
+  };
   // An MR card names the branch, what it carries and its brief, and pins the commit it was made at.
   const mrContext = async (): Promise<MrContext | { refused: string }> => {
     if (!o.coding?.mrCard) return { refused: "fushid can't show this session's branch on a card" };
@@ -1164,6 +1173,16 @@ async function publishHold(
     return c.ok ? { tip: c.tip, lines: c.lines } : { refused: c.text };
   };
   const led = (h: PublishHold): PublishHold => ("refused" in h ? h : { ...h, lead });
+  /** The PR card's view of the branch, which must be the commit reviewed. */
+  const reviewedContext = async (r: ReviewShown, t: string): Promise<MrContext | { refused: string }> => {
+    const ctx = await mrContext();
+    if ("refused" in ctx) return ctx;
+    return ctx.tip === r.tip
+      ? ctx
+      : {
+          refused: `The branch moved while FUSHI's reviewer read it: call ${t} again for the commit it holds now.`,
+        };
+  };
   switch (p) {
     case "draft_mr": {
       const no = await o.coding?.draftCheck?.(
@@ -1171,8 +1190,11 @@ async function publishHold(
         typeof input.draft === "boolean" ? { draft: input.draft } : {},
       );
       if (no !== undefined) return { refused: no };
-      const ctx = await mrContext();
-      return "refused" in ctx ? ctx : led(draftMrHold(input, ctx));
+      const r = await review("draft_mr");
+      if ("refused" in r) return r;
+      if (!card && r.decision !== "blocking") return undefined;
+      const ctx = await reviewedContext(r, "draft_mr");
+      return "refused" in ctx ? ctx : led(draftMrHold(input, ctx, r));
     }
     case "update_mr": {
       if (!o.coding?.updateMr) return { refused: "fushid can't change this session's PR" };
@@ -1182,8 +1204,11 @@ async function publishHold(
         ...(typeof input.draft === "boolean" ? { draft: input.draft } : {}),
       });
       if (no !== undefined) return { refused: no };
-      const ctx = await mrContext();
-      return "refused" in ctx ? ctx : led(updateMrHold(input, ctx));
+      const r = await review("update_mr");
+      if ("refused" in r) return r;
+      if (!card && r.decision !== "blocking") return undefined;
+      const ctx = await reviewedContext(r, "update_mr");
+      return "refused" in ctx ? ctx : led(updateMrHold(input, ctx, r));
     }
     case "push_branch": {
       if (!o.coding?.pushCard || coding?.layout !== "clone")
