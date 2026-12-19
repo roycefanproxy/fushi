@@ -654,6 +654,7 @@ export async function world(o: WorldOptions = {}) {
       updateMr: (sid, a, signal) => desk().updateMr(sid, a, signal),
       pushBranch: (sid, signal, approved) => desk().pushBranch(sid, signal, approved),
       pushCard: (sid, o) => desk().pushCard(sid, o),
+      mrCard: (sid) => desk().mrCard(sid),
       draftCheck: (sid, a) => desk().draftCheck(sid, a),
       updateCheck: (sid, a) => desk().updateCheck(sid, a),
       requestSetup: (sid) => desk().requestSetup(sid),

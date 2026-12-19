@@ -9,6 +9,7 @@ import { FakeAdapter, fakeId as f } from "../src/adapters/fake/index.ts";
 import type { CardActionEvent, CardToken, OutboundMessage } from "../src/core/adapter/contract.ts";
 import { RegistryAdapterStore } from "../src/core/adapter/store.ts";
 import { BRIEF_UNTRUSTED_LINE, BriefWriter, type RepoReader } from "../src/core/approvals/brief-writer.ts";
+import { HELD_TITLE } from "../src/core/approvals/desk.ts";
 import {
   APPROVAL_TTL_MS,
   ApprovalDesk,
@@ -30,6 +31,7 @@ import { EventHub } from "../src/core/protocol/hub.ts";
 import { type Db, openRegistry } from "../src/core/registry/index.ts";
 import type { RiskContext } from "../src/core/risk/classify.ts";
 import { FLOOR_REASON, Guard, PUBLISH_REASON, type PublishHold } from "../src/core/sessions/guard.ts";
+import { renderHeld } from "../src/core/sessions/memory.ts";
 import { UNTRUSTED_SUGGESTION } from "../src/core/writers/inputs.ts";
 import { claudeToolHooks } from "../src/runtimes/claude/index.ts";
 import { ManualClock, settle } from "./support/clock.ts";
@@ -906,6 +908,37 @@ describe("approvals (d): a memory_write", () => {
     assert.equal(card.message.action, "Hand over at 10:00.");
     assert.equal(await s.click(card), "accepted");
     assert.equal((await outcome).status, "approved");
+  });
+
+  it("clean writers step 4: a marked coding session's held repo memory: its own title, every file named, each shown whole", async () => {
+    const s = setup();
+    const held = [
+      { file: "MEMORY.md", op: "create" as const, text: "- [Retry](retry.md)\n", base: "" },
+      { file: "retry.md", op: "create" as const, text: "# Retry\nOnce.\n", base: "" },
+    ];
+    s.approvals.request({
+      kind: "memory_write",
+      sessionId: "s1",
+      chatId: DM,
+      reason: "repo memory from a coding session that read outside content",
+      action: memoryWriteAction({
+        scope: "repo:mono",
+        factId: "MEMORY",
+        op: "update",
+        text: "",
+        diff: renderHeld(held),
+        held,
+      }),
+      outsideContent: true,
+    });
+    await s.flush();
+    const card = s.cards[0] as Card;
+    assert.equal(card.message.title, HELD_TITLE);
+    assert.match(card.message.summary, /\*\*Memory:\*\* repo:mono, `MEMORY\.md`, `retry\.md`/);
+    assert.match(
+      card.message.action,
+      /\*\*`retry\.md`\*\* \(new\), its full text:\n```\n# Retry\nOnce\.\n```/,
+    );
   });
 });
 

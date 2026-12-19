@@ -390,22 +390,28 @@ describe("whenMarked: keep leaves groups, job runs and coding sessions as they a
     assert.equal(await shape({ whenMarked: "keep", credentialsWhenMarked: "open" }), await shape());
   });
 
-  it("a coding session in a keep world: marked, it keeps its process, tools and locked credentials", async () => {
+  it("a coding session in a keep world: marked, it restarts as any coding session does, its tools and locked credentials kept", async () => {
     const { h, q, sid } = await codingStarted({
       persona: PersonaConfig.parse({
         sessions: { ownerDm: { whenMarked: "keep", credentialsWhenMarked: "open" } },
       }),
     });
-    const before = { tools: q.options.tools, sandbox: JSON.stringify(q.options.sandbox) };
+    const before = q.options.tools;
     for (const c of credentials(h.home)) assert.ok(denyRead(q.options.sandbox).includes(c), `locked: ${c}`);
     await readPage(q);
     assert.equal(getSession(h.db, sid)?.outsideContent, true);
-    assert.equal((await q.pre("Read", { file_path: "/etc/hosts" }, "r1")).permissionDecision, "allow");
-    await settle();
-    assert.equal(q.closed, false);
-    assert.equal(h.sdk.queries.length, 1);
-    assert.deepEqual({ tools: q.options.tools, sandbox: JSON.stringify(q.options.sandbox) }, before);
-    // A coding session is never offered the owner's choice: no variant, whatever the config says.
+    // Clean writers step 4: its only variant is the tainted one (its repo memory held), whatever the owner's
+    // DM setting says: the next call restarts it there.
+    assert.match(
+      String((await q.pre("Read", { file_path: "/etc/hosts" }, "r1")).permissionDecision),
+      /^deny$/,
+    );
+    const next = await restarted(h, q, sid);
+    assert.deepEqual(next.options.tools, before);
+    for (const c of credentials(h.home))
+      assert.ok(denyRead(next.options.sandbox).includes(c), `still locked: ${c}`);
+    assert.equal((await next.pre("Read", { file_path: "/etc/hosts" }, "r2")).permissionDecision, "allow");
+    // A coding session is never offered the owner's choice: no kept variant, whatever the config says.
     assert.equal(
       keepWhenMarked("coding", false, { whenMarked: "keep", credentialsWhenMarked: "open" }),
       undefined,
@@ -414,7 +420,7 @@ describe("whenMarked: keep leaves groups, job runs and coding sessions as they a
       profileDef("coding", { outside: true, keep: { credentials: "readable" } }).sandbox.credentials,
       "locked",
     );
-    assert.equal(current(h, q, sid), q);
+    assert.equal(current(h, q, sid), next);
   });
 });
 

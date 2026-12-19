@@ -19,7 +19,8 @@
 // forgets the mark can't read the clean, wider tools, sandbox or environment. The owner's DM has a second
 // marked variant, the kept owner (owner decision 2026-12-13, `sessions.ownerDm.whenMarked: keep`): the mark
 // carries the owner's choice (`ProfileMark.keep`), and a mark without it picks the tainted owner (the
-// narrower one), so a caller that forgets it fails closed.
+// narrower one), so a caller that forgets it fails closed. The coding profile has a tainted variant too (clean
+// writers step 4): the marked coding session, whose repo memory is held for the owner's approval.
 //
 // No runtime imports, so the DB types, the manifest schema, the knowledge library and the prompt read it
 // without an import cycle.
@@ -127,6 +128,14 @@ export interface ProfileDef {
      * denied to its shell and file tools whatever its reads.
      */
     readonly credentials: "readable" | "locked";
+    /**
+     * The places every coding session of its repo shares, which later sessions read: FUSHI's repo memory
+     * folder and the repo's `writable` folders (clean writers step 4, owner decision 2026-12-19). `write`: it
+     * writes them, as a clean coding session does (a profile that writes no tree has none). `read`: they are
+     * read-only to it, and its repo memory goes to a held copy of its own, which later sessions read only once
+     * the owner approves each change on a card (a marked coding session).
+     */
+    readonly repoShared: "write" | "read";
   };
   /**
    * Its process environment (src/runtimes/claude/env.ts, src/core/process/shellenv.ts): fushid's basics,
@@ -339,6 +348,7 @@ const OWNER: ProfileDef = {
     cliTmp: "own",
     tmpdir: "process",
     credentials: "readable",
+    repoShared: "write",
   },
   env: "ownerMinusSecrets",
   instructions: "persona",
@@ -427,6 +437,7 @@ const GROUP: ProfileDef = {
     cliTmp: "scratch",
     tmpdir: "process",
     credentials: "readable",
+    repoShared: "write",
   },
   env: "basic",
   instructions: "voiceSeed",
@@ -453,6 +464,9 @@ const GROUP: ProfileDef = {
   keys: { manifest: "group", lock: "group", followUps: "group", followUpCap: "group" },
 };
 
+/** A coding session's built-ins, clean or marked: the owner's but `WebSearch` (its web is its doc hosts). */
+const CODING_BUILTINS = OWNER_BUILTINS.filter((t) => t !== "WebSearch");
+
 const CODING: ProfileDef = {
   id: "coding",
   kind: "coding",
@@ -460,7 +474,7 @@ const CODING: ProfileDef = {
   chat: "none",
   place: (label) => `coding ${label ?? "session"}`,
   tools: {
-    builtin: OWNER_BUILTINS.filter((t) => t !== "WebSearch"),
+    builtin: CODING_BUILTINS,
     // Coding sessions (T12) write progress to their topic (they never read it), push their branch with
     // `push_branch` (fushid pushes from the tree: the sandbox can't reach the code host), open their MR
     // with `draft_mr` (fushid runs the code-host pack's `change_open_draft` tool, D6; a draft, or ready for
@@ -499,6 +513,7 @@ const CODING: ProfileDef = {
     // clone-layout tree, which gets no path-based risk checks) and 2026-12-09 (a checkout-layout tree, which
     // reads the owner's home).
     credentials: "locked",
+    repoShared: "write",
   },
   env: "developer",
   instructions: "repo",
@@ -570,7 +585,8 @@ export interface ProfileMark {
 
 /**
  * What a variant may change of its profile, and nothing else: its built-in tools, its sandbox's network,
- * folder grants and credentials, and its process environment. Each must be the profile's own or narrower (the registry
+ * folder grants and credentials, whether it writes the places its repo's coding sessions share
+ * (`repoShared`), and its process environment. Each must be the profile's own or narrower (the registry
  * test checks). fushid's tools, the Rule of Two's leg and outflows, the working folder, the writes and
  * reads, the prompt and the keys are the profile's: a variant can't drop an outflow, so it can't fail open.
  */
@@ -579,13 +595,14 @@ export interface VariantSpec {
   readonly network: ProfileDef["sandbox"]["network"];
   readonly grants: boolean;
   readonly credentials: ProfileDef["sandbox"]["credentials"];
+  readonly repoShared: ProfileDef["sandbox"]["repoShared"];
   readonly env: ProfileDef["env"];
 }
 
 /** The fields every variant of a profile shares: its definition less what `VariantSpec` may change. */
 export type ProfileBase = Omit<ProfileDef, "tools" | "sandbox" | "env"> & {
   readonly tools: Omit<ProfileDef["tools"], "builtin">;
-  readonly sandbox: Omit<ProfileDef["sandbox"], "network" | "grants" | "credentials">;
+  readonly sandbox: Omit<ProfileDef["sandbox"], "network" | "grants" | "credentials" | "repoShared">;
 };
 
 /**
@@ -604,7 +621,28 @@ const OWNER_TAINTED: VariantSpec = {
   network: "none",
   grants: false,
   credentials: "locked",
+  repoShared: "write",
   env: "basic",
+};
+
+/**
+ * The marked coding session (clean writers step 4, owner decision 2026-12-19): a coding session that read
+ * outside content, or started from a brief a marked session suggested, resumes in it. It keeps its clean
+ * profile's tools, network, credentials and environment; what changes is what later sessions of its repo
+ * would read. Its repo memory goes to a held copy of its own (seeded from the approved memory as each of its
+ * processes opens): each turn's changes there go to the owner on one card with their full text, and reach
+ * the folder later sessions read only on the owner's tap. FUSHI's repo memory folder and the repo's
+ * `writable` folders are read-only to it, in the sandbox, so neither a file tool nor a shell command writes
+ * past the hold. Its `push_branch`, `draft_mr` and `update_mr` each need the owner's card (not a variant
+ * field: the session manager reads the mark at each call, src/core/sessions/publish.ts).
+ */
+const CODING_TAINTED: VariantSpec = {
+  builtin: CODING_BUILTINS,
+  network: "floor",
+  grants: false,
+  credentials: "locked",
+  repoShared: "read",
+  env: "developer",
 };
 
 /**
@@ -626,22 +664,24 @@ function ownerKept(credentials: KeepSpec["credentials"]): VariantSpec {
     network: "floor",
     grants: true,
     credentials,
+    repoShared: "write",
     env: credentialsLocked({ credentials }) ? "ownerMinusCredentials" : "ownerMinusSecrets",
   };
 }
 
 /**
  * The profiles with variants, and each one's: `tainted`, and for the owner's DM `kept` by its credentials
- * (`KeepSpec`).
+ * (`KeepSpec`). A coding session has only its tainted variant (clean writers step 4).
  */
 export const VARIANTS = {
   owner: { tainted: OWNER_TAINTED, kept: { locked: ownerKept("locked"), readable: ownerKept("readable") } },
+  coding: { tainted: CODING_TAINTED },
 } as const satisfies Partial<
   Record<
     SessionProfile,
     {
       readonly tainted: VariantSpec;
-      readonly kept: { readonly [C in KeepSpec["credentials"]]: VariantSpec };
+      readonly kept?: { readonly [C in KeepSpec["credentials"]]: VariantSpec };
     }
   >
 >;
@@ -653,21 +693,40 @@ function withVariant(base: ProfileDef, v: VariantSpec): ProfileDef {
   return {
     ...base,
     tools: { ...base.tools, builtin: v.builtin },
-    sandbox: { ...base.sandbox, network: v.network, grants: v.grants, credentials: v.credentials },
+    sandbox: {
+      ...base.sandbox,
+      network: v.network,
+      grants: v.grants,
+      credentials: v.credentials,
+      repoShared: v.repoShared,
+    },
     env: v.env,
   };
 }
 
 const TAINTED: Readonly<Record<VariantProfile, ProfileDef>> = {
   owner: withVariant(OWNER, OWNER_TAINTED),
+  coding: withVariant(CODING, CODING_TAINTED),
 };
 
-const KEPT: Readonly<Record<VariantProfile, { readonly [C in KeepSpec["credentials"]]: ProfileDef }>> = {
+/** The kept variants: the owner's DM only (`keepWhenMarked`). */
+const KEPT: Readonly<
+  Partial<Record<VariantProfile, { readonly [C in KeepSpec["credentials"]]: ProfileDef }>>
+> = {
   owner: {
     locked: withVariant(OWNER, VARIANTS.owner.kept.locked),
     readable: withVariant(OWNER, VARIANTS.owner.kept.readable),
   },
 };
+
+/**
+ * Whether a marked session of this profile tells the owner so in a line of its own (the mark notice): a chat
+ * conversation does; a coding session's mark shows on its cards instead (its push, its PR, its held repo
+ * memory: clean writers step 4).
+ */
+export function announcesMark(id: SessionProfile): boolean {
+  return profileDef(id).kind === "chat";
+}
 
 /** Whether a profile has a tainted variant: its session's process restarts into it at the mark. */
 export function hasVariant(id: SessionProfile): id is VariantProfile {
@@ -679,7 +738,10 @@ export function hasVariant(id: SessionProfile): id is VariantProfile {
  * doesn't know.
  */
 function keptDef(id: VariantProfile, keep: KeepSpec): ProfileDef {
-  return credentialsLocked(keep) ? KEPT[id].locked : KEPT[id].readable;
+  const k = KEPT[id];
+  // A profile with no kept variant is its tainted one (fail closed: the narrower).
+  if (!k) return TAINTED[id];
+  return credentialsLocked(keep) ? k.locked : k.readable;
 }
 
 /**
@@ -709,8 +771,8 @@ export interface OwnerDmSetting {
 /**
  * The owner's `sessions.ownerDm.whenMarked: keep` for one session (owner decision 2026-12-13), or undefined
  * (`restrict`, the default: the tainted owner). Only the owner's own DM conversations: a profile with
- * variants that serves the owner in the DM, and never a job run's session. Groups, coding sessions and the
- * researcher have no variant and stay as they are. A value this doesn't know is `restrict`, and a
+ * variants that serves the owner in the DM, and never a job run's session. Groups and the researcher have no
+ * variant, and a coding session's only one is its tainted variant. A value this doesn't know is `restrict`, and a
  * `credentialsWhenMarked` it doesn't know is `locked`.
  */
 export function keepWhenMarked(
@@ -745,6 +807,8 @@ export function variantKey(def: ProfileDef): string {
     def.sandbox.grants,
     def.sandbox.credentials,
     def.env,
+    // Appended, so a profile whose shared places it writes don't change keeps the key it had.
+    ...(def.sandbox.repoShared === "read" ? ["repoSharedRead"] : []),
   ]);
 }
 

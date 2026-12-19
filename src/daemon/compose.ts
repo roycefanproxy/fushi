@@ -2159,6 +2159,7 @@ function sessionsAndRouting(
     adapters: b.adapterNames,
     styleMaxChars: config.persona.sessions.styleEntryMaxChars,
     audit,
+    redact,
     onApprovalOutcome: (sessionId, note) => notices.publish("approval.outcome", { sessionId, note }),
   });
   const ownSends = {
@@ -2504,6 +2505,7 @@ function sessionsAndRouting(
       updateMr: (sessionId, a, signal) => coding.updateMr(sessionId, a, signal),
       pushBranch: (sessionId, signal, approved) => coding.pushBranch(sessionId, signal, approved),
       pushCard: (sessionId, o) => coding.pushCard(sessionId, o),
+      mrCard: (sessionId) => coding.mrCard(sessionId),
       draftCheck: (sessionId, a) => coding.draftCheck(sessionId, a),
       updateCheck: (sessionId, a) => coding.updateCheck(sessionId, a),
       requestSetup: (sessionId) => coding.requestSetup(sessionId),

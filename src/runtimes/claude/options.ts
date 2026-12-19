@@ -25,6 +25,7 @@ import {
   checkoutEditDenies,
   MCP_SERVER,
   markOfInput,
+  memoryPlace,
   ownAgents,
   type ProfileInput,
   profileCwd,
@@ -168,7 +169,8 @@ export function sessionOptions(i: ClaudeProfileInput, home: string): Options {
           ]),
         ]
       : [...d.permissionRules.denyTools];
-  const repoMemory = d.memory === "repo" && c ? c.memoryDir : undefined;
+  // Clean writers step 4: a marked coding session's repo memory is its own held copy (`memoryPlace`).
+  const repoMemory = d.memory === "repo" && c ? memoryPlace(c, d.sandbox) : undefined;
 
   return {
     ...common,

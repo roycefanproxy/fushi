@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { buildCall, parseToolsYaml, type ToolSpec } from "../src/core/manifests/index.ts";
-import { worktreesIn } from "../src/core/registry/index.ts";
+import { getSession, worktreesIn } from "../src/core/registry/index.ts";
 import { remotePathOf } from "../src/core/workspace/codehost.ts";
 import { approve, CODEHOST_TOOLS, commitAndPush, session, world } from "./support/coding-world.ts";
 import { published } from "./support/publish.ts";
@@ -168,7 +168,8 @@ describe("update_mr: the session changes its own MR (owner decision 2026-12-19)"
       instance: { tools: Array<{ name: string; inputSchema: object }> };
     };
     const def = server.instance.tools.find((t) => t.name === "update_mr");
-    assert.deepEqual(Object.keys(def?.inputSchema ?? {}).sort(), ["description", "draft", "title"]);
+    // `tip` is fushid's, filled in from the owner's card (clean writers step 4): never an MR's name.
+    assert.deepEqual(Object.keys(def?.inputSchema ?? {}).sort(), ["description", "draft", "tip", "title"]);
     w.answers.change_update = answer({ url: URL1, draft: true });
     const r = await q.tool("update_mr", {
       title: "t",
@@ -219,9 +220,19 @@ describe("update_mr: the session changes its own MR (owner decision 2026-12-19)"
     assert.equal(p.approval?.action.summary, "Draft PR: fix");
     assert.equal(row(w)?.mrUrl, URL1);
     w.answers.change_update = answer({ url: URL1, draft: false });
+    // The code host's answer opened the MR in fushid's own words and a checked URL: the session stays clean
+    // (clean writers step 4), and its card leads with the `readsHome` reason alone.
+    assert.equal(getSession(w.db, s.sid as string)?.outsideContent, false);
     const u = await published(w.approvals, s.q, "update_mr", { title: "fix: retry", draft: false });
     assert.equal(u.approval?.action.summary, "PR change (title, ready): fix: retry");
-    assert.match(u.approval?.action.detail ?? "", /^Title: fix: retry\n\nMark it ready for review\.$/);
+    assert.ok(u.approval?.riskReasons.some((r) => /can read your home folder/.test(r)));
+    assert.ok(!u.approval?.riskReasons.some((r) => /read outside content \(/.test(r)));
+    // The card names the branch and its brief too, and holds for this commit only (clean writers step 4).
+    assert.match(
+      u.approval?.action.detail ?? "",
+      /^Title: fix: retry\n\nMark it ready for review\.\n\n\*\*Brief\*\* b\d+ \(fix\): /,
+    );
+    assert.match(u.approval?.action.detail ?? "", /this card holds for [0-9a-f]{7} only/);
     assert.equal(u.result?.isError, false, u.result?.text ?? "");
     assert.equal(row(w)?.mrDraft, false);
     // Straight to the tool, without the card: refused, nothing runs.

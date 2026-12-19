@@ -113,8 +113,12 @@ export interface GuardOptions {
   files?: FileScope | (() => FileScope);
   /** An owner session's write grants: a write outside its scope asks the owner for the folder. */
   grants?: GuardGrants;
-  /** Writes inside this folder are the coding session's own repo memory: allowed, diffed at the turn's end. */
-  repoMemoryDir?: string;
+  /**
+   * Writes inside this folder are the coding session's own repo memory: allowed, diffed at the turn's end. A
+   * function: read per call, as the folder follows the session's mark (clean writers step 4: a marked
+   * session's is its held copy).
+   */
+  repoMemoryDir?: string | (() => string | undefined);
   /**
    * A coding session's web (T12 Q6): a `WebFetch` of any host outside these is denied outright (no open
    * web, no tap). Undefined: the classifier's WebFetch row decides.
@@ -513,8 +517,10 @@ export class Guard implements ToolHooks {
         );
       }
     }
+    const memoryDir = this.#memoryDir();
     const memory = this.#repoMemoryWrite(tool, input);
-    if (memory !== undefined) return this.#memoryWrite(toolUseId, tool, input, memory, changed, who);
+    if (memory !== undefined && memoryDir !== undefined)
+      return this.#memoryWrite(toolUseId, tool, input, memory, memoryDir, changed, who);
     // Awaited only when it is a promise: a plain call keeps the guard's decision in the same tick.
     const asked = round === 0 ? this.#o.refuse?.(tool, input) : undefined;
     const refused = asked instanceof Promise ? await asked : asked;
@@ -900,8 +906,14 @@ export class Guard implements ToolHooks {
    * named, after `..` is resolved), or undefined. Such a write skips only the classifier, whose floor covers
    * FUSHI's home where that folder lives; `#memoryWrite` checks it like any other write.
    */
+  /** The coding session's repo memory folder now, or undefined. */
+  #memoryDir(): string | undefined {
+    const d = this.#o.repoMemoryDir;
+    return typeof d === "function" ? d() : d;
+  }
+
   #repoMemoryWrite(tool: string, input: Record<string, unknown>): string | undefined {
-    const dir = this.#o.repoMemoryDir;
+    const dir = this.#memoryDir();
     if (!dir || (tool !== "Write" && tool !== "Edit")) return undefined;
     const p = input.file_path;
     if (typeof p !== "string" || !p.startsWith("/")) return undefined;
@@ -919,13 +931,14 @@ export class Guard implements ToolHooks {
     tool: string,
     input: Record<string, unknown>,
     target: string,
+    memoryDir: string,
     changed: Record<string, unknown> | undefined,
     who: Record<string, string>,
   ): ToolAllow | ToolDeny {
     const files = this.#files();
     const real = realPathOf(target, files?.realpath);
-    const dir = realPathOf(this.#o.repoMemoryDir as string, files?.realpath);
-    if (linkBelow(target, resolve(this.#o.repoMemoryDir as string))) {
+    const dir = realPathOf(memoryDir, files?.realpath);
+    if (linkBelow(target, resolve(memoryDir))) {
       this.#audit("guard.memory", "deny", "a link in the repo memory folder", { tool, ...who });
       return deny(`${target} goes through a link: write your memory notes as plain files in the folder.`);
     }

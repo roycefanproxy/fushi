@@ -69,7 +69,7 @@ export function codingOf(o: EnvOptions, home: string, sessionId: string): Coding
   const row = getSession(o.db, sessionId);
   if (!row || profileDef(row.profile).kind !== "coding" || !row.repoId || !row.worktreePath) return undefined;
   try {
-    return codingPlace(o, home, row.repoId, row.worktreePath);
+    return codingPlace(o, home, row.repoId, row.worktreePath, sessionId);
   } catch {
     return undefined;
   }
@@ -92,6 +92,14 @@ export function shellTmp(o: EnvOptions, scratch: string): string {
   return dir;
 }
 
+/**
+ * A coding session's held copy of its repo memory (clean writers step 4): beside its scratch folder, in the
+ * session's own folder, which no other session writes.
+ */
+export function heldMemoryDir(o: Pick<EnvOptions, "paths">, sessionId: string): string {
+  return join(o.paths.sessionsDir, sessionId, "memory");
+}
+
 export function sessionDirs(o: EnvOptions, sessionId: string): { scratch: string; emptyCwd: string } {
   const base = join(o.paths.sessionsDir, sessionId);
   return { scratch: join(base, "tmp"), emptyCwd: join(base, "cwd") };
@@ -102,7 +110,13 @@ export function sessionDirs(o: EnvOptions, sessionId: string): { scratch: string
  * (its own `.git` included, minus its config, hooks, info and alternates); a checkout-layout worktree from
  * before the move (Q5) writes the owner's `.git` as T12 did, and may finish after the repo moved.
  */
-export function codingPlace(o: EnvOptions, _home: string, repoId: string, worktree: string): CodingPlace {
+export function codingPlace(
+  o: EnvOptions,
+  _home: string,
+  repoId: string,
+  worktree: string,
+  sessionId?: string,
+): CodingPlace {
   const repo = o.repos().find((r) => r.id === repoId);
   const layout = layoutAt(o.db, worktree);
   const allowed = repo?.allow === "code" || (layout === "checkout" && repo?.legacyCode === true);
@@ -117,6 +131,8 @@ export function codingPlace(o: EnvOptions, _home: string, repoId: string, worktr
     gitDir,
     ...(checkout ? { checkout } : {}),
     memoryDir: repo.memoryDir,
+    // Clean writers step 4: a marked session's held copy of its repo memory, in its own folder.
+    ...(sessionId !== undefined ? { heldMemoryDir: heldMemoryDir(o, sessionId) } : {}),
     writable: o.coding?.repoWritable(repoId) ?? repo.writable ?? [],
     otherAdmins: layout === "checkout" ? otherWorktreeAdmins(gitDir, worktree) : [],
     ...(ownAdmin ? { ownAdmin } : {}),

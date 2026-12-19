@@ -11,11 +11,18 @@
 // `# change: c<N>` header in their diff (N is the change's first row), so `undo` reverts a whole change,
 // a tidy batch included, from the recorded diffs. A tidy batch is only proposed by the tool: fushid applies
 // it when the owner's next message in the session approves it (`decideTidy`).
+import { createHash, randomUUID } from "node:crypto";
 import {
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
+  lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
   statSync,
@@ -31,6 +38,7 @@ import {
 } from "../approvals/index.ts";
 import type { AuditLog } from "../audit/index.ts";
 import type { ResolvedRepo } from "../config/schema.ts";
+import { visible } from "../packs/visible.ts";
 import type { Keyed } from "../protocol/page.ts";
 import { HandlerError } from "../protocol/server.ts";
 import type { Db } from "../registry/index.ts";
@@ -63,6 +71,11 @@ export interface MemoryOptions {
   onApprovalOutcome?: (sessionId: string, note: string) => void;
   /** Entries above which `remember` hints that a tidy-up could be suggested (default `TIDY_SUGGEST_AT`). */
   tidySuggestAt?: number;
+  /**
+   * How a card masks secrets (the approval store's redactor): held repo memory the card would mask is
+   * dropped, never shown cut (clean writers step 4).
+   */
+  redact?: (text: string) => string;
 }
 
 export interface RememberInput {
@@ -813,6 +826,191 @@ export class PersonaMemory {
     return { changed, asked };
   }
 
+  /**
+   * A marked coding session's repo-memory changes (clean writers step 4, owner decision 2026-12-19): what its
+   * held copy (`heldDir`) holds now that `before` (the copy as its turn, or its process, began) didn't, put on
+   * one card for the owner with each file's full new text. Nothing reaches FUSHI's repo memory folder
+   * (`sharedDir`, which later sessions read) before the owner's tap. Approved: each file is written there
+   * exactly as shown, as normal memory (owner-confirmed, no author mark), unless one of them changed there
+   * since the card (then none is). Denied, expired or cancelled: dropped, and each held file still as shown
+   * goes back to the shared folder's version, so the session sees it gone too. A session has at most one such
+   * card: a newer turn's changes replace it with one card of everything not yet approved, from its older
+   * base. Changes too long for the card, or that its masking would touch, are dropped the same way.
+   * Returns the changed files' names, and the card's approval or why there is none.
+   */
+  holdRepoChanges(
+    repoId: string,
+    sharedDir: string,
+    heldDir: string,
+    before: ReadonlyMap<string, string>,
+    asker: Asker & { source?: string | undefined },
+  ): { held: string[]; approvalId?: string; dropped?: string } {
+    const pending = this.#held.get(asker.sessionId);
+    const base = pending?.base ?? before;
+    const now = snapshotDir(heldDir);
+    const shared = snapshotDir(sharedDir);
+    const files: HeldFile[] = [];
+    for (const file of [...new Set([...base.keys(), ...now.keys()])].sort()) {
+      const was = base.get(file);
+      const is = now.get(file);
+      if (was === is) continue;
+      const theirs = shared.get(file);
+      files.push({
+        file,
+        op: is === undefined ? "forget" : theirs === undefined ? "create" : "update",
+        text: is ?? "",
+        base: theirs === undefined ? "" : sha256(theirs),
+      });
+    }
+    const names = files.map((f) => f.file);
+    const replaced = pending?.approvalId;
+    // The card it replaces goes first: its outcome is no longer this session's to act on.
+    if (pending) {
+      this.#held.delete(asker.sessionId);
+      this.#o.approvals.supersede(
+        pending.approvalId,
+        "replaced by a newer card of the same changes",
+        "fushid",
+      );
+    }
+    if (files.length === 0) return { held: [] };
+    const refused = heldRefusal(files, this.#o.redact);
+    if (refused !== undefined) {
+      this.#dropHeld(heldDir, sharedDir, files);
+      this.#o.audit?.write({
+        actor: asker.sessionId,
+        kind: "memory.held",
+        decision: "dropped",
+        reason: refused.slice(0, 200),
+        refs: { scope: `repo:${repoId}`, files: names },
+      });
+      return { held: names, dropped: refused };
+    }
+    const action = memoryWriteAction({
+      scope: `repo:${repoId}`,
+      factId: (files[0] as HeldFile).file.replace(/\.md$/, ""),
+      op: "update",
+      text: "",
+      diff: renderHeld(files),
+      held: files,
+    });
+    const { approval, outcome } = this.#o.approvals.request({
+      kind: "memory_write",
+      sessionId: asker.sessionId,
+      chatId: asker.chatId,
+      reason: `repo memory from a coding session that read outside content (${asker.source ?? "outside content"}): later sessions of ${repoId} read it only if you approve`,
+      action,
+      riskReasons: [
+        HELD_REASON,
+        ...(replaced
+          ? [`It replaces the earlier card ${replaced}: every change not yet approved is here.`]
+          : []),
+      ],
+      outsideContent: true,
+    });
+    this.#held.set(asker.sessionId, { approvalId: approval.approvalId, base });
+    this.#o.audit?.write({
+      actor: asker.sessionId,
+      kind: "memory.held",
+      decision: "asked",
+      refs: { scope: `repo:${repoId}`, files: names, approvalId: approval.approvalId },
+    });
+    void outcome.then((o) => {
+      // A newer card replaced this one: that card decides.
+      if (this.#held.get(asker.sessionId)?.approvalId !== approval.approvalId) return;
+      this.#held.delete(asker.sessionId);
+      if (o.status !== "approved") {
+        this.#dropHeld(heldDir, sharedDir, files);
+        this.#o.audit?.write({
+          actor: asker.sessionId,
+          kind: "memory.held",
+          decision: "dropped",
+          reason: o.status,
+          refs: { scope: `repo:${repoId}`, files: names, approvalId: approval.approvalId },
+        });
+        this.#o.onApprovalOutcome?.(
+          asker.sessionId,
+          `${approval.approvalId} (your repo-memory changes: ${names.join(", ")}) was ${o.status}: they were dropped, and later sessions won't read them.`,
+        );
+        return;
+      }
+      const r = this.#applyHeld(repoId, sharedDir, files, asker.sessionId);
+      this.#o.approvals.ran(
+        approval.approvalId,
+        asker.sessionId,
+        r.ok ? "succeeded" : "failed",
+        r.ok ? undefined : r.reason,
+      );
+      this.#o.onApprovalOutcome?.(
+        asker.sessionId,
+        r.ok
+          ? `${approval.approvalId} was approved: your repo-memory changes (${names.join(", ")}) are in the memory later sessions read.`
+          : `${approval.approvalId} was approved, but nothing was written: ${r.reason}. Write them again if they still matter.`,
+      );
+    });
+    return { held: names, approvalId: approval.approvalId };
+  }
+
+  /** The approved held changes, written to the shared folder: all of them, or none when one changed since. */
+  #applyHeld(
+    repoId: string,
+    sharedDir: string,
+    files: readonly HeldFile[],
+    sessionId: string,
+  ): { ok: true } | { ok: false; reason: string } {
+    const scope = `repo:${repoId}` as MemoryScope;
+    const nowText = new Map<string, string | undefined>();
+    for (const f of files) {
+      const t = readRegular(join(sharedDir, f.file));
+      if ((t === undefined ? "" : sha256(t)) !== f.base)
+        return { ok: false, reason: `${f.file} changed in the shared memory since the card` };
+      nowText.set(f.file, t);
+    }
+    try {
+      for (const f of files) {
+        const target = join(sharedDir, f.file);
+        const was = nowText.get(f.file) ?? "";
+        if (f.op === "forget") rmSync(target, { force: true });
+        else safeWrite(target, f.text);
+        // Normal memory: the owner approved its full text, so it carries no author mark (a later session
+        // that starts with it isn't marked by it).
+        this.#record(
+          scope,
+          f.file.replace(/\.md$/, ""),
+          f.op,
+          diff(was, f.op === "forget" ? "" : f.text, ["# held: approved"]),
+          sessionId,
+          true,
+          sessionId,
+          this.#now(),
+          false,
+        );
+      }
+    } catch (err) {
+      return { ok: false, reason: `fushid couldn't write it: ${(err as Error).message.slice(0, 200)}` };
+    }
+    return { ok: true };
+  }
+
+  /** Dropped held changes: each held file still as shown goes back to the shared folder's version. */
+  #dropHeld(heldDir: string, sharedDir: string, files: readonly HeldFile[]): void {
+    for (const f of files) {
+      const target = join(heldDir, f.file);
+      try {
+        const cur = readRegular(target);
+        const exists = existsLink(target);
+        // Only a file the session hasn't changed since: anything else is its newer work, for a later card.
+        if (f.op === "forget" ? exists : cur !== f.text) continue;
+        const theirs = readRegular(join(sharedDir, f.file));
+        if (theirs === undefined) rmSync(target, { force: true });
+        else safeWrite(target, theirs);
+      } catch {}
+    }
+  }
+
+  /** Held changes still waiting for the owner, by session (one card each). */
+  readonly #held = new Map<string, { approvalId: string; base: ReadonlyMap<string, string> }>();
+
   #scope(scope: string): MemoryScope {
     if (scope === "persona") return "persona";
     if (scope.startsWith("repo:") && this.#repoScopes().includes(scope as MemoryScope))
@@ -1016,7 +1214,11 @@ export function parseDiff(d: string): { header: Map<string, string>; before: str
   return { header, before: join(before), after: join(after) };
 }
 
-/** A repo-memory folder's Markdown files and their text (T12 G6): at most 200 files of 256 KiB each. */
+/**
+ * A repo-memory folder's Markdown files and their text (T12 G6): at most 200 files of 256 KiB each. Only
+ * regular files, read without following a link (a session writes the folder: a link it planted is skipped,
+ * so fushid never reads another file through it).
+ */
 export function snapshotDir(dir: string): Map<string, string> {
   const out = new Map<string, string>();
   let names: string[];
@@ -1029,10 +1231,129 @@ export function snapshotDir(dir: string): Map<string, string> {
     return out;
   }
   for (const n of names) {
-    try {
-      const f = join(dir, n);
-      if (statSync(f).isFile() && statSync(f).size <= 262_144) out.set(n, readFileSync(f, "utf8"));
-    } catch {}
+    const t = readRegular(join(dir, n));
+    if (t !== undefined) out.set(n, t);
   }
   return out;
+}
+
+/**
+ * A regular file's text, at most 256 KiB, opened without following a link or waiting on a pipe; undefined for
+ * anything else (missing, a link, a folder, a pipe, too big, unreadable).
+ */
+export function readRegular(file: string, max = 262_144): string | undefined {
+  let fd: number | undefined;
+  try {
+    if (!lstatSync(file).isFile()) return undefined;
+    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > max) return undefined;
+    const buf = Buffer.alloc(st.size);
+    let at = 0;
+    while (at < st.size) {
+      const n = readSync(fd, buf, at, st.size - at, at);
+      if (n === 0) break;
+      at += n;
+    }
+    return buf.subarray(0, at).toString("utf8");
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/** Whether anything is at `file` (a link too), without following it. */
+function existsLink(file: string): boolean {
+  try {
+    lstatSync(file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Writes `text` to `file` through a fresh temp file of a random name, created exclusively (a link planted at
+ * the name fails it), then renamed over `file` (which replaces a link there, never following it).
+ */
+function safeWrite(file: string, text: string): void {
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.fushi-${randomUUID()}`;
+  writeFileSync(tmp, text, { mode: 0o600, flag: "wx" });
+  try {
+    renameSync(tmp, file);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
+/**
+ * Seeds a coding session's held memory copy from FUSHI's repo memory folder (clean writers step 4), once: a
+ * held copy that is there already is the session's own, kept across its processes. Only Markdown files,
+ * regular ones. Returns whether it seeded now.
+ */
+export function seedHeld(heldDir: string, sharedDir: string): boolean {
+  if (existsLink(heldDir)) return false;
+  mkdirSync(heldDir, { recursive: true, mode: 0o700 });
+  for (const [name, text] of snapshotDir(sharedDir)) safeWrite(join(heldDir, name), text);
+  return true;
+}
+
+/** One file of a marked coding session's held repo-memory changes (clean writers step 4). */
+export interface HeldFile {
+  /** Its name in the folder (`notes.md`). */
+  file: string;
+  op: "create" | "update" | "forget";
+  /** Its full new text (`""` for a removal). */
+  text: string;
+  /** sha256 of the shared folder's version the card was made against; `""`: it had none. */
+  base: string;
+}
+
+/** A held change card's text, at most: the whole of it, never cut (the approval's detail is larger). */
+export const HELD_CARD_MAX = 6_000;
+/** The files one held card shows, at most. */
+export const HELD_FILES_MAX = 10;
+
+/** Every held repo-memory card's first reason. */
+export const HELD_REASON =
+  "A coding session that read outside content wrote this. Later coding sessions of the repo load their memory without asking, so it reaches them only on your tap: read every line. No drops it.";
+
+/** Why held changes can't go on a card whole (too many, too long, a name memory can't hold, masked), or undefined. */
+function heldRefusal(files: readonly HeldFile[], redact?: (t: string) => string): string | undefined {
+  if (files.length > HELD_FILES_MAX)
+    return `${files.length} files changed, more than one card shows (${HELD_FILES_MAX})`;
+  const bad = files.find((f) => !FACT_ID.test(f.file.replace(/\.md$/, "")) || f.file === ".md");
+  if (bad) return `${JSON.stringify(bad.file.slice(0, 60))} isn't a name repo memory keeps`;
+  const text = renderHeld(files);
+  if (text.length > HELD_CARD_MAX)
+    return `they come to ${text.length} characters, more than the owner's card shows whole (${HELD_CARD_MAX}): keep repo-memory notes short`;
+  if (redact && redact(text) !== text)
+    return "they hold what looks like a secret, which the owner's card would mask, so they can't be shown whole";
+  return undefined;
+}
+
+/** A held change card's text: each file, whole, as the owner reads it. */
+export function renderHeld(files: readonly HeldFile[]): string {
+  return files
+    .map((f) =>
+      f.op === "forget"
+        ? `**\`${f.file}\`**: removed`
+        : [
+            `**\`${f.file}\`** (${f.op === "create" ? "new" : "replaces the version later sessions read now"}), its full text:`,
+            "```",
+            ...f.text
+              .replace(/\n$/, "")
+              .split("\n")
+              .map((l) => visible(l).replace(/\r/g, "\\u{D}").replace(/```/g, "'''")),
+            "```",
+          ].join("\n"),
+    )
+    .join("\n\n");
+}
+
+function sha256(t: string): string {
+  return createHash("sha256").update(t).digest("hex");
 }

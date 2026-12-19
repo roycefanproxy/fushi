@@ -87,6 +87,7 @@ import {
 import {
   cleanFetchesTyped,
   hasChat,
+  hasVariant,
   type KeepSpec,
   keepWhenMarked,
   offers,
@@ -99,11 +100,21 @@ import {
   variantKey,
   writtenQuestions,
 } from "./profile-registry.ts";
-import { bashTmpdir, type CodingPlace, mcpName, profileAgents, sandboxFilesystem } from "./profiles.ts";
+import {
+  bashTmpdir,
+  type CodingPlace,
+  mcpName,
+  memoryPlace,
+  profileAgents,
+  sandboxFilesystem,
+} from "./profiles.ts";
 import {
   approvePublish,
   draftMrHold,
+  type MrContext,
   NOT_APPROVED,
+  publishCardNeeded,
+  publishLead,
   publishNeedsCard,
   publishTool,
   pushHold,
@@ -465,28 +476,31 @@ export function fushiToolsFor(
             ),
         }
       : {}),
-    // Safeguards §2.3: a card only for a session whose reads aren't restricted (`publishNeedsCard`).
+    // Safeguards §2.3: a card for a session whose reads aren't restricted (`publishNeedsCard`); clean writers
+    // step 4: and for a marked one, by its mark now (an approval is taken once, for its exact text and commit).
     ...(has("draft_mr") && o.coding
       ? {
-          draftMr: (a: { title: string; description: string; draft?: boolean }) =>
-            !publishNeedsCard(coding) || takeApproved(live(), "draft_mr", a)
-              ? (o.coding as CodingHooks).draftMr(
-                  row.sessionId,
-                  a,
-                  live().turn?.tools.signal ?? new AbortController().signal,
-                )
+          draftMr: (a: { title: string; description: string; draft?: boolean; tip?: string }) =>
+            takeApproved(live(), "draft_mr", a) !== undefined ||
+            !publishCardNeeded(coding, live().integrity.outside)
+              ? (o.coding as CodingHooks)
+                  .draftMr(row.sessionId, a, live().turn?.tools.signal ?? new AbortController().signal)
+                  .then((r) => publishAnswer(o, live(), r))
               : Promise.resolve({ ok: false, text: NOT_APPROVED }),
         }
       : {}),
     ...(has("update_mr") && o.coding?.updateMr
       ? {
-          updateMr: (a: { title?: string; description?: string; draft?: boolean }) =>
-            !publishNeedsCard(coding) || takeApproved(live(), "update_mr", a)
-              ? (o.coding?.updateMr?.(
-                  row.sessionId,
-                  a,
-                  live().turn?.tools.signal ?? new AbortController().signal,
-                ) ?? Promise.resolve({ ok: false, text: "fushid can't change this session's PR" }))
+          updateMr: (a: { title?: string; description?: string; draft?: boolean; tip?: string }) =>
+            takeApproved(live(), "update_mr", a) !== undefined ||
+            !publishCardNeeded(coding, live().integrity.outside)
+              ? (
+                  o.coding?.updateMr?.(
+                    row.sessionId,
+                    a,
+                    live().turn?.tools.signal ?? new AbortController().signal,
+                  ) ?? Promise.resolve({ ok: false, text: "fushid can't change this session's PR" })
+                ).then((r) => publishAnswer(o, live(), r))
               : Promise.resolve({ ok: false, text: NOT_APPROVED }),
         }
       : {}),
@@ -500,7 +514,10 @@ export function fushiToolsFor(
             // The owner's card pinned the commit and the globs a widening adds: only an approved call carries
             // them (clean writers step 3); fushid reviews every push itself, card or not (the starter).
             const approvalId = takeApproved(live(), "push_branch", a);
-            if (approvalId === undefined && (publishNeedsCard(coding) || a.widen !== undefined))
+            if (
+              approvalId === undefined &&
+              (publishCardNeeded(coding, live().integrity.outside) || a.widen !== undefined)
+            )
               return { ok: false, text: NOT_APPROVED };
             const turn = live().turn;
             const r = await (o.coding as Required<CodingHooks>).pushBranch(
@@ -516,7 +533,7 @@ export function fushiToolsFor(
             );
             // The turn's summary names the push (owner decision 2026-11-17).
             if (turn) turn.push = r.ok ? "pushed" : "failed";
-            return r;
+            return publishAnswer(o, live(), r);
           },
         }
       : {}),
@@ -833,15 +850,17 @@ export function guardFor(
       : {}),
     ...(coding
       ? {
-          repoMemoryDir: coding.memoryDir,
+          // Clean writers step 4: the held copy once the session is marked.
+          repoMemoryDir: () => memoryPlace(coding, defNow().sandbox),
           webHosts: () => sessionHosts(o, build.home, build.lives, row.sessionId),
         }
       : {}),
     // The Rule of Two (safeguards §2.5): a session that holds private data has no channel out once tainted
     // (its declared outflows, ./ruleoftwo.ts), refused by name whatever its tool list. Safeguards §4 step 4:
     // from the mark until its process runs in its profile's tainted variant, every call is refused, and the
-    // first one refused restarts it.
-    ...(outflowsMayClose(def)
+    // first one refused restarts it (a coding session too, clean writers step 4: it refuses no outflow by
+    // name, but a process opened clean writes the places later sessions read).
+    ...(outflowsMayClose(def) || hasVariant(profile)
       ? {
           taint: (tool: string, input: Record<string, unknown>) => {
             const l = live();
@@ -941,7 +960,9 @@ export function guardFor(
     (publishNeedsCard(coding) || coding?.layout === "clone")
       ? {
           publish: (tool: string, input: Record<string, unknown>) =>
-            publishTool(tool) === undefined ? undefined : publishHold(o, row, coding, tool, input),
+            publishTool(tool) === undefined
+              ? undefined
+              : publishHold(o, row, coding, tool, input, markedBy(live())),
         }
       : {}),
     approvedCall: (tool: string, input: Record<string, unknown>, approvalId: string) => {
@@ -1094,25 +1115,56 @@ export function newLive(
  * A coding session's publish card (safeguards §2.3: its reads aren't restricted), or why it is refused
  * without one; undefined for any other tool.
  */
+/**
+ * A publish tool's answer as the session reads it (clean writers step 4): the code host's or git's own words
+ * in it mark the session first, before it reads them (`FUSHI_RESULTS`: `self`); fushid's never do.
+ */
+function publishAnswer(
+  o: SessionManagerOptions,
+  l: Live,
+  r: { ok: boolean; text: string; outside?: string },
+): { ok: boolean; text: string } {
+  if (r.outside !== undefined) markCarried(o, l, [r.outside]);
+  return { ok: r.ok, text: r.text };
+}
+
+/** What marked a session (its first source), or undefined while it is clean. */
+function markedBy(l: Live): string | undefined {
+  return l.integrity.outside ? (l.integrity.sources[0] ?? "outside content") : undefined;
+}
+
 async function publishHold(
   o: SessionManagerOptions,
   row: SessionRow,
   coding: CodingPlace | undefined,
   tool: string,
   input: Record<string, unknown>,
+  marked: string | undefined,
 ): Promise<PublishHold | undefined> {
   const p = publishTool(tool);
   if (p === undefined) return undefined;
-  // A session whose reads are restricted gets a card only for a push that needs one (the starter decides).
-  const card = publishNeedsCard(coding);
+  // A session whose reads are restricted, and that is clean, gets a card only for a push that needs one (the
+  // starter decides). Clean writers step 4: a marked one gets one for each push and MR call.
+  const readsHome = publishNeedsCard(coding);
+  const card = readsHome || marked !== undefined;
   if (!card && p !== "push_branch") return undefined;
+  const lead = publishLead({ readsHome, marked });
+  // An MR card names the branch, what it carries and its brief, and pins the commit it was made at.
+  const mrContext = async (): Promise<MrContext | { refused: string }> => {
+    if (!o.coding?.mrCard) return { refused: "fushid can't show this session's branch on a card" };
+    const c = await o.coding.mrCard(row.sessionId);
+    return c.ok ? { tip: c.tip, lines: c.lines } : { refused: c.text };
+  };
+  const led = (h: PublishHold): PublishHold => ("refused" in h ? h : { ...h, lead });
   switch (p) {
     case "draft_mr": {
       const no = await o.coding?.draftCheck?.(
         row.sessionId,
         typeof input.draft === "boolean" ? { draft: input.draft } : {},
       );
-      return no !== undefined ? { refused: no } : draftMrHold(input);
+      if (no !== undefined) return { refused: no };
+      const ctx = await mrContext();
+      return "refused" in ctx ? ctx : led(draftMrHold(input, ctx));
     }
     case "update_mr": {
       if (!o.coding?.updateMr) return { refused: "fushid can't change this session's PR" };
@@ -1121,12 +1173,21 @@ async function publishHold(
         ...(typeof input.description === "string" ? { description: input.description } : {}),
         ...(typeof input.draft === "boolean" ? { draft: input.draft } : {}),
       });
-      return no !== undefined ? { refused: no } : updateMrHold(input);
+      if (no !== undefined) return { refused: no };
+      const ctx = await mrContext();
+      return "refused" in ctx ? ctx : led(updateMrHold(input, ctx));
     }
     case "push_branch": {
       if (!o.coding?.pushCard || coding?.layout !== "clone")
         return { refused: "fushid can't push this session's branch" };
-      return pushHold(await o.coding.pushCard(row.sessionId, { widen: input.widen, why: input.why, card }));
+      return pushHold(
+        await o.coding.pushCard(row.sessionId, {
+          widen: input.widen,
+          why: input.why,
+          card: readsHome,
+          ...(marked !== undefined ? { marked } : {}),
+        }),
+      );
     }
   }
 }

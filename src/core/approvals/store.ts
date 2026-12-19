@@ -576,9 +576,11 @@ export function describe(
     const title = action.title ?? action.factId;
     return shown({
       kind: "memory_write",
-      summary: action.scope.startsWith("repo:")
-        ? `Change ${action.scope.slice(5)} repo memory: ${action.factId}.md`
-        : `Remember (${action.type ?? "other"}, ${action.scope}): ${title}`,
+      summary: action.held
+        ? `Let later sessions read ${action.scope.slice(5)} repo memory: ${action.held.map((f) => f.file).join(", ")}`
+        : action.scope.startsWith("repo:")
+          ? `Change ${action.scope.slice(5)} repo memory: ${action.factId}.md`
+          : `Remember (${action.type ?? "other"}, ${action.scope}): ${title}`,
       detail: action.diff ?? action.text,
     });
   }

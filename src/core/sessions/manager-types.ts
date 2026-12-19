@@ -812,6 +812,11 @@ export interface Live {
   coding?: CodingPlace;
   /** A coding turn's repo-memory snapshot at its start (T12 G6), diffed at its end. */
   memSnap?: Map<string, string>;
+  /**
+   * A marked coding session's held memory copy as its turn (or, opened mid-turn, its process) began (clean
+   * writers step 4): its changes since go to the owner's card at the turn's end.
+   */
+  heldSnap?: Map<string, string>;
   /** The network list the current process was started with (a coding session's docHosts are live). */
   openedHosts?: string;
   seq: number;
@@ -852,18 +857,18 @@ export interface CodingHooks {
    */
   draftMr(
     sessionId: string,
-    a: { title: string; description: string; draft?: boolean },
+    a: { title: string; description: string; draft?: boolean; tip?: string },
     signal: AbortSignal,
-  ): Promise<{ ok: boolean; text: string }>;
+  ): Promise<PublishResult>;
   /**
    * `update_mr`: the code-host pack's `change_update` on the MR recorded for this session's own worktree,
    * changing only the fields given. Optional: without it the tool isn't offered.
    */
   updateMr?(
     sessionId: string,
-    a: { title?: string; description?: string; draft?: boolean },
+    a: { title?: string; description?: string; draft?: boolean; tip?: string },
     signal: AbortSignal,
-  ): Promise<{ ok: boolean; text: string }>;
+  ): Promise<PublishResult>;
   /**
    * `push_branch`: fushid pushes the session's own branch from its tree (its sandbox can't reach the code
    * host), only within its brief's scope (clean writers step 3). `approved`: what the owner's card pinned (the
@@ -877,14 +882,25 @@ export interface CodingHooks {
       widen?: readonly string[] | undefined;
       approvalId?: string | undefined;
     },
-  ): Promise<{ ok: boolean; text: string }>;
+  ): Promise<PublishResult>;
   /**
    * `push_branch`'s card, or none (clean writers step 3; safeguards §2.3): a card for a session whose reads
    * aren't restricted (`card`), a push changing a sensitive file, or one asking to widen the scope (`widen`,
    * `why`), pinned to the commit it sends; or why fushid won't push it (a path outside the scope among
    * them). Optional: without it `push_branch` is refused.
    */
-  pushCard?(sessionId: string, o: { widen?: unknown; why?: unknown; card?: boolean }): Promise<PushPlan>;
+  pushCard?(
+    sessionId: string,
+    o: { widen?: unknown; why?: unknown; card?: boolean; marked?: string },
+  ): Promise<PushPlan>;
+  /**
+   * An MR card's view of the branch (clean writers step 4): the commit it pins, and lines naming the branch,
+   * what it carries and the brief it came from; or why there is no card. Optional: without it a card-needing
+   * `draft_mr` or `update_mr` is refused.
+   */
+  mrCard?(
+    sessionId: string,
+  ): Promise<{ ok: true; tip: string; lines: string[] } | { ok: false; text: string }>;
   /**
    * Before `draft_mr`'s card (safeguards §2.3): what the call says when it would open no MR, so no card is
    * made; undefined when it would. Optional: without it every call gets its card.
@@ -919,6 +935,16 @@ export interface CodingHooks {
    * its progress card; undefined when unknown. Optional: without it the summary names no commits.
    */
   commitsSince?(sessionId: string, from: string): Promise<number | undefined>;
+}
+
+/**
+ * A publish tool's answer (`push_branch`, `draft_mr`, `update_mr`): its text, and what in it marks the session
+ * that reads it (clean writers step 4: the code host's or git's own words; fushid's never).
+ */
+export interface PublishResult {
+  ok: boolean;
+  text: string;
+  outside?: string;
 }
 
 /** Skills and packs: what the session manager asks of the skill sets (src/core/packs/skillsets.ts). */

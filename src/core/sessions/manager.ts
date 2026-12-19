@@ -10,7 +10,7 @@
 // running turn may join it at its next tool call (follow-ups, docs/m0/walkthroughs/followups.md): the Gate
 // in `deliver` decides, a main-thread tool hook releases it into the input, and every message a turn takes
 // keeps its inbound row until the turn ends (Q2).
-import { mkdirSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname } from "node:path";
 import {
@@ -165,8 +165,16 @@ import {
   UNSENT_NUDGE,
   upgradeNote,
 } from "./manager-types.ts";
-import { type PersonaMemory, snapshotDir } from "./memory.ts";
-import { hasVariant, inGroup, offers, othersAsk, profileDef, variantKey } from "./profile-registry.ts";
+import { type PersonaMemory, seedHeld, snapshotDir } from "./memory.ts";
+import {
+  announcesMark,
+  hasVariant,
+  inGroup,
+  offers,
+  othersAsk,
+  profileDef,
+  variantKey,
+} from "./profile-registry.ts";
 import {
   bashTmpdir,
   type CodingPlace,
@@ -187,6 +195,7 @@ import {
 } from "./prompt.ts";
 import { InputQueue } from "./queue.ts";
 import {
+  codingRestartedInput,
   keptMarkLine,
   keptRestartedInput,
   markLine,
@@ -431,7 +440,7 @@ export class SessionManager implements SessionsForRouter {
     mkdirSync(dirs.scratch, { recursive: true, mode: 0o700 });
     if (def.sandbox.cwd === "empty") mkdirSync(dirs.emptyCwd, { recursive: true, mode: 0o700 });
     const coding = spec.coding
-      ? codingPlace(this.#o, this.#home, spec.coding.repoId, spec.coding.worktree)
+      ? codingPlace(this.#o, this.#home, spec.coding.repoId, spec.coding.worktree, sessionId)
       : undefined;
     const first = spec.first[0];
     const dial = dialFor(
@@ -499,7 +508,7 @@ export class SessionManager implements SessionsForRouter {
     const live = this.#makeLive(row, spec.job);
     // Safeguards §4 step 4: a session started marked (what it starts from was) runs in the tainted variant
     // from its first process; its first turn says so.
-    if (row.outsideContent && hasVariant(row.profile)) live.markLineDue = true;
+    if (row.outsideContent && hasVariant(row.profile) && announcesMark(row.profile)) live.markLineDue = true;
     // A resumed conversation has what it knew; its summary stays on the row for a resume that fails.
     if (spec.seed?.summary && !spec.resume)
       live.notes.push(`what an earlier thread knew: ${spec.seed.summary.slice(0, 2000)}`);
@@ -1155,7 +1164,7 @@ export class SessionManager implements SessionsForRouter {
     if (existing) return existing;
     const coding =
       profileDef(row.profile).kind === "coding" && row.repoId && row.worktreePath
-        ? codingPlace(this.#o, this.#home, row.repoId, row.worktreePath)
+        ? codingPlace(this.#o, this.#home, row.repoId, row.worktreePath, row.sessionId)
         : undefined;
     const build: LiveBuild = { o: this.#o, home: this.#home, lives: this.#live, reads: this.#reads };
     let live: Live;
@@ -1222,8 +1231,11 @@ export class SessionManager implements SessionsForRouter {
     live.cleanQuestions = undefined;
     if (!hasVariant(live.profile)) return;
     const t = live.turn;
-    if (t) live.markLineDue = true;
-    else if (this.#claimMarkNotice(live)) this.#o.ownerLine?.(this.#markLine(live));
+    // A coding session's mark shows on its cards (its push, its PR, its held repo memory), not as a line.
+    if (announcesMark(live.profile)) {
+      if (t) live.markLineDue = true;
+      else if (this.#claimMarkNotice(live)) this.#o.ownerLine?.(this.#markLine(live));
+    }
     this.#o.audit.write({
       actor: live.sessionId,
       kind: "session.tainted",
@@ -1396,7 +1408,13 @@ export class SessionManager implements SessionsForRouter {
       return;
     }
     this.#open(live, row, row.sdkSessionId);
-    live.input?.push({ content: live.keep ? keptRestartedInput(source) : restartedInput(source) });
+    live.input?.push({
+      content: live.coding
+        ? codingRestartedInput(source)
+        : live.keep
+          ? keptRestartedInput(source)
+          : restartedInput(source),
+    });
     audit("resumed");
     this.#o.hub.transaction((emit) => {
       const now = getSession(this.#o.db, live.sessionId);
@@ -1623,6 +1641,18 @@ export class SessionManager implements SessionsForRouter {
     const dirs = sessionDirs(this.#o, row.sessionId);
     // The session's own $TMPDIR for shell commands (guard.ts `withTmpdir`), there before its first one.
     shellTmp(this.#o, dirs.scratch);
+    // Clean writers step 4: a marked coding session's process works in its held memory copy, seeded once
+    // from the approved memory and kept across its processes; what it holds by then is the base its changes
+    // are measured from (for a turn already running, the copy as this process opens).
+    const held = live.coding?.heldMemoryDir;
+    if (live.coding && held !== undefined && def.sandbox.repoShared === "read") {
+      try {
+        seedHeld(held, live.coding.memoryDir);
+      } catch (err) {
+        this.#o.log?.(`session ${row.sessionId}: held memory not seeded: ${(err as Error).message}`);
+      }
+      if (live.turn) live.heldSnap ??= snapshotDir(held);
+    }
     const hooks = this.#hooks(live);
     live.input = input;
     live.initSeen = false;
@@ -1985,7 +2015,17 @@ export class SessionManager implements SessionsForRouter {
     delete live.idleTimer;
     if (live.coding) {
       // T12 G6: the repo-memory folder as the turn starts; the turn's end diffs it, however it was written.
-      live.memSnap = snapshotDir(live.coding.memoryDir);
+      // Clean writers step 4: only while the session is clean. A marked one's process writes its held copy,
+      // never this folder (its sandbox denies it), and that copy's changes go to the owner's card.
+      const held = live.coding.heldMemoryDir;
+      if (!live.integrity.outside) {
+        live.memSnap = snapshotDir(live.coding.memoryDir);
+        delete live.heldSnap;
+      } else {
+        delete live.memSnap;
+        if (held !== undefined && existsSync(held)) live.heldSnap = snapshotDir(held);
+        else delete live.heldSnap;
+      }
       // Q6: docHosts changed since this process started: the next process gets the new network list.
       if (
         live.agent &&
@@ -3168,13 +3208,39 @@ export class SessionManager implements SessionsForRouter {
     void done.finally(() => this.#sweeps.delete(done));
   }
 
-  /** T12 G6, Q7: the turn's repo-memory changes; the owner's line for an unmarked session's, if any. */
+  /**
+   * T12 G6, Q7: the turn's repo-memory changes; the owner's line for an unmarked session's, if any. Clean
+   * writers step 4: a marked session's changes to its held copy go to the owner's card instead.
+   */
   #repoMemoryTurn(live: Live): string | undefined {
     const c = live.coding;
     const snap = live.memSnap;
     delete live.memSnap;
-    if (!c || !snap) return undefined;
+    const heldSnap = live.heldSnap;
+    delete live.heldSnap;
+    if (!c) return undefined;
     const row = getSession(this.#o.db, live.sessionId);
+    if (heldSnap && c.heldMemoryDir !== undefined) {
+      try {
+        const h = this.#o.memory.holdRepoChanges(c.repoId, c.memoryDir, c.heldMemoryDir, heldSnap, {
+          sessionId: live.sessionId,
+          chatId: row?.chatId ?? "",
+          outside: true,
+          source: live.integrity.sources[0],
+        });
+        if (h.dropped !== undefined)
+          live.notes.push(
+            `your repo-memory changes (${h.held.join(", ")}) weren't kept: ${h.dropped}. Later sessions won't read them.`,
+          );
+        else if (h.approvalId !== undefined)
+          live.notes.push(
+            `your repo-memory changes (${h.held.join(", ")}) wait for the owner's card (${h.approvalId}): later sessions read them only once the owner approves`,
+          );
+      } catch (err) {
+        this.#o.log?.(`session ${live.sessionId}: held memory not checked: ${(err as Error).message}`);
+      }
+    }
+    if (!snap) return undefined;
     let r: ReturnType<PersonaMemory["repoTurnChanges"]>;
     try {
       r = this.#o.memory.repoTurnChanges(c.repoId, c.memoryDir, snap, {

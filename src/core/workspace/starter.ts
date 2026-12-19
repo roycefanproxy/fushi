@@ -25,6 +25,13 @@
 //     (Trees.reviewPush); a path outside the scope refuses it, naming the paths, and a sensitive file holds it
 //     for the owner's card with its full diff (./push-card.ts), from any coding session, in scope or not. The
 //     owner's tap on a push card that asks to widen the scope records the globs with the brief (`brief_scope`).
+//   - a marked coding session (clean writers step 4: it read outside content, or its brief came from a marked
+//     session's suggestion) pushes, opens and changes its MR only on the owner's card: `pushCard` makes one
+//     card with everything a push needs the owner for (the mark, a sensitive file, a widening), naming the
+//     brief, its goal and scope, and `mrCard` gives an MR card the branch, what it carries and the brief. Each
+//     card pins the branch's commit; the push, the MR's opening or its change refuses another, and a marked
+//     session's call without a pinned commit, whatever the session manager let through (the session's row
+//     holds its mark).
 // Rows from before the move (`layout: checkout`, Q5) keep T12's commands on the owner's `.git` until they close.
 // Nothing here imports an agent SDK: the session manager starts and ends sessions.
 import { existsSync, mkdirSync, rmSync } from "node:fs";
@@ -52,6 +59,7 @@ import {
   isStopped,
   OPEN,
   recordChatMessage,
+  sessionMarkNow,
   sessionThread,
   setCloseReason,
   updateWorktree,
@@ -1034,9 +1042,9 @@ export class CodingDesk implements CodingStarter {
    */
   draftMr(
     sessionId: string,
-    a: { title: string; description: string; draft?: boolean },
+    a: { title: string; description: string; draft?: boolean; tip?: string },
     signal: AbortSignal,
-  ) {
+  ): Promise<{ ok: boolean; text: string; outside?: string }> {
     return this.#serial.run(() => this.#draftMr(sessionId, a, signal));
   }
 
@@ -1063,9 +1071,9 @@ export class CodingDesk implements CodingStarter {
 
   async #draftMr(
     sessionId: string,
-    a: { title: string; description: string; draft?: boolean },
+    a: { title: string; description: string; draft?: boolean; tip?: string },
     signal: AbortSignal,
-  ): Promise<{ ok: boolean; text: string }> {
+  ): Promise<{ ok: boolean; text: string; outside?: string }> {
     const row = worktreeOfSession(this.#o.db, sessionId);
     const repo = row ? this.#o.repos.get(row.repoId) : undefined;
     if (!row || !repo) return { ok: false, text: "this session has no recorded worktree" };
@@ -1096,6 +1104,13 @@ export class CodingDesk implements CodingStarter {
       );
       return { ok: false, text: "No PR tool is installed: the branch is pushed; tell the owner." };
     }
+    // Clean writers step 4: from a marked session, only at the commit the owner's card was made at (after the
+    // answers that open nothing, which need no card: `draftCheck` gives them before one).
+    const pin = await this.#pinRefusal(sessionId, row, repo, a.tip);
+    if (pin) {
+      this.#audit("mr.refused", "pin", refs);
+      return { ok: false, text: pin };
+    }
     const tip = await this.#tip(row, repo);
     const r = await this.#o.host.open(
       {
@@ -1121,7 +1136,13 @@ export class CodingDesk implements CodingStarter {
           `The PR tool's answer isn't the ${draft ? "draft" : "ready"} PR asked for (${r.reason}), so I didn't record it${r.url ? `: check ${r.url} on the code host` : ""}.`,
           root,
         );
-      return { ok: false, text: `The PR wasn't recorded: ${r.reason}.` };
+      // A failed tool's own words (its `error` text) are the code host's: they mark the session that reads
+      // them (clean writers step 4: fushid's own words and the checked URL and commit don't).
+      return {
+        ok: false,
+        text: `The PR wasn't recorded: ${r.reason}.`,
+        ...(r.kind === "failed" ? { outside: HOST_ANSWER } : {}),
+      };
     }
     if (!tip || !(r.value.sha === tip || tip.startsWith(r.value.sha))) {
       this.#audit("mr.refused", "tip", { ...refs, url: r.value.url }, "the PR's tip isn't the branch's");
@@ -1157,9 +1178,9 @@ export class CodingDesk implements CodingStarter {
    */
   updateMr(
     sessionId: string,
-    a: { title?: string; description?: string; draft?: boolean },
+    a: { title?: string; description?: string; draft?: boolean; tip?: string },
     signal: AbortSignal,
-  ): Promise<{ ok: boolean; text: string }> {
+  ): Promise<{ ok: boolean; text: string; outside?: string }> {
     return this.#serial.run(() => this.#updateMr(sessionId, a, signal));
   }
 
@@ -1196,9 +1217,9 @@ export class CodingDesk implements CodingStarter {
 
   async #updateMr(
     sessionId: string,
-    a: { title?: string; description?: string; draft?: boolean },
+    a: { title?: string; description?: string; draft?: boolean; tip?: string },
     signal: AbortSignal,
-  ): Promise<{ ok: boolean; text: string }> {
+  ): Promise<{ ok: boolean; text: string; outside?: string }> {
     const no = this.#updateRefusal(sessionId, a);
     const row = worktreeOfSession(this.#o.db, sessionId);
     const repo = row ? this.#o.repos.get(row.repoId) : undefined;
@@ -1212,6 +1233,12 @@ export class CodingDesk implements CodingStarter {
     if (out) {
       this.#audit("mr.update_refused", "scope", refs);
       return { ok: false, text: out };
+    }
+    // Clean writers step 4: from a marked session, only at the commit the owner's card was made at.
+    const pin = await this.#pinRefusal(sessionId, row, repo, a.tip);
+    if (pin) {
+      this.#audit("mr.update_refused", "pin", refs);
+      return { ok: false, text: pin };
     }
     const what = changed(a).join(", ");
     const root = this.#root(sessionId);
@@ -1237,6 +1264,7 @@ export class CodingDesk implements CodingStarter {
       return {
         ok: false,
         text: `The PR ${r.kind === "refused" ? "change wasn't recorded" : "wasn't changed"}: ${r.reason}.`,
+        ...(r.kind === "failed" ? { outside: HOST_ANSWER } : {}),
       };
     }
     updateWorktree(this.#o.db, row.worktreeId, {
@@ -1269,7 +1297,7 @@ export class CodingDesk implements CodingStarter {
       widen?: readonly string[] | undefined;
       approvalId?: string | undefined;
     },
-  ): Promise<{ ok: boolean; text: string }> {
+  ): Promise<{ ok: boolean; text: string; outside?: string }> {
     return this.#serial.run(() => this.#pushBranch(sessionId, signal, approved));
   }
 
@@ -1280,13 +1308,16 @@ export class CodingDesk implements CodingStarter {
    * otherwise none, and the push goes on by itself. Or why fushid won't push it: the same refusals as the
    * push, a path outside the scope (naming the paths) among them.
    */
-  pushCard(sessionId: string, o: { widen?: unknown; why?: unknown; card?: boolean }): Promise<PushPlan> {
+  pushCard(
+    sessionId: string,
+    o: { widen?: unknown; why?: unknown; card?: boolean; marked?: string },
+  ): Promise<PushPlan> {
     return this.#serial.run(() => this.#pushCard(sessionId, o));
   }
 
   async #pushCard(
     sessionId: string,
-    o: { widen?: unknown; why?: unknown; card?: boolean },
+    o: { widen?: unknown; why?: unknown; card?: boolean; marked?: string },
   ): Promise<PushPlan> {
     const p = await this.#pushable(sessionId, false);
     if (!p.ok) return p;
@@ -1307,9 +1338,14 @@ export class CodingDesk implements CodingStarter {
         text: "Those globs are in the brief's scope already: call push_branch without `widen`.",
       };
     const sensitive = r.review.sensitive;
-    if (!o.card && added.length === 0 && sensitive.length === 0) return { ok: true, card: false };
+    // Clean writers step 4: a marked session's push always has a card; the starter checks the mark itself too.
+    const marked = o.marked ?? sessionMarkNow(this.#o.db, sessionId);
+    const whole = o.card === true || marked !== undefined;
+    if (!whole && added.length === 0 && sensitive.length === 0) return { ok: true, card: false };
     const redact = this.#o.redact ?? ((t: string) => t);
     const parts: string[] = [];
+    // A marked session's card names the brief it works from: its ID, its goal and its scope.
+    if (marked !== undefined) parts.push(this.#briefLines(row, r.scope).join("\n"));
     if (added.length > 0) {
       const now = await this.#review(row, repo, tip);
       const newly = now.ok ? now.review.outside : [];
@@ -1326,9 +1362,10 @@ export class CodingDesk implements CodingStarter {
         ].join("\n"),
       );
     }
-    // A `readsHome` repo's card also shows what the branch carries (its commits, diffstat, new files...).
+    // A `readsHome` repo's card, and a marked session's, also shows what the branch carries (its commits,
+    // diffstat, new files...).
     let preview: string | undefined;
-    if (o.card) {
+    if (whole) {
       const pv = await this.#o.trees.pushPreview({
         tree: row.path,
         branch: row.branch,
@@ -1386,7 +1423,9 @@ export class CodingDesk implements CodingStarter {
         ? `Widen this session's scope and push \`${row.branch}\`?`
         : sensitive.length > 0
           ? `Push \`${row.branch}\`, which changes sensitive files?`
-          : `Push \`${row.branch}\` to the code host?`;
+          : marked !== undefined
+            ? `Push \`${row.branch}\` from a session that read outside content?`
+            : `Push \`${row.branch}\` to the code host?`;
     return {
       ok: true,
       card: true,
@@ -1398,12 +1437,85 @@ export class CodingDesk implements CodingStarter {
       widen: added,
       ...(added.length > 0 ? { why: w.why } : {}),
       readsHome: o.card === true,
+      ...(marked !== undefined ? { marked } : {}),
       reasons: [
         ...(sensitive.length > 0 ? [SENSITIVE_REASON] : []),
         ...(added.length > 0 ? [WIDEN_REASON] : []),
         ...(file ? [`The whole sensitive diff is in ${file}.`] : []),
       ],
     };
+  }
+
+  /** A card's lines naming the brief a session works from (clean writers step 4): its ID, goal and scope. */
+  #briefLines(row: WorktreeRow, scope: BriefScope | undefined): string[] {
+    const b = this.#brief(row.briefId);
+    const task = (b?.scope ?? "").replace(/\s+/g, " ").trim();
+    return [
+      `**Brief** ${row.briefId}${b ? ` (${b.goal})` : ", which FUSHI can't read"}${task ? `: ${task.length > 300 ? `${task.slice(0, 299)}…` : task}` : ""}`,
+      `**Its scope:** ${!scope ? "unknown" : scope.legacy ? "the whole repo (a brief from before scopes)" : scope.globs.map((g) => `\`${g}\``).join(", ")}`,
+    ];
+  }
+
+  /**
+   * What an MR card shows of the branch (clean writers step 4): the commit it pins (the tree's tip of the
+   * session's branch), the branch and what it carries since its base, and the brief it came from; or why
+   * there is no card (the branch can't be read). The MR's opening or change refuses another commit.
+   */
+  mrCard(
+    sessionId: string,
+  ): Promise<{ ok: true; tip: string; lines: string[] } | { ok: false; text: string }> {
+    return this.#serial.run(async () => {
+      const row = worktreeOfSession(this.#o.db, sessionId);
+      const repo = row ? this.#o.repos.get(row.repoId) : undefined;
+      if (!row || !repo) return { ok: false, text: "this session has no recorded worktree" };
+      const tip = await this.#tip(row, repo);
+      if (tip === undefined)
+        return { ok: false, text: `fushid couldn't read ${row.branch}: the tree has no such branch.` };
+      const lines = this.#briefLines(row, this.#scope(row));
+      if (row.layout === "clone") {
+        const pv = await this.#o.trees.pushPreview({
+          tree: row.path,
+          branch: row.branch,
+          base: row.baseCommit ?? row.base,
+        });
+        if (!pv.ok) return { ok: false, text: `fushid couldn't read ${row.branch}: ${pv.reason}.` };
+        if (pv.tip !== tip)
+          return { ok: false, text: `${row.branch} moved while fushid read it: call the tool again.` };
+        lines.push(
+          pv.detail.length <= MR_PREVIEW_MAX
+            ? pv.detail
+            : `${pv.detail.slice(0, MR_PREVIEW_MAX - 60)}\n… (the branch's summary is cut here to fit the card)`,
+        );
+      } else
+        lines.push(
+          `\`${row.branch}\` at ${tip.slice(0, 7)} (a tree in your checkout: fushid shows no summary of it)`,
+        );
+      lines.push(
+        `The PR shows \`${row.branch}\` as pushed; this card holds for ${tip.slice(0, 7)} only: a new commit needs a new card.`,
+      );
+      return { ok: true, tip, lines };
+    });
+  }
+
+  /**
+   * Why an MR call is refused for the commit its card pinned (clean writers step 4), or undefined: a marked
+   * session's call (or one a card pinned) runs only at the commit the card was made at.
+   */
+  async #pinRefusal(
+    sessionId: string,
+    row: WorktreeRow,
+    repo: ResolvedRepo,
+    pinned: string | undefined,
+  ): Promise<string | undefined> {
+    const marked = sessionMarkNow(this.#o.db, sessionId);
+    if (pinned === undefined)
+      return marked !== undefined || repo.readsHome === true
+        ? "This runs only from the owner's card: call the tool again and wait for the tap."
+        : undefined;
+    const tip = await this.#tip(row, repo);
+    return tip === pinned
+      ? undefined
+      : `\`${row.branch}\` moved since the owner's card (${pinned.slice(0, 7)} → ${tip?.slice(0, 7) ?? "none"}): call the tool again for a card of what it holds now.`;
   }
 
   /**
@@ -1560,13 +1672,17 @@ export class CodingDesk implements CodingStarter {
     approved:
       | { tip?: string | undefined; widen?: readonly string[] | undefined; approvalId?: string | undefined }
       | undefined,
-  ): Promise<{ ok: boolean; text: string }> {
+  ): Promise<{ ok: boolean; text: string; outside?: string }> {
     const p = await this.#pushable(sessionId, true);
     if (!p.ok) return p;
     const { row, repo } = p;
     const refs = { worktreeId: row.worktreeId, sessionId, repoId: row.repoId, branch: row.branch };
-    // Safeguards §2.3: a repo whose sessions read the owner's home pushes only the commit a card pinned.
-    if (approved?.tip === undefined && repo.readsHome === true) {
+    // Safeguards §2.3: a repo whose sessions read the owner's home pushes only the commit a card pinned; so
+    // does a marked session (clean writers step 4), whatever the session manager let through.
+    if (
+      approved?.tip === undefined &&
+      (repo.readsHome === true || sessionMarkNow(this.#o.db, sessionId) !== undefined)
+    ) {
       this.#audit("branch.push", "refused", refs, "no approved commit");
       return { ok: false, text: "push_branch runs only from the owner's card: call it again." };
     }
@@ -1649,6 +1765,8 @@ export class CodingDesk implements CodingStarter {
       return {
         ok: false,
         text: `The push of ${row.branch} failed: ${pushed.reason}.${/non-fast-forward/.test(pushed.reason) ? " Someone else pushed to it: tell the owner; don't force anything." : ""}`,
+        // git's words, which may quote the code host's (`remote:` lines), mark the session; fushid's don't.
+        ...(pushed.fromGit ? { outside: PUSH_ANSWER } : {}),
       };
     }
     updateWorktree(this.#o.db, row.worktreeId, { lastActivityAt: this.#now().toISOString() });
@@ -2605,11 +2723,23 @@ export type PushPlan =
       why?: string;
       /** The card is there because the repo is marked `readsHome` (its lead reason says so). */
       readsHome: boolean;
+      /** The card is there because the session is marked (clean writers step 4): what marked it. */
+      marked?: string;
       reasons: string[];
     };
 
 /** The sensitive and widening parts of a push card, and a `readsHome` preview, at most (the card's detail). */
 const SENSITIVE_BUDGET = 7_600;
+/**
+ * What marks a coding session that reads a publish tool's answer (clean writers step 4): only the code
+ * host's or git's own words in it. fushid's words, the paths it names and the URL and commit it checked don't
+ * (src/core/risk/outside.ts `FUSHI_RESULTS`: `self`).
+ */
+export const HOST_ANSWER = "the code host's answer to a PR call";
+export const PUSH_ANSWER = "git's answer to a push";
+
+/** An MR card's summary of the branch, at most: the title and description get the rest of the card. */
+const MR_PREVIEW_MAX = 2_000;
 
 /** A push card's reason when it changes a sensitive file. */
 export const SENSITIVE_REASON =
