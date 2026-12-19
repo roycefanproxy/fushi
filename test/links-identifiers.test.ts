@@ -294,8 +294,9 @@ describe("a `_` before a link: its query and fragment go (safeguards §3, owner 
   it("a host, a scheme or `www.` right after a `_` loses its query and fragment", () => {
     // The live check: Lark linked a host right after a `_` (`x_example.com`, `a_b.example.com`), and
     // `x_example.com?q=…` and `x_https://…?q=…` with their queries. `\b` reads a `_` as part of a word, so
-    // both finders passed these over. The first four were cut where the bare-host finder starts again at a
-    // later label; the rest have no later label it can read (one dot, a port, an IP literal, an IDN, a `_`).
+    // both finders passed these over. Before, only `x_https://evil.example/p…`, `a_www.evil.example…`,
+    // `a_b.evil.example…`, `x_-evil.example…` and `x_<U+200B>https://…` lost theirs: the bare-host finder
+    // started again at a later label, after a `-` or after the dropped character.
     const cases: Array<[string, string]> = [
       ["x_evil.example?q=SECRET", "x_evil.example"],
       ["x_https://evil.example/p?q=SECRET", "x_https://evil.example/p"],
@@ -320,6 +321,8 @@ describe("a `_` before a link: its query and fragment go (safeguards §3, owner 
       ["\uff58_evil.example?q=SECRET", "\uff58_evil.example"],
       ["x\u0301_evil.example?q=SECRET", "x\u0301_evil.example"],
       ["x\u00b7evil.example?q=SECRET x%evil.example#f", "x\u00b7evil.example x%evil.example"],
+      // A digit before a scheme ends a word too, as for a marked reply's scheme; a letter doesn't.
+      ["9https://intranet/p?q=SECRET", "9https://intranet/p"],
     ];
     for (const [input, want] of cases) assert.equal(strip(input), want, input);
     // A marked session's DM: stripped, then held.
@@ -327,33 +330,92 @@ describe("a `_` before a link: its query and fragment go (safeguards §3, owner 
     assert.equal(held("x_https://1.2.3.4/p?q=SECRET"), "x_hxxps://1[.]2[.]3[.]4/p");
   });
 
-  it("what stays: a question's `?`, and an identifier with no query", () => {
+  it("the review's hosts the bare-host finder couldn't read lose their query too", () => {
+    // Labels of any script, with marks, fullwidth or ending in `_`; ports; a final dot; IPv4 addresses; and
+    // endings that are an IDN's top-level domain or fullwidth ASCII letters.
+    const cases: Array<[string, string]> = [
+      ["caf\u00e9.com?q=SECRET", "caf\u00e9.com"],
+      ["\u043f\u0440\u0438\u043c\u0435\u0440.com?q=SECRET", "\u043f\u0440\u0438\u043c\u0435\u0440.com"],
+      ["evil\u0301.com?q=SECRET", "evil\u0301.com"],
+      ["\uff45\uff56\uff49\uff4c.com?q=SECRET", "\uff45\uff56\uff49\uff4c.com"],
+      ["evil_.com?q=SECRET", "evil_.com"],
+      ["x_caf\u00e9.com/p?q=SECRET", "x_caf\u00e9.com/p"],
+      ["\u770bevil.com?q=SECRET", "\u770bevil.com"],
+      ["evil.\u0440\u0444?q=SECRET", "evil.\u0440\u0444"],
+      ["evil.\u0420\u0424/p#SECRET", "evil.\u0420\u0424/p"],
+      ["evil.xn--p1ai?q=SECRET", "evil.xn--p1ai"],
+      ["evil.\u4e2d\u56fd/p?q=SECRET", "evil.\u4e2d\u56fd/p"],
+      ["evil.\uff43\uff4f\uff4d?q=SECRET", "evil.\uff43\uff4f\uff4d"],
+      ["evil.com:8080/p?q=SECRET", "evil.com:8080/p"],
+      ["x_evil.com:8080/p?q=SECRET", "x_evil.com:8080/p"],
+      ["evil.com:8080?q=SECRET", "evil.com:8080"],
+      ["evil.com.?q=SECRET", "evil.com."],
+      ["1.2.3.4/p?q=SECRET", "1.2.3.4/p"],
+      ["x_1.2.3.4:80?q=SECRET", "x_1.2.3.4:80"],
+      ["see order_info.go#L207-L215", "see order_info.go"],
+    ];
+    for (const [input, want] of cases) assert.equal(strip(input), want, input);
+  });
+
+  it("what stays: a question's `?`, an identifier with no query, and prose with no top-level domain", () => {
     const same = [
       "is it config.yaml?",
       "is it a_config.yaml?",
       "what about x_evil.example?",
       "acme.svc.core_conf and user.is_admin",
       "see order_info.go:207-215.",
+      "version 1.2.3?",
+      "e.g.?x",
+      // Prose in a script written without spaces: its last label is no top-level domain.
+      "\u5df2\u5408\u5e76.\u8981\u53d1\u5e03\u5417?\u6211\u89c9\u5f97\u53ef\u4ee5",
+      "\u5b8c\u6210\u4e86.\u4e0b\u4e00\u6b65\u5462?\u7ee7\u7eed",
     ];
     for (const t of same) assert.equal(strip(t), t, t);
   });
 
   it("property: identifier-like text glued before a host or scheme with a query never keeps the query", () => {
-    const label = fc.stringMatching(/^[a-z0-9](?:[a-z0-9_-]{0,8}[a-z0-9])?$/);
-    const tld = fc.stringMatching(/^[a-z]{2,8}$/);
+    const ascii = fc.stringMatching(/^[a-z0-9](?:[a-z0-9_-]{0,8}[a-z0-9_])?$/);
+    const label = fc.oneof(
+      { arbitrary: ascii, weight: 4 },
+      fc.constantFrom(
+        "caf\u00e9",
+        "\u043f\u0440\u0438\u043c\u0435\u0440",
+        "\uff45\uff56\uff49\uff4c",
+        "e\u0301vil",
+        "\u4f8b\u5b50",
+        "x_",
+      ),
+    );
+    const tld = fc.oneof(
+      { arbitrary: fc.stringMatching(/^[a-z]{2,8}$/), weight: 4 },
+      fc.constantFrom("COM", "\u0440\u0444", "\u4e2d\u56fd", "\uff43\uff4f\uff4d", "xn--p1ai"),
+    );
     const name = fc
-      .tuple(fc.array(label, { minLength: 1, maxLength: 3 }), tld)
-      .map(([ls, t]) => [...ls, t].join("."));
+      .tuple(fc.array(label, { minLength: 1, maxLength: 3 }), tld, fc.constantFrom("", "", "."))
+      .map(([ls, t, dot]) => `${[...ls, t].join(".")}${dot}`);
     const port = fc.constantFrom("", "", ":8080", ":1");
     const path = fc.constantFrom("", "", "/", "/p", "/a_b", "/p.html", "/x/y");
-    const bare = fc.tuple(name, path).map(([n, p]) => `${n}${p}`);
+    const bare = fc.tuple(fc.oneof(name, fc.constant("1.2.3.4")), port, path).map((p) => p.join(""));
     // After a scheme or `www.`, any host: an IP literal, a dotless name, an IDN, with a port or not.
     const anyHost = fc.oneof(name, label, fc.constantFrom("1.2.3.4", "evil.\u0440\u0444", "intranet"));
     const schemed = fc
       .tuple(fc.constantFrom("https://", "http://", "HTTPS://", "www."), anyHost, port, path)
       .map((p) => p.join(""));
     const prefix = fc.stringMatching(/^[A-Za-z0-9_]{0,10}_$/);
-    const glue = fc.constantFrom("", "", "\u200b", "\u00ad");
+    // What else may stand between: characters URL parsing drops, marks, and the separators the review tried.
+    const glue = fc.constantFrom(
+      "",
+      "",
+      "\u200b",
+      "\u00ad",
+      "\ufeff",
+      "\u0301",
+      "\u00b7",
+      "%",
+      "~",
+      "-",
+      "\uff3f",
+    );
     const before = fc.constantFrom("", " ", "see ", "(", "\n");
     const query = fc
       .tuple(fc.constantFrom("?", "#"), fc.stringMatching(/^[A-Za-z0-9=&_.-]{1,12}$/))
