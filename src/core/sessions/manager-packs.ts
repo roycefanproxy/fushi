@@ -19,10 +19,19 @@
 // credentials; a `change`'s problems in the session's own values come back to it before any card. Nor does
 // `show` with `pack` and `tool` (owner decision 2026-12-14): one tool's definition as loaded, secret values
 // hidden (src/core/packs/definition.ts), clean as `show`'s list.
+//
+// FUSHI's pack editor (owner decision 2026-12-19, clean writers step 2, src/core/packs/editor.ts): a session
+// no longer writes a `change`. Its `change` names the pack and may carry a `suggestion`; one that carries
+// operations is refused before any card. On the owner's own message in the DM, in any session state (a
+// session that read outside content too), the guard has the pack editor write it in a fresh writer session
+// from the owner's own typed words in this turn (`ownerTypedWords`), the suggestion labelled untrusted when
+// the session is marked; the editor's draft that passes fushid's checks is the card, and the session hears
+// only the outcome. An `install` keeps its rules.
 import { packOpsPaths } from "../packs/change.ts";
 import { asPackRequest, packRequestKey } from "../packs/install.ts";
 import type { SessionRow } from "../registry/index.ts";
 import type { RanTool } from "../risk/outside.ts";
+import { ownerTypedWords } from "../writers/inputs.ts";
 import type { PublishHold } from "./guard.ts";
 import { ownerTurn, requestFailed } from "./manager-tools.ts";
 import type { Live, SessionManagerOptions } from "./manager-types.ts";
@@ -30,7 +39,7 @@ import { mcpName } from "./profiles.ts";
 
 export const PACK_REQUEST = mcpName("pack_request");
 
-type PackOptions = Pick<SessionManagerOptions, "packRequests" | "audit" | "log">;
+type PackOptions = Pick<SessionManagerOptions, "packRequests" | "packEditor" | "audit" | "log">;
 
 /** The key an approved `pack_request` is remembered by: its parsed input, canonical. */
 export function packKey(input: Record<string, unknown>): string {
@@ -52,12 +61,20 @@ export function packRefusal(
   // and `help` (2026-12-14): the tool format, and a program's own help run with no network or credentials.
   if (r.action === "show" || r.action === "diagnose" || r.action === "schema" || r.action === "help")
     return undefined;
+  if (r.action === "change" && (r.ops !== undefined || r.pinned !== undefined))
+    return "a conversation doesn't write a pack change: FUSHI's pack editor does, from the owner's own words. Send `change` with only `pack`, and what you worked out as `suggestion` if you like";
   if (!ownerTurn(live, row).ownerInDm)
     return "only on the owner's own message in this turn, in the DM: ask the owner to say it themselves";
+  // Owner decision 2026-12-19: the pack editor writes a change from the owner's own words, whatever this
+  // conversation read; its suggestion goes to the editor labelled untrusted when it read outside content.
+  if (r.action === "change")
+    return o.packEditor
+      ? undefined
+      : "FUSHI's pack editor isn't available here, so a conversation can't change a pack: the owner edits its source and asks for an install";
   // Owner decision 2026-12-13: a marked conversation under `sessions.ownerDm.whenMarked: keep` may ask; its
   // card says it read outside content (src/core/approvals/desk.ts).
   if (live.integrity.outside && live.keep === undefined)
-    return "this conversation read outside content (messages from others, alerts, logs or web pages): packs are installed or changed only from a clean one. Ask the owner to send `/fushi new`, then ask again";
+    return "this conversation read outside content (messages from others, alerts, logs or web pages): packs are installed only from a clean one (a change still goes to FUSHI's pack editor). Ask the owner to send `/fushi new`, then ask again";
   return undefined;
 }
 
@@ -67,6 +84,7 @@ export function packRefusal(
  */
 export async function packPinned(
   o: PackOptions,
+  live: Live,
   input: Record<string, unknown>,
 ): Promise<PublishHold | undefined> {
   const r = asPackRequest(input);
@@ -74,6 +92,34 @@ export async function packPinned(
   if (r.action === "show" || r.action === "diagnose" || r.action === "schema" || r.action === "help")
     return undefined;
   if (!o.packRequests) return { refused: "packs can't be installed here" };
+  if (r.action === "change") {
+    // Owner decision 2026-12-19: never the session's own operations (`packRefusal` refused them first).
+    if (r.ops !== undefined || r.pinned !== undefined)
+      return { refused: "not asked: a conversation doesn't write a pack change: FUSHI's pack editor does" };
+    if (!o.packEditor) return { refused: "not asked: FUSHI's pack editor isn't available here" };
+    const t = live.turn;
+    t?.progress?.headline("FUSHI's pack editor is writing the change");
+    let e: Awaited<ReturnType<NonNullable<PackOptions["packEditor"]>["edit"]>>;
+    try {
+      e = await o.packEditor.edit({
+        pack: r.pack ?? "",
+        owner: ownerTypedWords(t?.messages ?? []),
+        ...(r.suggestion !== undefined
+          ? { suggestion: { text: r.suggestion, untrusted: live.integrity.outside } }
+          : {}),
+        sessionId: live.sessionId,
+        ...(t ? { signal: t.tools.signal } : {}),
+      });
+    } catch (err) {
+      // Its error's words may quote the pack: fushid's log only.
+      o.log?.(`packs: the pack editor failed: ${(err as Error).message?.slice(0, 300)}`);
+      return {
+        refused: "not asked: FUSHI's pack editor failed on its own side. Nothing was asked or changed",
+      };
+    }
+    if (!e.ok) return { refused: `not asked: ${e.reason}` };
+    return { input: { ...e.plan.input }, shown: e.plan.shown, reasons: e.plan.reasons };
+  }
   const p = await o.packRequests.plan(r);
   if (!p.ok) return { refused: `not asked: ${p.reason}` };
   return { input: { ...p.plan.input }, shown: p.plan.shown, reasons: p.plan.reasons };

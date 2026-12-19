@@ -1265,6 +1265,10 @@ function dmWorld(o: { ownerDm?: Record<string, unknown> } = {}) {
         () => ref.router,
       ),
       packRequests,
+      // FUSHI's pack editor (owner decision 2026-12-19): it writes the owner's keychain fix, the planner's card.
+      packEditor: {
+        edit: async () => (await packRequests.plan({ action: "change", pack: "acme" })) as never,
+      },
     },
   });
   const router = new ChatRouter({
@@ -1683,7 +1687,8 @@ describe("taint budget (owner decision 2026-12-11): a clean start after /fushi n
     const B = await w.session(b.r, b.before);
     // As the 2026-12-10 sessions did: the history first, seconds into the turn.
     await B.q.tool("chat_history", {});
-    const ask = { action: "change", pack: "acme", ops: KEYCHAIN };
+    // The session names the pack; FUSHI's pack editor writes the change (owner decision 2026-12-19).
+    const ask = { action: "change", pack: "acme" };
     const held = B.q.pre(mcpName("pack_request"), ask, "p1");
     const pending = () => w.h.approvals.list({ status: "pending" }, undefined, 10).map((x) => x.item);
     await until(() => pending().length === 1);

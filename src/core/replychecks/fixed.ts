@@ -20,7 +20,7 @@ export const FIXED_LINES = {
    * diagnosed). It names no source, and `<tool>` is written as is, so it stays clean.
    */
   markNotice:
-    "This conversation read outside content. What still works here: your pack tools for metrics, alerts, company tools, code and docs, and reading your team's doc pages. What changed: no web, no shell network, no folder grants, no config, pack or skill changes, and nothing it writes goes to a group on its own. For a clean chat, send `/fushi new`; for a broken tool FUSHI diagnosed, `/fushi fix <tool>`.",
+    "This conversation read outside content. What still works here: your pack tools for metrics, alerts, company tools, code and docs, and reading your team's doc pages. What changed: no web, no shell network, no folder grants, no config or skill changes or pack installs, and nothing it writes goes to a group on its own; a pack change you ask for is written by FUSHI's pack editor, from your own words. For a clean chat, send `/fushi new`; for a broken tool FUSHI diagnosed, `/fushi fix <tool>`.",
   /**
    * The same line when the conversation keeps its capabilities once marked (owner decision 2026-12-13, the
    * owner's `sessions.ownerDm.whenMarked: keep`): what it keeps, then what still needs the owner (a post to a

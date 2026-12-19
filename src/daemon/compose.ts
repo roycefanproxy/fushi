@@ -78,6 +78,7 @@ import { HostAccess } from "../core/network/access.ts";
 import { floorNote } from "../core/network/hosts.ts";
 import { HostReachability } from "../core/network/reachability.ts";
 import { commitHeldPack, type PackGit, realPackGit } from "../core/packs/commit.ts";
+import { PackEditor } from "../core/packs/editor.ts";
 import {
   AlertPersons,
   BUNDLED_PACKS,
@@ -200,6 +201,7 @@ import {
   withGateNote,
 } from "../core/workspace/index.ts";
 import { Workspace } from "../core/workspace/workspace.ts";
+import type { WriterModel } from "../core/writers/model.ts";
 import { adapterNames, type Modules, neverPassedOf, pickAdapter } from "./adapters.ts";
 import { codingDmLine } from "./coding-lines.ts";
 import { type Console, chatDirectory, reportControls, wireConsole } from "./console.ts";
@@ -1473,6 +1475,11 @@ export interface RequestsParts {
    * source, which the session never gets. Without it, fushid's log only.
    */
   ownerNotice?: (text: string) => Promise<{ ok: boolean; reason?: string }>;
+  /**
+   * The clean writers' model (owner decision 2026-12-19): FUSHI's pack editor runs on it. Without it a
+   * session's pack change is refused.
+   */
+  writerModel?: WriterModel;
   log?: (message: string) => void;
   now?: () => Date;
 }
@@ -1491,6 +1498,7 @@ export interface RequestsParts {
 export function packAndConfigRequests(p: RequestsParts): {
   packRequests: PackRequests;
   configRequests: ConfigRequests;
+  packEditor: PackEditor;
 } {
   // The install records' key, derived once, on first use; a registry that can't be read now gives none
   // (records read as none, an install writes none) and is asked again next time.
@@ -1559,7 +1567,17 @@ export function packAndConfigRequests(p: RequestsParts): {
     restart: (r) => p.hooks.restart?.(r),
     ...(p.now ? { now: p.now } : {}),
   });
-  return { packRequests, configRequests };
+  // FUSHI's pack editor (owner decision 2026-12-19): a session's pack change, written by a fresh writer session
+  // from the owner's own words; its reason, when it writes none, to the owner as the planner's notices go.
+  const packEditor = new PackEditor({
+    requests: packRequests,
+    model: p.writerModel,
+    tellOwner: (r) => refusals.tell(r),
+    ...(p.audit ? { audit: p.audit } : {}),
+    ...(p.log ? { log: p.log } : {}),
+    ...(p.now ? { now: p.now } : {}),
+  });
+  return { packRequests, configRequests, packEditor };
 }
 
 function sessionsAndRouting(
@@ -1711,7 +1729,16 @@ function sessionsAndRouting(
   });
   // Packs and FUSHI's own config, through FUSHI (2026-12-03): `pack_request` and `config_request`, each
   // change held for the owner's tap (`packAndConfigRequests`).
-  const { packRequests, configRequests } = packAndConfigRequests({
+  // The clean writers (owner decision 2026-12-19): a throwaway run per job, no sessions row.
+  const writerModel = b.modules.runtime.writerModel?.({
+    secrets: () => lifecycle.secrets,
+    never: b.neverPassed,
+    configDir: paths.claudeConfigDir,
+    cwd: join(paths.personaDir, "writers"),
+    onStderr: (t) => log(`writer model: ${t.trim().slice(0, 300)}`),
+    log,
+  });
+  const { packRequests, configRequests, packEditor } = packAndConfigRequests({
     paths,
     config: () => personaLive.current(),
     packs: {
@@ -1761,6 +1788,8 @@ function sessionsAndRouting(
     hooks: configHooks,
     packGit: realPackGit({ secrets: () => lifecycle.secrets }),
     ownerNotice: (text) => ownerDm.send({ form: "text", text }),
+    // The clean writers (owner decision 2026-12-19): a throwaway run per job, no sessions row.
+    ...(writerModel ? { writerModel } : {}),
     log,
     ...(b.now ? { now: b.now } : {}),
   });
@@ -2446,6 +2475,7 @@ function sessionsAndRouting(
     skillRequests,
     configRequests,
     packRequests,
+    packEditor,
     groupAsks: desk,
     // T12: coding sessions' `draft_mr` and `update_mr`, close hook, card lines, live web hosts and the repo's
     // own settings.

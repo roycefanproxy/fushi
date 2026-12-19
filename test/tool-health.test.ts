@@ -790,7 +790,7 @@ describe("tool health: checks at load, upgrades, show and doctor", () => {
     const lines = w.health.lines();
     assert.match(
       lines[0] ?? "",
-      /^- doc_read: likely out of service since .* \(FUSHI setup\): its sandbox likely keeps it from the Keychain; if it is meant to use the Keychain, its pack needs keychain: true; if the owner wants that, `pack_request` `change` applies it on one card: \{"action":"change","pack":"acme","ops":\[\{"op":"set","tool":"doc_read","path":\["keychain"\],"value":true\}\]\}, or the owner sends `\/fushi fix doc_read`$/,
+      /^- doc_read: likely out of service since .* \(FUSHI setup\): its sandbox likely keeps it from the Keychain; if it is meant to use the Keychain, its pack needs keychain: true; if the owner wants that, FUSHI's pack editor applies it on one card \(`pack_request` `change` with pack acme, this fix as `suggestion`\): \[\{"op":"set","tool":"doc_read","path":\["keychain"\],"value":true\}\], or the owner sends `\/fushi fix doc_read`$/,
     );
     // Doctor's words stay as they were: the `change` is `show`'s, for an owner session.
     assert.doesNotMatch(w.health.report()[0]?.words ?? "", /pack_request/);

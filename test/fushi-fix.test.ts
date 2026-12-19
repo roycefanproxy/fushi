@@ -453,7 +453,8 @@ describe("/fushi fix: the card and the tap", () => {
   it("works with the DM's conversation marked: the command ignores the mark", async () => {
     const w = world();
     await keychainDiagnosis(w);
-    // A conversation in our DM that read outside content: it can't propose the change itself.
+    // A conversation in our DM that read outside content: it can't write the change itself (since 2026-12-19
+    // no conversation does: FUSHI's pack editor writes it from the owner's own words).
     createEpisode(w.db, { episodeId: "E-1", chatId: DM, label: "logs", origin: "message", at: CALLED });
     insertSession(w.db, {
       sessionId: "s1",
@@ -482,7 +483,7 @@ describe("/fushi fix: the card and the tap", () => {
         { sessionId: "s1", chatId: DM } as never,
         { action: "change", pack: "acme", ops },
       ) ?? "",
-      /read outside content.*`\/fushi new`/,
+      /a conversation doesn't write a pack change: FUSHI's pack editor does/,
     );
     // The owner's own command: the same card, no `/fushi new`.
     await w.owner("/fushi fix doc_read");
@@ -890,7 +891,7 @@ describe("/fushi fix: the list, and the mentions", () => {
     const show = w.health.lines();
     assert.match(
       show.find((l) => l.startsWith("- doc_read")) ?? "",
-      /applies it on one card: \{.*\}, or the owner sends `\/fushi fix doc_read`$/,
+      /applies it on one card \(`pack_request` `change` with pack acme, this fix as `suggestion`\): \[.*\], or the owner sends `\/fushi fix doc_read`$/,
     );
     // A host's fix: the session never sees the host, so no `change` here, only the owner's command.
     const web = show.find((l) => l.startsWith("- web_fetch")) ?? "";

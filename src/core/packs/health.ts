@@ -1631,7 +1631,8 @@ export class ToolHealth {
 
   /**
    * Each loaded tool's line for `pack_request show`, FUSHI's words only; for a setup problem whose fix its
-   * pack can declare, the exact `pack_request change` that applies it (owner decision 2026-12-11).
+   * pack can declare, the exact `pack_request change` that has FUSHI's pack editor apply it (owner decisions
+   * 2026-12-11, 2026-12-19: the fix as the request's suggestion).
    */
   lines(): string[] {
     return this.report().map((r) => `- ${r.tool}: ${r.words}${this.#changeLine(r)}`);
@@ -1650,7 +1651,7 @@ export class ToolHealth {
     const command = fix.ok ? `\`/fushi fix ${r.tool}\`` : undefined;
     if (ops.length === 0)
       return command ? `; the owner sees the exact fix and can apply it on one card with ${command}` : "";
-    return `; if the owner wants that, \`pack_request\` \`change\` applies it on one card: ${JSON.stringify({ action: "change", pack: r.pack, ops })}${command ? `, or the owner sends ${command}` : ""}`;
+    return `; if the owner wants that, FUSHI's pack editor applies it on one card (\`pack_request\` \`change\` with pack ${r.pack}, this fix as \`suggestion\`): ${JSON.stringify(ops)}${command ? `, or the owner sends ${command}` : ""}`;
   }
 
   /** Each loaded tool's health, for `daemon.status`, doctor and `show`. */

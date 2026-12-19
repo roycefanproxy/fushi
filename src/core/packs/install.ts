@@ -88,7 +88,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { parse } from "yaml";
+import { isMap, isScalar, parse, parseDocument } from "yaml";
 import { z } from "zod";
 import { redactor } from "../approvals/redact.ts";
 import type { AuditEntry } from "../audit/index.ts";
@@ -105,13 +105,15 @@ import {
   writeChangeRecord,
 } from "../config/trial.ts";
 import { unchangedSince, writeBackupBeside, writeFileAtomic } from "../config/write.ts";
+import { buildCall } from "../manifests/build.ts";
 import { manifestHash, taintHash } from "../manifests/hash.ts";
 import { type ProbeOptions, runProbe } from "../manifests/run.ts";
 import {
   envClasses,
+  envClassOf,
   isPackVersion,
   PACK_VERSION_MAX,
-  type ProgramSpec,
+  ProgramSpec,
   programBase,
   TOOL_NAME,
   type ToolSpec,
@@ -119,6 +121,7 @@ import {
 import type { RanTool } from "../risk/outside.ts";
 import { tilde as tildeOf } from "../util/paths.ts";
 import { fileStamp } from "../util/time.ts";
+import { SUGGESTION_MAX_CHARS } from "../writers/inputs.ts";
 import {
   addedToolProblem,
   changedToolProblem,
@@ -311,8 +314,17 @@ export interface PackRequestInput {
   tool?: string;
   /** For `help` (owner decision 2026-12-14): the subcommand words before `--help`, plain words only. */
   words?: string[];
-  /** For `change` (owner decision 2026-12-11): the operations on the pack's files (./change.ts). */
+  /**
+   * For `change` (owner decision 2026-12-11): the operations on the pack's files (./change.ts). Since the
+   * pack editor (owner decision 2026-12-19, ./editor.ts) they are its own, on the card the owner approved, or
+   * the owner's `/fushi fix`: a session's call that carries them is refused before any card.
+   */
   ops?: PackOp[];
+  /**
+   * For a session's `change` (owner decision 2026-12-19): what it worked out the owner wants, which FUSHI's
+   * pack editor reads as a suggestion, never as the owner's words.
+   */
+  suggestion?: string;
   /**
    * fushid's own, as the card showed them (ignored when sent): the files to install's hash and the installed
    * folder's; for `change`, also the source's before the edit.
@@ -329,10 +341,19 @@ export const HELP_WORDS_MAX = 6;
 export function asPackRequest(input: Record<string, unknown>): PackRequestInput | { refused: string } {
   if (
     Object.keys(input).some(
-      (k) => k !== "action" && k !== "pack" && k !== "pinned" && k !== "tool" && k !== "ops" && k !== "words",
+      (k) =>
+        k !== "action" &&
+        k !== "pack" &&
+        k !== "pinned" &&
+        k !== "tool" &&
+        k !== "ops" &&
+        k !== "words" &&
+        k !== "suggestion",
     )
   )
-    return { refused: "only `action`, `pack`, `ops`, `tool`, `words` and `pinned`" };
+    return { refused: "only `action`, `pack`, `suggestion`, `ops`, `tool`, `words` and `pinned`" };
+  if (input.suggestion !== undefined && input.action !== "change")
+    return { refused: "`suggestion` is for `change`" };
   if (input.words !== undefined && input.action !== "help") return { refused: "`words` is for `help`" };
   if (input.action === "schema") {
     if (input.pack !== undefined || input.tool !== undefined || input.ops !== undefined)
@@ -396,9 +417,19 @@ export function asPackRequest(input: Record<string, unknown>): PackRequestInput 
     if (input.ops !== undefined) return { refused: "`ops` is for `change`" };
     return { action: "install", pack: input.pack, ...(pinned ? { pinned } : {}) };
   }
+  const sug = input.suggestion;
+  if (
+    sug !== undefined &&
+    (typeof sug !== "string" || sug.trim() === "" || sug.length > SUGGESTION_MAX_CHARS)
+  )
+    return { refused: `\`suggestion\` is text, at most ${SUGGESTION_MAX_CHARS} characters` };
+  const suggestion = typeof sug === "string" ? { suggestion: sug } : {};
+  // A request for the pack editor (owner decision 2026-12-19): the pack, and the session's suggestion.
+  if (input.ops === undefined)
+    return { action: "change", pack: input.pack, ...suggestion, ...(pinned ? { pinned } : {}) };
   const ops = readPackOps(input.ops);
   if ("refused" in ops) return ops;
-  return { action: "change", pack: input.pack, ops, ...(pinned ? { pinned } : {}) };
+  return { action: "change", pack: input.pack, ops, ...suggestion, ...(pinned ? { pinned } : {}) };
 }
 
 /** The key an approved request is remembered by: its parsed input, canonical. */
@@ -654,6 +685,35 @@ type Refusal = {
  */
 export interface ForOwner {
   owner?: boolean;
+  /**
+   * The pack editor's own check of its draft (owner decision 2026-12-19, clean writers step 2, ./editor.ts):
+   * a refusal's detail goes back to the editor, hidden as a tool's definition hides text, never to the owner;
+   * and the card says the editor wrote the change, from what.
+   */
+  editor?: EditorMark;
+}
+
+/** A change the pack editor wrote: what its card says of where it came from, and what the editor never reads. */
+export interface EditorMark {
+  /** The chat session passed the editor a suggestion. */
+  suggested: boolean;
+  /** That session had read outside content: the card says the change is based on an untrusted suggestion. */
+  untrusted: boolean;
+  /** Values the editor never reads (FUSHI's secrets, the pack's hidden settings): hidden in what it hears. */
+  hidden: readonly string[];
+}
+
+/** Where the pack editor reads the tool format: its prompt (./editor.ts). */
+export const EDITOR_FORMAT_HELP =
+  "The tool format and the operations are in your prompt; the pack's own files, with `read_pack`.";
+
+/** The first lines of a card for a change the pack editor wrote (owner decision 2026-12-19). */
+export const EDITOR_UNTRUSTED_LINE =
+  "⚠ Based on FUSHI's suggestion from a session that read outside content. FUSHI's pack editor, a fresh session, wrote this change from your own words in that conversation and took the suggestion as data only, but the suggestion may have been steered: check every line.";
+export function editorLine(e: Pick<EditorMark, "suggested" | "untrusted">): string {
+  return e.suggested
+    ? `Written by FUSHI's pack editor, a fresh session that read only your own words in the conversation, ${e.untrusted ? "that suggestion" : "FUSHI's suggestion"}, the pack's files and the tool format.`
+    : "Written by FUSHI's pack editor, a fresh session that read only your own words in the conversation, the pack's files and the tool format.";
 }
 
 /**
@@ -884,7 +944,7 @@ export class PackRequests {
     if (changeable.length > 0)
       out.push(
         "",
-        "Tools `change` can edit (each in a pack whose source is a folder; its program and the fixed words its command starts with, the identity it acts as, and the fields it declares as installed, no values). To fix a pack (a tool's declaration such as `keychain`, its policy.yaml or pack.yaml), propose `change` with typed operations, naming a tool by its name: fushid edits the source folder only on the owner's tap of its card, bumps the version and installs it. To change a tool's values (its command, a fixed text in it, its arguments), read its definition first (`show` with `pack` and `tool`: every field as installed, secret values hidden), then set them. To add a tool the owner asked for, `add_tool` names one marked as a possible `like`, in the same pack (`remove_tool` takes one away): read the tool format first (`schema`), and the program's own help (`help` with the `like` tool and its subcommand words), never asking the owner for a command. Never edit a pack's files or tell the owner to edit them by hand:",
+        "Tools `change` can edit (each in a pack whose source is a folder; its program and the fixed words its command starts with, the identity it acts as, and the fields it declares as installed, no values). To fix or change a pack (a tool's declaration such as `keychain`, its policy.yaml, pack.yaml or a knowledge doc, a tool added or removed), send `change` with the pack: FUSHI's pack editor writes it from the owner's own words, fushid edits the source folder only on the owner's tap of its card, bumps the version and installs it. What you worked out goes in `suggestion`: a tool's definition (`show` with `pack` and `tool`: every field as installed, secret values hidden), a tool marked as a possible `like` for a new one, and a program's own help (`help` with a tool and its subcommand words) help you suggest it, never asking the owner for a command. Never edit a pack's files or tell the owner to edit them by hand:",
         ...changeable.slice(0, SHOW_MAX_TOOLS),
         ...(changeable.length > SHOW_MAX_TOOLS
           ? [`- … and ${changeable.length - SHOW_MAX_TOOLS} more, not listed.`]
@@ -958,7 +1018,7 @@ export class PackRequests {
       origin = `installed from its registered source, ${sourceWhere(source)}`;
       editable =
         "dir" in source
-          ? "To change it, propose `change` naming the tool, with `set` on the key paths shown here (a list or an argument is set whole: copy it from here and change only what the owner asked), or `add`/`drop` for one item of a list; never ask the owner to paste it."
+          ? "To change it, send `change` with its pack: FUSHI's pack editor writes the change from the owner's own words; put the exact edit you worked out from this definition in `suggestion`. Never ask the owner to paste it."
           : "`change` doesn't edit it: its source is a skills source, pinned by the lock (a change goes upstream).";
     }
     const program = t.command[0] ?? "";
@@ -1270,6 +1330,101 @@ export class PackRequests {
    * refusal's detail is told to the owner first, so the session hears whether they have it.
    */
   async plan(i: PackRequestInput, o: ForOwner = {}): Promise<{ ok: true; plan: PackPlan } | Refusal> {
+    return this.#plan(i, o);
+  }
+
+  /**
+   * The pack editor's view of a pack's folder source (owner decision 2026-12-19, clean writers step 2,
+   * ./editor.ts), before its writer starts: refused as a change is (a bundled pack, no registered folder
+   * source, one that doesn't hold the pack now, a change on trial), a refusal's detail to the owner as for a
+   * session's change. Each file of the source, its text hidden as a tool's definition hides text
+   * (`hideText`: FUSHI's secrets, anything that looks like a credential), and pack.yaml's environment values no
+   * session reads (`secret` or unclassified, in the source or the installed version) written `<hidden>`
+   * whole; a file that isn't UTF-8 text by its size only. `hidden`: those values, for what the editor hears
+   * later (`tryChange`).
+   */
+  async editorSource(pack: string): Promise<
+    | {
+        ok: true;
+        files: EditorFile[];
+        hidden: string[];
+        version: string | undefined;
+        /** The installed pack's tools that can be an `add_tool`'s `like`. */
+        likes: string[];
+      }
+    | { ok: false; reason: string }
+  > {
+    const blocked = this.#o.blocked?.();
+    if (blocked) return { ok: false, reason: blocked };
+    const r = this.#readSource(pack, true);
+    if (!r.ok) return { ok: false, reason: (await this.#refuse(pack, r, {}, "change")).reason };
+    const installed = this.#o.live().packs.find((x) => x.name === pack);
+    const packYaml = r.files.get("pack.yaml");
+    const hidden = [
+      ...(this.#o.secrets?.() ?? []),
+      ...hiddenEnvValues(installed?.programs ?? {}),
+      ...sourceHiddenEnv(packYaml),
+    ];
+    const files = [...r.files]
+      .sort(([a], [b]) => editorRank(a) - editorRank(b) || a.localeCompare(b))
+      .map(([path, buf]): EditorFile => {
+        const text = buf.toString("utf8");
+        if (!Buffer.from(text, "utf8").equals(buf) || text.includes("\u0000"))
+          return { path: visibleName(path), bytes: buf.length };
+        const shown = path === "pack.yaml" ? hidePackYamlEnv(text) : text;
+        return { path: visibleName(path), bytes: buf.length, text: hideText(shown, hidden) };
+      });
+    const v = (() => {
+      try {
+        return (parse(packYaml?.toString("utf8") ?? "") as { version?: unknown } | null)?.version;
+      } catch {
+        return undefined;
+      }
+    })();
+    const likes = installed
+      ? installed.tools.filter((t) => this.#likeOk(t, installed)).map((t) => t.name)
+      : [];
+    return { ok: true, files, hidden, version: typeof v === "string" ? v : undefined, likes };
+  }
+
+  /**
+   * The pack editor's check of its draft (owner decision 2026-12-19): planned exactly as a session's `change`
+   * is (the draft's own values, the edit, the loader in the live load, the rules for a tool a session writes,
+   * the pack's self-check, the card and its limits), with every problem's detail back to the editor, hidden,
+   * and nothing to the owner. Passed: the plan, whose card says the editor wrote it, and the card's text as the
+   * editor may read it. `samples`: calls of the version's tools fushid builds, never runs (`buildCall`), so
+   * the editor sees the argv a call would run, or why it is refused.
+   */
+  async tryChange(
+    pack: string,
+    ops: readonly PackOp[],
+    editor: EditorMark,
+    samples: ReadonlyArray<{ tool: string; args: Record<string, unknown> }> = [],
+  ): Promise<{ ok: true; plan: PackPlan; text: string } | { ok: false; reason: string }> {
+    const built: string[] = [];
+    const r = await this.#plan({ action: "change", pack, ops: [...ops] }, { editor }, (q) => {
+      for (const x of samples) built.push(sampleLine(q.next.tools, x, this.#now(), editor.hidden));
+    });
+    const tail =
+      built.length > 0
+        ? `\n\nThe sample calls, built as FUSHI would run them (never run):\n${built.join("\n")}`
+        : "";
+    if (!r.ok) return { ok: false, reason: `${r.reason}${tail}` };
+    const card = hideText(r.plan.shown.detail, editor.hidden);
+    const fence = fenceFor(card);
+    return {
+      ok: true,
+      plan: r.plan,
+      text: `It passes FUSHI's checks (the operations, the loader, the rules for a tool a session writes, the pack's self-check if it has one, and the card's limits). The owner's card would read:\n${fence}\n${card}\n${fence}${tail}`,
+    };
+  }
+
+  /** `plan`, with `inspect` shown the planned version (its load) before its scratch copy goes. */
+  async #plan(
+    i: PackRequestInput,
+    o: ForOwner,
+    inspect?: (q: Planned) => void,
+  ): Promise<{ ok: true; plan: PackPlan } | Refusal> {
     if ((i.action !== "install" && i.action !== "change") || !i.pack)
       return { ok: false, reason: "`show` asks nothing" };
     const blocked = this.#o.blocked?.();
@@ -1279,13 +1434,18 @@ export class PackRequests {
     // owner (./draft.ts).
     if (i.action === "change") {
       const draft = this.#draft(i.pack, i.ops ?? []);
-      if (draft.length > 0) return { ok: false, reason: draftRefusal(draft) };
+      if (draft.length > 0)
+        return {
+          ok: false,
+          reason: o.editor ? draftRefusal(draft, EDITOR_FORMAT_HELP) : draftRefusal(draft),
+        };
     }
     const p = this.#read(i.pack, i.action === "change" ? (i.ops ?? []) : undefined);
     if (!p.ok) return this.#refuse(i.pack, p, o, i.action);
     let c: { ok: true; plan: PackPlan } | Refusal;
     try {
       const q = p.planned;
+      inspect?.(q);
       // The pack's own self-check on this version, before any card (owner decision 2026-12-18).
       const checked = await this.#selfCheck(q, i.action);
       if (!checked.ok) c = checked;
@@ -1295,7 +1455,7 @@ export class PackRequests {
           q.repo && this.#o.git
             ? await commitPreview(this.#o.git, q.from, q.repo, commitPaths(q))
             : undefined;
-        c = this.#card(q, preview, checked.passed);
+        c = this.#card(q, preview, checked.passed, o.editor);
       }
     } finally {
       p.cleanup();
@@ -1475,6 +1635,19 @@ export class PackRequests {
     o: ForOwner = {},
     action: "install" | "change" = "install",
   ): Promise<Refusal> {
+    // The pack editor's own check (owner decision 2026-12-19): the detail is about the pack's files, which it
+    // reads, so it goes back to it, hidden as they are; the owner gets no notice for a draft.
+    if (o.editor) {
+      const hide = (t: string) => hideText(t, o.editor?.hidden ?? []);
+      // A failed self-check: what it printed, as a session reads it (`output`, hidden already); else the detail.
+      return {
+        ...r,
+        reason:
+          r.output !== undefined
+            ? `${r.reason}\n\n${r.output}`
+            : `${r.reason}${r.detail !== undefined ? ` (details: ${hide(r.detail)})` : ""}`,
+      };
+    }
     if (r.detail === undefined) return r;
     // The owner's own command (`/fushi fix`): its answer goes to the owner alone, so the detail goes with it.
     if (o.owner) return { ...r, reason: `${r.reason} (details: ${r.detail})` };
@@ -1757,6 +1930,46 @@ export class PackRequests {
     name: string,
     ops?: readonly PackOp[],
   ): { ok: true; planned: Planned; cleanup: () => void } | Refusal {
+    const read = this.#readSource(name, ops !== undefined);
+    if (!read.ok) return read;
+    const { source, from, commit, seen } = read;
+    let files = read.files;
+    // A change: the operations made in memory, the version bumped; the source as read is what it pins.
+    let change: PlannedChange | undefined;
+    /** The source's files as read, before a change's operations. */
+    const original = files;
+    if (ops) {
+      const e = editPack(files, ops);
+      if (!e.ok) return { ok: false, reason: e.reason, ...(e.detail ? { detail: e.detail } : {}) };
+      change = {
+        ops: [...ops],
+        source: filesHash(files),
+        edits: e.edits,
+        version: e.version,
+        fieldTools: e.fieldTools,
+      };
+      files = e.files;
+    }
+    return this.#loaded(name, source, from, commit, files, original, seen, change);
+  }
+
+  /**
+   * The registered source's files, read as the loader reads a pack: a change's (`change`) only from a folder
+   * source that holds a pack of that name now. Each file's mode as the read found it (`seen`).
+   */
+  #readSource(
+    name: string,
+    change: boolean,
+  ):
+    | {
+        ok: true;
+        source: PackSource;
+        from: string;
+        commit: string | undefined;
+        files: Map<string, Buffer>;
+        seen: Map<string, number>;
+      }
+    | Refusal {
     if (BUNDLED_PACKS.has(name))
       return { ok: false, reason: `pack ${name} is bundled with FUSHI: an upgrade brings it` };
     const c = this.#o.config();
@@ -1766,7 +1979,7 @@ export class PackRequests {
         ok: false,
         reason: `pack ${name} has no source: config.yaml's \`packSources.${name}\` registers one (a \`config_request\`, on the owner's tap)`,
       };
-    if (ops) {
+    if (change) {
       // A change edits a folder the owner keeps: never a skills source's snapshot, which FUSHI pinned.
       if (!("dir" in source))
         return {
@@ -1837,22 +2050,20 @@ export class PackRequests {
         detail: `the source doesn't read as a pack: ${errorText(err)}`,
       };
     }
-    // A change: the operations made in memory, the version bumped; the source as read is what it pins.
-    let change: PlannedChange | undefined;
-    /** The source's files as read, before a change's operations. */
-    const original = files;
-    if (ops) {
-      const e = editPack(files, ops);
-      if (!e.ok) return { ok: false, reason: e.reason, ...(e.detail ? { detail: e.detail } : {}) };
-      change = {
-        ops: [...ops],
-        source: filesHash(files),
-        edits: e.edits,
-        version: e.version,
-        fieldTools: e.fieldTools,
-      };
-      files = e.files;
-    }
+    return { ok: true, source, from, commit, files, seen };
+  }
+
+  /** The source's files (a change's made), checked and loaded against what is installed. */
+  #loaded(
+    name: string,
+    source: PackSource,
+    from: string,
+    commit: string | undefined,
+    files: Map<string, Buffer>,
+    original: ReadonlyMap<string, Buffer>,
+    seen: ReadonlyMap<string, number>,
+    change: PlannedChange | undefined,
+  ): { ok: true; planned: Planned; cleanup: () => void } | Refusal {
     // A folder in a git checkout: the update is committed there once its trial holds (2026-12-12).
     const repo = "dir" in source ? gitCheckoutOf(from) : undefined;
     // Text a card shows as it is: no file name, skill file, knowledge doc or policy.yaml holds a character
@@ -2053,7 +2264,12 @@ export class PackRequests {
     }
   }
 
-  #card(p: Planned, preview?: CommitPreview, selfChecked?: string): { ok: true; plan: PackPlan } | Refusal {
+  #card(
+    p: Planned,
+    preview?: CommitPreview,
+    selfChecked?: string,
+    editor?: EditorMark,
+  ): { ok: true; plan: PackPlan } | Refusal {
     const c = this.#o.config();
     const taint = c.sessions.taint?.tools ?? {};
     const prevTools = new Map((p.prev?.tools ?? []).map((t) => [t.name, t]));
@@ -2299,6 +2515,10 @@ export class PackRequests {
       ];
       const hiddenPaths = new Set(hidden.map((r) => r.path));
       const lines = [
+        // The pack editor's change (owner decision 2026-12-19): where it came from, first.
+        ...(editor
+          ? [...(editor.untrusted ? wrap(EDITOR_UNTRUSTED_LINE) : []), ...wrap(editorLine(editor))]
+          : []),
         ...authoredBlock,
         ...head,
         summary,
@@ -2437,7 +2657,7 @@ export class PackRequests {
             kind: "pack_request",
             title:
               adding && addedTool
-                ? `Add tool ${adding.tool} to pack ${p.name}? A session wrote it; it acts as ${identityFlags(addedTool.command).join(" ") || "its program's default identity"}`
+                ? `Add tool ${adding.tool} to pack ${p.name}? ${editor ? "FUSHI's pack editor" : "A session"} wrote it; it acts as ${identityFlags(addedTool.command).join(" ") || "its program's default identity"}`
                 : `Change pack ${p.name}?${warned}`,
             // Key paths and versions only: the guard's audit keeps it.
             summary: visible(changeSummary as string).slice(0, 300),
@@ -3112,6 +3332,89 @@ function hiddenEnvValues(programs: Readonly<Record<string, ProgramSpec>>): strin
     const classes = envClasses(spec);
     return Object.entries(spec.env ?? {}).flatMap(([n, v]) => (classes[n] === "secret" ? [v] : []));
   });
+}
+
+/** One of the source's files as the pack editor reads it: its text hidden, or only its size. */
+export interface EditorFile {
+  path: string;
+  bytes: number;
+  text?: string;
+}
+
+/** The order the pack editor reads a pack's files in: pack.yaml, the tools.yaml files, policy.yaml, the rest. */
+function editorRank(path: string): number {
+  if (path === "pack.yaml") return 0;
+  if (path === "tools.yaml" || /^skills\/[^/]+\/tools\.yaml$/.test(path)) return 1;
+  if (path === "policy.yaml") return 2;
+  if (path.startsWith("knowledge/")) return 4;
+  return 3;
+}
+
+/** Whether pack.yaml's environment value `name` of `program` is one no session reads, by its raw spec. */
+function hiddenByClass(spec: unknown, name: string): boolean {
+  const p = ProgramSpec.safeParse(spec);
+  return !p.success || envClassOf(p.data, name) === "secret";
+}
+
+/** A source pack.yaml's environment values no session reads (`secret`, unclassified, or a program it can't read). */
+function sourceHiddenEnv(packYaml: Buffer | undefined): string[] {
+  let raw: unknown;
+  try {
+    raw = parse(packYaml?.toString("utf8") ?? "");
+  } catch {
+    return [];
+  }
+  const programs = (raw as { programs?: unknown } | null)?.programs;
+  if (typeof programs !== "object" || programs === null) return [];
+  return Object.values(programs as Record<string, unknown>).flatMap((spec) => {
+    const env = (spec as { env?: unknown } | null)?.env;
+    if (typeof env !== "object" || env === null) return [];
+    return Object.entries(env as Record<string, unknown>).flatMap(([n, v]) =>
+      typeof v === "string" && hiddenByClass(spec, n) ? [v] : [],
+    );
+  });
+}
+
+/**
+ * pack.yaml's text with each environment value no session reads written `<hidden>` in place, whatever its
+ * form (a block scalar too): the rest byte for byte. A pack.yaml that doesn't parse comes back as it is (the
+ * caller's `hideText` still hides the values it knows).
+ */
+function hidePackYamlEnv(text: string): string {
+  const doc = parseDocument(text);
+  if (doc.errors.length > 0 || !isMap(doc.contents)) return text;
+  const programs = doc.get("programs", true);
+  if (!isMap(programs)) return text;
+  const spans: Array<[number, number]> = [];
+  for (const pair of programs.items) {
+    const spec = pair.value;
+    if (!isMap(spec)) continue;
+    const env = spec.get("env", true);
+    if (!isMap(env)) continue;
+    const raw = spec.toJSON();
+    for (const e of env.items) {
+      const name = isScalar(e.key) ? String(e.key.value) : undefined;
+      if (name === undefined || !isScalar(e.value) || !e.value.range) continue;
+      if (hiddenByClass(raw, name)) spans.push([e.value.range[0], e.value.range[1]]);
+    }
+  }
+  let out = text;
+  for (const [a, b] of spans.sort((x, y) => y[0] - x[0])) out = `${out.slice(0, a)}${HIDDEN}${out.slice(b)}`;
+  return out;
+}
+
+/** A sample call of a version's tool, built as fushid would run it (`buildCall`, never run), for the editor. */
+function sampleLine(
+  tools: readonly ToolSpec[],
+  x: { tool: string; args: Record<string, unknown> },
+  now: Date,
+  hidden: readonly string[],
+): string {
+  const t = tools.find((y) => y.name === x.tool);
+  if (!t) return `- ${x.tool}: the pack has no such tool with this change`;
+  const b = buildCall(t, x.args, { repos: { repos: [] }, now });
+  if (!b.ok) return `- ${x.tool}: refused: ${hideText(b.reason, hidden)}`;
+  return `- ${x.tool} ${hideText(JSON.stringify(x.args), hidden)} runs ${hideText(JSON.stringify(b.argv), hidden)}`;
 }
 
 /** A value from a pack inline on the card, as code: no backtick of its own can end it. */

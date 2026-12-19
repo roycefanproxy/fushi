@@ -28,6 +28,7 @@ import { draftProblems } from "../src/core/packs/draft.ts";
 import {
   asPackRequest,
   DETAIL_TO_OWNER,
+  EDITOR_FORMAT_HELP,
   FROM_THE_CHANGE,
   type HelpRunner,
   helpRunner,
@@ -47,6 +48,10 @@ import { packPinned, packRequest } from "../src/core/sessions/manager-packs.ts";
 import type { Live } from "../src/core/sessions/manager-types.ts";
 import { ADD_TOOL_RULE, OWNER_RULES, OWNER_RULES_KEPT } from "../src/core/sessions/prompt.ts";
 import { acmeFiles, change, packRequestsWorld } from "./support/packs.ts";
+
+/** The pack editor's check (owner decision 2026-12-19): no suggestion, nothing more to hide. */
+const EDITOR = { suggested: false, untrusted: false, hidden: [] };
+
 import { passSandbox } from "./support/runner-sandbox.ts";
 import { NO_LOOPBACK, NO_REAL_SANDBOX } from "./support/sandbox.ts";
 import { dm, harness, started } from "./support/sessions-world.ts";
@@ -196,19 +201,18 @@ describe("a session's own draft: its problems go back to it, never to the owner"
     assert.deepEqual(w.told, [], "no owner notice");
     assert.equal(read(w.sourceDir, "tools.yaml"), src, "the source is untouched");
     assert.equal(read(join(w.packsDir, "acme"), "tools.yaml"), installed, "the install is untouched");
-    // As the guard asks: the session hears every problem, after "not asked".
-    const o = { audit: { write: () => {} }, log: () => {}, packRequests: w.requests } as never;
-    const pin = await packPinned(o, { action: "change", pack: "acme", ops: [LIVE_DRAFT] });
-    assert.ok(pin && "refused" in pin);
-    assert.match(pin.refused, /^not asked: your draft has 4 problems/);
-    assert.ok(pin.refused.includes(`${at}args.title: unknown key "maxLength" (did you mean maxLen?)`));
+    // As the pack editor checks its draft (owner decision 2026-12-19): every problem, and where its format is.
+    const pin = await w.requests.tryChange("acme", change([LIVE_DRAFT]).ops ?? [], EDITOR);
+    assert.ok(!pin.ok);
+    assert.match(pin.reason, /^your draft has 4 problems/);
+    assert.ok(pin.reason.includes(`${at}args.title: unknown key "maxLength" (did you mean maxLen?)`));
+    assert.ok(pin.reason.endsWith(EDITOR_FORMAT_HELP));
     assert.deepEqual(w.told, []);
   });
 
   it("a corrected draft then plans to a card; several tries in one turn are never held back", async () => {
     const w = world();
-    const o = { audit: { write: () => {} }, log: () => {}, packRequests: w.requests } as never;
-    const ask = (op: unknown) => ({ action: "change", pack: "acme", ops: [op] });
+    const ask = (op: unknown) => change([op]).ops ?? [];
     // Three drafts with problems in a row, then the fixed one: each answered, none rate-limited.
     const half = {
       ...FIXED_DRAFT,
@@ -218,14 +222,14 @@ describe("a session's own draft: its problems go back to it, never to the owner"
       },
     };
     for (const bad of [LIVE_DRAFT, half, LIVE_DRAFT]) {
-      const pin = await packPinned(o, ask(bad));
-      assert.ok(pin && "refused" in pin && /your draft has/.test(pin.refused));
+      const pin = await w.requests.tryChange("acme", ask(bad), EDITOR);
+      assert.ok(!pin.ok && /your draft has/.test(pin.reason));
     }
-    const pin = await packPinned(o, ask(FIXED_DRAFT));
-    assert.ok(pin && !("refused" in pin), JSON.stringify(pin));
+    const pin = await w.requests.tryChange("acme", ask(FIXED_DRAFT), EDITOR);
+    assert.ok(pin.ok, JSON.stringify(pin));
     assert.equal(
-      pin.shown.title,
-      "Add tool doc_create to pack acme? A session wrote it; it acts as --as=user",
+      pin.plan.shown.title,
+      "Add tool doc_create to pack acme? FUSHI's pack editor wrote it; it acts as --as=user",
     );
     assert.deepEqual(w.told, []);
   });
@@ -403,7 +407,7 @@ describe("the tool format (`schema`), made from the schema", () => {
     const r = await packRequest(o, live, { action: "schema" });
     assert.ok(r.ok);
     assert.equal(r.text, toolFormatText());
-    assert.equal(await packPinned(o, { action: "schema" }), undefined, "no card");
+    assert.equal(await packPinned(o, live, { action: "schema" }), undefined, "no card");
   });
 });
 
@@ -420,7 +424,10 @@ describe("`show` names each tool's program; `help` runs its help with no network
       /- `note_read` \(pack acme\): runs `docs-cli notes \+read`, acting as `--as=bot`; fields .*can be a `like`/,
     );
     assert.match(text, /- `py_version` \(pack acme\): runs `python3`; fields /);
-    assert.match(text, /read the tool format first \(`schema`\), and the program's own help \(`help`/);
+    assert.match(
+      text,
+      /and a program's own help \(`help` with a tool and its subcommand words\) help you suggest it/,
+    );
   });
 
   it("help: the like tool's program, the plain words and --help, no variable by name; FUSHI's words around it", async () => {
@@ -504,7 +511,7 @@ describe("`show` names each tool's program; `help` runs its help with no network
       packRequests: w.requests,
     } as never;
     const live = { sessionId: "s1", integrity: { outside: false, sources: [] } } as unknown as Live;
-    assert.equal(await packPinned(o, { action: "help", tool: "wiki_edit" }), undefined, "no card");
+    assert.equal(await packPinned(o, live, { action: "help", tool: "wiki_edit" }), undefined, "no card");
     const r = await packRequest(o, live, { action: "help", tool: "wiki_edit", words: ["wiki"] });
     assert.ok(r.ok);
     assert.match(
@@ -668,14 +675,15 @@ describe("`show` names each tool's program; `help` runs its help with no network
   });
 });
 
-describe("the owner prompt: read the format and the program's help, never ask the owner for a command", () => {
+describe("the owner prompt: the pack editor writes a tool, never ask the owner for a command", () => {
   it("both owner rule sets carry the line", () => {
+    // Owner decision 2026-12-19: FUSHI's pack editor writes the tool; the session suggests its command.
     assert.match(
       ADD_TOOL_RULE,
-      /^Before proposing a tool, read the tool format \(`pack_request` `schema`\) and the `like` tool's program's own help \(`pack_request` `help`/,
+      /^When the owner asks for a tool a pack lacks, ask FUSHI's pack editor \(`change` with that pack\); to suggest its command, read a program's own help first \(`pack_request` `help`/,
     );
-    assert.match(ADD_TOOL_RULE, /never ask the owner for a CLI command/);
-    assert.match(ADD_TOOL_RULE, /fix each one and send it again/);
+    assert.match(ADD_TOOL_RULE, /put the command in `suggestion`/);
+    assert.match(ADD_TOOL_RULE, /Never ask the owner for a CLI command/);
     assert.ok(OWNER_RULES.includes(ADD_TOOL_RULE));
     assert.ok(OWNER_RULES_KEPT.includes(ADD_TOOL_RULE));
   });

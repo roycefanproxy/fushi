@@ -56,9 +56,11 @@ export function draftProblems(ops: readonly PackOp[], ctx: DraftContext): string
     const copied =
       o.op === "add_tool"
         ? copiedPlaces(o.value)
-        : isFieldOp(o) && o.op !== "unset"
-          ? copiedPlaces(o.value, o.path)
-          : [];
+        : o.op === "edit_doc"
+          ? copiedPlaces(o.value, ["value"])
+          : isFieldOp(o) && o.op !== "unset"
+            ? copiedPlaces(o.value, o.path)
+            : [];
     const lines = [
       ...copied.map((c) =>
         c.what === "hidden"
@@ -76,15 +78,22 @@ export function draftProblems(ops: readonly PackOp[], ctx: DraftContext): string
   return out;
 }
 
-/** What the session hears of its draft's problems: each one, then how to read the format. */
-export function draftRefusal(problems: readonly string[]): string {
+/** Where a chat session reads the tool format and a program's options. */
+export const DRAFT_FORMAT_HELP =
+  "The tool format, every argument type and its keys: `pack_request` with action `schema`; a program's own options: `help`.";
+
+/**
+ * What the session hears of its draft's problems: each one, then how to read the format (`help`: the pack
+ * editor's own words, where its format is in its prompt).
+ */
+export function draftRefusal(problems: readonly string[], help: string = DRAFT_FORMAT_HELP): string {
   const shown = problems.slice(0, DRAFT_PROBLEMS_MAX);
   const more = problems.length - shown.length;
   return [
     `your draft has ${problems.length === 1 ? "a problem" : `${problems.length} problems`} in its own values (nothing was asked, written or sent to the owner: fix ${problems.length === 1 ? "it" : "them"} and send the change again, in this turn if you like):`,
     ...shown.map((p) => `- ${p}`),
     ...(more > 0 ? [`- … and ${more} more`] : []),
-    "The tool format, every argument type and its keys: `pack_request` with action `schema`; a program's own options: `help`.",
+    help,
   ].join("\n");
 }
 
