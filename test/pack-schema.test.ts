@@ -101,8 +101,18 @@ describe("pack.yaml schemaVersion", () => {
     );
     const old: Parameters<typeof parseToolsYaml>[1] = [];
     const roles = (text: string, o?: typeof old) => parseToolsYaml(text, o).tools.map((t) => t.role);
-    assert.deepEqual(roles(CODEHOST_TOOLS), ["change_open_draft", "change_update", "change_status", undefined]);
-    assert.deepEqual(roles(oldNames, old), ["change_open_draft", "change_update", "change_status", undefined]);
+    assert.deepEqual(roles(CODEHOST_TOOLS), [
+      "change_open_draft",
+      "change_update",
+      "change_status",
+      undefined,
+    ]);
+    assert.deepEqual(roles(oldNames, old), [
+      "change_open_draft",
+      "change_update",
+      "change_status",
+      undefined,
+    ]);
     assert.deepEqual(old, [
       { tool: "mr_open", old: "mr_open_draft", now: "change_open_draft" },
       { tool: "mr_state", old: "mr_status", now: "change_status" },
