@@ -27,10 +27,23 @@ import type { PostRequest } from "../replychecks/fields.ts";
 import type { ReplyOutcome, ReplyRequest } from "../replychecks/path.ts";
 import type { SessionReads } from "../replychecks/reads.ts";
 import { CLEAN } from "../risk/outside.ts";
-import type { TrustedPlaces } from "../risk/trust.ts";
+import { pathTrust, type TrustedPlaces } from "../risk/trust.ts";
 import type { StickerUpdateInput } from "../stickers/update.ts";
-import { type CheckEntry, executeRepoCheck, platformCheckRunner } from "../workspace/checks.ts";
-import { commitWorktree, repoStatusWorktree } from "../workspace/repo-tools.ts";
+import {
+  type CheckEntry,
+  executeRepoCheck,
+  isForbiddenWorktreeSegment,
+  platformCheckRunner,
+} from "../workspace/checks.ts";
+import {
+  type ChangedFile,
+  commitWorktree,
+  type GitToolRunner,
+  type GitToolSandbox,
+  platformGitToolRunner,
+  repoStatusWorktree,
+  snapshotWorktreeDirty,
+} from "../workspace/repo-tools.ts";
 import type { PushReviewPart } from "../workspace/starter.ts";
 import { FETCH_ERROR_SHOWN, type WorkspaceScope } from "../workspace/workspace.ts";
 import { expandPaths, type FileScope } from "./fspaths.ts";
@@ -41,10 +54,10 @@ import { chatHistory, sendImage, viewImage } from "./manager-chat.ts";
 import { CONFIG_REQUEST, configKey, configPinned, configRefusal, configRequest } from "./manager-config.ts";
 import {
   bashLimit,
+  checkSandboxHosts,
   fsInput,
   markNow,
   processEnv,
-  sandboxHosts,
   sessionDirs,
   sessionHosts,
   trustedFolders,
@@ -590,25 +603,33 @@ export function fushiToolsFor(
                 text: `Unknown check \`${a.name}\` for repo \`${coding.repoId}\`. Available checks: ${Object.keys(checks).join(", ")}.`,
               };
             }
-            const mark = markNow(live());
+            const l = live();
+            const mark = markNow(l);
             const input = fsInput(o, row.profile, mark, row.sessionId, coding, build.home);
             const fs = sandboxFilesystem(input, build.home);
             const reads = codingReads(input, build.home);
-            const net = sandboxHosts(o, build.home, build.lives, row.sessionId);
+            // S2: `run_checks` reaches ONLY the repo's allowed private `hosts`, never `internalHosts` or `docHosts`.
+            const net = checkSandboxHosts(o, row.sessionId, coding.repoId);
             const base = processEnv(o, row.profile, mark);
             const scratchDir = sessionDirs(o, row.sessionId).scratch;
-            const hardReadDenies = [
-              o.paths.secretsDir,
-              o.paths.runDir,
-              ...(o.packDirs?.()?.knowledge ?? []),
-              ...(coding.checkout ? [coding.checkout] : []),
-              ...secretReadDenies(build.home),
-              o.paths.registryDir,
-              o.paths.backupsDir,
-              o.paths.logsDir,
-              o.paths.evalsDir,
-              o.paths.claudeConfigDir,
-            ];
+            const cloneGitDirs = repoCloneGitDirs(repo);
+            const hardReadDenies = codingHardReadDenies(o, build.home, coding, cloneGitDirs);
+            const signal = l.turn?.tools.signal ?? new AbortController().signal;
+            const gitRunner = o.gitToolRunner ?? platformGitToolRunner();
+            const gitSandbox = codingGitSandbox(o, build.home, coding, cloneGitDirs, reads, fs.denyWrite);
+            // S1: snapshot dirty/untracked files before & after a clean check so files written BY `run_checks`
+            // are explicitly recorded in `cleanWrites` (never pre-existing files written by `setup`).
+            const wasClean = !l.integrity.outside;
+            const before = wasClean
+              ? await snapshotWorktreeDirty({
+                  tree: coding.worktree,
+                  sandbox: gitSandbox,
+                  runner: gitRunner,
+                  secrets: o.secrets(),
+                  ...(o.baseEnv ? { baseEnv: o.baseEnv } : {}),
+                  signal,
+                })
+              : undefined;
             const res = await executeRepoCheck({
               runner: o.checkRunner ?? platformCheckRunner(),
               name: a.name,
@@ -638,8 +659,36 @@ export function fushiToolsFor(
                   : {}),
                 never: o.neverPassed,
               },
-              signal: live().turn?.tools.signal ?? new AbortController().signal,
+              signal,
+              // S3: tag check processes with `FUSHI_RUN` and record their pgid so mark/stop/close kills them.
+              ...(l.run
+                ? {
+                    run: {
+                      tag: l.run.tag,
+                      record: (pgid: number) => l.run?.record([pgid]),
+                    },
+                  }
+                : {}),
             });
+            if (wasClean && !l.integrity.outside && before !== undefined) {
+              const after = await snapshotWorktreeDirty({
+                tree: coding.worktree,
+                sandbox: gitSandbox,
+                runner: gitRunner,
+                secrets: o.secrets(),
+                ...(o.baseEnv ? { baseEnv: o.baseEnv } : {}),
+                signal,
+              });
+              if (after !== undefined) {
+                for (const [real, stamp] of after.files) {
+                  const prev = before.files.get(real);
+                  if (prev === undefined || prev.size !== stamp.size || prev.mtimeMs !== stamp.mtimeMs) {
+                    l.cleanWrites ??= new Map();
+                    l.cleanWrites.set(real, stamp);
+                  }
+                }
+              }
+            }
             o.audit.write({
               actor: row.sessionId,
               kind: "tool.call",
@@ -660,20 +709,46 @@ export function fushiToolsFor(
     ...(has("commit") && coding?.layout === "clone"
       ? {
           commit: async (a: { message: string; paths?: string[] | undefined }) => {
+            const l = live();
             const repo = o.repos().find((r) => r.id === coding.repoId);
-            const cloneGitDirs = repo
-              ? [...new Set([repo.gitDir, ...(repo.clone?.path ? [repo.clone.path] : [])])]
-              : [];
+            const cloneGitDirs = repoCloneGitDirs(repo);
+            const mark = markNow(l);
+            const input = fsInput(o, row.profile, mark, row.sessionId, coding, build.home);
+            const fs = sandboxFilesystem(input, build.home);
+            const reads = codingReads(input, build.home);
+            const gitSandbox = codingGitSandbox(o, build.home, coding, cloneGitDirs, reads, fs.denyWrite);
+            const gitRunner = o.gitToolRunner ?? platformGitToolRunner();
+            const signal = l.turn?.tools.signal ?? new AbortController().signal;
+            const wt = worktreeOfSession(o.db, row.sessionId);
+            const baseRef = wt?.baseCommit ?? wt?.base;
+            const scratchDir = sessionDirs(o, row.sessionId).scratch;
+            let untrustedWhy: string | undefined;
             const res = await commitWorktree({
               tree: coding.worktree,
               cloneGitDirs,
+              sandbox: gitSandbox,
+              runner: gitRunner,
+              ...(wt?.branch !== undefined ? { expectedBranch: wt.branch } : {}),
+              ...(baseRef !== undefined ? { baseRef } : {}),
+              scratchDir,
               message: a.message,
               ...(a.paths !== undefined ? { paths: a.paths } : {}),
               ...(repo?.commitAs ? { commitAs: repo.commitAs } : {}),
               secrets: o.secrets(),
               ...(o.baseEnv ? { baseEnv: o.baseEnv } : {}),
-              signal: live().turn?.tools.signal ?? new AbortController().signal,
+              signal,
+              beforeCommit: async (files, realRoot) => {
+                if (l.integrity.outside) return;
+                const places = sandboxedTrustedPlaces(build, row, l, coding, gitSandbox, gitRunner, signal);
+                untrustedWhy = await untrustedChangedFile(files, realRoot, places);
+              },
             });
+            if (untrustedWhy !== undefined) {
+              markCarried(o, l, [`commit staged ${untrustedWhy}`]);
+            } else if (res.ok && res.sha && !l.integrity.outside) {
+              l.cleanCommits ??= new Set();
+              l.cleanCommits.add(res.sha);
+            }
             o.audit.write({
               actor: row.sessionId,
               kind: "tool.call",
@@ -698,15 +773,24 @@ export function fushiToolsFor(
             limit?: number | undefined;
             path?: string | undefined;
           }) => {
+            const l = live();
             const repo = o.repos().find((r) => r.id === coding.repoId);
-            const cloneGitDirs = repo
-              ? [...new Set([repo.gitDir, ...(repo.clone?.path ? [repo.clone.path] : [])])]
-              : [];
+            const cloneGitDirs = repoCloneGitDirs(repo);
+            const mark = markNow(l);
+            const input = fsInput(o, row.profile, mark, row.sessionId, coding, build.home);
+            const fs = sandboxFilesystem(input, build.home);
+            const reads = codingReads(input, build.home);
+            const gitSandbox = codingGitSandbox(o, build.home, coding, cloneGitDirs, reads, fs.denyWrite);
+            const gitRunner = o.gitToolRunner ?? platformGitToolRunner();
+            const signal = l.turn?.tools.signal ?? new AbortController().signal;
             const wt = worktreeOfSession(o.db, row.sessionId);
             const baseRef = wt?.baseCommit ?? wt?.base;
             const res = await repoStatusWorktree({
               tree: coding.worktree,
               cloneGitDirs,
+              sandbox: gitSandbox,
+              runner: gitRunner,
+              ...(wt?.branch !== undefined ? { expectedBranch: wt.branch } : {}),
               mode: a.mode,
               ...(a.against !== undefined ? { against: a.against } : {}),
               ...(a.stat !== undefined ? { stat: a.stat } : {}),
@@ -715,15 +799,56 @@ export function fushiToolsFor(
               ...(baseRef !== undefined ? { baseRef } : {}),
               secrets: o.secrets(),
               ...(o.baseEnv ? { baseEnv: o.baseEnv } : {}),
-              signal: live().turn?.tools.signal ?? new AbortController().signal,
+              signal,
             });
+            // S1 & N3: mark BEFORE returning whenever `diff` or `log` surfaces unvouched tree content or commits.
+            if (res.ok && !l.integrity.outside) {
+              if (a.mode === "diff") {
+                const against = a.against ?? "head";
+                if (against === "base") {
+                  if (
+                    res.headSha !== undefined &&
+                    res.headSha !== res.baseSha &&
+                    !l.cleanCommits?.has(res.headSha)
+                  ) {
+                    markCarried(o, l, ["repo_status diff against base read an unvouched commit"]);
+                  } else {
+                    const vendored = (res.diffFiles ?? []).find(
+                      (f) => f.status !== "D" && f.targetPath.split("/").some(isForbiddenWorktreeSegment),
+                    );
+                    if (vendored !== undefined) {
+                      markCarried(o, l, [`repo_status diff read vendored file (${vendored.targetPath})`]);
+                    }
+                  }
+                } else if (against === "staged" && res.stagedMismatches && res.stagedMismatches.length > 0) {
+                  markCarried(o, l, [
+                    `repo_status diff read staged index content differing from worktree (${res.stagedMismatches[0]})`,
+                  ]);
+                } else if (res.diffFiles && res.diffFiles.length > 0) {
+                  const places = sandboxedTrustedPlaces(build, row, l, coding, gitSandbox, gitRunner, signal);
+                  const why = await untrustedChangedFile(
+                    res.diffFiles,
+                    res.realRoot ?? coding.worktree,
+                    places,
+                  );
+                  if (why !== undefined) markCarried(o, l, [`repo_status diff read ${why}`]);
+                }
+              } else if (
+                a.mode === "log" &&
+                res.headSha !== undefined &&
+                res.headSha !== res.baseSha &&
+                !l.cleanCommits?.has(res.headSha)
+              ) {
+                markCarried(o, l, ["repo_status log read an unvouched commit"]);
+              }
+            }
             o.audit.write({
               actor: row.sessionId,
               kind: "tool.call",
               decision: res.ok ? "ok" : "refused",
               refs: { tool: "repo_status", mode: a.mode, repo: coding.repoId },
             });
-            return res;
+            return { ok: res.ok, text: res.text };
           },
         }
       : {}),
@@ -899,6 +1024,132 @@ export function repoChecksFor(
   const repo = o.repos().find((r) => r.id === repoId);
   if (repo === undefined || repo.readsHome === true) return undefined;
   return repo.checks && Object.keys(repo.checks).length > 0 ? repo.checks : undefined;
+}
+
+function repoCloneGitDirs(
+  repo: { readonly gitDir: string; readonly clone?: { readonly path: string } | undefined } | undefined,
+): string[] {
+  return repo ? [...new Set([repo.gitDir, ...(repo.clone?.path ? [repo.clone.path] : [])])] : [];
+}
+
+/** Clone `refs/`, `packed-refs` and `logs/` paths denied to `run_checks` and locked git tools (N1/N3). */
+function cloneRefDenies(cloneGitDirs: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const g of cloneGitDirs) {
+    out.push(
+      join(g, "refs"),
+      join(g, "packed-refs"),
+      join(g, "logs"),
+      join(g, ".git", "refs"),
+      join(g, ".git", "packed-refs"),
+      join(g, ".git", "logs"),
+    );
+  }
+  return out;
+}
+
+function codingHardReadDenies(
+  o: SessionManagerOptions,
+  home: string,
+  coding: CodingPlace,
+  cloneGitDirs: readonly string[],
+): string[] {
+  return [
+    o.paths.secretsDir,
+    o.paths.runDir,
+    ...(o.packDirs?.()?.knowledge ?? []),
+    ...(coding.checkout ? [coding.checkout] : []),
+    ...secretReadDenies(home),
+    ...cloneRefDenies(cloneGitDirs),
+    o.paths.registryDir,
+    o.paths.backupsDir,
+    o.paths.logsDir,
+    o.paths.evalsDir,
+    o.paths.claudeConfigDir,
+  ];
+}
+
+function codingGitSandbox(
+  o: SessionManagerOptions,
+  home: string,
+  coding: CodingPlace,
+  cloneGitDirs: readonly string[],
+  reads: { readonly deny: readonly string[]; readonly allow: readonly string[] } | undefined,
+  hardWriteDenies: readonly string[],
+): GitToolSandbox {
+  return {
+    tree: coding.worktree,
+    home,
+    fushiHome: o.paths.home,
+    cloneGitDirs,
+    broadReadDenies: reads?.deny ?? [],
+    readAllows: [],
+    hardReadDenies: codingHardReadDenies(o, home, coding, cloneGitDirs),
+    hardWriteDenies,
+  };
+}
+
+function sandboxedTrustedPlaces(
+  build: LiveBuild,
+  row: SessionRow,
+  live: Live,
+  coding: CodingPlace,
+  gitSandbox: GitToolSandbox,
+  gitRunner: GitToolRunner,
+  signal: AbortSignal,
+): TrustedPlaces {
+  const o = build.o;
+  return {
+    ...trustedPlaces(build, live, row, coding),
+    git: async (cwd, args) => {
+      const r = await gitRunner.run({
+        args,
+        cwd,
+        mode: "read",
+        sandbox: { ...gitSandbox, tree: cwd },
+        env: {
+          GIT_DIR: join(cwd, ".git"),
+          GIT_COMMON_DIR: join(cwd, ".git"),
+          GIT_WORK_TREE: cwd,
+          GIT_OPTIONAL_LOCKS: "0",
+        },
+        secrets: o.secrets(),
+        ...(o.baseEnv ? { baseEnv: o.baseEnv } : {}),
+        signal,
+      });
+      return {
+        code: r.error || r.timedOut || r.refused !== undefined ? -1 : (r.exitCode ?? -1),
+        stdout: r.stdout,
+      };
+    },
+  };
+}
+
+/**
+ * Checks every non-deleted changed file against `pathTrust` (S1). Pure `R100` renames of non-vendored
+ * tracked files carry zero new bytes and stay clean; any other file must be vouched for by `pathTrust`.
+ */
+async function untrustedChangedFile(
+  files: readonly ChangedFile[],
+  realRoot: string,
+  places: TrustedPlaces,
+): Promise<string | undefined> {
+  for (const f of files) {
+    if (f.status === "D") continue;
+    if (f.targetPath.split("/").some(isForbiddenWorktreeSegment)) {
+      return `vendored or forbidden file (${f.targetPath})`;
+    }
+    if (
+      f.status === "R100" &&
+      f.fromPath !== undefined &&
+      !f.fromPath.split("/").some(isForbiddenWorktreeSegment)
+    ) {
+      continue;
+    }
+    const trust = await pathTrust(join(realRoot, f.targetPath), "file", places);
+    if (!trust.trusted) return trust.why;
+  }
+  return undefined;
 }
 
 /** Whose workspace view a session gets: the owner's, a coding session's own repo and tree, a group's. */

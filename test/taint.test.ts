@@ -200,10 +200,17 @@ describe("taint (safeguards §4): known-local Bash on trusted paths", () => {
     assert.match(await why(bashTrust({}, p)), /a Bash call with no command/);
     // Any field beyond `command` and `description` marks a known-local Bash call.
     assert.match(await why(bashTrust({ command: "ls", run_in_background: true }, p)), /in the background/);
-    assert.match(await why(bashTrust({ command: "ls", run_in_background: false }, p)), /in the background/);
+    assert.match(
+      await why(bashTrust({ command: "ls", run_in_background: false }, p)),
+      /extra field 'run_in_background'/,
+    );
     assert.match(
       await why(bashTrust({ command: "ls", dangerouslyDisableSandbox: true }, p)),
       /outside the sandbox/,
+    );
+    assert.match(
+      await why(bashTrust({ command: "ls", dangerouslyDisableSandbox: false }, p)),
+      /extra field 'dangerouslyDisableSandbox'/,
     );
     assert.match(await why(bashTrust({ command: "ls", timeout: 5000 }, p)), /extra field 'timeout'/);
     assert.match(await why(bashTrust({ command: "ls", extra: "x" }, p)), /extra field 'extra'/);

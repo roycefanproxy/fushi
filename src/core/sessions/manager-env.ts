@@ -65,6 +65,24 @@ export function sandboxHosts(
   );
 }
 
+/**
+ * The network floor for `run_checks` (S2): ONLY the repo's own `hosts` (package mirrors, filtered through
+ * the network floor so only private hosts are allowed and multi-tenant/credentialed ones denied) — never
+ * `internalHosts` or `docHosts`.
+ */
+export function checkSandboxHosts(
+  o: EnvOptions,
+  sessionId: string,
+  repoId: string,
+): { allowed: string[]; denied: string[] } {
+  const repo = o.repos().find((r) => r.id === repoId);
+  const hosts = [...new Set(o.coding?.repoHosts(repoId) ?? repo?.hosts ?? [])];
+  return (
+    o.networkFloor?.(sessionId, hosts) ??
+    (({ allowed, denied }) => ({ allowed, denied }))(hostFloor(hosts, o.persona.sessions.hostKinds))
+  );
+}
+
 export function codingOf(o: EnvOptions, home: string, sessionId: string): CodingPlace | undefined {
   const row = getSession(o.db, sessionId);
   if (!row || profileDef(row.profile).kind !== "coding" || !row.repoId || !row.worktreePath) return undefined;

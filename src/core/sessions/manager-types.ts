@@ -45,6 +45,7 @@ import type { Secrets } from "../secrets/file.ts";
 import type { StickerUpdates } from "../stickers/update.ts";
 import type { TopicLinker } from "../topics/linker.ts";
 import type { CheckRunner } from "../workspace/checks.ts";
+import type { GitToolRunner } from "../workspace/repo-tools.ts";
 import type { MrReview, PushPlan, PushReviewPart } from "../workspace/starter.ts";
 import type { Workspace } from "../workspace/workspace.ts";
 import type { GroupEntry } from "./groups.ts";
@@ -218,6 +219,8 @@ export interface SessionManagerOptions {
   reposInvalid?: () => string | undefined;
   /** Runs `run_checks` calls (defaults to macOS Seatbelt `platformCheckRunner()`; tests may inject a runner). */
   checkRunner?: CheckRunner;
+  /** Optional runner for locked `commit` and `repo_status` git calls (defaults to `platformGitToolRunner()`). */
+  gitToolRunner?: GitToolRunner;
   secrets: () => Secrets;
   /** Adapter prefixes of internal IDs (a reply's user identifiers): the names in fushid's module map. */
   adapters: readonly string[];
@@ -743,6 +746,11 @@ export interface Live {
    * then (safeguards §4): its later reads of them, unchanged, keep it clean. In this process only.
    */
   cleanWrites?: Map<string, FileStamp>;
+  /**
+   * Commits this session created through `commit` while clean (S1/N3): `repo_status` (`diff --against base`
+   * and `log`) trusts `HEAD` when it matches `base` or one of these SHAs. In this process only.
+   */
+  cleanCommits?: Set<string>;
   /** `post_to_group` calls the owner approved (T14 marks), by `postKey`, each used once. */
   approvedPosts?: Set<string>;
   /**

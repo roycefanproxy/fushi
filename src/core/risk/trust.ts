@@ -350,8 +350,9 @@ export async function bashTrust(input: unknown, places: TrustedPlaces): Promise<
   for (const [k, v] of Object.entries(rec)) {
     if (v === undefined) continue;
     if (!BASH_LOCAL_KEYS.has(k)) {
-      if (k === "run_in_background") return untrusted("a Bash call run in the background");
-      if (k === "dangerouslyDisableSandbox") return untrusted("a Bash call outside the sandbox");
+      if (k === "run_in_background" && v === true) return untrusted("a Bash call run in the background");
+      if (k === "dangerouslyDisableSandbox" && v === true)
+        return untrusted("a Bash call outside the sandbox");
       return untrusted(`a Bash call with extra field '${k}'`);
     }
   }

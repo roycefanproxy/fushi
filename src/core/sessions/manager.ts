@@ -1703,8 +1703,8 @@ export class SessionManager implements SessionsForRouter {
         voiceSeed: def.instructions === "voiceSeed" ? readVoiceSeed(this.#o.paths.claudeMd) : "",
         styleEntries: def.memory === "persona" ? this.#o.memory.styleEntries() : [],
         ...(skillSet?.instructions ? { repoInstructions: skillSet.instructions } : {}),
-        // Owner decision 2026-12-20: a coding session is told its repo's declared checks (`run_checks`).
-        ...repoChecksOf(this.#o, live.coding?.repoId),
+        // Owner decision 2026-12-20: a clone-layout coding session is told its repo's declared checks (`run_checks`).
+        ...(live.coding?.layout === "clone" ? repoChecksOf(this.#o, live.coding.repoId) : {}),
         // Owner decision 2026-12-13: a session under `sessions.ownerDm.whenMarked: keep` is told what a mark
         // changes for it.
         ...(live.keep ? { keepWhenMarked: true } : {}),

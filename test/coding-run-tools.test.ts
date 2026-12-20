@@ -44,12 +44,13 @@ import {
   checkWorktreeGit,
   commitWorktree,
   executeRepoCheck,
+  type GitToolSandbox,
   macCheckRunner,
   repoStatusWorktree,
   validateWorktreePath,
 } from "../src/core/workspace/index.ts";
 import { waitUntil } from "./support/clock.ts";
-import { approve, brief, git, session, world } from "./support/coding-world.ts";
+import { approve, brief, git, session, testGitToolRunner, world } from "./support/coding-world.ts";
 import { init, success } from "./support/fake-sdk.ts";
 import { published } from "./support/publish.ts";
 import { NO_LOOPBACK, NO_REAL_SANDBOX } from "./support/sandbox.ts";
@@ -463,7 +464,14 @@ describe("clean coding session: edit + run_checks + commit + repo_status stays c
     const s = await session(w);
     s.q.emit(init("sdk-clean-sensitive"));
 
+    const agentsFile = join(s.row.path, "AGENTS.md");
+    assert.equal(
+      (await s.q.pre("Write", { file_path: agentsFile, content: "# Agents\nBe careful.\n" }, "w-agents"))
+        .permissionDecision,
+      "allow",
+    );
     write(s.row.path, "AGENTS.md", "# Agents\nBe careful.\n");
+    await postTool(s.q, "Write", { file_path: agentsFile, content: "# Agents\nBe careful.\n" }, "w-agents");
     const chk = await s.q.tool("run_checks", { name: "echo-ok" });
     assert.equal(chk.isError, false, chk.text);
     const cm = await s.q.tool("commit", { message: "docs: add AGENTS.md" });
@@ -688,15 +696,28 @@ describe("commit and repo_status: tree integrity checks and locked git environme
   });
 
   it("repo_status runs with --no-ext-diff and --no-textconv and refuses escaping path", async () => {
-    const { tree, cloneGitDirs } = await freshTree();
+    const { w, tree, cloneGitDirs } = await freshTree();
+    const sandbox: GitToolSandbox = {
+      tree,
+      home: w.home,
+      fushiHome: w.paths.home,
+      cloneGitDirs,
+      broadReadDenies: [w.home],
+      readAllows: [],
+      hardReadDenies: [],
+      hardWriteDenies: [],
+    };
+    const runner = testGitToolRunner();
     write(tree, "pay/retry.go", "package pay\n// diff check\n");
     // .gitattributes requesting textconv/diff driver must be ignored because of --no-ext-diff --no-textconv.
     write(tree, ".gitattributes", "*.go diff=evil\n");
-    const check = await checkWorktreeGit({ tree, cloneGitDirs, secrets: new Map() });
+    const check = await checkWorktreeGit({ tree, cloneGitDirs, sandbox, runner, secrets: new Map() });
     assert.equal(check.ok, true, check.ok ? "" : check.reason);
     const diff = await repoStatusWorktree({
       tree,
       cloneGitDirs,
+      sandbox,
+      runner,
       mode: "diff",
       against: "head",
       secrets: new Map(),
@@ -708,6 +729,8 @@ describe("commit and repo_status: tree integrity checks and locked git environme
     const bad = await repoStatusWorktree({
       tree,
       cloneGitDirs,
+      sandbox,
+      runner,
       mode: "diff",
       path: "../outside",
       secrets: new Map(),
@@ -719,6 +742,8 @@ describe("commit and repo_status: tree integrity checks and locked git environme
     const empty = await commitWorktree({
       tree,
       cloneGitDirs,
+      sandbox,
+      runner,
       message: "   ",
       secrets: new Map(),
     });
@@ -748,6 +773,8 @@ describe("commit and repo_status: tree integrity checks and locked git environme
       const safeDiff = await repoStatusWorktree({
         tree,
         cloneGitDirs,
+        sandbox,
+        runner,
         mode: "diff",
         against: "head",
         secrets: new Map(),
@@ -757,6 +784,8 @@ describe("commit and repo_status: tree integrity checks and locked git environme
       const safeCommit = await commitWorktree({
         tree,
         cloneGitDirs,
+        sandbox,
+        runner,
         message: "feat: ignore poisoned global gitconfig",
         secrets: new Map(),
         baseEnv: poisonEnv,
@@ -776,7 +805,14 @@ describe("Bash trust: git marks and extra Bash fields mark", { concurrency: true
     const s = await session(w);
     s.q.emit(init("sdk-bash-git"));
 
+    const file = join(s.row.path, "pay", "retry.go");
+    assert.equal(
+      (await s.q.pre("Write", { file_path: file, content: "package pay\n// change\n" }, "w-bg"))
+        .permissionDecision,
+      "allow",
+    );
     write(s.row.path, "pay/retry.go", "package pay\n// change\n");
+    await postTool(s.q, "Write", { file_path: file, content: "package pay\n// change\n" }, "w-bg");
     const cm = await s.q.tool("commit", { message: "fix: change" });
     assert.equal(cm.isError, false, cm.text);
     assert.equal(getSession(w.db, s.sid)?.outsideContent, false);

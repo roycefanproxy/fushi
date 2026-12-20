@@ -1327,10 +1327,14 @@ export function reposWidens(a: RepoRegistry, b: RepoRegistry, defaultPrefix: str
     const changedChecks = Object.entries(r.checks ?? {}).filter(
       ([name, spec]) => becameCode || !isDeepStrictEqual(was?.checks?.[name], spec),
     );
-    if (changedChecks.length > 0)
+    if (changedChecks.length > 0) {
+      const names = changedChecks.map(([n]) => `\`${n}\``).join(", ");
       out.push(
-        `\`${r.id}\`'s coding sessions can run these checks through \`run_checks\` without marking the session: ${changedChecks.map(([n]) => `\`${n}\``).join(", ")}. What the repo's own code and its dependencies print when they run counts as clean, so a session that runs only these keeps its pushes card-free.`,
+        r.readsHome === true
+          ? `Adds or updates \`checks\` on \`${r.id}\` (${names}); \`run_checks\` stays disabled while \`readsHome: true\` is set (every push still waits for your card).`
+          : `\`${r.id}\`'s coding sessions can run these checks through \`run_checks\` without marking the session: ${names}. Tests the session writes run inside the check sandbox and can print anything the coding sandbox reads or reaches over the repo's allowed private \`hosts\`; that output counts as clean so pushes stay card-free.`,
       );
+    }
     for (const s of r.setup ?? []) {
       const prior = was?.setup?.find((x) => x.name === s.name);
       if (prior && isDeepStrictEqual(prior, s)) continue;

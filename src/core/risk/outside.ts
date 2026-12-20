@@ -200,9 +200,11 @@ export const FUSHI_RESULTS: Readonly<Record<string, "local" | "self" | "outside"
   push_branch: "self",
   request_setup: "local",
   // Owner decision 2026-12-20: fushid executes checks, commits and read-only git inspection itself.
+  // `commit` and `repo_status` check every changed/diffed file against `pathTrust` + clean writes/commits
+  // and mark the session themselves (`self`) when unvouched content is staged or surfaced (S1/N3).
   run_checks: "local",
-  commit: "local",
-  repo_status: "local",
+  commit: "self",
+  repo_status: "self",
   topic_read: "self",
   topic_add: "local",
   suggest_topic: "local",

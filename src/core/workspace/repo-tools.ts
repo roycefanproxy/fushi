@@ -1,29 +1,37 @@
-// Locked git tools for coding sessions (`commit` and `repo_status`, owner decision 2026-12-20):
-// fushid inspects the coding tree first (`checkWorktreeGit`: plain `.git` dir, no redirect files,
-// real objects/refs dirs, no http-alternates, alternates pointing strictly to FUSHI's clone, allowlisted
-// `.git/config` with hooks and fsmonitor off, no nested `.git` anywhere in the tree, no populated submodule
-// gitlinks), then runs git itself with a locked environment (`GIT_CONFIG_NOSYSTEM=1`,
-// `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_EDITOR=true`, `GIT_PAGER=cat`, `GIT_ALLOW_PROTOCOL=none`, pinned
-// `GIT_DIR`/`GIT_COMMON_DIR`/`GIT_WORK_TREE`) and fixed safe flags (`core.hooksPath=/dev/null`,
-// `core.fsmonitor=false`, `submodule.recurse=false`, `--no-ext-diff`, `--no-textconv`, never `--no-index`).
+// Locked, sandboxed git tools for coding sessions (`commit` and `repo_status`, owner decision 2026-12-20):
+// fushid inspects the coding tree first (`checkWorktreeGit`: plain `.git` dir with an async lstat walk
+// refusing any symlink, FIFO, socket or device anywhere inside `.git`, no redirect files, real
+// objects/refs dirs, no http-alternates, alternates pointing strictly to FUSHI's clone's `objects/`,
+// `.git/HEAD` on the recorded `refs/heads/<branch>`, `HEAD` descending from the recorded base commit,
+// allowlisted `.git/config` with hooks and fsmonitor off, async nested-`.git` walk skipping gitignored
+// folders git won't descend into, and no populated submodule gitlinks), then runs git inside a Seatbelt
+// sandbox (`gitToolProfile`: no network, read-only for inspection, `.git`-only writes with `gitWriteDenies`
+// for commits, read scope locked to the worktree, FUSHI's clone `objects/`, and the private commit-message
+// dir). `commit` uses plumbing (`write-tree`, `commit-tree -F`, `update-ref` with `core.logAllRefUpdates=false`)
+// so git never writes `COMMIT_EDITMSG` or reflogs; neither tool ever returns git's stderr to the session.
+import { randomBytes } from "node:crypto";
 import {
   chmodSync,
   type Dirent,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { lstat, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { baseProfile, SANDBOX_EXEC, wayIn } from "../manifests/sandbox.ts";
+import { gitWriteDenies, treeGitPlace, waysDown } from "../process/git-denies.ts";
 import { GIT_REDIRECTS, NO_TRANSPORT, READ_SAFE } from "../process/git-safe.ts";
 import { program } from "../process/programs.ts";
 import { spawnProcess } from "../process/spawn.ts";
 import type { Secrets } from "../secrets/file.ts";
-import { isDotGit, validateWorktreePath } from "./checks.ts";
+import { pathForms } from "../sessions/fspaths.ts";
+import { isDotGit, isForbiddenWorktreeSegment, validateWorktreePath } from "./checks.ts";
 import { pinTree } from "./worktrees.ts";
 
 /** Environment variables pinned for every local `commit` and `repo_status` git invocation. */
@@ -31,6 +39,8 @@ export const LOCKED_GIT_ENV: Readonly<Record<string, string>> = {
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_CONFIG_GLOBAL: "/dev/null",
   GIT_ATTR_NOSYSTEM: "1",
+  GIT_LITERAL_PATHSPECS: "1",
+  GIT_NO_REPLACE_OBJECTS: "1",
   GIT_TERMINAL_PROMPT: "0",
   GIT_EDITOR: "true",
   GIT_SEQUENCE_EDITOR: "true",
@@ -59,6 +69,10 @@ export const LOCKED_GIT_FLAGS: readonly string[] = [
   "core.attributesFile=/dev/null",
   "-c",
   "core.excludesFile=/dev/null",
+  "-c",
+  "core.commitGraph=false",
+  "-c",
+  "core.multiPackIndex=false",
   "-c",
   "core.editor=true",
   "-c",
@@ -89,11 +103,246 @@ const TREE_CONFIG: ReadonlyArray<readonly [RegExp, (v: string | undefined) => bo
 ];
 
 const INDEX_MAX_BYTES = 64 * 1_048_576;
-const WALK_MAX_ENTRIES = 250_000;
+export const WALK_MAX_ENTRIES = 250_000;
+const GIT_DIR_MAX_ENTRIES = 250_000;
 const GIT_OUTPUT_BYTES = 64 * 1024;
 const GIT_OUTPUT_LINES = 400;
 const GIT_TIMEOUT_MS = 30_000;
 const SAFE_BASE_REF = /^(?:[0-9a-f]{40}|[0-9a-f]{64}|(?![-.])[A-Za-z0-9._/-]{1,200})$/;
+const HEX_OID = /^[0-9a-f]{40,64}$/;
+
+/** The sandbox inputs for `commit` and `repo_status` git subprocesses (B1/B2). */
+export interface GitToolSandbox {
+  readonly tree: string;
+  readonly home: string;
+  readonly fushiHome: string;
+  /** FUSHI's clone git dir(s) whose `objects/` folder this worktree may borrow via alternates. */
+  readonly cloneGitDirs: readonly string[];
+  /** Broad read denies (always combined with `home` and `fushiHome`). */
+  readonly broadReadDenies: readonly string[];
+  /** Extra read paths re-opened inside `broadReadDenies` (minimal; tree and clone `objects/` are added automatically). */
+  readonly readAllows: readonly string[];
+  /** Hard read denies that always win (secrets, knowledge, registry, logs, checkout, clone refs/logs). */
+  readonly hardReadDenies: readonly string[];
+  /** Hard write denies that always win (FUSHI floor, neverWritable, checkout, shared memory). */
+  readonly hardWriteDenies: readonly string[];
+}
+
+export interface GitToolRunRequest {
+  readonly args: readonly string[];
+  readonly cwd: string;
+  readonly mode: "read" | "write";
+  readonly sandbox: GitToolSandbox;
+  readonly msgDir?: string | undefined;
+  readonly env?: Readonly<Record<string, string>> | undefined;
+  readonly secrets: Secrets;
+  readonly baseEnv?: NodeJS.ProcessEnv | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly maxBytes?: number | undefined;
+  readonly maxLines?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+export interface GitToolRunResult {
+  readonly exitCode: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly timedOut: boolean;
+  readonly aborted: boolean;
+  readonly stdout: string;
+  readonly stdoutTruncated: boolean;
+  readonly stdoutNote?: string | undefined;
+  /** Set only when the sandbox/runner itself refused to start (fixed fushid text, never git stderr). */
+  readonly refused?: string | undefined;
+  readonly error?: boolean | undefined;
+}
+
+export interface GitToolRunner {
+  run(req: GitToolRunRequest): Promise<GitToolRunResult>;
+}
+
+function sbpl(p: string): string {
+  if (/["\\\n\r\0]/.test(p)) throw new Error(`a git tool path FUSHI can't put in a sandbox profile: ${p}`);
+  return `"${p}"`;
+}
+
+const subpaths = (paths: readonly string[]) =>
+  [...new Set(paths.flatMap((p) => pathForms(p)))].map((p) => `(subpath ${sbpl(p)})`).join(" ");
+const literals = (paths: readonly string[]) =>
+  [...new Set(paths.flatMap((p) => pathForms(p)))].map((p) => `(literal ${sbpl(p)})`).join(" ");
+
+/** Clone `objects/` folders allowed for git alternates (never clone `refs/`, `packed-refs`, `logs/` or `config`). */
+function cloneObjectDirs(cloneGitDirs: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const g of cloneGitDirs) {
+    if (basename(g) === "objects") {
+      out.push(g);
+    } else {
+      out.push(join(g, "objects"), join(g, ".git", "objects"));
+    }
+  }
+  return out;
+}
+
+/**
+ * Builds the macOS Seatbelt SBPL profile for one `commit` / `repo_status` git invocation (B1/B2):
+ *   - zero network (`baseProfile({ tls: false })`);
+ *   - `mode === "read"`: zero disk writes (only `/dev/null`, `/dev/zero`, `/dev/tty`, `/dev/dtracehelper`, `/dev/fd/`);
+ *   - `mode === "write"`: writes only inside `<tree>/.git`, with `hardWriteDenies` and `gitWriteDenies` + `waysDown` denied last;
+ *   - reads: denies `$HOME`, `fushiHome` and `broadReadDenies`, re-allows only `tree`, FUSHI's clone `objects/`,
+ *     the private commit-message folder (if any), and `readAllows` (+ metadata `wayIn`), then denies `hardReadDenies` last.
+ */
+export function gitToolProfile(
+  s: GitToolSandbox,
+  mode: "read" | "write",
+  extra: { msgDir?: string | undefined; extraReads?: readonly string[] | undefined } = {},
+): string {
+  const lines = baseProfile({ tls: false });
+  const devWrites = `${literals(["/dev/null", "/dev/zero", "/dev/tty", "/dev/dtracehelper"])} (regex #"^/dev/fd/")`;
+  lines.push("(deny file-write*)");
+  if (mode === "read") {
+    lines.push(`(allow file-write* ${devWrites})`);
+  } else {
+    const git = gitWriteDenies(treeGitPlace(s.tree));
+    const gitFiles = git.filter((d) => !d.folder).map((d) => d.path);
+    const gitFolders = git.filter((d) => d.folder).map((d) => d.path);
+    const gitWays = waysDown(
+      git.map((d) => d.path),
+      s.tree,
+    );
+    lines.push(`(allow file-write* ${subpaths([join(s.tree, ".git")])} ${devWrites})`);
+    if (s.hardWriteDenies.length > 0) lines.push(`(deny file-write* ${subpaths(s.hardWriteDenies)})`);
+    const gitDenyParts = [
+      ...(gitFiles.length + gitWays.length > 0 ? [literals([...gitFiles, ...gitWays])] : []),
+      ...(gitFolders.length > 0 ? [subpaths(gitFolders)] : []),
+    ];
+    if (gitDenyParts.length > 0) lines.push(`(deny file-write* ${gitDenyParts.join(" ")})`);
+  }
+
+  const broadDenies = [...new Set([s.home, s.fushiHome, ...s.broadReadDenies])].filter((p) => p !== "");
+  const allows = [
+    s.tree,
+    ...cloneObjectDirs(s.cloneGitDirs),
+    ...(extra.msgDir ? [extra.msgDir] : []),
+    ...s.readAllows,
+    ...(extra.extraReads ?? []),
+  ];
+  if (broadDenies.length > 0) {
+    lines.push(`(deny file-read* ${subpaths(broadDenies)})`);
+    lines.push(`(allow file-read* ${subpaths(allows)})`);
+    const expandedAllows = [...new Set(allows.flatMap((p) => pathForms(p)))];
+    const expandedRoots = [...new Set(broadDenies.flatMap((p) => pathForms(p)))];
+    const ways = new Set<string>();
+    for (const root of expandedRoots) for (const w of wayIn(expandedAllows, root)) ways.add(w);
+    if (ways.size > 0) lines.push(`(allow file-read-metadata ${literals([...ways].sort())})`);
+  }
+  if (s.hardReadDenies.length > 0) lines.push(`(deny file-read* ${subpaths(s.hardReadDenies)})`);
+  return lines.join("\n");
+}
+
+let cachedRealMacGit: Promise<string> | undefined;
+
+/**
+ * Resolves `git` for Seatbelt invocations: on macOS `/usr/bin/git` is Apple's `xcrun` stub, which tries to
+ * read/write `/var/folders/.../T/xcrun_db-*` and falls back to spawning `xcodebuild` (~2s per call!) inside
+ * a sandbox that denies `/var/folders`. Resolve the underlying git binary once via `xcrun --find git`.
+ */
+async function resolveSandboxedGit(pathEnv: string | undefined): Promise<string> {
+  const bin = program("git", pathEnv);
+  if (process.platform === "darwin" && bin === "/usr/bin/git") {
+    cachedRealMacGit ??= spawnProcess(["/usr/bin/xcrun", "--find", "git"], {
+      env: { kind: "allowlist" },
+      secrets: new Map(),
+      cwd: "/",
+      timeoutMs: 5_000,
+      capture: { bytes: 1024, lines: 5 },
+      stderrCapture: { bytes: 1024, lines: 5 },
+    }).then((r) => {
+      const found = r.exitCode === 0 ? r.stdout.text.trim() : "";
+      return found.startsWith("/") && found !== "/usr/bin/git" ? found : bin;
+    });
+    return cachedRealMacGit;
+  }
+  return bin;
+}
+
+/** Runs `commit` / `repo_status` git calls on macOS inside Seatbelt (`gitToolProfile`). */
+export function macGitToolRunner(o: { sandboxExec?: string } = {}): GitToolRunner {
+  const exe = o.sandboxExec ?? SANDBOX_EXEC;
+  return {
+    async run(req) {
+      const gitBin = await resolveSandboxedGit((req.baseEnv ?? process.env).PATH);
+      const binDir = dirname(gitBin);
+      const extraReads = isWithin(binDir, req.sandbox.home) ? [binDir] : undefined;
+      let profile: string;
+      try {
+        profile = gitToolProfile(req.sandbox, req.mode, { msgDir: req.msgDir, extraReads });
+      } catch {
+        return {
+          exitCode: null,
+          signal: null,
+          timedOut: false,
+          aborted: false,
+          stdout: "",
+          stdoutTruncated: false,
+          refused: "the git sandbox could not start",
+        };
+      }
+      const res = await spawnProcess([exe, "-p", profile, gitBin, ...LOCKED_GIT_FLAGS, ...req.args], {
+        env: { kind: "allowlist" },
+        set: { ...LOCKED_GIT_ENV, ...req.env },
+        secrets: req.secrets,
+        ...(req.baseEnv ? { baseEnv: req.baseEnv } : {}),
+        cwd: req.cwd,
+        timeoutMs: req.timeoutMs ?? GIT_TIMEOUT_MS,
+        killGroupOnExit: true,
+        capture: {
+          bytes: req.maxBytes ?? GIT_OUTPUT_BYTES,
+          ...(req.maxLines !== undefined ? { lines: req.maxLines } : {}),
+        },
+        stderrCapture: { bytes: 4096, lines: 20 },
+        ...(req.signal ? { signal: req.signal } : {}),
+      });
+      return {
+        exitCode: res.exitCode,
+        signal: res.signal,
+        timedOut: res.timedOut,
+        aborted: res.aborted,
+        stdout: res.stdout.text,
+        stdoutTruncated: res.stdout.truncated,
+        ...(res.stdout.note ? { stdoutNote: res.stdout.note } : {}),
+        ...(res.error !== undefined ? { error: true } : {}),
+      };
+    },
+  };
+}
+
+/** Fail-closed git tool runner on platforms without Seatbelt (Linux and others in M0). */
+export function refusingGitToolRunner(platform: string): GitToolRunner {
+  return {
+    run: async () => ({
+      exitCode: null,
+      signal: null,
+      timedOut: false,
+      aborted: false,
+      stdout: "",
+      stdoutTruncated: false,
+      refused: `locked git tools run only on macOS in M0: on ${platform} fushid has no Seatbelt sandbox for git`,
+    }),
+  };
+}
+
+export function platformGitToolRunner(platform: NodeJS.Platform = process.platform): GitToolRunner {
+  return platform === "darwin" ? macGitToolRunner() : refusingGitToolRunner(platform);
+}
+
+function formatGitFailure(prefix: string, res: GitToolRunResult): string {
+  if (res.refused !== undefined) return `${prefix}: ${res.refused}`;
+  if (res.timedOut) return `${prefix} (timed out).`;
+  if (res.aborted) return `${prefix} (aborted).`;
+  if (res.exitCode !== null) return `${prefix} (exit ${res.exitCode}).`;
+  if (res.signal !== null) return `${prefix} (${res.signal}).`;
+  return `${prefix} (could not run git).`;
+}
 
 function isWithin(child: string, parent: string): boolean {
   const r = relative(parent, child);
@@ -117,26 +366,110 @@ function entryExists(p: string): boolean {
   }
 }
 
-/** Walks `root` (skipping the top-level `.git` dir, never following symlinks) to reject any nested `.git`. */
-function findNestedDotGit(root: string): { found?: string; tooLarge?: boolean } {
+/**
+ * Asynchronously `lstat`-walks every entry inside `.git` and refuses any symlink, FIFO, socket or device
+ * anywhere under `.git` (B1/B2). Only plain regular files and plain directories are allowed.
+ */
+async function checkGitDirEntries(
+  gitDir: string,
+  maxEntries = GIT_DIR_MAX_ENTRIES,
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const stack: Array<{ dir: string; rel: string }> = [{ dir: gitDir, rel: "" }];
+  let seen = 0;
+  while (stack.length > 0) {
+    const cur = stack.pop() as { dir: string; rel: string };
+    let entries: Dirent[];
+    try {
+      entries = await readdir(cur.dir, { withFileTypes: true });
+    } catch {
+      return { ok: false, reason: `worktree \`.git${cur.rel ? `/${cur.rel}` : ""}\` is unreadable` };
+    }
+    for (const ent of entries) {
+      seen++;
+      if (seen > maxEntries) {
+        return {
+          ok: false,
+          reason: `worktree \`.git\` has more than ${maxEntries.toLocaleString("en-US")} entries and cannot be verified safely`,
+        };
+      }
+      const name = String(ent.name);
+      const rel = cur.rel === "" ? name : `${cur.rel}/${name}`;
+      const full = join(cur.dir, name);
+      if (ent.isSymbolicLink()) {
+        return {
+          ok: false,
+          reason: `worktree \`.git/${rel}\` is a symlink (symlinks inside \`.git\` are refused)`,
+        };
+      }
+      if (ent.isDirectory()) {
+        stack.push({ dir: full, rel });
+        continue;
+      }
+      if (ent.isFile()) continue;
+      // Fall back to lstat when d_type is DT_UNKNOWN or a special file (FIFO, socket, device).
+      let st: Awaited<ReturnType<typeof lstat>>;
+      try {
+        st = await lstat(full);
+      } catch {
+        return { ok: false, reason: `worktree \`.git/${rel}\` could not be inspected` };
+      }
+      if (st.isSymbolicLink()) {
+        return {
+          ok: false,
+          reason: `worktree \`.git/${rel}\` is a symlink (symlinks inside \`.git\` are refused)`,
+        };
+      }
+      if (st.isDirectory()) {
+        stack.push({ dir: full, rel });
+      } else if (!st.isFile()) {
+        return { ok: false, reason: `worktree \`.git/${rel}\` is not a plain file or folder` };
+      }
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * Asynchronously walks `root` (skipping the top-level `.git` dir and gitignored folders git won't descend
+ * into, never following symlinks) to reject any nested `.git` entry (S4).
+ */
+async function findNestedDotGit(
+  root: string,
+  ignoredDirs: ReadonlySet<string>,
+  maxEntries: number,
+): Promise<{ found?: string; tooLarge?: boolean }> {
   const stack: Array<{ dir: string; rel: string; depth: number }> = [{ dir: root, rel: "", depth: 0 }];
   let seen = 0;
   while (stack.length > 0) {
     const cur = stack.pop() as { dir: string; rel: string; depth: number };
     let entries: Dirent[];
     try {
-      entries = readdirSync(cur.dir, { withFileTypes: true });
+      entries = await readdir(cur.dir, { withFileTypes: true });
     } catch {
       return { found: cur.rel || "." };
     }
     for (const ent of entries) {
       seen++;
-      if (seen > WALK_MAX_ENTRIES) return { tooLarge: true };
+      if (seen > maxEntries) return { tooLarge: true };
       const name = String(ent.name);
       if (cur.depth === 0 && name === ".git") continue;
       const rel = cur.rel === "" ? name : `${cur.rel}/${name}`;
       if (isDotGit(name)) return { found: rel };
-      if (ent.isDirectory()) stack.push({ dir: join(cur.dir, name), rel, depth: cur.depth + 1 });
+      if (ent.isSymbolicLink()) continue;
+      let isDir = ent.isDirectory();
+      if (!isDir && !ent.isFile()) {
+        try {
+          const st = await lstat(join(cur.dir, name));
+          if (st.isSymbolicLink()) continue;
+          isDir = st.isDirectory();
+        } catch {
+          continue;
+        }
+      }
+      if (isDir) {
+        if (ignoredDirs.has(rel)) continue;
+        stack.push({ dir: join(cur.dir, name), rel, depth: cur.depth + 1 });
+      }
     }
   }
   return {};
@@ -168,39 +501,61 @@ function readAlternates(
   return { ok: true, paths };
 }
 
-interface RawGitOpts {
-  cwd: string;
-  env?: Readonly<Record<string, string>>;
-  secrets: Secrets;
-  baseEnv?: NodeJS.ProcessEnv | undefined;
-  timeoutMs?: number;
-  maxBytes?: number;
-  maxLines?: number;
-  signal?: AbortSignal | undefined;
-}
-
-async function runLockedGit(args: readonly string[], o: RawGitOpts) {
-  const gitBin = program("git", (o.baseEnv ?? process.env).PATH);
-  return spawnProcess([gitBin, ...LOCKED_GIT_FLAGS, ...args], {
-    env: { kind: "allowlist" },
-    set: { ...LOCKED_GIT_ENV, ...o.env },
-    secrets: o.secrets,
-    ...(o.baseEnv ? { baseEnv: o.baseEnv } : {}),
-    cwd: o.cwd,
-    timeoutMs: o.timeoutMs ?? GIT_TIMEOUT_MS,
-    capture: {
-      bytes: o.maxBytes ?? GIT_OUTPUT_BYTES,
-      ...(o.maxLines !== undefined ? { lines: o.maxLines } : {}),
-    },
-    stderrCapture: { bytes: 8192, lines: 40 },
-    ...(o.signal ? { signal: o.signal } : {}),
-  });
+/** Reads and validates `.git/HEAD` (plain file, `ref: refs/heads/<branch>`, matching `expectedBranch` if given). */
+function readHeadBranch(
+  gitDir: string,
+  expectedBranch?: string,
+): { ok: true; branch: string; headRef: string } | { ok: false; reason: string } {
+  const headPath = join(gitDir, "HEAD");
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(headPath);
+  } catch {
+    return { ok: false, reason: "worktree `.git/HEAD` is missing" };
+  }
+  if (!st.isFile() || st.size > 4096)
+    return { ok: false, reason: "worktree `.git/HEAD` is not a plain file" };
+  let raw: string;
+  try {
+    raw = readFileSync(headPath, "utf8").trim();
+  } catch {
+    return { ok: false, reason: "worktree `.git/HEAD` is unreadable" };
+  }
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: reject control chars in ref names.
+  const m = /^ref:\s*refs\/heads\/([^\x00-\x1f\x7f]+)$/.exec(raw);
+  const branch = m?.[1];
+  if (
+    !branch ||
+    branch.startsWith("/") ||
+    branch.endsWith("/") ||
+    branch.includes("..") ||
+    branch.endsWith(".lock")
+  ) {
+    return { ok: false, reason: "worktree `.git/HEAD` must point to a local branch under `refs/heads/`" };
+  }
+  if (expectedBranch !== undefined && branch !== expectedBranch) {
+    return {
+      ok: false,
+      reason: `worktree \`.git/HEAD\` points to \`${branch}\` instead of the recorded branch \`${expectedBranch}\``,
+    };
+  }
+  return { ok: true, branch, headRef: `refs/heads/${branch}` };
 }
 
 export interface TreeCheckOptions {
   readonly tree: string;
-  /** FUSHI's clone git dir(s) whose `objects` folder this worktree may borrow via alternates. */
+  /** FUSHI's clone git dir(s) whose `objects/` folder this worktree may borrow via alternates. */
   readonly cloneGitDirs: readonly string[];
+  /** Sandbox configuration enforced for every git subprocess (B1/B2). */
+  readonly sandbox: GitToolSandbox;
+  /** Optional runner override (defaults to `platformGitToolRunner()`: Seatbelt on macOS, fail-closed elsewhere). */
+  readonly runner?: GitToolRunner | undefined;
+  /** Recorded branch name (from the registry row); if given, `.git/HEAD` must match `refs/heads/<expectedBranch>`. */
+  readonly expectedBranch?: string | undefined;
+  /** Recorded base commit or ref (from the registry row); if given and `HEAD` exists, `HEAD` must descend from it. */
+  readonly baseRef?: string | undefined;
+  /** Non-ignored tree entry limit for the nested-`.git` walk (defaults to `WALK_MAX_ENTRIES = 250_000`). */
+  readonly walkMaxEntries?: number | undefined;
   readonly secrets: Secrets;
   readonly baseEnv?: NodeJS.ProcessEnv | undefined;
   readonly signal?: AbortSignal | undefined;
@@ -212,18 +567,24 @@ export type TreeCheckResult =
       readonly realRoot: string;
       readonly pinEnv: Readonly<Record<string, string>>;
       readonly config: ReadonlyMap<string, string | undefined>;
+      readonly branch: string;
+      readonly headRef: string;
+      readonly headSha?: string | undefined;
+      readonly baseSha?: string | undefined;
     }
   | { readonly ok: false; readonly reason: string };
 
 /**
  * Verifies a coding worktree's git integrity before `commit` or `repo_status` runs:
- *   - `.git` is a plain folder with none of `GIT_REDIRECTS` (`commondir`, `gitdir`, `config.worktree`);
+ *   - `.git` is a plain folder with no redirect files and NO symlink, FIFO, socket or device anywhere inside `.git`;
  *   - `.git/objects` and `.git/refs` are plain folders (and `objects/info`, `objects/pack` if present);
- *   - no `http-alternates`, and every line in `alternates` resolves strictly inside FUSHI's clone;
- *   - no nested `.git` (file, dir or symlink, including case/HFS+/NTFS variants) anywhere in the worktree;
+ *   - no `http-alternates`, and every line in `alternates` resolves strictly inside FUSHI's clone's `objects/`;
+ *   - `.git/HEAD` is a plain file pointing to `refs/heads/<branch>` (matching `expectedBranch` when supplied);
+ *   - git (inside the read-only Seatbelt sandbox) resolves `--absolute-git-dir` to `<root>/.git`;
  *   - `.git/config` is a plain file whose keys all match `TREE_CONFIG` with hooks and fsmonitor turned off;
- *   - git itself resolves `--absolute-git-dir` to `<root>/.git`;
- *   - no `160000` gitlink entry in the index has a `.git` folder on disk.
+ *   - when `baseRef` is supplied and `HEAD` exists, `HEAD` descends from `baseRef`;
+ *   - async nested-`.git` walk skips gitignored folders git won't descend into and refuses any nested `.git`;
+ *   - no `160000` gitlink entry in the index has a populated `.git` folder on disk.
  */
 export async function checkWorktreeGit(o: TreeCheckOptions): Promise<TreeCheckResult> {
   const realRoot = realOf(o.tree);
@@ -237,6 +598,9 @@ export async function checkWorktreeGit(o: TreeCheckOptions): Promise<TreeCheckRe
     if (entryExists(join(gitDir, f)))
       return { ok: false, reason: `worktree \`.git\` contains redirect file \`${f}\`` };
   }
+
+  const gitDirClean = await checkGitDirEntries(gitDir);
+  if (!gitDirClean.ok) return gitDirClean;
 
   for (const requiredDir of ["objects", "refs"]) {
     try {
@@ -260,16 +624,20 @@ export async function checkWorktreeGit(o: TreeCheckOptions): Promise<TreeCheckRe
     return { ok: false, reason: "worktree `.git/config` is missing" };
   }
 
+  const head = readHeadBranch(gitDir, o.expectedBranch);
+  if (!head.ok) return head;
+
   if (entryExists(join(gitDir, "objects", "info", "http-alternates")))
     return { ok: false, reason: "worktree `.git` borrows objects via `http-alternates`" };
 
   const alts = readAlternates(gitDir);
   if (!alts.ok) return alts;
   if (alts.paths.length > 0) {
-    const allowedClones = o.cloneGitDirs
+    const allowedObjects = o.cloneGitDirs
+      .flatMap((g) => (basename(g) === "objects" ? [g] : [join(g, "objects"), join(g, ".git", "objects")]))
       .map((g) => realOf(g))
-      .filter((g): g is string => g !== undefined && g !== realRoot);
-    if (alts.paths.some((a) => a === undefined || !allowedClones.some((c) => isWithin(a, c)))) {
+      .filter((g): g is string => g !== undefined && !isWithin(g, realRoot));
+    if (alts.paths.some((a) => a === undefined || !allowedObjects.some((c) => isWithin(a, c)))) {
       return {
         ok: false,
         reason: "worktree `.git` borrows objects from somewhere other than FUSHI's clone",
@@ -277,36 +645,36 @@ export async function checkWorktreeGit(o: TreeCheckOptions): Promise<TreeCheckRe
     }
   }
 
-  const nested = findNestedDotGit(realRoot);
-  if (nested.tooLarge) return { ok: false, reason: "worktree has too many entries to verify safely" };
-  if (nested.found !== undefined)
-    return { ok: false, reason: `worktree contains a nested \`.git\` entry (${nested.found})` };
+  const runner = o.runner ?? platformGitToolRunner();
+  const sandbox: GitToolSandbox = { ...o.sandbox, tree: realRoot };
+  const readGit = (args: readonly string[], env?: Readonly<Record<string, string>>, maxBytes?: number) =>
+    runner.run({
+      args,
+      cwd: realRoot,
+      mode: "read",
+      sandbox,
+      env: { GIT_OPTIONAL_LOCKS: "0", ...env },
+      secrets: o.secrets,
+      baseEnv: o.baseEnv,
+      ...(maxBytes !== undefined ? { maxBytes } : {}),
+      signal: o.signal,
+    });
 
   // Confirm git itself discovers `<realRoot>/.git` without GIT_DIR override (catches bare repo tricks).
-  const found = await runLockedGit(["rev-parse", "--absolute-git-dir"], {
-    cwd: realRoot,
-    env: { GIT_OPTIONAL_LOCKS: "0" },
-    secrets: o.secrets,
-    baseEnv: o.baseEnv,
-    signal: o.signal,
-  });
-  const foundReal = found.exitCode === 0 ? realOf(found.stdout.text.trim()) : undefined;
+  const found = await readGit(["rev-parse", "--absolute-git-dir"]);
+  if (found.refused !== undefined) return { ok: false, reason: found.refused };
+  const foundReal = found.exitCode === 0 ? realOf(found.stdout.trim()) : undefined;
   const expectedGitDir = realOf(gitDir);
   if (foundReal === undefined || foundReal !== expectedGitDir)
     return { ok: false, reason: "git resolved a different git directory than the worktree's own `.git`" };
 
-  const cfg = await runLockedGit(["config", "--file", join(gitDir, "config"), "--list", "-z"], {
-    cwd: realRoot,
-    env: { ...pin.env, GIT_OPTIONAL_LOCKS: "0" },
-    secrets: o.secrets,
-    baseEnv: o.baseEnv,
-    signal: o.signal,
-  });
-  if (cfg.exitCode !== 0 || cfg.stdout.truncated)
+  const cfg = await readGit(["config", "--file", join(gitDir, "config"), "--list", "-z"], pin.env);
+  if (cfg.refused !== undefined) return { ok: false, reason: cfg.refused };
+  if (cfg.exitCode !== 0 || cfg.stdoutTruncated)
     return { ok: false, reason: "worktree `.git/config` could not be read cleanly" };
 
   const seen = new Map<string, string | undefined>();
-  for (const entry of cfg.stdout.text.split("\0")) {
+  for (const entry of cfg.stdout.split("\0")) {
     if (entry === "") continue;
     const nl = entry.indexOf("\n");
     const key = nl < 0 ? entry : entry.slice(0, nl);
@@ -327,34 +695,90 @@ export async function checkWorktreeGit(o: TreeCheckOptions): Promise<TreeCheckRe
     };
   }
 
-  const index = await runLockedGit(["ls-files", "--stage", "-z"], {
-    cwd: realRoot,
-    env: { ...pin.env, GIT_OPTIONAL_LOCKS: "0" },
-    secrets: o.secrets,
-    baseEnv: o.baseEnv,
-    maxBytes: INDEX_MAX_BYTES,
-    signal: o.signal,
-  });
+  // Resolve HEAD commit and (when recorded) check ancestry from `baseRef` (N3).
+  const headRes = await readGit(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], pin.env);
+  const headCandidate = headRes.exitCode === 0 ? headRes.stdout.trim() : "";
+  const headSha = HEX_OID.test(headCandidate) ? headCandidate : undefined;
+
+  let baseSha: string | undefined;
+  if (o.baseRef !== undefined) {
+    if (!SAFE_BASE_REF.test(o.baseRef) || o.baseRef.includes(".."))
+      return { ok: false, reason: "recorded base ref is not valid" };
+    const baseRes = await readGit(["rev-parse", "--verify", "--quiet", `${o.baseRef}^{commit}`], pin.env);
+    const baseCandidate = baseRes.exitCode === 0 ? baseRes.stdout.trim() : "";
+    if (HEX_OID.test(baseCandidate)) baseSha = baseCandidate;
+    if (headSha !== undefined) {
+      if (baseSha === undefined)
+        return { ok: false, reason: "recorded base commit is missing from the worktree" };
+      const anc = await readGit(["merge-base", "--is-ancestor", baseSha, headSha], pin.env);
+      if (anc.exitCode !== 0)
+        return { ok: false, reason: "worktree `HEAD` does not descend from the recorded base commit" };
+    }
+  }
+
+  // Collect gitignored folders git won't descend into, then run the async nested-`.git` walk (S4).
+  const ignoredRes = await readGit(
+    ["ls-files", "-o", "--directory", "-i", "--exclude-standard", "-z"],
+    pin.env,
+    INDEX_MAX_BYTES,
+  );
+  if (ignoredRes.refused !== undefined) return { ok: false, reason: ignoredRes.refused };
+  if (ignoredRes.exitCode !== 0)
+    return { ok: false, reason: "worktree ignored folders could not be inspected" };
+  if (ignoredRes.stdoutTruncated)
+    return { ok: false, reason: "worktree has too many ignored top-level entries to inspect safely" };
+  const ignoredDirs = new Set<string>();
+  for (const item of ignoredRes.stdout.split("\0")) {
+    if (item.endsWith("/")) ignoredDirs.add(item.slice(0, -1));
+  }
+
+  const maxEntries = o.walkMaxEntries ?? WALK_MAX_ENTRIES;
+  const nested = await findNestedDotGit(realRoot, ignoredDirs, maxEntries);
+  if (nested.tooLarge) {
+    return {
+      ok: false,
+      reason: `worktree has more than ${maxEntries.toLocaleString("en-US")} non-ignored entries; commit and repo_status refuse trees above that limit (fall back to Bash git, which marks the session)`,
+    };
+  }
+  if (nested.found !== undefined)
+    return { ok: false, reason: `worktree contains a nested \`.git\` entry (${nested.found})` };
+
+  const index = await readGit(["ls-files", "--stage", "-z"], pin.env, INDEX_MAX_BYTES);
+  if (index.refused !== undefined) return { ok: false, reason: index.refused };
   if (index.exitCode !== 0) return { ok: false, reason: "worktree index could not be inspected" };
-  if (index.stdout.truncated)
+  if (index.stdoutTruncated)
     return { ok: false, reason: "worktree index is too large to check for submodules" };
-  for (const entry of index.stdout.text.split("\0")) {
+  for (const entry of index.stdout.split("\0")) {
     if (!entry.startsWith("160000 ")) continue;
     const subPath = entry.slice(entry.indexOf("\t") + 1);
     if (entryExists(join(realRoot, subPath, ".git"))) {
       return {
         ok: false,
-        reason: `worktree has a populated submodule git folder (${subPath.slice(0, 80)})`,
+        reason: `worktree has a populated submodule (${subPath.slice(0, 80)}); repos with initialized submodules are out of scope for commit and repo_status (use Bash git, which marks the session)`,
       };
     }
   }
 
-  return { ok: true, realRoot, pinEnv: pin.env, config: seen };
+  return {
+    ok: true,
+    realRoot,
+    pinEnv: pin.env,
+    config: seen,
+    branch: head.branch,
+    headRef: head.headRef,
+    ...(headSha !== undefined ? { headSha } : {}),
+    ...(baseSha !== undefined ? { baseSha } : {}),
+  };
 }
 
-interface ChangedFile {
-  status: string;
-  path: string;
+export interface ChangedFile {
+  readonly status: string;
+  /** Display path (`from -> to` for renames/copies, otherwise the relative path). */
+  readonly path: string;
+  /** Destination path in the worktree (for `R`/`C`, the new path; otherwise the same as `path`). */
+  readonly targetPath: string;
+  /** Source path for renames/copies (`R`/`C`). */
+  readonly fromPath?: string | undefined;
 }
 
 function parseNameStatusZ(raw: string): ChangedFile[] {
@@ -369,21 +793,93 @@ function parseNameStatusZ(raw: string): ChangedFile[] {
     if (status.startsWith("R") || status.startsWith("C")) {
       const from = parts[i + 1] ?? "";
       const to = parts[i + 2] ?? "";
-      if (from || to) out.push({ status, path: `${from} -> ${to}` });
+      if (from || to) out.push({ status, path: `${from} -> ${to}`, targetPath: to, fromPath: from });
       i += 3;
     } else {
       const p = parts[i + 1] ?? "";
-      if (p) out.push({ status, path: p });
+      if (p) out.push({ status, path: p, targetPath: p });
       i += 2;
     }
   }
   return out;
 }
 
+export interface WorktreeDirtySnapshot {
+  /** Plain regular non-vendored worktree files (real path -> { size, mtimeMs }) that are modified or untracked. */
+  readonly files: ReadonlyMap<string, { readonly size: number; readonly mtimeMs: number }>;
+}
+
+/**
+ * Takes a read-only sandboxed snapshot of dirty and untracked plain files in `tree` (used around clean
+ * `run_checks` runs so newly created or modified files are explicitly recorded as clean writes, S1).
+ */
+export async function snapshotWorktreeDirty(o: {
+  tree: string;
+  sandbox: GitToolSandbox;
+  runner?: GitToolRunner | undefined;
+  secrets: Secrets;
+  baseEnv?: NodeJS.ProcessEnv | undefined;
+  signal?: AbortSignal | undefined;
+}): Promise<WorktreeDirtySnapshot | undefined> {
+  const realRoot = realOf(o.tree);
+  if (realRoot === undefined) return undefined;
+  const pin = pinTree(realRoot);
+  if (!pin.ok) return undefined;
+  const runner = o.runner ?? platformGitToolRunner();
+  const res = await runner.run({
+    args: ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=all"],
+    cwd: realRoot,
+    mode: "read",
+    sandbox: { ...o.sandbox, tree: realRoot },
+    env: { ...pin.env, GIT_OPTIONAL_LOCKS: "0" },
+    secrets: o.secrets,
+    baseEnv: o.baseEnv,
+    maxBytes: INDEX_MAX_BYTES,
+    signal: o.signal,
+  });
+  if (res.exitCode !== 0 || res.stdoutTruncated) return undefined;
+
+  const files = new Map<string, { readonly size: number; readonly mtimeMs: number }>();
+  const parts = res.stdout.split("\0");
+  for (let i = 0; i < parts.length; ) {
+    const rec = parts[i];
+    if (!rec || rec.length < 4) {
+      i++;
+      continue;
+    }
+    const xy = rec.slice(0, 2);
+    const rel = rec.slice(3);
+    i += xy[0] === "R" || xy[0] === "C" || xy[1] === "R" || xy[1] === "C" ? 2 : 1;
+    if (xy === "!!" || rel === "") continue;
+    if (rel.split("/").some(isForbiddenWorktreeSegment)) continue;
+    const abs = join(realRoot, rel);
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(abs);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink() || !st.isFile()) continue;
+    const real = realOf(abs);
+    if (real === undefined || !isWithin(real, realRoot)) continue;
+    const realRel = relative(realRoot, real);
+    if (realRel.split(sep).some(isForbiddenWorktreeSegment)) continue;
+    files.set(real, { size: st.size, mtimeMs: st.mtimeMs });
+  }
+  return { files };
+}
+
 export interface CommitWorktreeOptions extends TreeCheckOptions {
   readonly message: string;
   readonly paths?: readonly string[] | undefined;
   readonly commitAs?: { readonly name?: string | undefined; readonly email: string } | undefined;
+  /** Session scratch dir for the ephemeral `0o600` commit message file (falls back to `tmpdir()`). */
+  readonly scratchDir?: string | undefined;
+  /**
+   * Optional hook invoked AFTER staging & inspecting changed files and BEFORE `update-ref` advances `HEAD`,
+   * so callers can run `pathTrust` against the pre-commit `HEAD` (S1).
+   */
+  readonly beforeCommit?: (files: readonly ChangedFile[], realRoot: string) => Promise<void> | void;
 }
 
 export interface CommitWorktreeResult {
@@ -391,11 +887,13 @@ export interface CommitWorktreeResult {
   readonly text: string;
   readonly sha?: string | undefined;
   readonly files?: readonly ChangedFile[] | undefined;
+  readonly realRoot?: string | undefined;
 }
 
 /**
  * Stages changes (all changes or the validated `paths`) and creates a commit in the coding worktree using
- * locked git env/flags and a private temp message file (`-F`), returning fushid's own summary.
+ * sandboxed plumbing (`write-tree`, `commit-tree -F`, `update-ref` with `core.logAllRefUpdates=false`) so
+ * git never writes `COMMIT_EDITMSG` or reflogs, never runs hooks, and never echoes git stderr (B1/B2).
  */
 export async function commitWorktree(o: CommitWorktreeOptions): Promise<CommitWorktreeResult> {
   if (typeof o.message !== "string" || o.message.trim() === "")
@@ -419,15 +917,30 @@ export async function commitWorktree(o: CommitWorktreeOptions): Promise<CommitWo
   const check = await checkWorktreeGit(o);
   if (!check.ok) return { ok: false, text: `Commit refused: ${check.reason}.` };
 
-  for (const vp of validatedPaths) {
-    if (!vp.missing) continue;
-    const tracked = await runLockedGit(["ls-files", "--error-unmatch", "--", vp.relative], {
+  const runner = o.runner ?? platformGitToolRunner();
+  const sandbox: GitToolSandbox = { ...o.sandbox, tree: check.realRoot };
+  const runGit = (
+    mode: "read" | "write",
+    args: readonly string[],
+    env?: Readonly<Record<string, string>>,
+    extra?: { msgDir?: string | undefined; maxBytes?: number | undefined },
+  ) =>
+    runner.run({
+      args,
       cwd: check.realRoot,
-      env: { ...check.pinEnv, GIT_OPTIONAL_LOCKS: "0" },
+      mode,
+      sandbox,
+      ...(extra?.msgDir ? { msgDir: extra.msgDir } : {}),
+      env: { ...check.pinEnv, ...(mode === "read" ? { GIT_OPTIONAL_LOCKS: "0" } : {}), ...env },
       secrets: o.secrets,
       baseEnv: o.baseEnv,
+      ...(extra?.maxBytes !== undefined ? { maxBytes: extra.maxBytes } : {}),
       signal: o.signal,
     });
+
+  for (const vp of validatedPaths) {
+    if (!vp.missing) continue;
+    const tracked = await runGit("read", ["ls-files", "--error-unmatch", "--", vp.relative]);
     if (tracked.exitCode !== 0) {
       return {
         ok: false,
@@ -436,79 +949,118 @@ export async function commitWorktree(o: CommitWorktreeOptions): Promise<CommitWo
     }
   }
 
-  const pathArgs = validatedPaths.length > 0 ? ["--", ...validatedPaths.map((p) => p.relative)] : [];
-  const addArgs = validatedPaths.length > 0 ? ["add", "-A", ...pathArgs] : ["add", "-A", "--", "."];
-  const added = await runLockedGit(addArgs, {
-    cwd: check.realRoot,
-    env: check.pinEnv,
-    secrets: o.secrets,
-    baseEnv: o.baseEnv,
-    signal: o.signal,
-  });
-  if (added.exitCode !== 0) {
-    const why = added.error ?? added.stderr.text.trim().split("\n")[0] ?? "git add failed";
-    return { ok: false, text: `Commit failed while staging changes: ${why}` };
-  }
-
-  const staged = await runLockedGit(
-    ["diff", "--cached", "--name-status", "-z", "--ignore-submodules=all", ...pathArgs],
-    {
-      cwd: check.realRoot,
-      env: { ...check.pinEnv, GIT_OPTIONAL_LOCKS: "0" },
-      secrets: o.secrets,
-      baseEnv: o.baseEnv,
-      signal: o.signal,
-    },
-  );
-  if (staged.exitCode !== 0) return { ok: false, text: "Commit failed: could not inspect staged changes." };
-  const files = parseNameStatusZ(staged.stdout.text);
-  if (files.length === 0) return { ok: false, text: "Nothing to commit: no staged changes in the worktree." };
-
-  const identityArgs: string[] = [];
-  if (!check.config.has("user.name")) identityArgs.push("-c", `user.name=${o.commitAs?.name ?? "FUSHI"}`);
-  if (!check.config.has("user.email"))
-    identityArgs.push("-c", `user.email=${o.commitAs?.email ?? "fushi@localhost"}`);
-
-  const msgDir = mkdtempSync(join(tmpdir(), "fushi-commit-msg-"));
-  chmodSync(msgDir, 0o700);
-  const msgFile = join(msgDir, "message.txt");
-  try {
-    writeFileSync(msgFile, o.message, { encoding: "utf8", mode: 0o600 });
-    const committed = await runLockedGit(
-      [...identityArgs, "commit", "--no-verify", "--no-gpg-sign", "--quiet", "-F", msgFile, ...pathArgs],
-      {
-        cwd: check.realRoot,
-        env: check.pinEnv,
-        secrets: o.secrets,
-        baseEnv: o.baseEnv,
-        signal: o.signal,
-      },
-    );
-    if (committed.exitCode !== 0) {
-      const why = committed.error ?? committed.stderr.text.trim().split("\n")[0] ?? "git commit failed";
-      return { ok: false, text: `Commit failed: ${why}` };
+  // If HEAD has no commit yet, make sure the branch ref itself isn't pointing to a broken non-commit object.
+  const parentSha = check.headSha;
+  if (parentSha === undefined) {
+    const rawRef = await runGit("read", ["rev-parse", "--verify", "--quiet", check.headRef]);
+    if (rawRef.exitCode === 0) {
+      return { ok: false, text: "Commit refused: branch ref does not point to a commit." };
     }
-  } finally {
-    rmSync(msgDir, { recursive: true, force: true });
   }
 
-  const head = await runLockedGit(["rev-parse", "HEAD"], {
-    cwd: check.realRoot,
-    env: { ...check.pinEnv, GIT_OPTIONAL_LOCKS: "0" },
-    secrets: o.secrets,
-    baseEnv: o.baseEnv,
-    signal: o.signal,
-  });
-  const sha = head.exitCode === 0 ? head.stdout.text.trim() : "";
-  const short = sha.slice(0, 12) || "unknown";
-  const shown = files.slice(0, 50).map((f) => `  ${f.status} ${f.path}`);
-  const more = files.length > 50 ? [`  … and ${files.length - 50} more file(s)`] : [];
-  const summary = [
-    `Committed ${short}${sha ? ` (${sha})` : ""} — ${files.length} file${files.length === 1 ? "" : "s"} changed:`,
-    ...shown,
-    ...more,
-  ].join("\n");
-  return { ok: true, text: summary, ...(sha ? { sha } : {}), files };
+  const authorName = check.config.get("user.name") || o.commitAs?.name || "FUSHI";
+  const authorEmail = check.config.get("user.email") || o.commitAs?.email || "fushi@localhost";
+  const identEnv: Record<string, string> = {
+    GIT_AUTHOR_NAME: authorName,
+    GIT_AUTHOR_EMAIL: authorEmail,
+    GIT_COMMITTER_NAME: authorName,
+    GIT_COMMITTER_EMAIL: authorEmail,
+  };
+
+  const useTmpIndex = validatedPaths.length > 0;
+  const tmpIndex = useTmpIndex
+    ? join(check.realRoot, ".git", `fushi-tmp-index-${randomBytes(8).toString("hex")}`)
+    : undefined;
+  const indexEnv: Record<string, string> = tmpIndex ? { GIT_INDEX_FILE: tmpIndex } : {};
+
+  let msgDir: string | undefined;
+  try {
+    if (tmpIndex !== undefined && parentSha !== undefined) {
+      const rt = await runGit("write", ["read-tree", parentSha], indexEnv);
+      if (rt.exitCode !== 0)
+        return { ok: false, text: formatGitFailure("Commit failed while preparing index", rt) };
+    }
+
+    const addArgs =
+      validatedPaths.length > 0
+        ? ["add", "-A", "--", ...validatedPaths.map((p) => p.relative)]
+        : ["add", "-A", "--", "."];
+    const added = await runGit("write", addArgs, indexEnv);
+    if (added.exitCode !== 0)
+      return { ok: false, text: formatGitFailure("Commit failed while staging changes", added) };
+
+    const staged = await runGit(
+      "read",
+      ["diff", "--cached", "--name-status", "-z", "--ignore-submodules=all"],
+      indexEnv,
+      { maxBytes: INDEX_MAX_BYTES },
+    );
+    if (staged.exitCode !== 0 || staged.stdoutTruncated)
+      return { ok: false, text: "Commit failed: could not inspect staged changes." };
+    const files = parseNameStatusZ(staged.stdout);
+    if (files.length === 0)
+      return { ok: false, text: "Nothing to commit: no staged changes in the worktree." };
+
+    // Notify caller BEFORE `update-ref` advances `HEAD` so `pathTrust` judges staged files against pre-commit HEAD (S1).
+    if (o.beforeCommit) await o.beforeCommit(files, check.realRoot);
+
+    const treeRes = await runGit("write", ["write-tree"], indexEnv);
+    const treeSha = treeRes.exitCode === 0 ? treeRes.stdout.trim() : "";
+    if (treeRes.exitCode !== 0 || !HEX_OID.test(treeSha))
+      return { ok: false, text: formatGitFailure("Commit failed while writing tree", treeRes) };
+
+    const msgParent = o.scratchDir ?? tmpdir();
+    if (o.scratchDir !== undefined) mkdirSync(o.scratchDir, { recursive: true, mode: 0o700 });
+    msgDir = mkdtempSync(join(msgParent, "fushi-commit-msg-"));
+    chmodSync(msgDir, 0o700);
+    const msgFile = join(msgDir, "message.txt");
+    writeFileSync(msgFile, o.message, { encoding: "utf8", mode: 0o600 });
+
+    const commitTreeArgs = [
+      "commit-tree",
+      treeSha,
+      ...(parentSha !== undefined ? ["-p", parentSha] : []),
+      "-F",
+      msgFile,
+    ];
+    const ct = await runGit("write", commitTreeArgs, identEnv, { msgDir });
+    const newSha = ct.exitCode === 0 ? ct.stdout.trim() : "";
+    if (ct.exitCode !== 0 || !HEX_OID.test(newSha))
+      return { ok: false, text: formatGitFailure("Commit failed while creating commit object", ct) };
+
+    const expectedOld = parentSha ?? "0".repeat(newSha.length);
+    const upd = await runGit("write", [
+      "-c",
+      "core.logAllRefUpdates=false",
+      "update-ref",
+      check.headRef,
+      newSha,
+      expectedOld,
+    ]);
+    if (upd.exitCode !== 0)
+      return { ok: false, text: formatGitFailure("Commit failed while updating branch ref", upd) };
+
+    // Sync the worktree's real index for the committed `paths` so `status` shows them clean.
+    if (tmpIndex !== undefined) {
+      await runGit("write", addArgs);
+    }
+
+    const short = newSha.slice(0, 12);
+    const shown = files.slice(0, 50).map((f) => `  ${f.status} ${f.path}`);
+    const more = files.length > 50 ? [`  … and ${files.length - 50} more file(s)`] : [];
+    const summary = [
+      `Committed ${short} (${newSha}) — ${files.length} file${files.length === 1 ? "" : "s"} changed:`,
+      ...shown,
+      ...more,
+    ].join("\n");
+    return { ok: true, text: summary, sha: newSha, files, realRoot: check.realRoot };
+  } finally {
+    if (msgDir !== undefined) rmSync(msgDir, { recursive: true, force: true });
+    if (tmpIndex !== undefined) {
+      rmSync(tmpIndex, { force: true });
+      rmSync(`${tmpIndex}.lock`, { force: true });
+    }
+  }
 }
 
 export interface RepoStatusOptions extends TreeCheckOptions {
@@ -517,42 +1069,55 @@ export interface RepoStatusOptions extends TreeCheckOptions {
   readonly stat?: boolean | undefined;
   readonly limit?: number | undefined;
   readonly path?: string | undefined;
-  /** The worktree's base commit or branch (from the registry row, never session-supplied). */
-  readonly baseRef?: string | undefined;
+}
+
+export interface RepoStatusResult {
+  readonly ok: boolean;
+  readonly text: string;
+  readonly realRoot?: string | undefined;
+  readonly headSha?: string | undefined;
+  readonly baseSha?: string | undefined;
+  /** Changed files surfaced when `mode === "diff"`. */
+  readonly diffFiles?: readonly ChangedFile[] | undefined;
+  /** Paths whose staged index content differs from the working-tree file (for `diff --against staged`, S1). */
+  readonly stagedMismatches?: readonly string[] | undefined;
 }
 
 /**
- * Read-only git inspection (`status`, `diff`, `log`) executed by fushid in the coding worktree with the
- * locked git environment and fixed safe flags (`--no-ext-diff`, `--no-textconv`, never `--no-index`).
+ * Read-only git inspection (`status`, `diff`, `log`) executed by fushid inside the read-only Seatbelt
+ * sandbox with locked git env/flags (`--no-ext-diff`, `--no-textconv`, never `--no-index`) and fixed error
+ * wording (never returning git stderr, B1/B2).
  */
-export async function repoStatusWorktree(o: RepoStatusOptions): Promise<{ ok: boolean; text: string }> {
+export async function repoStatusWorktree(o: RepoStatusOptions): Promise<RepoStatusResult> {
   const check = await checkWorktreeGit(o);
   if (!check.ok) return { ok: false, text: `repo_status refused: ${check.reason}.` };
+
+  const runner = o.runner ?? platformGitToolRunner();
+  const sandbox: GitToolSandbox = { ...o.sandbox, tree: check.realRoot };
+  const readGit = (args: readonly string[], opts?: { maxBytes?: number; maxLines?: number }) =>
+    runner.run({
+      args,
+      cwd: check.realRoot,
+      mode: "read",
+      sandbox,
+      env: { ...check.pinEnv, GIT_OPTIONAL_LOCKS: "0" },
+      secrets: o.secrets,
+      baseEnv: o.baseEnv,
+      ...(opts?.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {}),
+      ...(opts?.maxLines !== undefined ? { maxLines: opts.maxLines } : {}),
+      signal: o.signal,
+    });
 
   let scopedPath: string | undefined;
   if (o.path !== undefined) {
     const v = validateWorktreePath(o.tree, o.path, { allowMissing: true, allowDot: true });
     if (!v.ok) return { ok: false, text: `Refused path for repo_status: ${v.reason}.` };
     if (v.missing) {
-      const tracked = await runLockedGit(["ls-files", "--error-unmatch", "--", v.relative], {
-        cwd: check.realRoot,
-        env: { ...check.pinEnv, GIT_OPTIONAL_LOCKS: "0" },
-        secrets: o.secrets,
-        baseEnv: o.baseEnv,
-        signal: o.signal,
-      });
+      const tracked = await readGit(["ls-files", "--error-unmatch", "--", v.relative]);
       const inHead =
         tracked.exitCode === 0
           ? true
-          : (
-              await runLockedGit(["cat-file", "-e", `HEAD:${v.relative}`], {
-                cwd: check.realRoot,
-                env: { ...check.pinEnv, GIT_OPTIONAL_LOCKS: "0" },
-                secrets: o.secrets,
-                baseEnv: o.baseEnv,
-                signal: o.signal,
-              })
-            ).exitCode === 0;
+          : (await readGit(["cat-file", "-e", `HEAD:${v.relative}`])).exitCode === 0;
       if (!inHead) {
         return {
           ok: false,
@@ -564,31 +1129,79 @@ export async function repoStatusWorktree(o: RepoStatusOptions): Promise<{ ok: bo
   }
 
   let args: string[];
+  let diffFiles: ChangedFile[] | undefined;
+  let stagedMismatches: string[] | undefined;
+
   if (o.mode === "status") {
     args = ["status", "--short", "--branch", "--untracked-files=normal", "--ignore-submodules=all"];
     if (scopedPath !== undefined) args.push("--", scopedPath);
   } else if (o.mode === "diff") {
-    args = ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"];
-    if (o.stat === true) args.push("--stat");
+    const diffRange: string[] = [];
     const against = o.against ?? "head";
     if (against === "staged") {
-      args.push("--cached");
+      diffRange.push("--cached");
     } else if (against === "base") {
-      const base = o.baseRef;
+      const base = check.baseSha ?? o.baseRef;
       if (!base || !SAFE_BASE_REF.test(base) || base.includes(".."))
         return { ok: false, text: "No valid base commit is recorded for this worktree." };
-      args.push(`${base}...HEAD`);
-    } else {
-      const hasHead = await runLockedGit(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], {
-        cwd: check.realRoot,
-        env: { ...check.pinEnv, GIT_OPTIONAL_LOCKS: "0" },
-        secrets: o.secrets,
-        baseEnv: o.baseEnv,
-        signal: o.signal,
-      });
-      if (hasHead.exitCode === 0) args.push("HEAD");
+      diffRange.push(`${base}...HEAD`);
+    } else if (check.headSha !== undefined) {
+      diffRange.push("HEAD");
     }
-    if (scopedPath !== undefined) args.push("--", scopedPath);
+
+    // Enumerate every file whose diff will be printed so the caller can enforce `pathTrust` (S1).
+    const listArgs = [
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--ignore-submodules=all",
+      "--name-status",
+      "-z",
+      ...diffRange,
+      ...(scopedPath !== undefined ? ["--", scopedPath] : []),
+    ];
+    const listed = await readGit(listArgs, { maxBytes: INDEX_MAX_BYTES });
+    if (listed.exitCode !== 0 || listed.stdoutTruncated) {
+      return { ok: false, text: formatGitFailure("repo_status (diff) failed", listed) };
+    }
+    diffFiles = parseNameStatusZ(listed.stdout);
+
+    // For `against: "staged"`, verify each staged non-deleted file matches the working tree so an index-only
+    // blob cannot slip past working-tree `pathTrust` checks (S1 / index trick).
+    if (against === "staged" && diffFiles.length > 0) {
+      const nonDeleted = diffFiles.filter((f) => f.status !== "D").map((f) => f.targetPath);
+      if (nonDeleted.length > 0) {
+        const wtDiff = await readGit(
+          [
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=all",
+            "--name-only",
+            "-z",
+            "--",
+            ...nonDeleted,
+          ],
+          { maxBytes: INDEX_MAX_BYTES },
+        );
+        if (wtDiff.exitCode !== 0 || wtDiff.stdoutTruncated) {
+          stagedMismatches = nonDeleted;
+        } else {
+          const mm = wtDiff.stdout.split("\0").filter((p) => p !== "");
+          if (mm.length > 0) stagedMismatches = mm;
+        }
+      }
+    }
+
+    args = [
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--ignore-submodules=all",
+      ...(o.stat === true ? ["--stat"] : []),
+      ...diffRange,
+      ...(scopedPath !== undefined ? ["--", scopedPath] : []),
+    ];
   } else {
     const limit = Math.max(1, Math.min(50, Math.floor(o.limit ?? 10)));
     args = [
@@ -604,24 +1217,28 @@ export async function repoStatusWorktree(o: RepoStatusOptions): Promise<{ ok: bo
     if (scopedPath !== undefined) args.push("--", scopedPath);
   }
 
-  const res = await runLockedGit(args, {
-    cwd: check.realRoot,
-    env: { ...check.pinEnv, GIT_OPTIONAL_LOCKS: "0" },
-    secrets: o.secrets,
-    baseEnv: o.baseEnv,
-    maxBytes: GIT_OUTPUT_BYTES,
-    maxLines: GIT_OUTPUT_LINES,
-    signal: o.signal,
-  });
+  const res = await readGit(args, { maxBytes: GIT_OUTPUT_BYTES, maxLines: GIT_OUTPUT_LINES });
   if (res.exitCode !== 0) {
-    const why = res.error ?? res.stderr.text.trim().split("\n")[0] ?? `git ${o.mode} failed`;
-    return { ok: false, text: `repo_status (${o.mode}) failed: ${why}` };
+    return { ok: false, text: formatGitFailure(`repo_status (${o.mode}) failed`, res) };
   }
-  const body = res.stdout.text.trimEnd();
-  if (body === "") {
-    if (o.mode === "diff") return { ok: true, text: "(no differences)" };
-    if (o.mode === "log") return { ok: true, text: "(no commits)" };
-    return { ok: true, text: "Working tree clean." };
-  }
-  return { ok: true, text: res.stdout.note ? `${body}\n${res.stdout.note}` : body };
+  const body = res.stdout.trimEnd();
+  const text =
+    body === ""
+      ? o.mode === "diff"
+        ? "(no differences)"
+        : o.mode === "log"
+          ? "(no commits)"
+          : "Working tree clean."
+      : res.stdoutNote
+        ? `${body}\n${res.stdoutNote}`
+        : body;
+  return {
+    ok: true,
+    text,
+    realRoot: check.realRoot,
+    ...(check.headSha !== undefined ? { headSha: check.headSha } : {}),
+    ...(check.baseSha !== undefined ? { baseSha: check.baseSha } : {}),
+    ...(diffFiles !== undefined ? { diffFiles } : {}),
+    ...(stagedMismatches !== undefined ? { stagedMismatches } : {}),
+  };
 }
