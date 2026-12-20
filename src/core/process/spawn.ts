@@ -370,7 +370,7 @@ export function spawnProcess(argv: readonly string[], options: SpawnOptions): Pr
 }
 
 /** Keeps up to `cap.lines` lines and `cap.bytes` bytes (head-only, or head & tail when `cap.mode === "headTail"`). */
-class Capture {
+export class Capture {
   readonly #cap: CaptureCap;
   readonly #chunks: Buffer[] = [];
   #kept = 0;

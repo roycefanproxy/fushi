@@ -9,7 +9,8 @@
 // variant fields once: the guard reads them per call from `live().integrity.outside` (`defNow`), and the
 // fushid tools read only the fields every variant shares (`ProfileBase`, by type: a variant can't change
 // `tools.fushi`, so the server built once serves every variant).
-import { join } from "node:path";
+import { realpathSync, statSync } from "node:fs";
+import { join, relative, sep } from "node:path";
 import type { AskOwnerInput } from "../approvals/desk.ts";
 import type { ToolSpec } from "../manifests/schema.ts";
 import { riskyCallCard } from "../packs/call-card.ts";
@@ -29,7 +30,7 @@ import type { PostRequest } from "../replychecks/fields.ts";
 import type { ReplyOutcome, ReplyRequest } from "../replychecks/path.ts";
 import type { SessionReads } from "../replychecks/reads.ts";
 import { CLEAN } from "../risk/outside.ts";
-import { pathTrust, type TrustedPlaces } from "../risk/trust.ts";
+import { type FileStamp, pathTrust, type TrustedPlaces } from "../risk/trust.ts";
 import type { StickerUpdateInput } from "../stickers/update.ts";
 import {
   type CheckEntry,
@@ -42,6 +43,7 @@ import {
   commitWorktree,
   type GitToolRunner,
   type GitToolSandbox,
+  hashWorktreeFiles,
   platformGitToolRunner,
   repoStatusWorktree,
   snapshotWorktreeDirty,
@@ -660,8 +662,8 @@ export function fushiToolsFor(
                 never: o.neverPassed,
               },
               signal,
-              // S3/V2: tag check processes with `FUSHI_RUN` (plus per-call `FUSHI_CHECK`) and record every
-              // observed pgid so mark/stop/close and post-exit reap kill all descendants.
+              // S3/W1: tag check processes with `FUSHI_RUN` and record the supervisor's pgid so mark/stop/close
+              // kill any check running mid-flight; post-exit reaping is verified by the in-sandbox supervisor.
               ...(l.run
                 ? {
                     run: {
@@ -687,6 +689,15 @@ export function fushiToolsFor(
                 signal,
               });
               if (after !== undefined) {
+                let realTree: string | undefined;
+                try {
+                  realTree = realpathSync(coding.worktree);
+                } catch {}
+                const toVouch: Array<{
+                  real: string;
+                  rel: string;
+                  stamp: { readonly size: number; readonly mtimeMs: number };
+                }> = [];
                 for (const [real, stamp] of after.files) {
                   const prev = before.files.get(real);
                   // V4: only vouch for files newly dirtied by the check (`prev === undefined`) or already
@@ -696,8 +707,31 @@ export function fushiToolsFor(
                     prev === undefined ||
                     (l.cleanWrites?.has(real) && (prev.size !== stamp.size || prev.mtimeMs !== stamp.mtimeMs))
                   ) {
-                    l.cleanWrites ??= new Map();
-                    l.cleanWrites.set(real, stamp);
+                    const rel = realTree !== undefined ? relative(realTree, real).split(sep).join("/") : "";
+                    if (rel !== "" && !rel.startsWith("..")) toVouch.push({ real, rel, stamp });
+                  }
+                }
+                if (toVouch.length > 0) {
+                  // W2: batch-compute normalized git blob OIDs for newly vouched check outputs so `commit`
+                  // can judge staged index OIDs directly without re-reading disk.
+                  const oids = await hashWorktreeFiles({
+                    tree: coding.worktree,
+                    paths: toVouch.map((v) => v.rel),
+                    sandbox: gitSandbox,
+                    runner: gitRunner,
+                    secrets: o.secrets(),
+                    ...(o.baseEnv ? { baseEnv: o.baseEnv } : {}),
+                    signal,
+                  });
+                  for (const v of toVouch) {
+                    const oid = oids.get(v.rel);
+                    if (oid === undefined) continue;
+                    try {
+                      const stNow = statSync(v.real);
+                      if (stNow.size !== v.stamp.size || stNow.mtimeMs !== v.stamp.mtimeMs) continue;
+                      l.cleanWrites ??= new Map();
+                      l.cleanWrites.set(v.real, { size: stNow.size, mtimeMs: stNow.mtimeMs, oid });
+                    } catch {}
                   }
                 }
               }
@@ -749,10 +783,11 @@ export function fushiToolsFor(
               secrets: o.secrets(),
               ...(o.baseEnv ? { baseEnv: o.baseEnv } : {}),
               signal,
-              beforeCommit: async (files, realRoot) => {
+              beforeCommit: (files, realRoot) => {
                 if (l.integrity.outside) return;
-                const places = sandboxedTrustedPlaces(build, row, l, coding, gitSandbox, gitRunner, signal);
-                const why = await untrustedChangedFile(files, realRoot, places);
+                // W2: judge the exact staged blob OIDs in the private temp index (never re-reading disk after
+                // staging, closing any concurrent-writer swap between `add -A` and the trust check).
+                const why = untrustedStagedFile(files, realRoot, l.cleanWrites);
                 if (why !== undefined) {
                   markedUntrusted = true;
                   // V3b: apply the mark BEFORE `write-tree`/`commit-tree`/`update-ref` so no subsequent
@@ -1141,6 +1176,63 @@ function sandboxedTrustedPlaces(
       };
     },
   };
+}
+
+const ZERO_OID = /^0+$/;
+
+/**
+ * W2: judges the exact staged object IDs in `commit`'s private temporary index (`diff --cached --raw
+ * --no-abbrev`) without re-reading disk after staging. Deletions and pure renames/mode changes whose staged
+ * blob OID equals `HEAD`'s non-zero OID introduce no new bytes; every new or modified blob must match the
+ * normalized git blob OID recorded in `cleanWrites`.
+ */
+function untrustedStagedFile(
+  files: readonly ChangedFile[],
+  realRoot: string,
+  cleanWrites: ReadonlyMap<string, FileStamp> | undefined,
+): string | undefined {
+  for (const f of files) {
+    if (f.status === "D") continue;
+    if (f.targetPath.split("/").some(isForbiddenWorktreeSegment)) {
+      return `vendored or forbidden file (${f.targetPath})`;
+    }
+    const sameModeClass =
+      f.oldMode === f.newMode ||
+      ((f.oldMode === "100644" || f.oldMode === "100755") &&
+        (f.newMode === "100644" || f.newMode === "100755"));
+    const sameAsHead =
+      f.oldOid !== undefined &&
+      f.newOid !== undefined &&
+      !ZERO_OID.test(f.oldOid) &&
+      f.oldOid === f.newOid &&
+      sameModeClass;
+    if (sameAsHead) {
+      if (f.fromPath?.split("/").some(isForbiddenWorktreeSegment)) {
+        return `vendored or forbidden file (${f.fromPath})`;
+      }
+      if (f.newMode !== "100644" && f.newMode !== "100755" && f.newMode !== "120000") {
+        return `non-file staged entry (${f.targetPath})`;
+      }
+      continue;
+    }
+    if (f.newMode !== "100644" && f.newMode !== "100755") {
+      return `unvouched staged entry (${f.targetPath})`;
+    }
+    if (f.newOid === undefined || ZERO_OID.test(f.newOid)) {
+      return `unvouched staged content (${f.targetPath})`;
+    }
+    const full = join(realRoot, f.targetPath);
+    let stamp = cleanWrites?.get(full);
+    if (stamp === undefined && cleanWrites !== undefined && cleanWrites.size > 0) {
+      try {
+        stamp = cleanWrites.get(realpathSync(full));
+      } catch {}
+    }
+    if (stamp?.oid === undefined || stamp.oid !== f.newOid) {
+      return `unvouched staged content (${f.targetPath})`;
+    }
+  }
+  return undefined;
 }
 
 /**

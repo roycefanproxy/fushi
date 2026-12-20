@@ -31,7 +31,6 @@ import { spawnProcess } from "../process/spawn.ts";
 import type { Secrets } from "../secrets/file.ts";
 import { pathForms } from "../sessions/fspaths.ts";
 import { isDotGit, isForbiddenWorktreeSegment, validateWorktreePath } from "./checks.ts";
-import { pinTree } from "./worktrees.ts";
 
 /** Environment variables pinned for every local `commit` and `repo_status` git invocation. */
 export const LOCKED_GIT_ENV: Readonly<Record<string, string>> = {
@@ -87,19 +86,62 @@ export const LOCKED_GIT_FLAGS: readonly string[] = [
 const TREE_CONFIG: ReadonlyArray<readonly [RegExp, (v: string | undefined) => boolean]> = [
   [/^core\.repositoryformatversion$/, (v) => v === "0" || v === "1"],
   [
-    /^core\.(filemode|logallrefupdates|ignorecase|precomposeunicode|symlinks)$/,
+    /^core\.(filemode|logallrefupdates|ignorecase|precomposeunicode|symlinks|sparsecheckout|sparsecheckoutcone)$/,
     (v) => v === "true" || v === "false",
   ],
+  [/^core\.autocrlf$/, (v) => v === "true" || v === "false" || v === "input"],
+  [/^core\.eol$/, (v) => v === "lf" || v === "crlf" || v === "native"],
+  [/^core\.safecrlf$/, (v) => v === "true" || v === "false" || v === "warn"],
   [/^core\.bare$/, (v) => v === "false"],
   [/^core\.hookspath$/, (v) => v === "/dev/null"],
   [/^core\.fsmonitor$/, (v) => v === "false"],
+  [/^index\.sparse$/, (v) => v === "true" || v === "false"],
   [/^protocol\.ext\.allow$/, (v) => v === "never"],
   [/^push\.default$/, (v) => v === "nothing"],
   [/^remote\.origin\.(url|fetch|tagopt)$/, () => true],
   [/^branch\..+\.(remote|merge)$/, () => true],
   [/^user\.(name|email)$/, () => true],
   [/^extensions\.(objectformat|refstorage)$/, () => true],
+  [/^extensions\.worktreeconfig$/, (v) => v === "true" || v === "false"],
 ];
+
+/**
+ * Keys `.git/config.worktree` may hold when sparse-checkout is enabled (`extensions.worktreeconfig=true`, W3).
+ * Strict subset of `TREE_CONFIG`: only the sparse-checkout and sparse-index toggles git itself writes.
+ */
+const SPARSE_WORKTREE_CONFIG: ReadonlyArray<readonly [RegExp, (v: string | undefined) => boolean]> = [
+  [/^core\.(sparsecheckout|sparsecheckoutcone)$/, (v) => v === "true" || v === "false"],
+  [/^index\.sparse$/, (v) => v === "true" || v === "false"],
+];
+
+/**
+ * Pins git environment variables for a clone-layout worktree whose `.git` is a plain folder with no
+ * `commondir`/`gitdir` redirect files. Unlike `pinTree` (which forbids `config.worktree` unconditionally),
+ * `checkWorktreeGit` validates `.git/config.worktree` strictly against `SPARSE_WORKTREE_CONFIG` so
+ * sparse-checkout worktrees work while every non-sparse key in `config.worktree` remains refused (W3).
+ */
+function pinWorktreeForTools(
+  realRoot: string,
+): { ok: true; env: Record<string, string> } | { ok: false; reason: string } {
+  const gitDir = join(realRoot, ".git");
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(gitDir);
+  } catch {
+    return { ok: false, reason: "its .git is missing" };
+  }
+  if (!st.isDirectory()) return { ok: false, reason: "its .git is not a plain folder" };
+  for (const f of GIT_REDIRECTS) {
+    if (f === "config.worktree") continue;
+    if (entryExists(join(gitDir, f))) {
+      return {
+        ok: false,
+        reason: `its .git/${f} exists, which could point git at another repository's config`,
+      };
+    }
+  }
+  return { ok: true, env: { GIT_DIR: gitDir, GIT_COMMON_DIR: gitDir, GIT_WORK_TREE: realRoot } };
+}
 
 const INDEX_MAX_BYTES = 64 * 1_048_576;
 export const WALK_MAX_ENTRIES = 250_000;
@@ -596,11 +638,12 @@ export async function checkWorktreeGit(o: TreeCheckOptions): Promise<TreeCheckRe
   const realRoot = realOf(o.tree);
   if (realRoot === undefined) return { ok: false, reason: "worktree root is unreadable" };
 
-  const pin = pinTree(realRoot);
+  const pin = pinWorktreeForTools(realRoot);
   if (!pin.ok) return { ok: false, reason: pin.reason };
 
   const gitDir = join(realRoot, ".git");
   for (const f of GIT_REDIRECTS) {
+    if (f === "config.worktree") continue;
     if (entryExists(join(gitDir, f)))
       return { ok: false, reason: `worktree \`.git\` contains redirect file \`${f}\`` };
   }
@@ -680,20 +723,48 @@ export async function checkWorktreeGit(o: TreeCheckOptions): Promise<TreeCheckRe
     return { ok: false, reason: "worktree `.git/config` could not be read cleanly" };
 
   const seen = new Map<string, string | undefined>();
-  for (const entry of cfg.stdout.split("\0")) {
-    if (entry === "") continue;
-    const nl = entry.indexOf("\n");
-    const key = nl < 0 ? entry : entry.slice(0, nl);
-    const value = nl < 0 ? undefined : entry.slice(nl + 1);
-    const rule = TREE_CONFIG.find(([re]) => re.test(key));
-    if (rule === undefined || !rule[1](value)) {
-      return {
-        ok: false,
-        reason: `worktree \`.git/config\` contains a key FUSHI did not write (\`${key.slice(0, 60)}\`)`,
-      };
+  const validateConfigList = (
+    stdout: string,
+    label: string,
+    rules: ReadonlyArray<readonly [RegExp, (v: string | undefined) => boolean]>,
+  ): { ok: true } | { ok: false; reason: string } => {
+    for (const entry of stdout.split("\0")) {
+      if (entry === "") continue;
+      const nl = entry.indexOf("\n");
+      const key = nl < 0 ? entry : entry.slice(0, nl);
+      const value = nl < 0 ? undefined : entry.slice(nl + 1);
+      const rule = rules.find(([re]) => re.test(key));
+      if (rule === undefined || !rule[1](value)) {
+        return {
+          ok: false,
+          reason: `worktree \`${label}\` contains a key FUSHI did not write (\`${key.slice(0, 60)}\`)`,
+        };
+      }
+      seen.set(key, value);
     }
-    seen.set(key, value);
+    return { ok: true };
+  };
+  const cfgOk = validateConfigList(cfg.stdout, ".git/config", TREE_CONFIG);
+  if (!cfgOk.ok) return cfgOk;
+
+  // When sparse-checkout is active (`extensions.worktreeconfig=true`), git also reads `.git/config.worktree`;
+  // validate every key strictly against `SPARSE_WORKTREE_CONFIG` (plain file only, sparse toggles only, W3).
+  const wtConfigPath = join(gitDir, "config.worktree");
+  if (entryExists(wtConfigPath)) {
+    try {
+      if (!lstatSync(wtConfigPath).isFile())
+        return { ok: false, reason: "worktree `.git/config.worktree` is not a plain file" };
+    } catch {
+      return { ok: false, reason: "worktree `.git/config.worktree` could not be inspected" };
+    }
+    const wtCfg = await readGit(["config", "--file", wtConfigPath, "--list", "-z"], pin.env);
+    if (wtCfg.refused !== undefined) return { ok: false, reason: wtCfg.refused };
+    if (wtCfg.exitCode !== 0 || wtCfg.stdoutTruncated)
+      return { ok: false, reason: "worktree `.git/config.worktree` could not be read cleanly" };
+    const wtCfgOk = validateConfigList(wtCfg.stdout, ".git/config.worktree", SPARSE_WORKTREE_CONFIG);
+    if (!wtCfgOk.ok) return wtCfgOk;
   }
+
   if (seen.get("core.hookspath") !== "/dev/null" || seen.get("core.fsmonitor") !== "false") {
     return {
       ok: false,
@@ -723,7 +794,8 @@ export async function checkWorktreeGit(o: TreeCheckOptions): Promise<TreeCheckRe
   }
 
   // Check for populated submodules before the generic nested-`.git` walk so submodules get a clear policy message (S4).
-  const index = await readGit(["ls-files", "--stage", "-z"], pin.env, INDEX_MAX_BYTES);
+  // `--sparse` keeps collapsed sparse-index directories compact without expanding excluded folders (W3).
+  const index = await readGit(["ls-files", "--stage", "--sparse", "-z"], pin.env, INDEX_MAX_BYTES);
   if (index.refused !== undefined) return { ok: false, reason: index.refused };
   if (index.exitCode !== 0) return { ok: false, reason: "worktree index could not be inspected" };
   if (index.stdoutTruncated)
@@ -786,6 +858,11 @@ export interface ChangedFile {
   readonly targetPath: string;
   /** Source path for renames/copies (`R`/`C`). */
   readonly fromPath?: string | undefined;
+  /** Pre-image and post-image modes and full blob OIDs when read via `diff --raw -z --no-abbrev` (W2). */
+  readonly oldMode?: string | undefined;
+  readonly newMode?: string | undefined;
+  readonly oldOid?: string | undefined;
+  readonly newOid?: string | undefined;
 }
 
 function parseNameStatusZ(raw: string): ChangedFile[] {
@@ -811,51 +888,111 @@ function parseNameStatusZ(raw: string): ChangedFile[] {
   return out;
 }
 
+/** Parses `git diff --raw -z --no-abbrev` records (`:<oldMode> <newMode> <oldOid> <newOid> <status>\0<path>[\0<path2>]\0`, W2). */
+function parseDiffRawZ(raw: string): ChangedFile[] {
+  const parts = raw.split("\0");
+  const out: ChangedFile[] = [];
+  for (let i = 0; i < parts.length; ) {
+    const header = parts[i];
+    if (!header?.startsWith(":")) {
+      i++;
+      continue;
+    }
+    const cols = header.slice(1).split(" ");
+    const oldMode = cols[0] ?? "";
+    const newMode = cols[1] ?? "";
+    const oldOid = cols[2] ?? "";
+    const newOid = cols[3] ?? "";
+    const status = cols[4] ?? "";
+    if (!status) {
+      i++;
+      continue;
+    }
+    if (status.startsWith("R") || status.startsWith("C")) {
+      const from = parts[i + 1] ?? "";
+      const to = parts[i + 2] ?? "";
+      if (from || to) {
+        out.push({
+          status,
+          path: `${from} -> ${to}`,
+          targetPath: to,
+          fromPath: from,
+          oldMode,
+          newMode,
+          oldOid,
+          newOid,
+        });
+      }
+      i += 3;
+    } else {
+      const p = parts[i + 1] ?? "";
+      if (p) out.push({ status, path: p, targetPath: p, oldMode, newMode, oldOid, newOid });
+      i += 2;
+    }
+  }
+  return out;
+}
+
 const REV_LIST_LIMIT = 1000;
 
 /**
- * Refuses `.git/index` entries carrying `assume-unchanged` (lowercase tag in `ls-files -v`), `skip-worktree`
- * (`S`/`s`), unmerged stages (`M`), or `intent-to-add` (`git add -N`, porcelain XY `" A"`) so forged index
- * flags can never hide or substitute content during `repo_status` or dirty snapshots (V3a).
+ * Refuses `.git/index` entries carrying `assume-unchanged` (lowercase tag in `ls-files -v`), unmerged stages
+ * (`M`), forged `skip-worktree` (present on disk or differing from `HEAD`), or `intent-to-add` (`git add -N`,
+ * detected via `diff-files --diff-filter=A` without scanning untracked files). Genuine sparse-checkout
+ * omissions (`S <path>` / collapsed `S <dir>/` absent on disk and matching `HEAD`) are allowed (V3a/W3).
  */
 async function checkIndexFlags(
   readGit: (args: readonly string[], opts?: { maxBytes?: number }) => Promise<GitToolRunResult>,
+  realRoot: string,
+  headSha?: string,
 ): Promise<string | undefined> {
-  const ls = await readGit(["ls-files", "-v", "-z"], { maxBytes: INDEX_MAX_BYTES });
+  const ls = await readGit(["ls-files", "-v", "--sparse", "-z"], { maxBytes: INDEX_MAX_BYTES });
   if (ls.refused !== undefined) return ls.refused;
   if (ls.exitCode !== 0 || ls.stdoutTruncated) return "worktree index flags could not be inspected";
+  const sparsePaths: string[] = [];
   for (const entry of ls.stdout.split("\0")) {
     if (entry === "") continue;
-    if (!entry.startsWith("H ")) {
-      return "worktree `.git/index` carries assume-unchanged, skip-worktree, or unmerged flags; reset the index or use Bash git";
+    if (entry.startsWith("H ")) continue;
+    if (entry.startsWith("S ")) {
+      const rel = entry.slice(2);
+      const diskPath = rel.endsWith("/") ? rel.slice(0, -1) : rel;
+      if (diskPath === "" || entryExists(join(realRoot, diskPath))) {
+        return "worktree `.git/index` carries skip-worktree flag on an existing path; reset the index or use Bash git";
+      }
+      sparsePaths.push(rel);
+      continue;
+    }
+    return "worktree `.git/index` carries assume-unchanged, skip-worktree, or unmerged flags; reset the index or use Bash git";
+  }
+  if (sparsePaths.length > 0 && headSha !== undefined) {
+    const cachedDiff = await readGit(["diff-index", "--cached", "--name-only", "-z", headSha], {
+      maxBytes: INDEX_MAX_BYTES,
+    });
+    if (cachedDiff.refused !== undefined) return cachedDiff.refused;
+    if (cachedDiff.exitCode !== 0 || cachedDiff.stdoutTruncated)
+      return "worktree index flags could not be inspected";
+    const stagedChanged = cachedDiff.stdout.split("\0").filter((p) => p !== "");
+    if (stagedChanged.some((p) => sparsePaths.some((s) => (s.endsWith("/") ? p.startsWith(s) : p === s)))) {
+      return "worktree `.git/index` carries skip-worktree entries differing from HEAD; reset the index or use Bash git";
     }
   }
   const ita = await readGit(
-    ["status", "--porcelain=v1", "-z", "--untracked-files=no", "--ignore-submodules=all"],
+    ["diff-files", "--diff-filter=A", "--name-only", "-z", "--ignore-submodules=all"],
     { maxBytes: INDEX_MAX_BYTES },
   );
   if (ita.refused !== undefined) return ita.refused;
   if (ita.exitCode !== 0 || ita.stdoutTruncated) return "worktree index status could not be inspected";
-  const parts = ita.stdout.split("\0");
-  for (let i = 0; i < parts.length; ) {
-    const rec = parts[i];
-    if (!rec || rec.length < 4) {
-      i++;
-      continue;
-    }
-    const xy = rec.slice(0, 2);
-    i += xy[0] === "R" || xy[0] === "C" || xy[1] === "R" || xy[1] === "C" ? 2 : 1;
-    if (xy === " A") {
-      return "worktree `.git/index` carries intent-to-add entries (`git add -N`); reset the index or use Bash git";
-    }
+  if (ita.stdout !== "") {
+    return "worktree `.git/index` carries intent-to-add entries (`git add -N`); reset the index or use Bash git";
   }
   return undefined;
 }
 
 /**
  * Compares the blob OID recorded in `.git/index` (`ls-files --stage -z`) against the actual bytes on disk
- * (`git hash-object --no-filters -- <paths>` for regular files; `cat-file blob` vs `readlinkSync` for
- * symlinks), catching forged index blobs and forged stat-cache entries without trusting `.git/index` (V3a).
+ * (`git hash-object -- <paths>` applying git's built-in normalization for regular files; `cat-file blob` vs
+ * `readlinkSync` for symlinks), catching forged index blobs and forged stat-cache entries without trusting
+ * `.git/index` (V3a/W3).
  */
 async function verifyStagedBlobsMatchDisk(
   readGit: (args: readonly string[], opts?: { maxBytes?: number }) => Promise<GitToolRunResult>,
@@ -920,7 +1057,9 @@ async function verifyStagedBlobsMatchDisk(
   const CHUNK = 100;
   for (let i = 0; i < toHash.length; i += CHUNK) {
     const chunk = toHash.slice(i, i + CHUNK);
-    const hashed = await readGit(["hash-object", "--no-filters", "--", ...chunk], {
+    // Apply git's built-in normalization (`text`/`eol`/`working-tree-encoding`, W3) so normalized files match
+    // staged index blobs identically to `git add`.
+    const hashed = await readGit(["hash-object", "--", ...chunk], {
       maxBytes: INDEX_MAX_BYTES,
     });
     if (hashed.exitCode !== 0 || hashed.stdoutTruncated) {
@@ -943,6 +1082,53 @@ async function verifyStagedBlobsMatchDisk(
   return [...mismatches];
 }
 
+/**
+ * Computes normalized git blob OIDs for a small set of relative worktree paths inside the read-only git
+ * sandbox (W2: used after clean `run_checks` runs to record exact blob OIDs on newly vouched `cleanWrites`).
+ */
+export async function hashWorktreeFiles(o: {
+  tree: string;
+  paths: readonly string[];
+  sandbox: GitToolSandbox;
+  runner?: GitToolRunner | undefined;
+  secrets: Secrets;
+  baseEnv?: NodeJS.ProcessEnv | undefined;
+  signal?: AbortSignal | undefined;
+}): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  if (o.paths.length === 0) return out;
+  const realRoot = realOf(o.tree);
+  if (realRoot === undefined) return out;
+  const pin = pinWorktreeForTools(realRoot);
+  if (!pin.ok) return out;
+  const runner = o.runner ?? platformGitToolRunner();
+  const sandbox: GitToolSandbox = { ...o.sandbox, tree: realRoot };
+  const CHUNK = 200;
+  for (let i = 0; i < o.paths.length; i += CHUNK) {
+    const chunk = o.paths.slice(i, i + CHUNK);
+    const res = await runner.run({
+      args: ["hash-object", "--", ...chunk],
+      cwd: realRoot,
+      mode: "read",
+      sandbox,
+      env: { ...pin.env, GIT_OPTIONAL_LOCKS: "0" },
+      secrets: o.secrets,
+      baseEnv: o.baseEnv,
+      maxBytes: INDEX_MAX_BYTES,
+      signal: o.signal,
+    });
+    if (res.exitCode !== 0 || res.stdoutTruncated) continue;
+    const oids = res.stdout.trimEnd().split("\n");
+    if (oids.length !== chunk.length) continue;
+    for (let j = 0; j < chunk.length; j++) {
+      const rel = chunk[j];
+      const oid = oids[j]?.trim() ?? "";
+      if (rel !== undefined && HEX_OID.test(oid)) out.set(rel, oid);
+    }
+  }
+  return out;
+}
+
 export interface WorktreeDirtySnapshot {
   /** Plain regular non-vendored worktree files (real path -> { size, mtimeMs }) that are modified or untracked. */
   readonly files: ReadonlyMap<string, { readonly size: number; readonly mtimeMs: number }>;
@@ -951,8 +1137,8 @@ export interface WorktreeDirtySnapshot {
 /**
  * Takes a read-only sandboxed snapshot of dirty and untracked plain files in `tree` (used around clean
  * `run_checks` runs so newly created or modified files are explicitly recorded as clean writes, S1).
- * Returns `undefined` if `.git/index` carries `assume-unchanged`, `skip-worktree`, or `intent-to-add` flags
- * (V3a) so forged index entries can never vouch for clean writes.
+ * Returns `undefined` if `.git/index` carries forged flags (`assume-unchanged`, disk-present or differing
+ * `skip-worktree`, or `intent-to-add`, V3a/W3) so forged index entries can never vouch for clean writes.
  */
 export async function snapshotWorktreeDirty(o: {
   tree: string;
@@ -964,7 +1150,7 @@ export async function snapshotWorktreeDirty(o: {
 }): Promise<WorktreeDirtySnapshot | undefined> {
   const realRoot = realOf(o.tree);
   if (realRoot === undefined) return undefined;
-  const pin = pinTree(realRoot);
+  const pin = pinWorktreeForTools(realRoot);
   if (!pin.ok) return undefined;
   const runner = o.runner ?? platformGitToolRunner();
   const sandbox: GitToolSandbox = { ...o.sandbox, tree: realRoot };
@@ -981,7 +1167,10 @@ export async function snapshotWorktreeDirty(o: {
       signal: o.signal,
     });
 
-  if ((await checkIndexFlags(readGit)) !== undefined) return undefined;
+  const headRes = await readGit(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+  const headCandidate = headRes.exitCode === 0 ? headRes.stdout.trim() : "";
+  const headSha = HEX_OID.test(headCandidate) ? headCandidate : undefined;
+  if ((await checkIndexFlags(readGit, realRoot, headSha)) !== undefined) return undefined;
 
   const res = await readGit(
     ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=all"],
@@ -1129,6 +1318,127 @@ export async function commitWorktree(o: CommitWorktreeOptions): Promise<CommitWo
     GIT_COMMITTER_EMAIL: authorEmail,
   };
 
+  // W3: detect changed paths via `.git/index`'s warm stat cache before staging into `tmpIndex`, so staging
+  // hashes ONLY the files that changed (O(changed), never rehashing hundreds of thousands of clean files)
+  // while still catching any forged index flags (`assume-unchanged`, unmerged, disk-present `skip-worktree`).
+  const pathArgs = validatedPaths.length > 0 ? ["--", ...validatedPaths.map((p) => p.relative)] : [];
+  const assumeUnchangedPaths = new Set<string>();
+  const skipWorktreePaths = new Set<string>();
+  let candidatePaths: string[] | undefined;
+
+  if (parentSha !== undefined && entryExists(join(check.realRoot, ".git", "index"))) {
+    const [flagRes, cachedRes, wtRes, untrackedRes] = await Promise.all([
+      runGit("read", ["ls-files", "-v", "--sparse", "-z", ...pathArgs], undefined, {
+        maxBytes: INDEX_MAX_BYTES,
+      }),
+      runGit("read", ["diff-index", "--cached", "--name-status", "-z", parentSha, ...pathArgs], undefined, {
+        maxBytes: INDEX_MAX_BYTES,
+      }),
+      runGit("read", ["diff-files", "--name-only", "-z", "--ignore-submodules=all", ...pathArgs], undefined, {
+        maxBytes: INDEX_MAX_BYTES,
+      }),
+      runGit("read", ["ls-files", "--others", "--exclude-standard", "-z", ...pathArgs], undefined, {
+        maxBytes: INDEX_MAX_BYTES,
+      }),
+    ]);
+
+    const ok =
+      flagRes.exitCode === 0 &&
+      !flagRes.stdoutTruncated &&
+      cachedRes.exitCode === 0 &&
+      !cachedRes.stdoutTruncated &&
+      wtRes.exitCode === 0 &&
+      !wtRes.stdoutTruncated &&
+      untrackedRes.exitCode === 0 &&
+      !untrackedRes.stdoutTruncated;
+
+    if (ok) {
+      const candidates = new Set<string>();
+      const stagedAdded = new Set<string>();
+      const stagedAddedPresent: string[] = [];
+
+      for (const f of parseNameStatusZ(cachedRes.stdout)) {
+        if (f.status === "A") {
+          stagedAdded.add(f.targetPath);
+          if (entryExists(join(check.realRoot, f.targetPath))) stagedAddedPresent.push(f.targetPath);
+        } else {
+          candidates.add(f.targetPath);
+          if (f.fromPath !== undefined) candidates.add(f.fromPath);
+        }
+      }
+
+      // Exclude gitignored files that were force-staged in `.git/index` unless explicitly named in `paths`.
+      if (stagedAddedPresent.length > 0) {
+        const explicitPaths = new Set(validatedPaths.map((p) => p.relative));
+        const toCheckIgnore = stagedAddedPresent.filter((p) => !explicitPaths.has(p));
+        const ignoredSet = new Set<string>();
+        for (let i = 0; i < toCheckIgnore.length; i += 500) {
+          const chunk = toCheckIgnore.slice(i, i + 500);
+          const ign = await runGit("read", ["check-ignore", "-z", "--", ...chunk], undefined, {
+            maxBytes: INDEX_MAX_BYTES,
+          });
+          if (ign.exitCode === 0) {
+            for (const p of ign.stdout.split("\0")) if (p !== "") ignoredSet.add(p);
+          }
+        }
+        for (const p of stagedAddedPresent) {
+          if (!ignoredSet.has(p)) candidates.add(p);
+        }
+      }
+
+      for (const p of wtRes.stdout.split("\0")) {
+        if (p === "") continue;
+        if (stagedAdded.has(p) && !entryExists(join(check.realRoot, p))) continue;
+        candidates.add(p);
+      }
+
+      for (const p of untrackedRes.stdout.split("\0")) {
+        if (p !== "") candidates.add(p);
+      }
+
+      let sparseInspectFailed = false;
+      for (const entry of flagRes.stdout.split("\0")) {
+        if (entry === "" || entry.startsWith("H ")) continue;
+        const rel = entry.slice(2);
+        if (entry.startsWith("S ")) {
+          const diskPath = rel.endsWith("/") ? rel.slice(0, -1) : rel;
+          if (diskPath === "" || !entryExists(join(check.realRoot, diskPath))) continue;
+          if (rel.endsWith("/")) {
+            // Collapsed sparse dir recreated on disk: only stage tracked paths that actually exist on disk
+            // so sparse-omitted siblings are never treated as deleted.
+            const under = await runGit(
+              "read",
+              ["ls-tree", "-r", "--name-only", "-z", parentSha, "--", diskPath],
+              undefined,
+              { maxBytes: INDEX_MAX_BYTES },
+            );
+            if (under.exitCode !== 0 || under.stdoutTruncated) {
+              sparseInspectFailed = true;
+              break;
+            }
+            for (const tp of under.stdout.split("\0")) {
+              if (tp !== "" && entryExists(join(check.realRoot, tp))) candidates.add(tp);
+            }
+          } else {
+            skipWorktreePaths.add(rel);
+            candidates.add(rel);
+          }
+          continue;
+        }
+        assumeUnchangedPaths.add(rel);
+        if (stagedAdded.has(rel) && !entryExists(join(check.realRoot, rel))) continue;
+        candidates.add(rel);
+      }
+
+      if (!sparseInspectFailed) {
+        if (candidates.size === 0) {
+          return { ok: false, text: "Nothing to commit: no staged changes in the worktree." };
+        }
+        candidatePaths = [...candidates];
+      }
+    }
+  }
+
   // V1 & V3a: always build the commit in a fresh fushid-private temp index (`mkdtempSync` in `tmpdir()`,
   // `0o700`, never inside session-writable `.git` or `sessions/<id>/tmp`). Only sandboxed git writes the
   // index file inside `tmpIndexDir`; fushid writes no files at all and pipes the commit message on stdin.
@@ -1143,28 +1453,40 @@ export async function commitWorktree(o: CommitWorktreeOptions): Promise<CommitWo
         return { ok: false, text: formatGitFailure("Commit failed while preparing index", rt) };
     }
 
-    const addArgs =
-      validatedPaths.length > 0
-        ? ["add", "-A", "--", ...validatedPaths.map((p) => p.relative)]
-        : ["add", "-A", "--", "."];
-    const added = await runGit("write", addArgs, indexEnv, { tmpIndexDir });
-    if (added.exitCode !== 0)
-      return { ok: false, text: formatGitFailure("Commit failed while staging changes", added) };
+    if (candidatePaths !== undefined) {
+      const CHUNK = 500;
+      for (let i = 0; i < candidatePaths.length; i += CHUNK) {
+        const chunk = candidatePaths.slice(i, i + CHUNK);
+        const added = await runGit("write", ["add", "-A", "--", ...chunk], indexEnv, { tmpIndexDir });
+        if (added.exitCode !== 0)
+          return { ok: false, text: formatGitFailure("Commit failed while staging changes", added) };
+      }
+    } else {
+      const addArgs =
+        validatedPaths.length > 0
+          ? ["add", "-A", "--", ...validatedPaths.map((p) => p.relative)]
+          : ["add", "-A", "--", "."];
+      const added = await runGit("write", addArgs, indexEnv, { tmpIndexDir });
+      if (added.exitCode !== 0)
+        return { ok: false, text: formatGitFailure("Commit failed while staging changes", added) };
+    }
 
+    // W2: read full pre/post modes and blob OIDs from the staged temp index (`--raw --no-abbrev`) so
+    // `beforeCommit` judges the exact blobs about to be committed without ever re-reading disk.
     const staged = await runGit(
       "read",
-      ["diff", "--cached", "--name-status", "-z", "--ignore-submodules=all"],
+      ["diff", "--cached", "--raw", "-z", "--no-abbrev", "--ignore-submodules=all"],
       indexEnv,
       { tmpIndexDir, maxBytes: INDEX_MAX_BYTES },
     );
     if (staged.exitCode !== 0 || staged.stdoutTruncated)
       return { ok: false, text: "Commit failed: could not inspect staged changes." };
-    const files = parseNameStatusZ(staged.stdout);
+    const files = parseDiffRawZ(staged.stdout);
     if (files.length === 0)
       return { ok: false, text: "Nothing to commit: no staged changes in the worktree." };
 
-    // Notify caller BEFORE `write-tree`/`commit-tree`/`update-ref` so `pathTrust` judges staged files
-    // against pre-commit `HEAD` and any untrusted-file mark is applied before `HEAD` moves (S1/V3b).
+    // Notify caller BEFORE `write-tree`/`commit-tree`/`update-ref` so staged OIDs are judged and any
+    // untrusted-file mark is applied before `HEAD` moves (S1/V3b/W2).
     if (o.beforeCommit) await o.beforeCommit(files, check.realRoot);
 
     const treeRes = await runGit("write", ["write-tree"], indexEnv, { tmpIndexDir });
@@ -1191,12 +1513,35 @@ export async function commitWorktree(o: CommitWorktreeOptions): Promise<CommitWo
     if (upd.exitCode !== 0)
       return { ok: false, text: formatGitFailure("Commit failed while updating branch ref", upd) };
 
-    // Sync the worktree's real `.git/index` from `newSha` (clearing any forged index bits on committed paths).
-    if (validatedPaths.length === 0) {
-      await runGit("write", ["read-tree", newSha]);
-    } else {
-      await runGit("write", ["reset", "-q", newSha, "--", ...validatedPaths.map((p) => p.relative)]);
+    // W3: sync `.git/index` preserving warm stat-cache entries and genuine sparse-checkout flags (never
+    // wiping the whole index with `read-tree`, which forced subsequent `repo_status` calls to rehash every
+    // tracked file, and never appending to reflogs via `-c core.logAllRefUpdates=false`). Clear forged
+    // `--assume-unchanged` and `--skip-worktree` bits in separate `update-index` calls (git only applies
+    // one flag clear when both are passed together).
+    const auToClear = [...assumeUnchangedPaths];
+    for (let i = 0; i < auToClear.length; i += 500) {
+      await runGit("write", ["update-index", "--no-assume-unchanged", "--", ...auToClear.slice(i, i + 500)]);
     }
+    const swToClear = [...skipWorktreePaths];
+    for (let i = 0; i < swToClear.length; i += 500) {
+      await runGit("write", ["update-index", "--no-skip-worktree", "--", ...swToClear.slice(i, i + 500)]);
+    }
+    if (parentSha === undefined) {
+      await runGit("write", ["read-tree", newSha]);
+    } else if (validatedPaths.length === 0) {
+      await runGit("write", ["-c", "core.logAllRefUpdates=false", "reset", "-q", newSha]);
+    } else {
+      await runGit("write", [
+        "-c",
+        "core.logAllRefUpdates=false",
+        "reset",
+        "-q",
+        newSha,
+        "--",
+        ...validatedPaths.map((p) => p.relative),
+      ]);
+    }
+    await runGit("write", ["update-index", "-q", "--refresh"]);
 
     const short = newSha.slice(0, 12);
     const shown = files.slice(0, 50).map((f) => `  ${f.status} ${f.path}`);
@@ -1270,8 +1615,8 @@ export async function repoStatusWorktree(o: RepoStatusOptions): Promise<RepoStat
       signal: o.signal,
     });
 
-  // V3a: refuse `.git/index` carrying `assume-unchanged`, `skip-worktree`, unmerged, or `intent-to-add` flags.
-  const indexErr = await checkIndexFlags(readGit);
+  // V3a/W3: refuse `.git/index` carrying forged `assume-unchanged`, `skip-worktree`, unmerged, or `intent-to-add` flags.
+  const indexErr = await checkIndexFlags(readGit, check.realRoot, check.headSha);
   if (indexErr !== undefined) return { ok: false, text: `repo_status refused: ${indexErr}.` };
 
   let scopedPath: string | undefined;
@@ -1360,9 +1705,9 @@ export async function repoStatusWorktree(o: RepoStatusOptions): Promise<RepoStat
     }
     diffFiles = parseNameStatusZ(listed.stdout);
 
-    // S1 & V3a: verify index blobs against actual bytes on disk (`hash-object --no-filters`) so neither
-    // staged-only blobs (`against: "staged"`) nor forged index stat caches (`against: "head"`) can smuggle
-    // content past working-tree `pathTrust` checks.
+    // S1, V3a & W3: verify index blobs against actual bytes on disk (`hash-object` with built-in git
+    // normalization) so neither staged-only blobs (`against: "staged"`) nor forged index stat caches
+    // (`against: "head"`) can smuggle content past working-tree `pathTrust` checks.
     if ((against === "staged" || against === "head") && diffFiles.length > 0) {
       const nonDeleted = diffFiles.filter((f) => f.status !== "D").map((f) => f.targetPath);
       if (nonDeleted.length > 0) {

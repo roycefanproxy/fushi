@@ -12,16 +12,8 @@ import { baseProfile, proxyEnv, SANDBOX_EXEC, wayIn } from "../manifests/sandbox
 import { HostProxy } from "../network/proxy.ts";
 import { developerToolDirs, withDeveloperTools } from "../process/devtools.ts";
 import { gitWriteDenies, treeGitPlace, waysDown } from "../process/git-denies.ts";
-import { spawnProcess } from "../process/spawn.ts";
-import {
-  CHECK_VAR,
-  groupAlive,
-  type MemberRow,
-  memberTableAsync,
-  newCheckTag,
-  RUN_VAR,
-  readTags,
-} from "../process/tree.ts";
+import { type CheckVerifyProbe, spawnSupervisedCheck } from "../process/supervised.ts";
+import { RUN_VAR } from "../process/tree.ts";
 import type { Secrets } from "../secrets/file.ts";
 import { pathForms } from "../sessions/fspaths.ts";
 
@@ -348,17 +340,11 @@ export interface CheckRunResult {
   readonly deniedHosts: readonly string[];
   readonly durationMs: number;
   readonly refused?: string | undefined;
-  /** True when surviving check descendants could not be confirmed dead after the check exited (V2). */
+  /** True when the in-sandbox supervisor could not confirm all check processes exited (W1/V2). */
   readonly leftoversAlive?: boolean | undefined;
 }
 
-export interface CheckReapProbe {
-  readonly members: () => Promise<MemberRow[] | undefined>;
-  readonly tags: () => Promise<Map<number, string[]> | undefined>;
-  readonly killPid?: ((pid: number, sig: NodeJS.Signals) => void) | undefined;
-  readonly killGroup?: ((pgid: number, sig: NodeJS.Signals) => void) | undefined;
-  readonly groupAlive?: ((pgid: number) => boolean) | undefined;
-}
+export type { CheckVerifyProbe } from "../process/supervised.ts";
 
 export interface CheckRunner {
   run(req: CheckRunRequest): Promise<CheckRunResult>;
@@ -426,178 +412,18 @@ export function checkProfile(s: CheckSandbox, proxyPort?: number, uid = process.
 }
 
 /**
- * Records all current descendants of `rootPid` and any previously tracked PIDs/groups from `rows`
- * into `trackedPids` and `trackedGroups` (V2).
+ * Runs checks on macOS inside Seatbelt (`checkProfile`) under the in-sandbox supervisor
+ * (`spawnSupervisedCheck`, W1/V2), with a per-call HostProxy for allowed private hosts.
  */
-function trackCheckDescendants(
-  rootPid: number,
-  rows: readonly MemberRow[],
-  minStartMs: number,
-  trackedPids: Map<number, number>,
-  trackedGroups: Set<number>,
-  onGroup?: (pgid: number) => void,
-): void {
-  const selfPid = process.pid;
-  const selfPgid = rows.find((r) => r.pid === selfPid)?.pgid ?? selfPid;
-  const byParent = new Map<number, MemberRow[]>();
-  for (const r of rows) {
-    let list = byParent.get(r.ppid);
-    if (list === undefined) {
-      list = [];
-      byParent.set(r.ppid, list);
-    }
-    list.push(r);
-  }
-  const queue: number[] = [rootPid];
-  const visited = new Set<number>([selfPid]);
-  for (const r of rows) {
-    if (r.pid === selfPid || r.pgid === selfPgid || r.pid <= 1) continue;
-    const prevStart = trackedPids.get(r.pid);
-    if (prevStart !== undefined && Math.abs(r.startMs - prevStart) <= 2_500) {
-      queue.push(r.pid);
-    } else if (trackedGroups.has(r.pgid) && r.startMs >= minStartMs) {
-      queue.push(r.pid);
-    }
-  }
-  while (queue.length > 0) {
-    const cur = queue.pop() as number;
-    for (const child of byParent.get(cur) ?? []) {
-      if (visited.has(child.pid) || child.pid <= 1 || child.pgid === selfPgid) continue;
-      if (child.startMs < minStartMs) continue;
-      visited.add(child.pid);
-      if (!trackedPids.has(child.pid)) trackedPids.set(child.pid, child.startMs);
-      if (child.pgid > 1 && child.pgid !== selfPgid && !trackedGroups.has(child.pgid)) {
-        trackedGroups.add(child.pgid);
-        onGroup?.(child.pgid);
-      }
-      queue.push(child.pid);
-    }
-  }
-}
-
-/**
- * Post-exit sweep for `run_checks` (V2): repeatedly walks the process table (`ppid` chain, tracked
- * descendants/groups) and per-call `FUSHI_CHECK` tags, kills every surviving process/group (`SIGTERM`
- * then `SIGKILL`), and fails closed (`leftoversAlive: true`) if any survivor remains or `ps` fails.
- */
-async function reapCheckDescendants(o: {
-  rootPid: number | undefined;
-  callTag: string;
-  started: number;
-  trackedPids: Map<number, number>;
-  trackedGroups: Set<number>;
-  onGroup?: ((pgid: number) => void) | undefined;
-  probe: CheckReapProbe;
-}): Promise<{ leftoversAlive: boolean; reason?: string }> {
-  const minStartMs = o.started - 2_500;
-  const selfPid = process.pid;
-  const killPid =
-    o.probe.killPid ??
-    ((pid: number, sig: NodeJS.Signals) => {
-      try {
-        process.kill(pid, sig);
-      } catch {}
-    });
-  const killGroup =
-    o.probe.killGroup ??
-    ((pgid: number, sig: NodeJS.Signals) => {
-      try {
-        process.kill(-pgid, sig);
-      } catch {}
-    });
-  const isGroupAlive = o.probe.groupAlive ?? groupAlive;
-
-  for (let pass = 0; pass < 4; pass++) {
-    const [members, tags] = await Promise.all([o.probe.members(), o.probe.tags()]);
-    if (members === undefined || tags === undefined) {
-      return {
-        leftoversAlive: true,
-        reason: "could not verify check process cleanup (process listing failed)",
-      };
-    }
-    const selfPgid = members.find((r) => r.pid === selfPid)?.pgid ?? selfPid;
-    const byPid = new Map<number, MemberRow>();
-    const byParent = new Map<number, MemberRow[]>();
-    for (const r of members) {
-      byPid.set(r.pid, r);
-      let list = byParent.get(r.ppid);
-      if (list === undefined) {
-        list = [];
-        byParent.set(r.ppid, list);
-      }
-      list.push(r);
-    }
-
-    const targetPids = new Set<number>();
-    const targetGroups = new Set<number>();
-    const queue: number[] = [];
-
-    const addPid = (pid: number) => {
-      if (pid <= 1 || pid === selfPid || targetPids.has(pid)) return;
-      const row = byPid.get(pid);
-      if (row !== undefined && row.pgid === selfPgid) return;
-      targetPids.add(pid);
-      queue.push(pid);
-      if (row !== undefined) {
-        if (!o.trackedPids.has(row.pid)) o.trackedPids.set(row.pid, row.startMs);
-        if (row.pgid > 1 && row.pgid !== selfPgid) {
-          targetGroups.add(row.pgid);
-          if (!o.trackedGroups.has(row.pgid)) {
-            o.trackedGroups.add(row.pgid);
-            o.onGroup?.(row.pgid);
-          }
-        }
-      }
-    };
-
-    for (const [pid, list] of tags) {
-      if (list.includes(o.callTag)) addPid(pid);
-    }
-    for (const r of members) {
-      if (r.pid === selfPid || r.pgid === selfPgid || r.pid <= 1) continue;
-      const prevStart = o.trackedPids.get(r.pid);
-      if (prevStart !== undefined && Math.abs(r.startMs - prevStart) <= 2_500) {
-        addPid(r.pid);
-      } else if (o.trackedGroups.has(r.pgid) && r.startMs >= minStartMs) {
-        addPid(r.pid);
-      } else if (o.rootPid !== undefined && r.ppid === o.rootPid && r.startMs >= minStartMs) {
-        addPid(r.pid);
-      }
-    }
-    while (queue.length > 0) {
-      const cur = queue.pop() as number;
-      for (const child of byParent.get(cur) ?? []) {
-        if (child.startMs >= minStartMs) addPid(child.pid);
-      }
-    }
-    for (const pgid of o.trackedGroups) {
-      if (pgid > 1 && pgid !== selfPgid && isGroupAlive(pgid)) targetGroups.add(pgid);
-    }
-
-    if (targetPids.size === 0 && targetGroups.size === 0) {
-      return { leftoversAlive: false };
-    }
-    if (pass === 3) {
-      return {
-        leftoversAlive: true,
-        reason: `check left surviving background processes that could not be reaped (${targetPids.size} pid(s), ${targetGroups.size} group(s))`,
-      };
-    }
-    const sig: NodeJS.Signals = pass === 0 ? "SIGTERM" : "SIGKILL";
-    for (const pgid of targetGroups) killGroup(pgid, sig);
-    for (const pid of targetPids) killPid(pid, sig);
-    await new Promise((r) => setTimeout(r, pass === 0 ? 150 : 120));
-  }
-  return { leftoversAlive: true, reason: "check left surviving background processes" };
-}
-
-/** Runs checks on macOS inside Seatbelt (`checkProfile`) with a per-call HostProxy for allowed private hosts. */
-export function macCheckRunner(o: { sandboxExec?: string; reapProbe?: CheckReapProbe } = {}): CheckRunner {
+export function macCheckRunner(
+  o: {
+    sandboxExec?: string;
+    verifyProbe?: CheckVerifyProbe;
+    maxScanRounds?: number;
+    reapDeadlineMs?: number;
+  } = {},
+): CheckRunner {
   const exe = o.sandboxExec ?? SANDBOX_EXEC;
-  const probe: CheckReapProbe = o.reapProbe ?? {
-    members: () => memberTableAsync(undefined, 10_000),
-    tags: () => readTags(undefined, 10_000, CHECK_VAR),
-  };
   return {
     async run(req) {
       const started = Date.now();
@@ -618,14 +444,12 @@ export function macCheckRunner(o: { sandboxExec?: string; reapProbe?: CheckReapP
         await proxy?.close();
         return refusedCheck(`the check sandbox could not start: ${(err as Error).message}`, started);
       }
-      const callTag = newCheckTag();
       const set: Record<string, string> = {
         TMPDIR: s.tmp,
         GIT_CONFIG_NOSYSTEM: "1",
         GIT_CONFIG_GLOBAL: "/dev/null",
         npm_config_userconfig: "/dev/null",
         npm_config_update_notifier: "false",
-        [CHECK_VAR]: callTag,
       };
       if (req.run !== undefined) set[RUN_VAR] = req.run.tag;
       if (s.configHome !== undefined) set.XDG_CONFIG_HOME = s.configHome;
@@ -641,35 +465,12 @@ export function macCheckRunner(o: { sandboxExec?: string; reapProbe?: CheckReapP
           pnpm_config_https_proxy: url,
         });
       }
-      const trackedPids = new Map<number, number>();
-      const trackedGroups = new Set<number>();
-      let rootPid: number | undefined;
-      let stopped = false;
-      let pollTimer: ReturnType<typeof setTimeout> | undefined;
-      let pollInFlight: Promise<void> | undefined;
-      const schedulePoll = () => {
-        if (stopped || rootPid === undefined) return;
-        const rp = rootPid;
-        pollInFlight = probe
-          .members()
-          .then((rows) => {
-            if (rows !== undefined) {
-              trackCheckDescendants(rp, rows, started - 2_500, trackedPids, trackedGroups, (g) =>
-                req.run?.record(g),
-              );
-            }
-          })
-          .catch(() => {})
-          .finally(() => {
-            if (!stopped) {
-              pollTimer = setTimeout(schedulePoll, 15);
-              pollTimer.unref?.();
-            }
-          });
-      };
 
       try {
-        const run = await spawnProcess([exe, "-p", profile, ...req.argv], {
+        const run = await spawnSupervisedCheck({
+          sandboxExec: exe,
+          profile,
+          argv: req.argv,
           env: {
             kind: "allowlist",
             extra: [...new Set([...CHECK_ENV, ...(req.env.extra ?? [])])],
@@ -684,34 +485,20 @@ export function macCheckRunner(o: { sandboxExec?: string; reapProbe?: CheckReapP
           ...(req.env.baseEnv ? { baseEnv: req.env.baseEnv } : {}),
           cwd: req.cwd,
           timeoutMs: req.timeoutMs,
-          killGroupOnExit: true,
           onSpawn: (pid: number) => {
-            rootPid = pid;
-            trackedGroups.add(pid);
             req.run?.record(pid);
-            schedulePoll();
           },
           capture: { bytes: CHECK_OUTPUT_BYTES, lines: CHECK_OUTPUT_LINES, mode: "headTail" },
           stderrCapture: { bytes: CHECK_OUTPUT_BYTES, lines: CHECK_OUTPUT_LINES, mode: "headTail" },
           ...(req.signal ? { signal: req.signal } : {}),
-        });
-        stopped = true;
-        if (pollTimer !== undefined) clearTimeout(pollTimer);
-        if (pollInFlight !== undefined) await pollInFlight;
-
-        const reap = await reapCheckDescendants({
-          rootPid,
-          callTag,
-          started,
-          trackedPids,
-          trackedGroups,
-          onGroup: (g) => req.run?.record(g),
-          probe,
+          ...(o.verifyProbe ? { verifyProbe: o.verifyProbe } : {}),
+          ...(o.maxScanRounds !== undefined ? { maxScanRounds: o.maxScanRounds } : {}),
+          ...(o.reapDeadlineMs !== undefined ? { reapDeadlineMs: o.reapDeadlineMs } : {}),
         });
 
         const baseStderr = run.error ? `${run.error}\n${run.stderr.text}`.trim() : run.stderr.text;
-        const stderr = reap.leftoversAlive
-          ? [baseStderr, reap.reason ?? "check left surviving background processes"]
+        const stderr = run.leftoversAlive
+          ? [baseStderr, run.reapReason ?? "check left surviving background processes"]
               .filter(Boolean)
               .join("\n")
           : baseStderr;
@@ -721,7 +508,7 @@ export function macCheckRunner(o: { sandboxExec?: string; reapProbe?: CheckReapP
             !run.timedOut &&
             !run.aborted &&
             run.error === undefined &&
-            !reap.leftoversAlive,
+            !run.leftoversAlive,
           exitCode: run.exitCode,
           signal: run.signal,
           timedOut: run.timedOut,
@@ -732,11 +519,9 @@ export function macCheckRunner(o: { sandboxExec?: string; reapProbe?: CheckReapP
           ...(run.stderr.note ? { stderrNote: run.stderr.note } : {}),
           deniedHosts: proxy ? [...proxy.denied] : [],
           durationMs: run.durationMs,
-          ...(reap.leftoversAlive ? { leftoversAlive: true } : {}),
+          ...(run.leftoversAlive ? { leftoversAlive: true } : {}),
         };
       } finally {
-        stopped = true;
-        if (pollTimer !== undefined) clearTimeout(pollTimer);
         await proxy?.close();
       }
     },

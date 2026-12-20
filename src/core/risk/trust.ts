@@ -13,7 +13,8 @@
 // reads nothing and counts as trusted (the after-tool check sees it again once the call ran).
 // Known-local commands print only their arguments, the system's own facts, or the trusted files they name:
 // a command line FUSHI's shell parser can't resolve (a variable, a substitution, a loop) is untrusted.
-import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { SAFE } from "../process/git-safe.ts";
 import { program } from "../process/programs.ts";
@@ -45,6 +46,8 @@ export interface TrustedPlaces {
 export interface FileStamp {
   size: number;
   mtimeMs: number;
+  /** Normalized git blob OID recorded at write time (W2), judged directly against staged index OIDs in `commit`. */
+  oid?: string | undefined;
 }
 
 /** A trusted read, or why it is outside content (a source for the mark). */
@@ -61,6 +64,15 @@ function realOf(p: string): string | undefined {
     return realpathSync(p);
   } catch {
     return undefined;
+  }
+}
+
+function entryExists(p: string): boolean {
+  try {
+    lstatSync(p);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -82,7 +94,13 @@ function shown(p: string, home: string): string {
 const defaultGit: GitRun = async (cwd, args) => {
   const r = await spawnProcess([program("git"), ...SAFE, "-C", cwd, ...args], {
     env: { kind: "allowlist" },
-    set: { GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_OPTIONAL_LOCKS: "0", LANG: "C" },
+    set: {
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_OPTIONAL_LOCKS: "0",
+      LANG: "C",
+    },
     secrets: new Map(),
     cwd,
     timeoutMs: 5_000,
@@ -92,6 +110,25 @@ const defaultGit: GitRun = async (cwd, args) => {
   return { code: r.error !== undefined || r.timedOut ? -1 : (r.exitCode ?? -1), stdout: r.stdout.text };
 };
 
+/**
+ * Hashes `spec` with git's built-in normalization (`eol`, `autocrlf`, `working-tree-encoding`, W3) while
+ * refusing to invoke any repo-configured external `filter.<driver>.clean`/`.process` program: if local
+ * config defines any `filter.*` key, falls back to `--no-filters` (fail closed for filtered files).
+ */
+async function safeHashObject(
+  git: GitRun,
+  repo: string,
+  spec: string,
+): Promise<{ code: number; stdout: string }> {
+  const cfg = await git(repo, ["config", "--list", "--name-only"]);
+  if (cfg.code !== 0) return { code: -1, stdout: "" };
+  const hasExternalFilter = cfg.stdout.split("\n").some((k) => k.trim().toLowerCase().startsWith("filter."));
+  return git(
+    repo,
+    hasExternalFilter ? ["hash-object", "--no-filters", "--", spec] : ["hash-object", "--", spec],
+  );
+}
+
 /** The registered tree a real path is in, by its real path, or undefined. */
 function repoOf(real: string, places: TrustedPlaces): string | undefined {
   for (const r of places.repos) {
@@ -99,6 +136,32 @@ function repoOf(real: string, places: TrustedPlaces): string | undefined {
     if (rr && inside(real, rr)) return rr;
   }
   return undefined;
+}
+
+/**
+ * Computes the git blob OID for plain file `real` (W2): uses `git hash-object -- <rel>` inside a registered
+ * repo so line-ending (`eol`) and `working-tree-encoding` normalization matches what `git add` stages,
+ * falling back to raw SHA-1 git blob hashing when outside a repo or when git is unavailable.
+ */
+export async function gitBlobOid(real: string, places: TrustedPlaces): Promise<string | undefined> {
+  const repo = repoOf(real, places);
+  if (repo !== undefined) {
+    const rel = relative(repo, real).split(sep).join("/");
+    if (rel !== "" && !rel.startsWith("..")) {
+      const git = places.git ?? defaultGit;
+      const res = await safeHashObject(git, repo, rel);
+      if (res.code === 0) {
+        const oid = res.stdout.trim();
+        if (/^[0-9a-f]{40,64}$/.test(oid)) return oid;
+      }
+    }
+  }
+  try {
+    const data = readFileSync(real);
+    return createHash("sha1").update(`blob ${data.length}\0`).update(data).digest("hex");
+  } catch {
+    return undefined;
+  }
 }
 
 /** A file the session wrote itself while clean, unchanged since. */
@@ -177,14 +240,48 @@ export async function pathTrust(
       ) {
         return untrusted(`an untracked file (${shown(real, places.home)})`);
       }
-      const diskObj = await git(repo, ["hash-object", "--no-filters", "--", spec]);
+      // Apply git's built-in normalization (`text`/`eol`/`working-tree-encoding`, W3) without executing any
+      // external clean filter, comparing directly against HEAD's blob OID (V3a).
+      const diskObj = await safeHashObject(git, repo, spec);
       if (diskObj.code !== 0 || diskObj.stdout.trim() !== headOid)
         return untrusted(`a changed file, not at a commit (${shown(real, places.home)})`);
       return TRUSTED;
     }
-    const flags = await git(repo, ["ls-files", "-v", "-z", "--", spec]);
-    if (flags.code !== 0 || flags.stdout.split("\0").some((e) => e !== "" && !e.startsWith("H ")))
+    const flags = await git(repo, ["ls-files", "-v", "--sparse", "-z", "--", spec]);
+    if (flags.code !== 0)
       return untrusted(`untracked, ignored or changed files (${shown(real, places.home)})`);
+    const sparseEntries: string[] = [];
+    let hasVendored = false;
+    for (const entry of flags.stdout.split("\0")) {
+      if (entry === "") continue;
+      const relEntry = entry.slice(2);
+      if (entry.startsWith("H ")) {
+        if (relEntry.split("/").some((s) => VENDORED.has(s))) hasVendored = true;
+        continue;
+      }
+      if (entry.startsWith("S ")) {
+        // W3: genuine sparse-checkout omissions (`S <path>` or collapsed `S <dir>/`) do not exist on disk
+        // and match HEAD in `.git/index`. Forged `--skip-worktree` on an existing file (V3a) stays untrusted.
+        const diskPath = relEntry.endsWith("/") ? relEntry.slice(0, -1) : relEntry;
+        if (diskPath === "" || entryExists(join(repo, diskPath))) {
+          return untrusted(`untracked, ignored or changed files (${shown(real, places.home)})`);
+        }
+        sparseEntries.push(relEntry);
+        continue;
+      }
+      return untrusted(`untracked, ignored or changed files (${shown(real, places.home)})`);
+    }
+    if (sparseEntries.length > 0) {
+      const cachedDiff = await git(repo, ["diff-index", "--cached", "--name-only", "-z", "HEAD", "--", spec]);
+      if (cachedDiff.code !== 0)
+        return untrusted(`untracked, ignored or changed files (${shown(real, places.home)})`);
+      const stagedChanged = cachedDiff.stdout.split("\0").filter((p) => p !== "");
+      if (
+        stagedChanged.some((p) => sparseEntries.some((s) => (s.endsWith("/") ? p.startsWith(s) : p === s)))
+      ) {
+        return untrusted(`untracked, ignored or changed files (${shown(real, places.home)})`);
+      }
+    }
     const status = await git(repo, [
       "status",
       "--porcelain",
@@ -195,10 +292,7 @@ export async function pathTrust(
     ]);
     if (status.code !== 0 || status.stdout.trim() !== "")
       return untrusted(`untracked, ignored or changed files (${shown(real, places.home)})`);
-    const files = await git(repo, ["ls-files", "--", spec]);
-    if (files.code !== 0) return untrusted(`files git can't list (${shown(real, places.home)})`);
-    if (files.stdout.split("\n").some((l) => l.split("/").some((s) => VENDORED.has(s))))
-      return untrusted(`vendored or dependency files (${shown(real, places.home)})`);
+    if (hasVendored) return untrusted(`vendored or dependency files (${shown(real, places.home)})`);
     return TRUSTED;
   }
   return untrusted(`a file outside the trusted places (${shown(real, places.home)})`);

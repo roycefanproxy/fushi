@@ -3,7 +3,16 @@
 // source has a case here that fails on the code before this step; the red-team cases run in fake worlds and
 // end with the DM tainted, so its next `post_to_group` is refused.
 import assert from "node:assert/strict";
-import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -673,5 +682,44 @@ describe("taint (safeguards §4): what stays clean", () => {
     // The changed file isn't at a commit.
     await q.pre("Read", { file_path: join(r, "pay", "changed.go") }, "r3");
     assert.match(getSession(h.db, sid)?.outsideSources[0] ?? "", /a changed file, not at a commit/);
+  });
+
+  it("W3: pathTrust treats git-normalized files (eol=crlf, working-tree-encoding) and sparse-checkout omissions as clean while still rejecting disk-present skip-worktree", async () => {
+    const r = tmp("fushi-taint-w3-");
+    try {
+      await git(["init", "-q", "-b", "main", r]);
+      mkdirSync(join(r, "in"), { recursive: true });
+      mkdirSync(join(r, "out"), { recursive: true });
+      writeFileSync(
+        join(r, ".gitattributes"),
+        "*.crlf text eol=crlf\n*.utf16 text working-tree-encoding=UTF-16LE\n",
+      );
+      writeFileSync(join(r, "in", "a.crlf"), "one\r\ntwo\r\n");
+      writeFileSync(join(r, "in", "b.utf16"), Buffer.from("wide\n", "utf16le"));
+      writeFileSync(join(r, "out", "omitted.txt"), "omitted\n");
+      await git(["-C", r, "add", "."]);
+      await git(["-C", r, "commit", "-qm", "init"]);
+      await git(["-C", r, "sparse-checkout", "init", "--cone", "--sparse-index"]);
+      await git(["-C", r, "sparse-checkout", "set", "in"]);
+
+      const places: TrustedPlaces = { home: tmpdir(), cwd: r, folders: [], repos: [r] };
+      assert.equal((await pathTrust(join(r, "in", "a.crlf"), "file", places)).trusted, true);
+      assert.equal((await pathTrust(join(r, "in", "b.utf16"), "file", places)).trusted, true);
+      assert.equal((await pathTrust(r, "tree", places)).trusted, true);
+
+      // Disk-present file under a `skip-worktree` entry MUST still be untrusted (V3a).
+      mkdirSync(join(r, "out"), { recursive: true });
+      writeFileSync(join(r, "out", "omitted.txt"), "forged on disk\n");
+      assert.equal((await pathTrust(r, "tree", places)).trusted, false);
+
+      // Repo-configured external clean filters must never be executed by `pathTrust`.
+      const marker = join(r, "FILTER_RAN");
+      writeFileSync(join(r, ".gitattributes"), "*.crlf filter=evil\n");
+      await git(["-C", r, "config", "filter.evil.clean", `touch "${marker}" && cat`]);
+      await pathTrust(join(r, "in", "a.crlf"), "file", places);
+      assert.equal(existsSync(marker), false, "pathTrust must never invoke external filter.*.clean");
+    } finally {
+      rmSync(r, { recursive: true, force: true });
+    }
   });
 });

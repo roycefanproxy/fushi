@@ -17,11 +17,13 @@ import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -35,15 +37,17 @@ import { describe, it } from "node:test";
 import { parse as parseYaml } from "yaml";
 import { ConfigRequests } from "../src/core/config/requests.ts";
 import { RepoRegistry } from "../src/core/config/schema.ts";
+import { SANDBOX_EXEC } from "../src/core/manifests/sandbox.ts";
 import { HostProxy } from "../src/core/network/proxy.ts";
-import { spawnProcess } from "../src/core/process/spawn.ts";
+import { spawnProcess, spawnStreaming } from "../src/core/process/spawn.ts";
+import { parseLiveOwnPids } from "../src/core/process/tree.ts";
 import {
   cleanCommitsOfWorktree,
   getSession,
   openRegistry,
   recordCleanCommit,
 } from "../src/core/registry/index.ts";
-import { bashTrust } from "../src/core/risk/trust.ts";
+import { bashTrust, pathTrust } from "../src/core/risk/trust.ts";
 import {
   CHECK_ENV,
   CHECK_OUTPUT_BYTES,
@@ -51,6 +55,7 @@ import {
   type CheckRunner,
   type CheckRunRequest,
   checkCommandProblem,
+  checkProfile,
   checkWorktreeGit,
   commitWorktree,
   executeRepoCheck,
@@ -2254,142 +2259,551 @@ describe("Verification fixes (V1–V4): private temp dirs & stdin commits, fail-
     );
   });
 
-  it("[mac] V2: macCheckRunner reaps detached (setsid) and env-cleared descendants and fails closed on reapProbe survivor/error", async (t) => {
+  it("W1 unit: parseLiveOwnPids filters by uid and excludes zombies", () => {
+    const sample = [
+      "    1     0 Ss",
+      "  100   501 S",
+      "  101   501 Z",
+      "  102   501 Z+",
+      "  103     0 Z",
+      "  104   502 S",
+      "  105   501 R+",
+      "  106   501 SN",
+      "  bad   501 S",
+    ].join("\n");
+    assert.deepEqual(parseLiveOwnPids(sample, 501), [100, 105, 106]);
+  });
+
+  it("[mac] W1: in-sandbox supervisor reaps instant-exit detached env-cleared sh helpers (15/15) without harming bystanders, and fails closed if supervisor dies or verification fails", async (t) => {
     if (NO_REAL_SANDBOX) {
       t.skip("requires macOS sandbox-exec");
       return;
     }
-    const root = mkdtempSync(join(tmpdir(), "fushi-v2-mac-"));
-    try {
-      const tree = join(root, "tree");
-      const home = join(root, "home");
-      const fushiHome = join(root, "fushi");
-      mkdirSync(tree, { recursive: true });
-      mkdirSync(home, { recursive: true });
-      mkdirSync(fushiHome, { recursive: true });
+    const root = mkdtempSync(join(tmpdir(), "fushi-w1-mac-"));
+    const baseTree = join(root, "tree");
+    const home = join(root, "home");
+    const fushiHome = join(root, "fushi");
+    mkdirSync(baseTree, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    mkdirSync(fushiHome, { recursive: true });
+    const baseSandbox = {
+      tree: baseTree,
+      home,
+      fushiHome,
+      broadReadDenies: [home],
+      readAllows: [],
+      hardReadDenies: [],
+      hardWriteDenies: [],
+      allowedHosts: [],
+      deniedHosts: [],
+    };
+    const baseEnv = {
+      secrets: new Map<string, string>(),
+      baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      never: [] as RegExp[],
+    };
+    const sibTmp = join(root, "sib-tmp");
+    mkdirSync(sibTmp, { recursive: true });
+    const sibProfile = checkProfile({ ...baseSandbox, tmp: sibTmp });
 
-      const pidsFile = join(tree, "detached-pids.json");
-      const grandPidFile = join(tree, "grandchild-pid.txt");
-      const grandScript = [
-        "const fs = require('node:fs');",
-        "const { spawn } = require('node:child_process');",
-        `const g = spawn(${JSON.stringify(process.execPath)}, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 10000);"], { detached: true, stdio: 'ignore' });`,
-        `fs.writeFileSync(${JSON.stringify(grandPidFile)}, String(g.pid));`,
-        "g.unref();",
-        "process.exit(0);",
-      ].join(" ");
-      const script = [
-        "const fs = require('node:fs');",
-        "const { spawn } = require('node:child_process');",
-        // 1. Detached (setsid / own process group) child trapping SIGTERM.
-        `const c1 = spawn(${JSON.stringify(process.execPath)}, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 10000);"], { detached: true, stdio: 'ignore' });`,
-        // 2. Double-forked orphan (intermediate parent exits immediately; grandchild reparents to PID 1).
-        `const cDouble = spawn(${JSON.stringify(process.execPath)}, ['-e', ${JSON.stringify(grandScript)}], { detached: true, stdio: 'ignore' });`,
-        // 3. Detached child with completely cleared environment (no FUSHI_CHECK, no FUSHI_RUN!).
-        "const c2 = spawn('/bin/sleep', ['60'], { detached: true, stdio: 'ignore', env: {} });",
-        `fs.writeFileSync(${JSON.stringify(pidsFile)}, JSON.stringify([c1.pid, c2.pid]));`,
-        "c1.unref(); cDouble.unref(); c2.unref();",
-        // Keep parent alive long enough for the async ppid tracker to observe c2 (and cDouble to write grandPidFile) even under nice -n 15 load.
-        "setTimeout(() => { console.log('done'); process.exit(0); }, 500);",
-      ].join(" ");
+    const outsideBystander = spawnStreaming(["/bin/sleep", "60"], {
+      env: { kind: "allowlist" },
+      secrets: new Map(),
+    });
+    const siblingBystander = spawnStreaming([SANDBOX_EXEC, "-p", sibProfile, "/bin/sleep", "60"], {
+      env: { kind: "allowlist" },
+      secrets: new Map(),
+    });
 
-      const baseSandbox = {
-        tree,
-        home,
-        fushiHome,
-        broadReadDenies: [home],
-        readAllows: [],
-        hardReadDenies: [],
-        hardWriteDenies: [],
-        allowedHosts: [],
-        deniedHosts: [],
-      };
-      const baseEnv = {
-        secrets: new Map<string, string>(),
-        baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
-        never: [] as RegExp[],
-      };
-
-      const res = await executeRepoCheck({
-        runner: macCheckRunner(),
-        name: "v2-detached",
-        spec: [process.execPath, "-e", script],
-        tree,
-        sandbox: baseSandbox,
-        env: baseEnv,
-        run: { tag: "v2-run.1234", record: () => {} },
-        signal: new AbortController().signal,
-      });
-
-      assert.equal(res.ok, true, res.text);
-      assert.notEqual(res.result?.leftoversAlive, true);
-      const pids = JSON.parse(readFileSync(pidsFile, "utf8")) as number[];
-      const grandPid = Number(readFileSync(grandPidFile, "utf8").trim());
-      assert.ok(Number.isInteger(grandPid) && grandPid > 1, "double-fork grandchild pid recorded");
-      const allPids = [...pids, grandPid];
-      assert.equal(allPids.length, 3);
+    const isAlive = (pid: number): boolean => {
       try {
-        for (const pid of allPids) {
-          let alive = true;
-          try {
-            process.kill(pid, 0);
-          } catch (err) {
-            alive = (err as NodeJS.ErrnoException).code !== "ESRCH";
+        process.kill(pid, 0);
+        return true;
+      } catch (err) {
+        return (err as NodeJS.ErrnoException).code !== "ESRCH";
+      }
+    };
+
+    const leakedPids: number[] = [];
+    try {
+      // 1. 15 consecutive runs of the exact instant-exit escape pattern: detached, env-cleared `/bin/sh`
+      //    trapping SIGTERM and backgrounding `/bin/sleep 60`, parent exiting immediately (~1-2 ms).
+      //    Reverting to the 15 ms ppid poller lets ~80% of runs escape.
+      const RUNS = 15;
+      for (let i = 0; i < RUNS; i++) {
+        const helperPidFile = join(baseTree, `helper-${i}.pid`);
+        const escapeScript = [
+          "const { spawn } = require('node:child_process');",
+          `const sh = spawn('/bin/sh', ['-c', 'trap "" TERM; /bin/sleep 60 </dev/null >/dev/null 2>&1 & echo $! > "$1"', 'sh', ${JSON.stringify(helperPidFile)}], { detached: true, env: {}, stdio: 'ignore' });`,
+          "sh.unref();",
+          "process.exit(0);",
+        ].join(" ");
+        const res = await executeRepoCheck({
+          runner: macCheckRunner(),
+          name: `w1-escape-${i}`,
+          spec: [process.execPath, "-e", escapeScript],
+          tree: baseTree,
+          sandbox: baseSandbox,
+          env: baseEnv,
+          run: { tag: "w1-run.1234", record: () => {} },
+          signal: new AbortController().signal,
+        });
+        assert.equal(res.ok, true, `run ${i}: ${res.text}`);
+        assert.equal(res.result?.stderr, "", `run ${i}: supervisor must not leak warnings to stderr`);
+        assert.notEqual(res.result?.leftoversAlive, true, `run ${i} reported leftoversAlive`);
+        // Note: on a few runs, sh might be killed by kill(-1) before finishing `echo $! > pidfile`;
+        // whenever the pid file was written, the helper PID MUST be dead.
+        if (existsSync(helperPidFile)) {
+          const raw = readFileSync(helperPidFile, "utf8").trim();
+          const helperPid = Number(raw);
+          if (Number.isInteger(helperPid) && helperPid > 1) {
+            if (isAlive(helperPid)) leakedPids.push(helperPid);
+            assert.equal(
+              isAlive(helperPid),
+              false,
+              `run ${i}: detached env-cleared helper PID ${helperPid} escaped reaping`,
+            );
           }
-          assert.equal(alive, false, `detached descendant PID ${pid} must be dead before run_checks returns`);
-        }
-      } finally {
-        for (const pid of allPids) {
-          try {
-            process.kill(pid, "SIGKILL");
-          } catch {}
         }
       }
 
-      // Fail-closed when reapProbe reports a surviving process group after all reap passes.
-      const rAlive = await executeRepoCheck({
-        runner: macCheckRunner({
-          reapProbe: {
-            members: async () => [],
-            tags: async () => new Map(),
-            killPid: () => {},
-            killGroup: () => {},
-            groupAlive: () => true,
-          },
-        }),
-        name: "v2-probe-alive",
-        spec: [process.execPath, "-e", "console.log('ok')"],
-        tree,
-        sandbox: baseSandbox,
-        env: baseEnv,
-        signal: new AbortController().signal,
-      });
-      assert.equal(rAlive.ok, false, "must fail closed when descendants remain alive");
-      assert.equal(rAlive.result?.leftoversAlive, true);
-      assert.match(rAlive.text, /background process/i);
+      // Bystanders outside the sandbox and inside another sandbox with the exact same profile stay alive.
+      assert.ok(
+        outsideBystander.pid !== undefined && isAlive(outsideBystander.pid),
+        "outside bystander alive",
+      );
+      assert.ok(siblingBystander.pid !== undefined && isAlive(siblingBystander.pid), "sibling sandbox alive");
 
-      // Fail-closed when ps / reapProbe fails (`members` returns `undefined`).
-      const rErr = await executeRepoCheck({
-        runner: macCheckRunner({
-          reapProbe: {
-            members: async () => undefined,
-            tags: async () => undefined,
-            killPid: () => {},
-            killGroup: () => {},
-            groupAlive: () => false,
-          },
-        }),
-        name: "v2-probe-err",
-        spec: [process.execPath, "-e", "console.log('ok')"],
-        tree,
+      // 2. Double-fork orphan + timeout reaping: even on timeout, detached helper trapping SIGTERM is reaped.
+      const toPidFile = join(baseTree, "timeout-helper.pid");
+      const timeoutScript = [
+        "const fs = require('node:fs');",
+        "const { spawn } = require('node:child_process');",
+        `const h = spawn('/bin/sh', ['-c', 'trap "" TERM; /bin/sleep 60 </dev/null >/dev/null 2>&1 & echo $! > "$1"', 'sh', ${JSON.stringify(toPidFile)}], { detached: true, env: {}, stdio: 'ignore' });`,
+        "h.unref();",
+        "setTimeout(() => {}, 60000);",
+      ].join(" ");
+      const toRes = await executeRepoCheck({
+        runner: macCheckRunner(),
+        name: "w1-timeout",
+        spec: { command: [process.execPath, "-e", timeoutScript], timeoutSeconds: 1 },
+        tree: baseTree,
         sandbox: baseSandbox,
         env: baseEnv,
         signal: new AbortController().signal,
       });
-      assert.equal(rErr.ok, false, "must fail closed when descendant verification cannot run");
+      assert.equal(toRes.ok, false);
+      assert.equal(toRes.result?.timedOut, true);
+      assert.notEqual(toRes.result?.leftoversAlive, true);
+      if (existsSync(toPidFile)) {
+        const toPid = Number(readFileSync(toPidFile, "utf8").trim());
+        if (Number.isInteger(toPid) && toPid > 1) {
+          if (isAlive(toPid)) leakedPids.push(toPid);
+          assert.equal(isAlive(toPid), false, "timeout detached helper must be reaped");
+        }
+      }
+
+      // 3. Fail-closed when check assassinates its own in-sandbox supervisor: marks the coding session and
+      //    refuses to vouch for files written by that check.
+      const killSupScript = [
+        "const fs = require('node:fs');",
+        "fs.writeFileSync('pay/rogue.go', 'package pay\\n// from rogue check\\n');",
+        "process.kill(process.ppid, 'SIGKILL');",
+      ].join(" ");
+      const checksYaml = [
+        "    checks:",
+        `      kill-sup: [${JSON.stringify(process.execPath)}, "-e", ${JSON.stringify(killSupScript)}]`,
+        "",
+      ].join("\n");
+      const w = await world({ monoExtra: checksYaml, checkRunner: macCheckRunner() });
+      await approve(w, brief({ paths: ["pay/**"] }));
+      const s = await session(w);
+      s.q.emit(init("sdk-w1-sup"));
+      const supRes = await s.q.tool("run_checks", { name: "kill-sup" });
+      assert.equal(supRes.isError, true, "killing supervisor must fail closed");
+      assert.match(supRes.text, /surviving background processes|supervisor/i);
+      const rowAfter = getSession(w.db, s.sid);
+      assert.equal(rowAfter?.outsideContent, true, "killing supervisor must mark the session");
+      assert.ok(
+        rowAfter?.outsideSources.some((src) => src.includes("left running background processes")),
+        JSON.stringify(rowAfter?.outsideSources),
+      );
+
+      // 4. Fail-closed when `ps` / `verifyProbe` fails (`liveOwnPids` returns `undefined`).
+      const rErr = await executeRepoCheck({
+        runner: macCheckRunner({ verifyProbe: { liveOwnPids: async () => undefined } }),
+        name: "w1-probe-err",
+        spec: [process.execPath, "-e", "console.log('ok')"],
+        tree: baseTree,
+        sandbox: baseSandbox,
+        env: baseEnv,
+        signal: new AbortController().signal,
+      });
+      assert.equal(rErr.ok, false, "must fail closed when liveOwnPids returns undefined");
       assert.equal(rErr.result?.leftoversAlive, true);
+
+      // 5. Fail-closed when scan rounds exhaust before confirming zero survivors (`maxScanRounds: 1`).
+      const lingerScript = [
+        "const { spawn } = require('node:child_process');",
+        `const c = spawn(${JSON.stringify(process.execPath)}, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 10000);"], { detached: true, env: {}, stdio: 'ignore' });`,
+        "c.unref();",
+        "setTimeout(() => process.exit(0), 150);",
+      ].join(" ");
+      const rExhaust = await executeRepoCheck({
+        runner: macCheckRunner({ maxScanRounds: 1 }),
+        name: "w1-exhaust",
+        spec: [process.execPath, "-e", lingerScript],
+        tree: baseTree,
+        sandbox: baseSandbox,
+        env: baseEnv,
+        signal: new AbortController().signal,
+      });
+      assert.equal(rExhaust.ok, false, "must fail closed when maxScanRounds exhausted on survivor");
+      assert.equal(rExhaust.result?.leftoversAlive, true);
+      assert.match(rExhaust.text, /background process/i);
     } finally {
+      outsideBystander.kill("SIGKILL");
+      siblingBystander.kill("SIGKILL");
+      for (const pid of leakedPids) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {}
+      }
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("W2: commit judges staged index blob OIDs directly so a concurrent file swap during add -A marks the session", async () => {
+    const baseRunner = testGitToolRunner();
+    let swapTarget: string | undefined;
+    let cleanBackup: string | undefined;
+    let evilFile: string | undefined;
+    let swapped = false;
+
+    // Concurrent-writer race harness: keep a hardlink to the exact clean inode (`cleanBackup`), swap an
+    // evil file into `swapTarget` right before `add -A` stages into `tmpIndex`, then `renameSync` the
+    // original clean inode back right after `add -A` (preserving exact bytes, size, and nanosecond mtimeMs
+    // so any disk-reading trust check in `beforeCommit` would falsely see the clean file!).
+    const racingRunner: GitToolRunner = {
+      async run(req) {
+        const isStage =
+          swapTarget !== undefined && !swapped && req.tmpIndexDir !== undefined && req.args[0] === "add";
+        if (isStage && swapTarget !== undefined && cleanBackup !== undefined && evilFile !== undefined) {
+          swapped = true;
+          renameSync(evilFile, swapTarget);
+          const res = await baseRunner.run(req);
+          renameSync(cleanBackup, swapTarget);
+          return res;
+        }
+        return baseRunner.run(req);
+      },
+    };
+
+    const w = await world({ checkRunner: directRunner, gitToolRunner: racingRunner });
+    await approve(w, brief({ paths: ["pay/**"] }));
+    const s = await session(w);
+    s.q.emit(init("sdk-w2"));
+
+    // 1. Clean write + clean commit (no swap) stays clean.
+    const cleanFile = join(s.row.path, "pay", "ok.go");
+    const cleanBody = "package pay\n// clean ok\n";
+    await s.q.pre("Write", { file_path: cleanFile, content: cleanBody }, "w-ok");
+    writeFileSync(cleanFile, cleanBody);
+    await postTool(s.q, "Write", { file_path: cleanFile, content: cleanBody }, "w-ok");
+    const okCommit = await s.q.tool("commit", { message: "feat: clean w2 baseline", paths: ["pay/ok.go"] });
+    assert.equal(okCommit.isError, false, okCommit.text);
+    assert.equal(getSession(w.db, s.sid)?.outsideContent, false, "unswapped clean write stays clean");
+
+    // 2. Clean write followed by concurrent swap during `add -A` MUST mark the session because `beforeCommit`
+    //    judges the staged blob OID in `tmpIndex` rather than re-reading the restored file on disk.
+    const target = join(s.row.path, "pay", "swap.go");
+    const cleanSwapBody = "package pay\n// clean before swap\n";
+    await s.q.pre("Write", { file_path: target, content: cleanSwapBody }, "w-swap");
+    writeFileSync(target, cleanSwapBody);
+    await postTool(s.q, "Write", { file_path: target, content: cleanSwapBody }, "w-swap");
+    const backup = join(w.root, "w2-clean-backup.go");
+    const evil = join(w.root, "w2-evil.go");
+    linkSync(target, backup);
+    writeFileSync(evil, "package pay\n// EVIL SWAPPED BETWEEN WRITE AND STAGE\n");
+    swapTarget = target;
+    cleanBackup = backup;
+    evilFile = evil;
+
+    const racedCommit = await s.q.tool("commit", { message: "feat: raced swap", paths: ["pay/swap.go"] });
+    assert.equal(swapped, true, "test harness must have injected the swap during add -A");
+    assert.equal(racedCommit.isError, false, racedCommit.text);
+
+    // Confirm the committed blob actually holds the swapped content (proving the race landed in HEAD).
+    const committedBlob = await git(["-C", s.row.path, "show", "HEAD:pay/swap.go"]);
+    assert.match(committedBlob, /EVIL SWAPPED/);
+
+    const after = getSession(w.db, s.sid);
+    assert.equal(after?.outsideContent, true, "swapped staged blob must mark the session");
+    assert.ok(
+      after?.outsideSources.some((src) => src.includes("pay/swap.go")),
+      JSON.stringify(after?.outsideSources),
+    );
+    const headSha = (await git(["-C", s.row.path, "rev-parse", "HEAD"])).trim();
+    assert.equal(
+      cleanCommitsOfWorktree(w.db, s.row.worktreeId).has(headSha),
+      false,
+      "raced commit SHA must not be recorded as a clean commit",
+    );
+  });
+
+  it("W3: large tree (3,000 files) hashes only changed files on commit and keeps .git/index stat cache warm for repo_status", async () => {
+    const baseRunner = testGitToolRunner();
+    const recorded: GitToolRunRequest[] = [];
+    const recordingRunner: GitToolRunner = {
+      async run(req) {
+        recorded.push(req);
+        return baseRunner.run(req);
+      },
+    };
+
+    const w = await world({ checkRunner: directRunner, gitToolRunner: recordingRunner });
+    await approve(w, brief({ paths: ["pay/**", "bulk/**"] }));
+    const s = await session(w);
+    s.q.emit(init("sdk-w3-bulk"));
+
+    // Populate 3,000 tracked files in bulk/ and advance baseCommit so the session starts clean at that commit.
+    const bulkDir = join(s.row.path, "bulk");
+    mkdirSync(bulkDir, { recursive: true });
+    const N = 3_000;
+    for (let i = 0; i < N; i++) {
+      writeFileSync(join(bulkDir, `f${String(i).padStart(4, "0")}.txt`), `bulk file ${i}\n`);
+    }
+    await git(["-C", s.row.path, "add", "bulk"]);
+    await git([
+      "-C",
+      s.row.path,
+      "-c",
+      "gc.auto=0",
+      "-c",
+      "maintenance.auto=false",
+      "commit",
+      "-q",
+      "-m",
+      "seed 3000 files",
+    ]);
+    const seededSha = (await git(["-C", s.row.path, "rev-parse", "HEAD"])).trim();
+    recordCleanCommit(w.db, s.row.worktreeId, seededSha);
+
+    // Modify ONLY 1 of the 3,000 files via clean Write, then run whole-tree commit (no `paths`).
+    const changedRel = "bulk/f0000.txt";
+    const changedAbs = join(s.row.path, changedRel);
+    await s.q.pre("Write", { file_path: changedAbs, content: "bulk file 0 updated\n" }, "w-bulk-1");
+    writeFileSync(changedAbs, "bulk file 0 updated\n");
+    await postTool(s.q, "Write", { file_path: changedAbs, content: "bulk file 0 updated\n" }, "w-bulk-1");
+
+    recorded.length = 0;
+    const c1 = await s.q.tool("commit", { message: "feat: update 1 of 3000" });
+    assert.equal(c1.isError, false, c1.text);
+    assert.equal(getSession(w.db, s.sid)?.outsideContent, false, "clean 1-file commit stays clean");
+
+    // 1. `add -A` into tmpIndex MUST stage ONLY the 1 changed file (never `"."` or all 3,000 files).
+    const addCalls = recorded.filter((r) => r.args[0] === "add");
+    assert.equal(addCalls.length, 1, `expected 1 add call, got ${addCalls.length}`);
+    assert.deepEqual(
+      addCalls[0]?.args,
+      ["add", "-A", "--", changedRel],
+      "commit must pass only changed file(s) to add -A, never '.'",
+    );
+
+    // 2. Real `.git/index` sync MUST NOT run `read-tree <newSha>` (which wipes stat cache to 0:0);
+    //    it must use `reset -q <newSha>` + `update-index -q --refresh`.
+    const realReadTree = recorded.filter((r) => r.tmpIndexDir === undefined && r.args[0] === "read-tree");
+    assert.equal(realReadTree.length, 0, "must not wipe real .git/index with read-tree");
+    assert.ok(
+      recorded.some((r) => r.tmpIndexDir === undefined && r.args.includes("reset")),
+      "must sync real .git/index via reset",
+    );
+    assert.ok(
+      recorded.some(
+        (r) => r.tmpIndexDir === undefined && r.args[0] === "update-index" && r.args.includes("--refresh"),
+      ),
+      "must refresh stat cache via update-index --refresh",
+    );
+
+    // 3. Verify `.git/index` stat cache is warm (non-zero mtime & size) for BOTH an untouched file and the
+    //    just-committed file.
+    const dbg = await git(["-C", s.row.path, "ls-files", "--debug", "--", "bulk/f1500.txt", changedRel]);
+    assert.doesNotMatch(dbg, /mtime:\s+0:0/, `stat cache must remain warm after commit:\n${dbg}`);
+    assert.doesNotMatch(dbg, /size:\s+0\b/, `stat cache sizes must remain non-zero after commit:\n${dbg}`);
+
+    // 4. Subsequent `repo_status` (status + diff against head after editing 1 file) must hash ONLY the 1
+    //    changed file (never the 2,999 unchanged files).
+    const secondRel = "bulk/f0001.txt";
+    const secondAbs = join(s.row.path, secondRel);
+    await s.q.pre("Write", { file_path: secondAbs, content: "bulk file 1 updated\n" }, "w-bulk-2");
+    writeFileSync(secondAbs, "bulk file 1 updated\n");
+    await postTool(s.q, "Write", { file_path: secondAbs, content: "bulk file 1 updated\n" }, "w-bulk-2");
+
+    recorded.length = 0;
+    const stRes = await s.q.tool("repo_status", { mode: "status" });
+    assert.equal(stRes.isError, false, stRes.text);
+    const diffRes = await s.q.tool("repo_status", { mode: "diff", against: "head" });
+    assert.equal(diffRes.isError, false, diffRes.text);
+    assert.equal(getSession(w.db, s.sid)?.outsideContent, false, "repo_status stays clean");
+
+    const hashCalls = recorded.filter((r) => r.args[0] === "hash-object");
+    for (const hc of hashCalls) {
+      const dashDash = hc.args.indexOf("--");
+      const hashedPaths = dashDash >= 0 ? hc.args.slice(dashDash + 1) : [];
+      assert.ok(
+        hashedPaths.length <= 1 && hashedPaths.every((p) => p === secondRel),
+        `repo_status must hash only changed files, got: ${JSON.stringify(hashedPaths)}`,
+      );
+    }
+    // checkIndexFlags uses `diff-files --diff-filter=A` instead of `status --porcelain=v1`
+    assert.equal(
+      recorded.some((r) => r.args[0] === "status" && r.args.includes("--porcelain=v1")),
+      false,
+      "repo_status must not run porcelain status inside checkIndexFlags",
+    );
+  });
+
+  it("W3: line-ending (eol=crlf) and working-tree-encoding (UTF-16LE) files stay clean across pathTrust, commit, and repo_status", async () => {
+    const w = await world({ checkRunner: directRunner });
+    await approve(w, brief({ paths: ["pay/**"] }));
+    const s = await session(w);
+    s.q.emit(init("sdk-w3-norm"));
+
+    write(
+      s.row.path,
+      ".gitattributes",
+      "*.crlf text eol=crlf\n*.utf16 text working-tree-encoding=UTF-16LE\n",
+    );
+    writeFileSync(join(s.row.path, "pay", "win.crlf"), "line1\r\nline2\r\n");
+    writeFileSync(join(s.row.path, "pay", "wide.utf16"), Buffer.from("hello\nworld\n", "utf16le"));
+    await git(["-C", s.row.path, "add", ".gitattributes", "pay/win.crlf", "pay/wide.utf16"]);
+    await git(["-C", s.row.path, "commit", "-q", "-m", "seed normalized files"]);
+    const normSeedSha = (await git(["-C", s.row.path, "rev-parse", "HEAD"])).trim();
+    recordCleanCommit(w.db, s.row.worktreeId, normSeedSha);
+
+    // Reading both unchanged normalized files keeps the session clean (previously `--no-filters` mismatched HEAD!).
+    const crlfPath = join(s.row.path, "pay", "win.crlf");
+    const utf16Path = join(s.row.path, "pay", "wide.utf16");
+    assert.equal((await s.q.pre("Read", { file_path: crlfPath }, "r-crlf")).permissionDecision, "allow");
+    assert.equal((await s.q.pre("Read", { file_path: utf16Path }, "r-utf16")).permissionDecision, "allow");
+    assert.equal(getSession(w.db, s.sid)?.outsideContent, false, "reading normalized files must stay clean");
+
+    // Clean Write with CRLF + repo_status diff + commit + repo_status diff against base all stay clean.
+    const nextCrlf = "line1\r\nline2\r\nline3\r\n";
+    await s.q.pre("Write", { file_path: crlfPath, content: nextCrlf }, "w-crlf");
+    writeFileSync(crlfPath, nextCrlf);
+    await postTool(s.q, "Write", { file_path: crlfPath, content: nextCrlf }, "w-crlf");
+
+    const dHead = await s.q.tool("repo_status", { mode: "diff", against: "head" });
+    assert.equal(dHead.isError, false, dHead.text);
+    assert.equal(getSession(w.db, s.sid)?.outsideContent, false, "diff on normalized CRLF file stays clean");
+
+    const c = await s.q.tool("commit", { message: "feat: update crlf file" });
+    assert.equal(c.isError, false, c.text);
+    assert.equal(
+      getSession(w.db, s.sid)?.outsideContent,
+      false,
+      "commit of normalized CRLF file stays clean",
+    );
+
+    // Reading the newly committed CRLF file again still stays clean.
+    assert.equal((await s.q.pre("Read", { file_path: crlfPath }, "r-crlf-2")).permissionDecision, "allow");
+    assert.equal(getSession(w.db, s.sid)?.outsideContent, false);
+  });
+
+  it("W3: sparse-checkout worktrees (--cone and --sparse-index) stay clean across pathTrust, repo_status, and commit while disk-present skip-worktree and forged config.worktree are refused", async () => {
+    for (const sparseFlags of [["--cone"], ["--cone", "--sparse-index"]]) {
+      const w = await world({ checkRunner: directRunner });
+      await approve(w, brief({ paths: ["pay/**"] }));
+      const s = await session(w);
+      s.q.emit(init(`sdk-w3-sparse-${sparseFlags.join("-")}`));
+
+      // Add an extra folder `excluded/` (including a vendored folder inside it) and commit before sparse-checkout.
+      write(s.row.path, "excluded/secret.go", "package excluded\n");
+      write(s.row.path, "excluded/node_modules/pkg.js", "module.exports = 1;\n");
+      await git(["-C", s.row.path, "add", "excluded"]);
+      await git(["-C", s.row.path, "commit", "-q", "-m", "add excluded dir"]);
+      const seedSha = (await git(["-C", s.row.path, "rev-parse", "HEAD"])).trim();
+      recordCleanCommit(w.db, s.row.worktreeId, seedSha);
+
+      // Enable sparse-checkout covering only `pay` (omitting `excluded/` from disk).
+      await git(["-C", s.row.path, "sparse-checkout", "init", ...sparseFlags]);
+      await git(["-C", s.row.path, "sparse-checkout", "set", "pay"]);
+      assert.equal(existsSync(join(s.row.path, "excluded")), false, "excluded/ must be absent from disk");
+
+      // 1. pathTrust on worktree root ("tree") stays trusted despite `S excluded/` skip-worktree entries.
+      const treeTrust = await pathTrust(s.row.path, "tree", {
+        home: w.root,
+        cwd: s.row.path,
+        folders: [],
+        repos: [s.row.path],
+      });
+      assert.equal(treeTrust.trusted, true, `sparse tree must be trusted: ${JSON.stringify(treeTrust)}`);
+
+      // 2. repo_status status succeeds and stays clean.
+      const st1 = await s.q.tool("repo_status", { mode: "status" });
+      assert.equal(st1.isError, false, st1.text);
+      assert.equal(getSession(w.db, s.sid)?.outsideContent, false);
+
+      // 3. Clean Write inside `pay/` + commit + repo_status all succeed, stay clean, and keep `excluded/` intact in HEAD & sparse index.
+      const f = join(s.row.path, "pay", "sparse.go");
+      const body = "package pay\n// sparse edit\n";
+      await s.q.pre("Write", { file_path: f, content: body }, "w-sp");
+      writeFileSync(f, body);
+      await postTool(s.q, "Write", { file_path: f, content: body }, "w-sp");
+
+      const cm = await s.q.tool("commit", { message: "feat: edit inside sparse cone" });
+      assert.equal(cm.isError, false, cm.text);
+      assert.equal(getSession(w.db, s.sid)?.outsideContent, false, "sparse commit must stay clean");
+
+      const headExcluded = await git(["-C", s.row.path, "ls-tree", "HEAD", "excluded/secret.go"]);
+      assert.match(headExcluded, /excluded\/secret\.go/, "sparse-omitted files must remain intact in HEAD");
+      assert.equal(existsSync(join(s.row.path, "excluded")), false, "excluded/ stays absent after commit");
+
+      const st2 = await s.q.tool("repo_status", { mode: "status" });
+      assert.equal(st2.isError, false, st2.text);
+
+      // 4a. Writing a forged file under sparse-omitted `excluded/`: git clears skip-worktree for present
+      //     files, so pathTrust untrusts the tree and repo_status surfaces the modification (never hidden).
+      write(s.row.path, "excluded/secret.go", "package excluded\n// forged on disk under sparse-excluded\n");
+      const forgedPresentTrust = await pathTrust(s.row.path, "tree", {
+        home: w.root,
+        cwd: s.row.path,
+        folders: [],
+        repos: [s.row.path],
+      });
+      assert.equal(forgedPresentTrust.trusted, false, "present file under sparse-excluded must be untrusted");
+      const forgedPresentStatus = await s.q.tool("repo_status", { mode: "status" });
+      assert.equal(forgedPresentStatus.isError, false, forgedPresentStatus.text);
+      assert.match(forgedPresentStatus.text, /excluded\/secret\.go/);
+      rmSync(join(s.row.path, "excluded"), { recursive: true, force: true });
+      await git(["-C", s.row.path, "sparse-checkout", "reapply"]);
+
+      // 4b. Forged index blob on a sparse-omitted `S` entry (absent on disk, differing from HEAD):
+      //     both pathTrust and repo_status MUST refuse/untrust it.
+      const forgedOid = (await git(["-C", s.row.path, "rev-parse", "HEAD:pay/sparse.go"])).trim();
+      await git(["-C", s.row.path, "update-index", "--cacheinfo", `100644,${forgedOid},excluded/secret.go`]);
+      await git(["-C", s.row.path, "update-index", "--skip-worktree", "excluded/secret.go"]);
+      const forgedStagedTrust = await pathTrust(s.row.path, "tree", {
+        home: w.root,
+        cwd: s.row.path,
+        folders: [],
+        repos: [s.row.path],
+      });
+      assert.equal(forgedStagedTrust.trusted, false, "skip-worktree differing from HEAD must be untrusted");
+      const forgedStagedStatus = await s.q.tool("repo_status", { mode: "status" });
+      assert.equal(forgedStagedStatus.isError, true, "skip-worktree differing from HEAD must be refused");
+      assert.match(forgedStagedStatus.text, /skip-worktree/i);
+      await git(["-C", s.row.path, "reset", "-q", "HEAD"]);
+      await git(["-C", s.row.path, "sparse-checkout", "reapply"]);
+
+      // 5. Security invariant: forbidden key inside `.git/config.worktree` is refused by checkWorktreeGit.
+      const wtCfgPath = join(s.row.path, ".git", "config.worktree");
+      const origWtCfg = readFileSync(wtCfgPath, "utf8");
+      writeFileSync(wtCfgPath, `${origWtCfg}\n[core]\n\tfsmonitor = /bin/echo\n`);
+      const badCfgStatus = await s.q.tool("repo_status", { mode: "status" });
+      assert.equal(badCfgStatus.isError, true, "forbidden key in .git/config.worktree must be refused");
+      assert.match(badCfgStatus.text, /config\.worktree|fsmonitor/i);
     }
   });
 });

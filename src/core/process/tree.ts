@@ -247,16 +247,8 @@ export function notThatCli(
 /** The variable every process of a session's run carries: set in the CLI's environment, inherited. */
 export const RUN_VAR = "FUSHI_RUN";
 
-/** Per-call variable every process of a single `run_checks` invocation carries (V2). */
-export const CHECK_VAR = "FUSHI_CHECK";
-
 /** A run's tag: the persona's scope (`runScope`), a dot, 128 random bits in hex. */
 const TAG = /^[0-9a-f]{16}\.[0-9a-f]{32}$/;
-
-/** A fresh per-call check tag in the same `<16hex>.<32hex>` shape as a run tag (V2). */
-export function newCheckTag(): string {
-  return `${randomBytes(8).toString("hex")}.${randomBytes(16).toString("hex")}`;
-}
 
 /**
  * The part of every run tag of one FUSHI home's persona, and of no other: fushid's start sweeps leftovers
@@ -324,16 +316,41 @@ export function memberTable(log?: (message: string) => void): MemberRow[] | unde
   return undefined;
 }
 
-/** Non-blocking version of `memberTable` for periodic in-flight and post-exit check sweeps (V2). */
-export async function memberTableAsync(
-  log?: (message: string) => void,
+/**
+ * Parses `ps -A -o pid=,uid=,stat=` into live non-zombie PIDs owned by `uid`.
+ * On macOS/XNU, root-owned `<defunct>` zombie processes (`stat` starting with `Z`) can still answer
+ * `kill(pid, 0) == 0` from inside a Seatbelt sandbox, so filtering to `uid` and non-`Z` is required (W1).
+ */
+export function parseLiveOwnPids(text: string, uid: number): number[] {
+  const pids: number[] = [];
+  for (const line of text.split("\n")) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length < 3) continue;
+    const pid = Number(parts[0]);
+    const rowUid = Number(parts[1]);
+    const stat = parts[2] ?? "";
+    if (Number.isInteger(pid) && pid > 1 && rowUid === uid && stat !== "" && !stat.startsWith("Z")) {
+      pids.push(pid);
+    }
+  }
+  return pids;
+}
+
+/**
+ * Non-blocking list of live non-zombie PIDs owned by the current user (`ps -A -o pid=,uid=,stat=`),
+ * used by the `run_checks` in-sandbox supervisor verification loop (W1). Returns `undefined` on failure so
+ * callers fail closed.
+ */
+export async function liveOwnPidsAsync(
   timeoutMs: number = PS_TIMEOUT_MS,
-): Promise<MemberRow[] | undefined> {
+  uid: number = process.getuid?.() ?? -1,
+): Promise<number[] | undefined> {
+  if (uid < 0) return undefined;
   const chunks: Buffer[] = [];
   let total = 0;
   const maxBytes = 16 * 1024 * 1024;
   const ok = await streamPs(
-    ["-A", "-o", "pid=,ppid=,pgid=,etime="],
+    ["-A", "-o", "pid=,uid=,stat="],
     (c) => {
       if (total < maxBytes) {
         const take = c.subarray(0, maxBytes - total);
@@ -343,9 +360,8 @@ export async function memberTableAsync(
     },
     timeoutMs,
   );
-  if (ok) return parseMemberTable(Buffer.concat(chunks).toString("utf8"));
-  log?.("ps -A failed or took too long");
-  return undefined;
+  if (!ok) return undefined;
+  return parseLiveOwnPids(Buffer.concat(chunks).toString("utf8"), uid);
 }
 
 /** This machine's last boot (ms), or undefined: a record from before it is no process's now. */
@@ -404,14 +420,9 @@ class Lines {
   }
 }
 
-/** Builds the match regex and carry window for ` <VAR>=<16hex>.<32hex>` (V2). */
-function tagWordFor(varName: string): { re: RegExp; carry: number } {
-  const escaped = varName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return {
-    re: new RegExp(` ${escaped}=([0-9a-f]{16}\\.[0-9a-f]{32})(?=[ \\n])`, "g"),
-    carry: varName.length + 60,
-  };
-}
+/** ` FUSHI_RUN=<16hex>.<32hex>` delimited on both sides; `CARRY` keeps a match split across chunks whole. */
+const TAG_WORD = new RegExp(` ${RUN_VAR}=([0-9a-f]{16}\\.[0-9a-f]{32})(?=[ \\n])`, "g");
+const CARRY = RUN_VAR.length + 60;
 
 /**
  * The run tags in each process's environment, from `ps -Aww -o pid=,command=` (`plain`, fed first) and the
@@ -428,8 +439,7 @@ export class TagScan {
   readonly #plainLines: Lines;
   readonly #envLines: Lines;
 
-  constructor(varName: string = RUN_VAR) {
-    const { re: tagWord, carry } = tagWordFor(varName);
+  constructor() {
     let pid = 0;
     let len = 0;
     let hash = createHash("sha256");
@@ -456,8 +466,8 @@ export class TagScan {
     let found: string[] = [];
     const scan = (text: string) => {
       env = `${env}${text}`;
-      for (const m of env.matchAll(tagWord)) if (!found.includes(m[1] as string)) found.push(m[1] as string);
-      env = env.slice(-carry);
+      for (const m of env.matchAll(TAG_WORD)) if (!found.includes(m[1] as string)) found.push(m[1] as string);
+      env = env.slice(-CARRY);
     };
     this.#envLines = new Lines({
       start: (p) => {
@@ -528,10 +538,9 @@ function streamPs(args: string[], feed: (chunk: Buffer) => void, timeoutMs: numb
 export async function readTags(
   log?: (message: string) => void,
   timeoutMs: number = TAG_READ_TIMEOUT_MS,
-  varName: string = RUN_VAR,
 ): Promise<Map<number, string[]> | undefined> {
   if (process.platform !== "darwin") return new Map();
-  const scan = new TagScan(varName);
+  const scan = new TagScan();
   const cols = ["-Aww", "-o", "pid=,command="];
   const ok =
     (await streamPs(cols, (c) => scan.plain(c), timeoutMs)) &&

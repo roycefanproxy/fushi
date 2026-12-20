@@ -24,7 +24,7 @@ import {
   privateSource,
   trustedByConfig,
 } from "../risk/outside.ts";
-import { bashTrust, type FileStamp, pathTrust, type TrustedPlaces } from "../risk/trust.ts";
+import { bashTrust, type FileStamp, gitBlobOid, pathTrust, type TrustedPlaces } from "../risk/trust.ts";
 import { summaryOf } from "./manager-helpers.ts";
 import type { Live } from "./manager-types.ts";
 
@@ -165,7 +165,7 @@ export async function toolMark(
   // result is read after it ran: its override's audit row then.
   markRead(o, live, source, rules, call.phase === "after");
   if (call.phase === "after" && !call.failed && !live.integrity.outside)
-    rememberWrite(live, call.tool, call.input, places);
+    await rememberWrite(live, call.tool, call.input, places);
 }
 
 /**
@@ -209,8 +209,13 @@ export function auditTrusted(
   });
 }
 
-/** A clean session's Write or Edit: its file, as it is now, is one the session's later reads trust. */
-function rememberWrite(live: Live, tool: string, input: unknown, places: () => TrustedPlaces): void {
+/** A clean session's Write or Edit: its file, as it is now (stat + normalized git blob OID, W2), is trusted. */
+async function rememberWrite(
+  live: Live,
+  tool: string,
+  input: unknown,
+  places: () => TrustedPlaces,
+): Promise<void> {
   const field = WRITE_TARGET[tool];
   if (!field) return;
   const p = (input as Record<string, unknown> | undefined)?.[field];
@@ -219,10 +224,23 @@ function rememberWrite(live: Live, tool: string, input: unknown, places: () => T
     const pl = places();
     const abs = p.startsWith("/") ? p : join(pl.cwd, p);
     const real = realpathSync(abs);
-    const st = statSync(real);
-    if (!st.isFile()) return;
+    const st1 = statSync(real);
+    if (!st1.isFile()) return;
+    let oid = await gitBlobOid(real, pl);
+    let st = statSync(real);
+    if (st.size !== st1.size || st.mtimeMs !== st1.mtimeMs) {
+      // Re-hash once if a write settled between stat and hash; drop oid if still mutating concurrently.
+      oid = await gitBlobOid(real, pl);
+      const st2 = statSync(real);
+      if (st2.size !== st.size || st2.mtimeMs !== st.mtimeMs) oid = undefined;
+      st = st2;
+    }
     live.cleanWrites ??= new Map<string, FileStamp>();
-    live.cleanWrites.set(real, { size: st.size, mtimeMs: st.mtimeMs });
+    live.cleanWrites.set(real, {
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      ...(oid !== undefined ? { oid } : {}),
+    });
   } catch {
     // Not there: nothing to trust.
   }
