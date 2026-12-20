@@ -568,8 +568,7 @@
     "snapshot": true,
     "append": [
       "CORE_RULES",
-      "CODING_RULES",
-      "CLEAN_COMMANDS"
+      "CODING_RULES"
     ]
   },
   "env": {

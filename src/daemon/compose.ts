@@ -2420,6 +2420,7 @@ function sessionsAndRouting(
     paths,
     persona: config.persona,
     repos: () => repos.current(),
+    reposInvalid: () => repos.invalid(),
     secrets: () => lifecycle.secrets,
     manifest,
     // Safeguards §4: `sessions.taint`'s `<pack>/<tool>` keys match by the pack each tool came from.

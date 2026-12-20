@@ -138,7 +138,14 @@ import {
   turnStickers,
 } from "./manager-helpers.ts";
 import { queuedRow, readTurnImages, restartNote, takeIn, takeRows } from "./manager-intake.ts";
-import { fushiToolsFor, guardFor, type LiveBuild, type ManagerCalls, newLive } from "./manager-live.ts";
+import {
+  cleanCommandsFor,
+  fushiToolsFor,
+  guardFor,
+  type LiveBuild,
+  type ManagerCalls,
+  newLive,
+} from "./manager-live.ts";
 import { type Clock, cardWait, onStreamEvent, progressFor, turnLine } from "./manager-stream.ts";
 import { builtinsFor } from "./manager-tools.ts";
 import type { RunningTurn } from "./manager-types.ts";
@@ -3608,15 +3615,11 @@ function openedKey(net: { allowed: readonly string[]; denied: readonly string[] 
   return `${net.allowed.join(",")}|${net.denied.join(",")}`;
 }
 
-/**
- * A coding session's repo's clean commands for its prompt (owner decision 2026-12-20, repos.yaml
- * `cleanCommands`), or nothing: none declared, or no coding repo.
- */
+/** A coding session's repo's clean commands for its prompt (owner decision 2026-12-20), or nothing. */
 function cleanCommandsOf(
-  o: Pick<SessionManagerOptions, "repos">,
+  o: Pick<SessionManagerOptions, "repos" | "reposInvalid">,
   repoId: string | undefined,
 ): { cleanCommands?: readonly string[] } {
-  if (repoId === undefined) return {};
-  const commands = o.repos().find((r) => r.id === repoId)?.cleanCommands ?? [];
+  const commands = repoId === undefined ? [] : cleanCommandsFor(o, repoId);
   return commands.length > 0 ? { cleanCommands: commands } : {};
 }

@@ -19,7 +19,7 @@ import { SAFE } from "../process/git-safe.ts";
 import { program } from "../process/programs.ts";
 import { spawnProcess } from "../process/spawn.ts";
 import { inside } from "../util/paths.ts";
-import { cleanBashCall } from "./clean-commands.ts";
+import { cleanBashCall, cleanCommandPaths } from "./clean-commands.ts";
 import { parseShell, type SimpleCommand, type Word } from "./shell.ts";
 
 /** Runs git in `cwd` with `args`: its exit code and stdout. */
@@ -372,7 +372,7 @@ export async function bashTrust(input: unknown, places: TrustedPlaces): Promise<
   if (places.clean && places.clean.commands.length > 0) {
     const c = cleanBashCall(input, places.clean.commands);
     if (c.clean) {
-      const where = cleanPlace(places.cwd, places.clean.tree);
+      const where = cleanPlace(places.cwd, places.clean.tree) ?? cleanPaths(command, places);
       return where === undefined ? TRUSTED : untrusted(`output of \`${c.pattern}\`, run ${where}`);
     }
     if (c.why !== undefined) return untrusted(c.why);
@@ -393,20 +393,38 @@ export async function bashTrust(input: unknown, places: TrustedPlaces): Promise<
 }
 
 /**
- * Why a clean command's working folder isn't the session's own tree, or undefined: by real path, inside the
- * tree and never in a vendored or dependency folder or `.git` (a dependency's own tests aren't the repo's).
+ * Why a clean command's working folder isn't the session's own tree's root, or undefined, by real path: a
+ * subfolder could hold its own `Makefile`, `package.json` or `./scripts/…` in place of the repo's.
  */
 function cleanPlace(cwd: string, tree: string): string | undefined {
   const real = realOf(cwd);
   const root = realOf(tree);
   if (real === undefined || root === undefined) return "where FUSHI can't place it";
-  if (!inside(real, root)) return "outside the session's worktree";
-  if (
-    relative(root, real)
-      .split(sep)
-      .some((s) => VENDORED.has(s))
-  )
-    return "in a vendored or dependency folder of the worktree";
+  if (real === root) return undefined;
+  return inside(real, root)
+    ? "in a subfolder of the worktree, not its root"
+    : "outside the session's worktree";
+}
+
+/**
+ * Why a clean command's arguments lead somewhere other than the repo's own files, or undefined: every part
+ * of a word that names something on disk (./clean-commands.ts `cleanCommandPaths`), by real path, must be in
+ * the tree and in no vendored or dependency folder or `.git`; a link in the tree can point anywhere.
+ */
+function cleanPaths(command: string, places: TrustedPlaces): string | undefined {
+  const root = realOf(places.clean?.tree ?? "");
+  if (root === undefined) return "where FUSHI can't place it";
+  for (const p of cleanCommandPaths(command)) {
+    const real = realOf(resolve(places.cwd, p));
+    if (real === undefined) continue;
+    if (!inside(real, root)) return "with an argument that leads outside the worktree (a link)";
+    if (
+      relative(root, real)
+        .split(sep)
+        .some((x) => VENDORED.has(x) || x === ".venv")
+    )
+      return "with an argument that leads into a dependency, vendored or `.git` folder";
+  }
   return undefined;
 }
 

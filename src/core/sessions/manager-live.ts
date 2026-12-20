@@ -692,9 +692,7 @@ export function trustedPlaces(
   const repos = o.repos();
   const trees = coding ? [coding.worktree] : repos.flatMap((r) => (r.checkout ? [r.checkout] : []));
   const own = coding ? repos.filter((r) => r.id === coding.repoId) : repos;
-  // Owner decision 2026-12-20: a coding session's repo's clean commands, read live (a removed one marks again
-  // at once), run in its own tree only.
-  const clean = coding ? (own[0]?.cleanCommands ?? []) : [];
+  const clean = coding ? cleanCommandsFor(o, coding.repoId) : [];
   const pack = o.packDirs?.();
   return {
     home: build.home,
@@ -716,6 +714,21 @@ export function trustedPlaces(
     ...(live.cleanWrites ? { wrote: live.cleanWrites } : {}),
     ...(coding && clean.length > 0 ? { clean: { commands: clean, tree: coding.worktree } } : {}),
   };
+}
+
+/**
+ * A coding session's repo's clean commands (owner decision 2026-12-20, repos.yaml `cleanCommands`), read live,
+ * so a removed one marks again at once. None for a repo whose sessions read the owner's home (`readsHome`:
+ * what a build reads there is the owner's private data, not the repo's), and none while repos.yaml doesn't
+ * parse (the owner may have been taking one away: fail closed, not the last good list).
+ */
+export function cleanCommandsFor(
+  o: Pick<SessionManagerOptions, "repos" | "reposInvalid">,
+  repoId: string,
+): readonly string[] {
+  if (o.reposInvalid?.() !== undefined) return [];
+  const repo = o.repos().find((r) => r.id === repoId);
+  return repo === undefined || repo.readsHome === true ? [] : (repo.cleanCommands ?? []);
 }
 
 /** Whose workspace view a session gets: the owner's, a coding session's own repo and tree, a group's. */

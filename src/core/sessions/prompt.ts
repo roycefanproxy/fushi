@@ -212,7 +212,7 @@ export function cleanCommandsBlock(commands: readonly string[]): string {
   return [
     "The repo's clean commands (the owner declared them): the output of one of these, run exactly as listed, doesn't mark this session as having read outside content.",
     ...commands.map((c) => `- \`${c}\``),
-    "Run each as a Bash call of its own, in the foreground, from your worktree, with nothing around it: no `cd … &&`, `;`, `&&`, pipe, redirect, quote, `$` or `NAME=value` prefix. A trailing ` *` takes further arguments, each a plain word (letters, digits and `_ . , : = @ % + / -`) naming nothing outside your worktree: no absolute path, `~`, `..`, URL, `name@version` or `NAME=value` word. Any other command's output marks the session, and then each push_branch, draft_mr and update_mr waits for the owner's card.",
+    "Run each as a Bash call of its own, in the foreground, from your worktree's root (`cd` back there first, as a call of its own), with nothing around it: no `cd … &&`, `;`, `&&`, pipe, redirect, quote, `$` or `NAME=value` prefix. A trailing ` *` takes further arguments, each a plain word (letters, digits and `_ . , : = @ + / -`) naming only the repo's own files: no absolute path, `~`, `..`, URL, `name@version`, `@file`, `NAME=value` word, dependency or `.git` folder, or option that runs other code (`-exec`, `-e`). Any other command's output marks the session, and then each push_branch, draft_mr and update_mr waits for the owner's card.",
   ].join("\n");
 }
 

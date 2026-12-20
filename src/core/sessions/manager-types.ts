@@ -210,6 +210,11 @@ export interface SessionManagerOptions {
   paths: Paths;
   persona: PersonaConfig;
   repos: () => readonly ResolvedRepo[];
+  /**
+   * Why repos.yaml doesn't parse now (the registry keeps its last good version), or undefined. A coding
+   * session's clean commands apply only while it parses (owner decision 2026-12-20).
+   */
+  reposInvalid?: () => string | undefined;
   secrets: () => Secrets;
   /** Adapter prefixes of internal IDs (a reply's user identifiers): the names in fushid's module map. */
   adapters: readonly string[];
