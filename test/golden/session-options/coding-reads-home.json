@@ -483,10 +483,13 @@
         "code_history",
         "code_read",
         "code_search",
+        "commit",
         "draft_mr",
         "push_branch",
         "reply",
+        "repo_status",
         "request_setup",
+        "run_checks",
         "session_note",
         "topic_add",
         "update_mr"

@@ -162,6 +162,9 @@ const OPTIONAL = [
   "pushBranch",
   "updateMr",
   "requestSetup",
+  "runChecks",
+  "commit",
+  "repoStatus",
   "chatHistory",
   "viewImage",
   "sendImage",
@@ -330,6 +333,11 @@ const FULL: Record<string, unknown> = {
   tip: "a".repeat(40),
   service: "api",
   window: "1h",
+  message: "fix: retry once",
+  paths: ["pay/retry.go"],
+  mode: "diff",
+  against: "head",
+  stat: true,
 };
 
 /** Extra argument sets for a tool with a branch the two don't reach. */

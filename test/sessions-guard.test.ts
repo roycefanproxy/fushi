@@ -473,22 +473,28 @@ describe("sessions: one filesystem list for Bash and the file tools (T7)", () =>
 describe("sessions: the Bash time limit per profile (T10)", () => {
   it("owner and coding get their own limit in Claude Code's env and the guard's cap, background calls included", async () => {
     const h = harness({ persona: { sessions: { bashTimeoutSeconds: { owner: 90, coding: 300 } } } });
-    const { q } = await started(h, "e1", dm("hi"));
+    // Plain `ls` stays clean (even though the guard injects its default timeout); calls carrying `timeout`
+    // or `run_in_background` mark the session (2026-12-20), so each runs in its own episode here.
+    const { q: plain } = await started(h, "e-plain", dm("hi"));
     assert.deepEqual(
-      [q.options.env?.BASH_DEFAULT_TIMEOUT_MS, q.options.env?.BASH_MAX_TIMEOUT_MS],
+      [plain.options.env?.BASH_DEFAULT_TIMEOUT_MS, plain.options.env?.BASH_MAX_TIMEOUT_MS],
       ["90000", "90000"],
     );
-    // `ls` prints names only, so the session stays clean (a read that marked it would deny the next call).
+    const plainD = await plain.pre("Bash", { command: "ls" }, "bp");
+    assert.equal(plainD.permissionDecision, "allow");
+    assert.equal((plainD.updatedInput as { timeout: number }).timeout, 90_000);
     for (const [i, input] of [
       { command: "ls", timeout: 900_000 },
       { command: "ls", run_in_background: true },
       { command: "ls", run_in_background: true, timeout: 600_000 },
     ].entries()) {
+      const { q } = await started(h, `e${i}`, dm("hi"));
       const d = await q.pre("Bash", input, `b${i}`);
       assert.equal(d.permissionDecision, "allow");
       assert.equal((d.updatedInput as { timeout: number }).timeout, 90_000, JSON.stringify(input));
     }
-    const small = await q.pre("Bash", { command: "ls", timeout: 5_000 }, "b9");
+    const { q: qSmall } = await started(h, "e-small", dm("hi"));
+    const small = await qSmall.pre("Bash", { command: "ls", timeout: 5_000 }, "b9");
     const ran = small.updatedInput as { command: string; timeout: number };
     assert.equal(ran.timeout, 5_000, "a shorter timeout is left alone");
     // Every command runs with the session's own $TMPDIR set first (guard.ts `withTmpdir`), then waits at
