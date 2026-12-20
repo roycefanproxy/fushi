@@ -97,3 +97,105 @@ export const requestSetup = defineTool({
     return text(r.text, !r.ok);
   },
 });
+
+export const runChecks = defineTool({
+  name: "run_checks",
+  uses: (o) => o.runChecks,
+  description:
+    "Run a declared repo check (test, lint, typecheck, build) from repos.yaml `checks`. fushid executes the configured argv directly with no shell in your worktree root inside your sandbox with a clean environment, timeout and output cap. Its output does not mark the session.",
+  shape: {
+    name: z
+      .string()
+      .min(1)
+      .max(64)
+      .describe("The check's name as declared under `checks` in repos.yaml (e.g. `test`, `lint`)."),
+    path: z
+      .string()
+      .min(1)
+      .max(500)
+      .optional()
+      .describe(
+        "Optional worktree-relative file or folder passed as the final argument when the check declares `pathArg: true`.",
+      ),
+  },
+  handler: async (args, runChecks) => {
+    const r = await runChecks({
+      name: args.name,
+      ...(args.path !== undefined ? { path: args.path } : {}),
+    });
+    return text(r.text, !r.ok);
+  },
+});
+
+export const commit = defineTool({
+  name: "commit",
+  uses: (o) => o.commit,
+  description:
+    "Stage and commit changes in your worktree through fushid. fushid checks the worktree's git integrity first, disables hooks and fsmonitor, stages all changes (or only the validated `paths` you list), commits using your message, and returns a summary. Its output does not mark the session.",
+  shape: {
+    message: z
+      .string()
+      .min(1)
+      .max(16_000)
+      .describe("The commit message (subject line, optionally a blank line and body)."),
+    paths: z
+      .array(z.string().min(1).max(500))
+      .min(1)
+      .max(200)
+      .optional()
+      .describe("Optional worktree-relative paths to stage and commit. Omit to stage all changes."),
+  },
+  handler: async (args, commit) => {
+    const r = await commit({
+      message: args.message,
+      ...(args.paths !== undefined ? { paths: args.paths } : {}),
+    });
+    return text(r.text, !r.ok);
+  },
+});
+
+export const repoStatus = defineTool({
+  name: "repo_status",
+  uses: (o) => o.repoStatus,
+  description:
+    "Read-only git inspection of your worktree through fushid (`status`, `diff` against HEAD/staged/base, or `log`) with locked git settings and safe flags. Its output does not mark the session.",
+  shape: {
+    mode: z
+      .enum(["status", "diff", "log"])
+      .default("status")
+      .describe("What to inspect: `status`, `diff` or `log`."),
+    against: z
+      .enum(["head", "staged", "base"])
+      .optional()
+      .describe(
+        "For `diff`: `head` (working tree vs HEAD, default), `staged` (index vs HEAD), or `base` (branch HEAD vs the session's base commit).",
+      ),
+    stat: z
+      .boolean()
+      .optional()
+      .describe("For `diff`: when true, return `--stat` summary instead of the full patch."),
+    limit: z
+      .number()
+      .int()
+      .min(1)
+      .max(50)
+      .optional()
+      .describe("For `log`: number of recent commits to show (1 to 50, default 10)."),
+    path: z
+      .string()
+      .min(1)
+      .max(500)
+      .optional()
+      .describe("Optional worktree-relative file or folder to scope the output."),
+  },
+  handler: async (args, repoStatus) => {
+    const r = await repoStatus({
+      mode: args.mode ?? "status",
+      ...(args.against !== undefined ? { against: args.against } : {}),
+      ...(args.stat !== undefined ? { stat: args.stat } : {}),
+      ...(args.limit !== undefined ? { limit: args.limit } : {}),
+      ...(args.path !== undefined ? { path: args.path } : {}),
+    });
+    return text(r.text, !r.ok);
+  },
+});

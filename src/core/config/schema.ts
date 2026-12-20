@@ -3,9 +3,15 @@
 
 import { z } from "zod";
 import { checkHostPattern, coveredBy, hostPatternArray, hostPatternList } from "../network/hosts.ts";
-import { CLEAN_COMMANDS_MAX, cleanCommandProblem } from "../risk/clean-commands.ts";
 import { GITHUB_REPO } from "../upgrade/github.ts";
 import { UPSTREAM } from "../upgrade/upstream.ts";
+import {
+  CHECK_NAME,
+  CHECKS_MAX,
+  checkCommandProblem,
+  DEFAULT_CHECK_TIMEOUT_S,
+  MAX_CHECK_TIMEOUT_S,
+} from "../workspace/checks.ts";
 import { globProblem, SENSITIVE_MAX } from "../workspace/scope.ts";
 import { FIELD_PATH } from "./fieldpath.ts";
 import { internalId } from "./ids.ts";
@@ -1269,19 +1275,70 @@ export const RepoEntry = z
       .describe(
         "Up to 50 path globs of this repo's sensitive files, added to FUSHI's defaults (dependency manifests and lock files, CI and build config, auth and secrets code, agent instruction files, FUSHI's own files, and every symlink and submodule): a push that changes one, from any coding session and in its scope or not, waits for your card with the file's full diff. The defaults always apply. `*` matches within a name, `**` any folders, and a folder covers what's in it.",
       ),
-    // Owner decision 2026-12-20, "own build/test output stays clean" (safeguards §4, coding walkthrough §2.12).
-    cleanCommands: z
-      .array(
-        z.string().superRefine((p, ctx) => {
-          const why = cleanCommandProblem(p);
-          if (why) ctx.addIssue({ code: "custom", message: `clean command \`${p.slice(0, 60)}\`: ${why}` });
-        }),
+    // Owner decision 2026-12-20: FUSHI runs checks and commits; no shell-command trust parsing.
+    checks: z
+      .record(
+        z
+          .string()
+          .regex(
+            CHECK_NAME,
+            "letters, digits, '.', '_' and '-', starting with a letter or digit, up to 64 characters",
+          ),
+        z.union([
+          z
+            .array(
+              z
+                .string()
+                .min(1)
+                .max(500)
+                .refine((s) => !/[\0\r\n]/.test(s), "no NUL or line breaks"),
+            )
+            .min(1)
+            .max(40)
+            .superRefine((argv, ctx) => {
+              const why = checkCommandProblem(argv);
+              if (why) ctx.addIssue({ code: "custom", message: why });
+            }),
+          z
+            .object({
+              command: z
+                .array(
+                  z
+                    .string()
+                    .min(1)
+                    .max(500)
+                    .refine((s) => !/[\0\r\n]/.test(s), "no NUL or line breaks"),
+                )
+                .min(1)
+                .max(40)
+                .superRefine((argv, ctx) => {
+                  const why = checkCommandProblem(argv);
+                  if (why) ctx.addIssue({ code: "custom", message: why });
+                })
+                .describe("The program and its fixed arguments, as an argv list (never a shell string)."),
+              pathArg: z
+                .boolean()
+                .optional()
+                .describe(
+                  "When `true`, the session may pass one worktree-relative path appended as the final argument (must be an existing file or folder inside the worktree by realpath, with no symlink leading out, never under `.git`, `node_modules` or vendored folders).",
+                ),
+              timeoutSeconds: z
+                .number()
+                .int()
+                .min(5)
+                .max(MAX_CHECK_TIMEOUT_S)
+                .optional()
+                .describe(
+                  `Wall-clock time limit for this check, in seconds (5 to ${MAX_CHECK_TIMEOUT_S}; default ${DEFAULT_CHECK_TIMEOUT_S}).`,
+                ),
+            })
+            .strict(),
+        ]),
       )
-      .max(CLEAN_COMMANDS_MAX)
-      .refine((l) => new Set(l).size === l.length, "clean commands must be unique")
+      .refine((m) => Object.keys(m).length <= CHECKS_MAX, `at most ${CHECKS_MAX} checks`)
       .optional()
       .describe(
-        "Up to 20 of this repo's own build and test commands whose output doesn't mark its coding sessions as having read outside content, so a session that runs only these and FUSHI's known-local commands keeps its pushes card-free. Each is a literal command (`pnpm typecheck`), or a literal prefix and ` *` for further arguments (`go test *`); it may start with `NAME=value` for CI, NODE_ENV, GOOS, GOARCH, CGO_ENABLED, TZ, LANG, LC_*, NO_COLOR, FORCE_COLOR, TERM, COLUMNS, V, VERBOSE, RUST_BACKTRACE, RUST_LOG or PYTHONUNBUFFERED. A session's call counts only as written: one command, run at its worktree's root, in the foreground, with no `cd`, `;`, `&&`, pipe, redirect, quote, `$`, `%` or `NAME=value` word; each further argument a plain word naming only the repo's own files (no absolute path, `..`, link out of the tree, dependency or `.git` folder, URL or other scheme, `name@version`, `@file`, or option that runs another program or inline code). Refused: shells and command runners, network tools, package runners and installers, an interpreter without a script or test mode, a subcommand that fetches, installs or runs anything (or one left to `*` or behind a bare option), and commands FUSHI already judges (`cat`, `git log`). Ignored for a repo with `readsHome`. What these commands print counts as clean: the repo's own code and its dependencies' run in them.",
+        "Up to 20 named build, lint and test checks that coding sessions run through `run_checks` without marking the session as having read outside content. Each entry is an argv array (never a shell string, e.g. `test: [go, test, ./...]` ) or an object with `command`, optional `pathArg: true` (one validated worktree-relative path appended as the final argument) and optional `timeoutSeconds`. fushid executes the argv directly with no shell in the worktree root, inside the same sandbox as the session's Bash (same network floor, writes only in the worktree), with a fushid-built environment (no session-set variables), a timeout and an output cap. Refused at load: shells, command runners and network tools. An older release refuses a repos.yaml with `checks`: remove it before rolling back.",
       ),
     // Knowledge walkthrough §2.8.
     services: z

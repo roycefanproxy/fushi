@@ -139,12 +139,12 @@ import {
 } from "./manager-helpers.ts";
 import { queuedRow, readTurnImages, restartNote, takeIn, takeRows } from "./manager-intake.ts";
 import {
-  cleanCommandsFor,
   fushiToolsFor,
   guardFor,
   type LiveBuild,
   type ManagerCalls,
   newLive,
+  repoChecksFor,
 } from "./manager-live.ts";
 import { type Clock, cardWait, onStreamEvent, progressFor, turnLine } from "./manager-stream.ts";
 import { builtinsFor } from "./manager-tools.ts";
@@ -1703,8 +1703,8 @@ export class SessionManager implements SessionsForRouter {
         voiceSeed: def.instructions === "voiceSeed" ? readVoiceSeed(this.#o.paths.claudeMd) : "",
         styleEntries: def.memory === "persona" ? this.#o.memory.styleEntries() : [],
         ...(skillSet?.instructions ? { repoInstructions: skillSet.instructions } : {}),
-        // Owner decision 2026-12-20: a coding session is told its repo's clean commands, as declared now.
-        ...cleanCommandsOf(this.#o, live.coding?.repoId),
+        // Owner decision 2026-12-20: a coding session is told its repo's declared checks (`run_checks`).
+        ...repoChecksOf(this.#o, live.coding?.repoId),
         // Owner decision 2026-12-13: a session under `sessions.ownerDm.whenMarked: keep` is told what a mark
         // changes for it.
         ...(live.keep ? { keepWhenMarked: true } : {}),
@@ -3615,11 +3615,8 @@ function openedKey(net: { allowed: readonly string[]; denied: readonly string[] 
   return `${net.allowed.join(",")}|${net.denied.join(",")}`;
 }
 
-/** A coding session's repo's clean commands for its prompt (owner decision 2026-12-20), or nothing. */
-function cleanCommandsOf(
-  o: Pick<SessionManagerOptions, "repos" | "reposInvalid">,
-  repoId: string | undefined,
-): { cleanCommands?: readonly string[] } {
-  const commands = repoId === undefined ? [] : cleanCommandsFor(o, repoId);
-  return commands.length > 0 ? { cleanCommands: commands } : {};
+/** A coding session's repo's declared checks for its prompt (owner decision 2026-12-20), or nothing. */
+function repoChecksOf(o: Pick<SessionManagerOptions, "repos" | "reposInvalid">, repoId: string | undefined) {
+  const checks = repoId === undefined ? undefined : repoChecksFor(o, repoId);
+  return checks !== undefined ? { checks } : {};
 }

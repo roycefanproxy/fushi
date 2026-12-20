@@ -512,7 +512,7 @@ export async function commitWorktree(o: CommitWorktreeOptions): Promise<CommitWo
 }
 
 export interface RepoStatusOptions extends TreeCheckOptions {
-  readonly view: "status" | "diff" | "log";
+  readonly mode: "status" | "diff" | "log";
   readonly against?: "head" | "staged" | "base" | undefined;
   readonly stat?: boolean | undefined;
   readonly limit?: number | undefined;
@@ -564,10 +564,10 @@ export async function repoStatusWorktree(o: RepoStatusOptions): Promise<{ ok: bo
   }
 
   let args: string[];
-  if (o.view === "status") {
+  if (o.mode === "status") {
     args = ["status", "--short", "--branch", "--untracked-files=normal", "--ignore-submodules=all"];
     if (scopedPath !== undefined) args.push("--", scopedPath);
-  } else if (o.view === "diff") {
+  } else if (o.mode === "diff") {
     args = ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"];
     if (o.stat === true) args.push("--stat");
     const against = o.against ?? "head";
@@ -614,13 +614,13 @@ export async function repoStatusWorktree(o: RepoStatusOptions): Promise<{ ok: bo
     signal: o.signal,
   });
   if (res.exitCode !== 0) {
-    const why = res.error ?? res.stderr.text.trim().split("\n")[0] ?? `git ${o.view} failed`;
-    return { ok: false, text: `repo_status (${o.view}) failed: ${why}` };
+    const why = res.error ?? res.stderr.text.trim().split("\n")[0] ?? `git ${o.mode} failed`;
+    return { ok: false, text: `repo_status (${o.mode}) failed: ${why}` };
   }
   const body = res.stdout.text.trimEnd();
   if (body === "") {
-    if (o.view === "diff") return { ok: true, text: "(no differences)" };
-    if (o.view === "log") return { ok: true, text: "(no commits)" };
+    if (o.mode === "diff") return { ok: true, text: "(no differences)" };
+    if (o.mode === "log") return { ok: true, text: "(no commits)" };
     return { ok: true, text: "Working tree clean." };
   }
   return { ok: true, text: res.stdout.note ? `${body}\n${res.stdout.note}` : body };

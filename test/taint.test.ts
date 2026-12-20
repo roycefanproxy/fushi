@@ -64,7 +64,6 @@ const places = (o: Partial<TrustedPlaces> & { cwd: string }): TrustedPlaces => (
   home: "/nonexistent-home",
   folders: [],
   repos: [],
-  gitDirs: [],
   ...o,
 });
 
@@ -116,9 +115,9 @@ describe("taint (safeguards §4): what FUSHI can vouch for in a file read", () =
 });
 
 describe("taint (safeguards §4): known-local Bash on trusted paths", () => {
-  it("lists, reads and git reads of a registered repo stay clean; anything else marks, named", async () => {
+  it("lists and reads of a registered repo stay clean; git and anything else mark, named", async () => {
     const r = await repo();
-    const p = places({ cwd: r, repos: [r], gitDirs: [r] });
+    const p = places({ cwd: r, repos: [r] });
     for (const command of [
       "ls docs",
       // Owner decision 2026-11-20: names and metadata, and writes, don't mark, wherever they look.
@@ -136,16 +135,12 @@ describe("taint (safeguards §4): known-local Bash on trusted paths", () => {
       "cp pay/retry.go pay/retry-copy.go",
       "ls pay | head -n 3",
       "LANG=C ls",
-      "LC_ALL=C TZ=UTC git log --oneline -1",
       "cat pay/retry.go | grep -n package",
       "head -n 5 pay/retry.go && wc -l pay/retry.go",
-      "git log --oneline -5",
-      "git show HEAD:pay/changed.go",
-      "git diff --stat",
       "cd pay && cat retry.go",
       "set -euo pipefail; pwd; date",
     ])
-      assert.deepEqual(await bashTrust({ command }, p), { trusted: true }, command);
+      assert.deepEqual(await bashTrust({ command, description: "local" }, p), { trusted: true }, command);
     const marks: Array<[string, RegExp]> = [
       ["python3 summarise.py", /output of python3/],
       ["cat pay/changed.go", /a changed file/],
@@ -188,8 +183,14 @@ describe("taint (safeguards §4): known-local Bash on trusted paths", () => {
       ["cat $F", /can't resolve/],
       ["echo $(cat pay/retry.go)", /can't resolve/],
       ["for f in pay/*; do cat $f; done", /output of for|can't resolve/],
-      ["git -c core.pager=x log", /output of git -c/],
-      ["git fetch origin", /output of git fetch/],
+      // Owner decision 2026-12-20: any git call through Bash marks (sessions use commit / repo_status).
+      ["git status", /output of git/],
+      ["git log --oneline -5", /output of git/],
+      ["git show HEAD:pay/changed.go", /output of git/],
+      ["git diff --stat", /output of git/],
+      ["LC_ALL=C TZ=UTC git log --oneline -1", /output of git/],
+      ["git -c core.pager=x log", /output of git/],
+      ["git fetch origin", /output of git/],
       ["rg --pre ./x pattern pay", /output of rg --pre/],
       ["tail -f pay/retry.go", /output of tail -f/],
       ["./cat pay/retry.go", /output of cat/],
@@ -197,10 +198,15 @@ describe("taint (safeguards §4): known-local Bash on trusted paths", () => {
     ];
     for (const [command, want] of marks) assert.match(await why(bashTrust({ command }, p)), want, command);
     assert.match(await why(bashTrust({}, p)), /a Bash call with no command/);
-    // git reads only count in a registered repo.
-    const other = tmp("fushi-taint-other-");
-    await git(["init", "-q", other]);
-    assert.match(await why(bashTrust({ command: `git -C ${other} log` }, p)), /outside a registered repo/);
+    // Any field beyond `command` and `description` marks a known-local Bash call.
+    assert.match(await why(bashTrust({ command: "ls", run_in_background: true }, p)), /in the background/);
+    assert.match(await why(bashTrust({ command: "ls", run_in_background: false }, p)), /in the background/);
+    assert.match(
+      await why(bashTrust({ command: "ls", dangerouslyDisableSandbox: true }, p)),
+      /outside the sandbox/,
+    );
+    assert.match(await why(bashTrust({ command: "ls", timeout: 5000 }, p)), /extra field 'timeout'/);
+    assert.match(await why(bashTrust({ command: "ls", extra: "x" }, p)), /extra field 'extra'/);
   });
 });
 

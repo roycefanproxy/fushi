@@ -21,6 +21,7 @@ import {
   nextTranscriptSeq,
   personMark,
   type SessionRow,
+  worktreeOfSession,
 } from "../registry/index.ts";
 import type { PostRequest } from "../replychecks/fields.ts";
 import type { ReplyOutcome, ReplyRequest } from "../replychecks/path.ts";
@@ -28,6 +29,8 @@ import type { SessionReads } from "../replychecks/reads.ts";
 import { CLEAN } from "../risk/outside.ts";
 import type { TrustedPlaces } from "../risk/trust.ts";
 import type { StickerUpdateInput } from "../stickers/update.ts";
+import { type CheckEntry, executeRepoCheck, platformCheckRunner } from "../workspace/checks.ts";
+import { commitWorktree, repoStatusWorktree } from "../workspace/repo-tools.ts";
 import type { PushReviewPart } from "../workspace/starter.ts";
 import { FETCH_ERROR_SHOWN, type WorkspaceScope } from "../workspace/workspace.ts";
 import { expandPaths, type FileScope } from "./fspaths.ts";
@@ -40,6 +43,8 @@ import {
   bashLimit,
   fsInput,
   markNow,
+  processEnv,
+  sandboxHosts,
   sessionDirs,
   sessionHosts,
   trustedFolders,
@@ -104,10 +109,12 @@ import {
 import {
   bashTmpdir,
   type CodingPlace,
+  codingReads,
   mcpName,
   memoryPlace,
   profileAgents,
   sandboxFilesystem,
+  secretReadDenies,
 } from "./profiles.ts";
 import {
   approvePublish,
@@ -553,6 +560,167 @@ export function fushiToolsFor(
           requestSetup: () => (o.coding as Required<CodingHooks>).requestSetup(row.sessionId),
         }
       : {}),
+    ...(has("run_checks") && coding?.layout === "clone"
+      ? {
+          runChecks: async (a: { name: string; path?: string | undefined }) => {
+            if (o.reposInvalid?.() !== undefined) {
+              return {
+                ok: false,
+                text: "`repos.yaml` does not parse; `run_checks` is paused until it does.",
+              };
+            }
+            const repo = o.repos().find((r) => r.id === coding.repoId);
+            const checks = repo?.checks;
+            if (!checks || Object.keys(checks).length === 0) {
+              return {
+                ok: false,
+                text: `No checks are configured for repo \`${coding.repoId}\` in repos.yaml.`,
+              };
+            }
+            const spec = Object.hasOwn(checks, a.name) ? checks[a.name] : undefined;
+            if (spec === undefined) {
+              return {
+                ok: false,
+                text: `Unknown check \`${a.name}\` for repo \`${coding.repoId}\`. Available checks: ${Object.keys(checks).join(", ")}.`,
+              };
+            }
+            const mark = markNow(live());
+            const input = fsInput(o, row.profile, mark, row.sessionId, coding, build.home);
+            const fs = sandboxFilesystem(input, build.home);
+            const reads = codingReads(input, build.home);
+            const net = sandboxHosts(o, build.home, build.lives, row.sessionId);
+            const base = processEnv(o, row.profile, mark);
+            const scratchDir = sessionDirs(o, row.sessionId).scratch;
+            const hardReadDenies = [
+              o.paths.secretsDir,
+              o.paths.runDir,
+              ...(o.packDirs?.()?.knowledge ?? []),
+              ...(coding.checkout ? [coding.checkout] : []),
+              ...secretReadDenies(build.home),
+              o.paths.registryDir,
+              o.paths.backupsDir,
+              o.paths.logsDir,
+              o.paths.evalsDir,
+              o.paths.claudeConfigDir,
+            ];
+            const res = await executeRepoCheck({
+              runner: o.checkRunner ?? platformCheckRunner(),
+              name: a.name,
+              spec,
+              ...(a.path !== undefined ? { path: a.path } : {}),
+              tree: coding.worktree,
+              scratchDir,
+              sandbox: {
+                tree: coding.worktree,
+                home: build.home,
+                fushiHome: o.paths.home,
+                broadReadDenies: reads?.deny ?? [],
+                readAllows: reads?.allow ?? [],
+                hardReadDenies,
+                hardWriteDenies: fs.denyWrite,
+                allowedHosts: net.allowed,
+                deniedHosts: net.denied,
+                ...(reads !== undefined ? { configHome: join(scratchDir, "config") } : {}),
+              },
+              env: {
+                secrets: o.secrets(),
+                ...(base.baseEnv ? { baseEnv: base.baseEnv } : {}),
+                ...(base.extra ? { extra: base.extra } : {}),
+                ...(o.persona.sessions.env.pass.length > 0 ? { pass: o.persona.sessions.env.pass } : {}),
+                ...(o.persona.process.env.include.length > 0
+                  ? { include: o.persona.process.env.include }
+                  : {}),
+                never: o.neverPassed,
+              },
+              signal: live().turn?.tools.signal ?? new AbortController().signal,
+            });
+            o.audit.write({
+              actor: row.sessionId,
+              kind: "tool.call",
+              decision: res.ok ? "ok" : "failed",
+              refs: {
+                tool: "run_checks",
+                repo: coding.repoId,
+                check: a.name,
+                ...(res.result?.exitCode !== undefined && res.result.exitCode !== null
+                  ? { exitCode: res.result.exitCode }
+                  : {}),
+              },
+            });
+            return { ok: res.ok, text: res.text };
+          },
+        }
+      : {}),
+    ...(has("commit") && coding?.layout === "clone"
+      ? {
+          commit: async (a: { message: string; paths?: string[] | undefined }) => {
+            const repo = o.repos().find((r) => r.id === coding.repoId);
+            const cloneGitDirs = repo
+              ? [...new Set([repo.gitDir, ...(repo.clone?.path ? [repo.clone.path] : [])])]
+              : [];
+            const res = await commitWorktree({
+              tree: coding.worktree,
+              cloneGitDirs,
+              message: a.message,
+              ...(a.paths !== undefined ? { paths: a.paths } : {}),
+              ...(repo?.commitAs ? { commitAs: repo.commitAs } : {}),
+              secrets: o.secrets(),
+              ...(o.baseEnv ? { baseEnv: o.baseEnv } : {}),
+              signal: live().turn?.tools.signal ?? new AbortController().signal,
+            });
+            o.audit.write({
+              actor: row.sessionId,
+              kind: "tool.call",
+              decision: res.ok ? "ok" : "refused",
+              refs: {
+                tool: "commit",
+                repo: coding.repoId,
+                ...(res.sha ? { sha: res.sha } : {}),
+                ...(res.files ? { files: res.files.length } : {}),
+              },
+            });
+            return { ok: res.ok, text: res.text };
+          },
+        }
+      : {}),
+    ...(has("repo_status") && coding?.layout === "clone"
+      ? {
+          repoStatus: async (a: {
+            mode: "status" | "diff" | "log";
+            against?: "head" | "staged" | "base" | undefined;
+            stat?: boolean | undefined;
+            limit?: number | undefined;
+            path?: string | undefined;
+          }) => {
+            const repo = o.repos().find((r) => r.id === coding.repoId);
+            const cloneGitDirs = repo
+              ? [...new Set([repo.gitDir, ...(repo.clone?.path ? [repo.clone.path] : [])])]
+              : [];
+            const wt = worktreeOfSession(o.db, row.sessionId);
+            const baseRef = wt?.baseCommit ?? wt?.base;
+            const res = await repoStatusWorktree({
+              tree: coding.worktree,
+              cloneGitDirs,
+              mode: a.mode,
+              ...(a.against !== undefined ? { against: a.against } : {}),
+              ...(a.stat !== undefined ? { stat: a.stat } : {}),
+              ...(a.limit !== undefined ? { limit: a.limit } : {}),
+              ...(a.path !== undefined ? { path: a.path } : {}),
+              ...(baseRef !== undefined ? { baseRef } : {}),
+              secrets: o.secrets(),
+              ...(o.baseEnv ? { baseEnv: o.baseEnv } : {}),
+              signal: live().turn?.tools.signal ?? new AbortController().signal,
+            });
+            o.audit.write({
+              actor: row.sessionId,
+              kind: "tool.call",
+              decision: res.ok ? "ok" : "refused",
+              refs: { tool: "repo_status", mode: a.mode, repo: coding.repoId },
+            });
+            return res;
+          },
+        }
+      : {}),
     sessionNote: (a) => sessionNote(o, live(), a),
     ...(has("chat_history") && o.chatLog
       ? {
@@ -691,8 +859,6 @@ export function trustedPlaces(
   const now = getSession(o.db, row.sessionId);
   const repos = o.repos();
   const trees = coding ? [coding.worktree] : repos.flatMap((r) => (r.checkout ? [r.checkout] : []));
-  const own = coding ? repos.filter((r) => r.id === coding.repoId) : repos;
-  const clean = coding ? cleanCommandsFor(o, coding.repoId) : [];
   const pack = o.packDirs?.();
   return {
     home: build.home,
@@ -710,25 +876,21 @@ export function trustedPlaces(
     ],
     files: [p.claudeMd],
     repos: trees,
-    gitDirs: [...trees, ...own.flatMap((r) => [r.gitDir, ...(r.clone?.path ? [r.clone.path] : [])])],
     ...(live.cleanWrites ? { wrote: live.cleanWrites } : {}),
-    ...(coding && clean.length > 0 ? { clean: { commands: clean, tree: coding.worktree } } : {}),
   };
 }
 
 /**
- * A coding session's repo's clean commands (owner decision 2026-12-20, repos.yaml `cleanCommands`), read live,
- * so a removed one marks again at once. None for a repo whose sessions read the owner's home (`readsHome`:
- * what a build reads there is the owner's private data, not the repo's), and none while repos.yaml doesn't
- * parse (the owner may have been taking one away: fail closed, not the last good list).
+ * A coding session's repo's declared checks (owner decision 2026-12-20, repos.yaml `checks`), read live,
+ * and empty while repos.yaml doesn't parse (fail closed, not the last good list).
  */
-export function cleanCommandsFor(
+export function repoChecksFor(
   o: Pick<SessionManagerOptions, "repos" | "reposInvalid">,
   repoId: string,
-): readonly string[] {
-  if (o.reposInvalid?.() !== undefined) return [];
+): Readonly<Record<string, CheckEntry>> | undefined {
+  if (o.reposInvalid?.() !== undefined) return undefined;
   const repo = o.repos().find((r) => r.id === repoId);
-  return repo === undefined || repo.readsHome === true ? [] : (repo.cleanCommands ?? []);
+  return repo?.checks && Object.keys(repo.checks).length > 0 ? repo.checks : undefined;
 }
 
 /** Whose workspace view a session gets: the owner's, a coding session's own repo and tree, a group's. */

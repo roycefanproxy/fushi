@@ -50,6 +50,7 @@ import {
 import { type ChatPort, FUSHI_TOOLS, PersonaMemory, SessionManager } from "../../src/core/sessions/index.ts";
 import { declaredTopicPolicy, TopicLinker } from "../../src/core/topics/index.ts";
 import {
+  type CheckRunner,
   CloneBook,
   Clones,
   CodeHost,
@@ -264,6 +265,8 @@ export interface WorldOptions {
   fakeGit?: boolean;
   /** How cards mask secrets (the approval store's redactor), for the coding desk's push cards. */
   redact?: (text: string) => string;
+  /** Optional `run_checks` runner (defaults to `platformCheckRunner()`, macOS Seatbelt). */
+  checkRunner?: CheckRunner;
 }
 
 interface WorldTemplate {
@@ -628,8 +631,9 @@ export async function world(o: WorldOptions = {}) {
     paths,
     persona,
     repos: () => repos.current(),
-    // As fushid wires it (owner decision 2026-12-20: clean commands apply only while repos.yaml parses).
+    // As fushid wires it (owner decision 2026-12-20: checks run only while repos.yaml parses).
     reposInvalid: () => repos.invalid(),
+    ...(o.checkRunner ? { checkRunner: o.checkRunner } : {}),
     secrets: () => new Map(),
     manifest: () => tools,
     chat,

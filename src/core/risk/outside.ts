@@ -199,6 +199,10 @@ export const FUSHI_RESULTS: Readonly<Record<string, "local" | "self" | "outside"
   update_mr: "self",
   push_branch: "self",
   request_setup: "local",
+  // Owner decision 2026-12-20: fushid executes checks, commits and read-only git inspection itself.
+  run_checks: "local",
+  commit: "local",
+  repo_status: "local",
   topic_read: "self",
   topic_add: "local",
   suggest_topic: "local",

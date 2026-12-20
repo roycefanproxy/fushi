@@ -44,6 +44,7 @@ import type { AgentRuntime, RuntimeSession, TurnContent, TurnInput } from "../ru
 import type { Secrets } from "../secrets/file.ts";
 import type { StickerUpdates } from "../stickers/update.ts";
 import type { TopicLinker } from "../topics/linker.ts";
+import type { CheckRunner } from "../workspace/checks.ts";
 import type { MrReview, PushPlan, PushReviewPart } from "../workspace/starter.ts";
 import type { Workspace } from "../workspace/workspace.ts";
 import type { GroupEntry } from "./groups.ts";
@@ -212,9 +213,11 @@ export interface SessionManagerOptions {
   repos: () => readonly ResolvedRepo[];
   /**
    * Why repos.yaml doesn't parse now (the registry keeps its last good version), or undefined. A coding
-   * session's clean commands apply only while it parses (owner decision 2026-12-20).
+   * session's declared checks (`run_checks`) run only while it parses (owner decision 2026-12-20).
    */
   reposInvalid?: () => string | undefined;
+  /** Runs `run_checks` calls (defaults to macOS Seatbelt `platformCheckRunner()`; tests may inject a runner). */
+  checkRunner?: CheckRunner;
   secrets: () => Secrets;
   /** Adapter prefixes of internal IDs (a reply's user identifiers): the names in fushid's module map. */
   adapters: readonly string[];

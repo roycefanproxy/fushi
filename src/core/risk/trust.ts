@@ -19,7 +19,6 @@ import { SAFE } from "../process/git-safe.ts";
 import { program } from "../process/programs.ts";
 import { spawnProcess } from "../process/spawn.ts";
 import { inside } from "../util/paths.ts";
-import { cleanBashCall, cleanCommandPaths } from "./clean-commands.ts";
 import { parseShell, type SimpleCommand, type Word } from "./shell.ts";
 
 /** Runs git in `cwd` with `args`: its exit code and stdout. */
@@ -38,16 +37,8 @@ export interface TrustedPlaces {
   files?: readonly string[];
   /** Registered repos' working trees: their tracked files at a commit are trusted. */
   repos: readonly string[];
-  /** Where `git log`, `git show`, `git diff` … count as known-local: the trees, and FUSHI's clones. */
-  gitDirs: readonly string[];
   /** Files the session wrote while it was clean, by real path, with their size and mtime then. */
   wrote?: ReadonlyMap<string, FileStamp>;
-  /**
-   * A coding session's clean commands (owner decision 2026-12-20, repos.yaml `cleanCommands`) and its own
-   * tree: a Bash call that is exactly one of them, run in the tree, keeps the session clean
-   * (./clean-commands.ts). Other sessions have none.
-   */
-  clean?: { commands: readonly string[]; tree: string };
   git?: GitRun;
 }
 
@@ -245,10 +236,9 @@ interface Known {
   refuse?: RegExp;
 }
 
-/** The known-local programs' names, and git's known-local reads (a clean command is never one of them). */
-export const knownLocal = (): { programs: string[]; gitReads: string[] } => ({
+/** The known-local programs' names. */
+export const knownLocal = (): { programs: string[] } => ({
   programs: [...Object.keys(KNOWN), "set"],
-  gitReads: [...GIT_READS],
 });
 
 const KNOWN: Readonly<Record<string, Known>> = {
@@ -330,25 +320,11 @@ const KNOWN: Readonly<Record<string, Known>> = {
   },
 };
 
-/** git commands that only read a registered repo's history and tracked files (decision 1). */
-const GIT_READS = new Set([
-  "log",
-  "show",
-  "diff",
-  "status",
-  "branch",
-  "rev-parse",
-  "ls-files",
-  "blame",
-  "describe",
-  "shortlog",
-]);
-/** git options that run a program or write a file: never known-local. */
-const GIT_REFUSE =
-  /^(-c|--config-env|--exec-path|--ext-diff|--textconv|--output|-o|--git-dir|--work-tree)(=|$)/;
-
 /** Folders a known-local program may be named by: the system's and Homebrew's. */
 const PROGRAM_DIRS = ["/bin", "/usr/bin", "/opt/homebrew/bin", "/usr/local/bin"];
+
+/** The only Bash tool input fields a known-local call may carry; any other field marks. */
+const BASH_LOCAL_KEYS = new Set(["command", "description"]);
 
 /**
  * The assignment prefixes a known-local command may take: locale, time zone, terminal and colour settings,
@@ -360,22 +336,24 @@ const SAFE_ASSIGNMENTS = /^(LC_[A-Z]+|LANG|TZ|NO_COLOR|TERM|COLUMNS|LINES|FORCE_
 const SET_OPTION = /^[-+][a-zA-Z]+$|^(pipefail|errexit|nounset|xtrace)$/;
 
 /**
- * Whether a Bash call keeps the session clean: every command in it known-local and every path it reads
- * trusted. A call with no command string, or one the parser can't resolve, is outside content.
+ * Whether a Bash call keeps the session clean: every command in it known-local, every path it reads trusted,
+ * and no input field other than `command` and `description` (`run_in_background`,
+ * `dangerouslyDisableSandbox`, `timeout`, or any unknown field marks the session). A call with no command
+ * string, or one the parser can't resolve, is outside content.
  */
 export async function bashTrust(input: unknown, places: TrustedPlaces): Promise<ReadTrust> {
-  const command =
-    typeof input === "object" && input !== null ? (input as { command?: unknown }).command : undefined;
+  if (typeof input !== "object" || input === null || Array.isArray(input))
+    return untrusted("a Bash call with no command");
+  const rec = input as Record<string, unknown>;
+  const command = rec.command;
   if (typeof command !== "string" || command.trim() === "") return untrusted("a Bash call with no command");
-  // Owner decision 2026-12-20: a repo's own build and test commands, declared by the owner, run as declared
-  // in the session's own tree. Their output is the repo's code and its dependencies at work.
-  if (places.clean && places.clean.commands.length > 0) {
-    const c = cleanBashCall(input, places.clean.commands);
-    if (c.clean) {
-      const where = cleanPlace(places.cwd, places.clean.tree) ?? cleanPaths(command, places);
-      return where === undefined ? TRUSTED : untrusted(`output of \`${c.pattern}\`, run ${where}`);
+  for (const [k, v] of Object.entries(rec)) {
+    if (v === undefined) continue;
+    if (!BASH_LOCAL_KEYS.has(k)) {
+      if (k === "run_in_background") return untrusted("a Bash call run in the background");
+      if (k === "dangerouslyDisableSandbox") return untrusted("a Bash call outside the sandbox");
+      return untrusted(`a Bash call with extra field '${k}'`);
     }
-    if (c.why !== undefined) return untrusted(c.why);
   }
   const vars: Record<string, string> = {
     HOME: places.home,
@@ -390,42 +368,6 @@ export async function bashTrust(input: unknown, places: TrustedPlaces): Promise<
     cwd = r.cwd;
   }
   return TRUSTED;
-}
-
-/**
- * Why a clean command's working folder isn't the session's own tree's root, or undefined, by real path: a
- * subfolder could hold its own `Makefile`, `package.json` or `./scripts/…` in place of the repo's.
- */
-function cleanPlace(cwd: string, tree: string): string | undefined {
-  const real = realOf(cwd);
-  const root = realOf(tree);
-  if (real === undefined || root === undefined) return "where FUSHI can't place it";
-  if (real === root) return undefined;
-  return inside(real, root)
-    ? "in a subfolder of the worktree, not its root"
-    : "outside the session's worktree";
-}
-
-/**
- * Why a clean command's arguments lead somewhere other than the repo's own files, or undefined: every part
- * of a word that names something on disk (./clean-commands.ts `cleanCommandPaths`), by real path, must be in
- * the tree and in no vendored or dependency folder or `.git`; a link in the tree can point anywhere.
- */
-function cleanPaths(command: string, places: TrustedPlaces): string | undefined {
-  const root = realOf(places.clean?.tree ?? "");
-  if (root === undefined) return "where FUSHI can't place it";
-  for (const p of cleanCommandPaths(command)) {
-    const real = realOf(resolve(places.cwd, p));
-    if (real === undefined) continue;
-    if (!inside(real, root)) return "with an argument that leads outside the worktree (a link)";
-    if (
-      relative(root, real)
-        .split(sep)
-        .some((x) => VENDORED.has(x) || x === ".venv")
-    )
-      return "with an argument that leads into a dependency, vendored or `.git` folder";
-  }
-  return undefined;
 }
 
 type CommandTrust = { ok: true; cwd: string } | { ok: false; trust: ReadTrust };
@@ -459,7 +401,6 @@ async function commandTrust(cmd: SimpleCommand, places: TrustedPlaces): Promise<
     return no(`output of ${prog.slice(0, 40)}`);
   const args = words.slice(i + 1);
   if (prog === "set" && args.every((a) => SET_OPTION.test(a.text))) return { ok: true, cwd: places.cwd };
-  if (prog === "git") return gitTrust(args, places);
   const k = Object.hasOwn(KNOWN, prog) ? KNOWN[prog] : undefined;
   if (k === undefined) return no(`output of ${prog.slice(0, 40) || "a command"}`);
   if (prog === "cd") {
@@ -531,39 +472,4 @@ async function globTrust(pattern: string, places: TrustedPlaces): Promise<ReadTr
   const fixed = at === -1 ? pattern : pattern.slice(0, at);
   const dir = fixed.endsWith("/") ? fixed : dirname(fixed) || ".";
   return pathTrust(dir === "" ? "." : dir, "tree", places);
-}
-
-async function gitTrust(args: readonly Word[], places: TrustedPlaces): Promise<CommandTrust> {
-  let j = 0;
-  let dir = places.cwd;
-  while (j < args.length && (args[j] as Word).text.startsWith("-")) {
-    const t = (args[j] as Word).text;
-    if (GIT_REFUSE.test(t)) return no(`output of git ${t.slice(0, 20)}`);
-    if (t === "-C") {
-      const d = args[j + 1];
-      if (!d) return no("a command FUSHI can't resolve (git -C)");
-      dir = absolute(d.text, dir, places.home);
-      j += 2;
-      continue;
-    }
-    if (t === "--no-pager" || t === "-P" || t === "--no-optional-locks") {
-      j++;
-      continue;
-    }
-    return no(`output of git ${t.slice(0, 20)}`);
-  }
-  const sub = args[j]?.text;
-  if (sub === undefined || !GIT_READS.has(sub)) return no(`output of git ${sub?.slice(0, 20) ?? ""}`.trim());
-  for (const a of args.slice(j + 1))
-    if (GIT_REFUSE.test(a.text)) return no(`output of git ${sub} ${a.text.slice(0, 20)}`);
-  // `branch` with arguments may make or delete one: only a listing is a read.
-  if (sub === "branch" && args.slice(j + 1).some((a) => !a.text.startsWith("-")))
-    return no("output of git branch");
-  const real = realOf(dir);
-  const known = places.gitDirs.some((g) => {
-    const rg = realOf(g);
-    return rg !== undefined && real !== undefined && inside(real, rg);
-  });
-  if (!known) return no("output of git outside a registered repo");
-  return { ok: true, cwd: places.cwd };
 }
