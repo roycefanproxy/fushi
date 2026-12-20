@@ -16,10 +16,12 @@ import { riskyCallCard } from "../packs/call-card.ts";
 import { ranRule, toolTaint } from "../packs/taint.ts";
 import {
   anyFactMark,
+  cleanCommitsOfWorktree,
   factMark,
   getSession,
   nextTranscriptSeq,
   personMark,
+  recordCleanCommit,
   type SessionRow,
   worktreeOfSession,
 } from "../registry/index.ts";
@@ -611,7 +613,6 @@ export function fushiToolsFor(
             // S2: `run_checks` reaches ONLY the repo's allowed private `hosts`, never `internalHosts` or `docHosts`.
             const net = checkSandboxHosts(o, row.sessionId, coding.repoId);
             const base = processEnv(o, row.profile, mark);
-            const scratchDir = sessionDirs(o, row.sessionId).scratch;
             const cloneGitDirs = repoCloneGitDirs(repo);
             const hardReadDenies = codingHardReadDenies(o, build.home, coding, cloneGitDirs);
             const signal = l.turn?.tools.signal ?? new AbortController().signal;
@@ -636,7 +637,7 @@ export function fushiToolsFor(
               spec,
               ...(a.path !== undefined ? { path: a.path } : {}),
               tree: coding.worktree,
-              scratchDir,
+              useConfigHome: reads !== undefined,
               sandbox: {
                 tree: coding.worktree,
                 home: build.home,
@@ -647,7 +648,6 @@ export function fushiToolsFor(
                 hardWriteDenies: fs.denyWrite,
                 allowedHosts: net.allowed,
                 deniedHosts: net.denied,
-                ...(reads !== undefined ? { configHome: join(scratchDir, "config") } : {}),
               },
               env: {
                 secrets: o.secrets(),
@@ -660,7 +660,8 @@ export function fushiToolsFor(
                 never: o.neverPassed,
               },
               signal,
-              // S3: tag check processes with `FUSHI_RUN` and record their pgid so mark/stop/close kills them.
+              // S3/V2: tag check processes with `FUSHI_RUN` (plus per-call `FUSHI_CHECK`) and record every
+              // observed pgid so mark/stop/close and post-exit reap kill all descendants.
               ...(l.run
                 ? {
                     run: {
@@ -670,7 +671,13 @@ export function fushiToolsFor(
                   }
                 : {}),
             });
-            if (wasClean && !l.integrity.outside && before !== undefined) {
+            // V2: fail closed if any check descendant survived post-exit reaping — mark the session and
+            // refuse to vouch for files written by that check.
+            if (res.result?.leftoversAlive === true) {
+              if (!l.integrity.outside) {
+                markCarried(o, l, [`run_checks (${a.name}) left running background processes`]);
+              }
+            } else if (wasClean && !l.integrity.outside && before !== undefined) {
               const after = await snapshotWorktreeDirty({
                 tree: coding.worktree,
                 sandbox: gitSandbox,
@@ -682,7 +689,13 @@ export function fushiToolsFor(
               if (after !== undefined) {
                 for (const [real, stamp] of after.files) {
                   const prev = before.files.get(real);
-                  if (prev === undefined || prev.size !== stamp.size || prev.mtimeMs !== stamp.mtimeMs) {
+                  // V4: only vouch for files newly dirtied by the check (`prev === undefined`) or already
+                  // written cleanly by this session (`l.cleanWrites?.has(real)`). A formatter check rewriting
+                  // a pre-existing dirty file (e.g. from setup) never launders it into a clean write.
+                  if (
+                    prev === undefined ||
+                    (l.cleanWrites?.has(real) && (prev.size !== stamp.size || prev.mtimeMs !== stamp.mtimeMs))
+                  ) {
                     l.cleanWrites ??= new Map();
                     l.cleanWrites.set(real, stamp);
                   }
@@ -700,6 +713,7 @@ export function fushiToolsFor(
                 ...(res.result?.exitCode !== undefined && res.result.exitCode !== null
                   ? { exitCode: res.result.exitCode }
                   : {}),
+                ...(res.result?.leftoversAlive === true ? { leftoversAlive: true } : {}),
               },
             });
             return { ok: res.ok, text: res.text };
@@ -721,8 +735,7 @@ export function fushiToolsFor(
             const signal = l.turn?.tools.signal ?? new AbortController().signal;
             const wt = worktreeOfSession(o.db, row.sessionId);
             const baseRef = wt?.baseCommit ?? wt?.base;
-            const scratchDir = sessionDirs(o, row.sessionId).scratch;
-            let untrustedWhy: string | undefined;
+            let markedUntrusted = false;
             const res = await commitWorktree({
               tree: coding.worktree,
               cloneGitDirs,
@@ -730,7 +743,6 @@ export function fushiToolsFor(
               runner: gitRunner,
               ...(wt?.branch !== undefined ? { expectedBranch: wt.branch } : {}),
               ...(baseRef !== undefined ? { baseRef } : {}),
-              scratchDir,
               message: a.message,
               ...(a.paths !== undefined ? { paths: a.paths } : {}),
               ...(repo?.commitAs ? { commitAs: repo.commitAs } : {}),
@@ -740,14 +752,19 @@ export function fushiToolsFor(
               beforeCommit: async (files, realRoot) => {
                 if (l.integrity.outside) return;
                 const places = sandboxedTrustedPlaces(build, row, l, coding, gitSandbox, gitRunner, signal);
-                untrustedWhy = await untrustedChangedFile(files, realRoot, places);
+                const why = await untrustedChangedFile(files, realRoot, places);
+                if (why !== undefined) {
+                  markedUntrusted = true;
+                  // V3b: apply the mark BEFORE `write-tree`/`commit-tree`/`update-ref` so no subsequent
+                  // throw or partial failure can skip marking the session.
+                  markCarried(o, l, [`commit staged ${why}`]);
+                }
               },
             });
-            if (untrustedWhy !== undefined) {
-              markCarried(o, l, [`commit staged ${untrustedWhy}`]);
-            } else if (res.ok && res.sha && !l.integrity.outside) {
+            if (!markedUntrusted && res.ok && res.sha && !l.integrity.outside) {
               l.cleanCommits ??= new Set();
               l.cleanCommits.add(res.sha);
+              if (wt !== undefined) recordCleanCommit(o.db, wt.worktreeId, res.sha);
             }
             o.audit.write({
               actor: row.sessionId,
@@ -801,28 +818,34 @@ export function fushiToolsFor(
               ...(o.baseEnv ? { baseEnv: o.baseEnv } : {}),
               signal,
             });
-            // S1 & N3: mark BEFORE returning whenever `diff` or `log` surfaces unvouched tree content or commits.
-            if (res.ok && !l.integrity.outside) {
+            // S1, N3, V3a & V4: mark BEFORE returning whenever `diff` or `log` surfaces unvouched tree
+            // content, forged index blobs, or any unvouched commit in `<base>..HEAD` (including across
+            // fushid restarts via persisted `worktrees.clean_commits`).
+            if (res.ok && !l.integrity.outside && (a.mode === "diff" || a.mode === "log")) {
+              const persistedClean = wt ? cleanCommitsOfWorktree(o.db, wt.worktreeId) : new Set<string>();
+              const isCleanCommit = (sha: string): boolean =>
+                (l.cleanCommits?.has(sha) ?? false) || persistedClean.has(sha);
+              const commitsVouched =
+                res.headSha === undefined ||
+                res.headSha === res.baseSha ||
+                (res.commitsTruncated !== true &&
+                  res.commitsSinceBase !== undefined &&
+                  res.commitsSinceBase.length > 0 &&
+                  res.commitsSinceBase.every(isCleanCommit));
               if (a.mode === "diff") {
                 const against = a.against ?? "head";
-                if (against === "base") {
-                  if (
-                    res.headSha !== undefined &&
-                    res.headSha !== res.baseSha &&
-                    !l.cleanCommits?.has(res.headSha)
-                  ) {
-                    markCarried(o, l, ["repo_status diff against base read an unvouched commit"]);
-                  } else {
-                    const vendored = (res.diffFiles ?? []).find(
-                      (f) => f.status !== "D" && f.targetPath.split("/").some(isForbiddenWorktreeSegment),
-                    );
-                    if (vendored !== undefined) {
-                      markCarried(o, l, [`repo_status diff read vendored file (${vendored.targetPath})`]);
-                    }
+                if (!commitsVouched) {
+                  markCarried(o, l, ["repo_status diff read an unvouched commit"]);
+                } else if (against === "base") {
+                  const vendored = (res.diffFiles ?? []).find(
+                    (f) => f.status !== "D" && f.targetPath.split("/").some(isForbiddenWorktreeSegment),
+                  );
+                  if (vendored !== undefined) {
+                    markCarried(o, l, [`repo_status diff read vendored file (${vendored.targetPath})`]);
                   }
-                } else if (against === "staged" && res.stagedMismatches && res.stagedMismatches.length > 0) {
+                } else if (res.stagedMismatches && res.stagedMismatches.length > 0) {
                   markCarried(o, l, [
-                    `repo_status diff read staged index content differing from worktree (${res.stagedMismatches[0]})`,
+                    `repo_status diff read index content differing from worktree (${res.stagedMismatches[0]})`,
                   ]);
                 } else if (res.diffFiles && res.diffFiles.length > 0) {
                   const places = sandboxedTrustedPlaces(build, row, l, coding, gitSandbox, gitRunner, signal);
@@ -833,12 +856,7 @@ export function fushiToolsFor(
                   );
                   if (why !== undefined) markCarried(o, l, [`repo_status diff read ${why}`]);
                 }
-              } else if (
-                a.mode === "log" &&
-                res.headSha !== undefined &&
-                res.headSha !== res.baseSha &&
-                !l.cleanCommits?.has(res.headSha)
-              ) {
+              } else if (!commitsVouched) {
                 markCarried(o, l, ["repo_status log read an unvouched commit"]);
               }
             }

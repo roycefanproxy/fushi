@@ -156,14 +156,35 @@ export async function pathTrust(
     if (rel.split(sep).some((s) => VENDORED.has(s)))
       return untrusted(`vendored or dependency files (${shown(real, places.home)})`);
     const git = places.git ?? defaultGit;
-    const spec = rel === "" ? "." : rel;
-    if (k === "file") {
-      const tracked = await git(repo, ["ls-files", "--error-unmatch", "--", spec]);
-      if (tracked.code !== 0) return untrusted(`an untracked file (${shown(real, places.home)})`);
-      const same = await git(repo, ["diff", "--quiet", "HEAD", "--", spec]);
-      if (same.code !== 0) return untrusted(`a changed file, not at a commit (${shown(real, places.home)})`);
+    const spec = rel === "" ? "." : rel.split(sep).join("/");
+    if (k === "file" && !isDir) {
+      // V3a: compare actual bytes on disk directly against HEAD's blob (`ls-tree` + `hash-object`),
+      // never trusting `.git/index` (`assume-unchanged`, `skip-worktree`, or a forged stat cache).
+      const headEntry = await git(repo, ["ls-tree", "-z", "HEAD", "--", spec]);
+      const rec = headEntry.code === 0 ? (headEntry.stdout.split("\0")[0] ?? "") : "";
+      const tab = rec.indexOf("\t");
+      const meta = tab >= 0 ? rec.slice(0, tab).split(" ") : [];
+      const mode = meta[0];
+      const type = meta[1];
+      const headOid = meta[2];
+      const headPath = tab >= 0 ? rec.slice(tab + 1) : "";
+      if (
+        headEntry.code !== 0 ||
+        type !== "blob" ||
+        (mode !== "100644" && mode !== "100755") ||
+        !headOid ||
+        headPath !== spec
+      ) {
+        return untrusted(`an untracked file (${shown(real, places.home)})`);
+      }
+      const diskObj = await git(repo, ["hash-object", "--no-filters", "--", spec]);
+      if (diskObj.code !== 0 || diskObj.stdout.trim() !== headOid)
+        return untrusted(`a changed file, not at a commit (${shown(real, places.home)})`);
       return TRUSTED;
     }
+    const flags = await git(repo, ["ls-files", "-v", "-z", "--", spec]);
+    if (flags.code !== 0 || flags.stdout.split("\0").some((e) => e !== "" && !e.startsWith("H ")))
+      return untrusted(`untracked, ignored or changed files (${shown(real, places.home)})`);
     const status = await git(repo, [
       "status",
       "--porcelain",

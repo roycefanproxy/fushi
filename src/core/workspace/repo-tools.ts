@@ -5,21 +5,20 @@
 // `.git/HEAD` on the recorded `refs/heads/<branch>`, `HEAD` descending from the recorded base commit,
 // allowlisted `.git/config` with hooks and fsmonitor off, async nested-`.git` walk skipping gitignored
 // folders git won't descend into, and no populated submodule gitlinks), then runs git inside a Seatbelt
-// sandbox (`gitToolProfile`: no network, read-only for inspection, `.git`-only writes with `gitWriteDenies`
-// for commits, read scope locked to the worktree, FUSHI's clone `objects/`, and the private commit-message
-// dir). `commit` uses plumbing (`write-tree`, `commit-tree -F`, `update-ref` with `core.logAllRefUpdates=false`)
-// so git never writes `COMMIT_EDITMSG` or reflogs; neither tool ever returns git's stderr to the session.
-import { randomBytes } from "node:crypto";
+// sandbox (`gitToolProfile`: no network, read-only for inspection, `.git` + fushid-private temp-index
+// writes with `gitWriteDenies` for commits, read scope locked to the worktree and FUSHI's clone `objects/`).
+// `commit` builds from a fresh fushid-private temporary index (`read-tree`, `add -A`, `write-tree`,
+// `commit-tree` with the message on stdin — zero files written by fushid — then `update-ref`) so git never
+// writes `COMMIT_EDITMSG`, forged index bits cannot bypass trust checks, and neither tool ever returns git's
+// stderr to the session.
 import {
-  chmodSync,
   type Dirent,
   lstatSync,
-  mkdirSync,
   mkdtempSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   rmSync,
-  writeFileSync,
 } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -133,7 +132,10 @@ export interface GitToolRunRequest {
   readonly cwd: string;
   readonly mode: "read" | "write";
   readonly sandbox: GitToolSandbox;
-  readonly msgDir?: string | undefined;
+  /** Fushid-private temp dir holding an ephemeral `GIT_INDEX_FILE` for `commit` (never session-writable, V1). */
+  readonly tmpIndexDir?: string | undefined;
+  /** Optional stdin piped directly to git (e.g. `commit-tree` message without writing a file, V1). */
+  readonly input?: string | undefined;
   readonly env?: Readonly<Record<string, string>> | undefined;
   readonly secrets: Secrets;
   readonly baseEnv?: NodeJS.ProcessEnv | undefined;
@@ -184,17 +186,19 @@ function cloneObjectDirs(cloneGitDirs: readonly string[]): string[] {
 }
 
 /**
- * Builds the macOS Seatbelt SBPL profile for one `commit` / `repo_status` git invocation (B1/B2):
+ * Builds the macOS Seatbelt SBPL profile for one `commit` / `repo_status` git invocation (B1/B2/V1):
  *   - zero network (`baseProfile({ tls: false })`);
  *   - `mode === "read"`: zero disk writes (only `/dev/null`, `/dev/zero`, `/dev/tty`, `/dev/dtracehelper`, `/dev/fd/`);
- *   - `mode === "write"`: writes only inside `<tree>/.git`, with `hardWriteDenies` and `gitWriteDenies` + `waysDown` denied last;
+ *   - `mode === "write"`: writes only inside `<tree>/.git` and the fushid-private temp-index folder (if any),
+ *     with `hardWriteDenies` and `gitWriteDenies` + `waysDown` denied last;
  *   - reads: denies `$HOME`, `fushiHome` and `broadReadDenies`, re-allows only `tree`, FUSHI's clone `objects/`,
- *     the private commit-message folder (if any), and `readAllows` (+ metadata `wayIn`), then denies `hardReadDenies` last.
+ *     the fushid-private temp-index folder (if any), and `readAllows` (+ metadata `wayIn`), then denies
+ *     `hardReadDenies` last.
  */
 export function gitToolProfile(
   s: GitToolSandbox,
   mode: "read" | "write",
-  extra: { msgDir?: string | undefined; extraReads?: readonly string[] | undefined } = {},
+  extra: { tmpIndexDir?: string | undefined; extraReads?: readonly string[] | undefined } = {},
 ): string {
   const lines = baseProfile({ tls: false });
   const devWrites = `${literals(["/dev/null", "/dev/zero", "/dev/tty", "/dev/dtracehelper"])} (regex #"^/dev/fd/")`;
@@ -209,7 +213,8 @@ export function gitToolProfile(
       git.map((d) => d.path),
       s.tree,
     );
-    lines.push(`(allow file-write* ${subpaths([join(s.tree, ".git")])} ${devWrites})`);
+    const writeTargets = [join(s.tree, ".git"), ...(extra.tmpIndexDir ? [extra.tmpIndexDir] : [])];
+    lines.push(`(allow file-write* ${subpaths(writeTargets)} ${devWrites})`);
     if (s.hardWriteDenies.length > 0) lines.push(`(deny file-write* ${subpaths(s.hardWriteDenies)})`);
     const gitDenyParts = [
       ...(gitFiles.length + gitWays.length > 0 ? [literals([...gitFiles, ...gitWays])] : []),
@@ -222,7 +227,7 @@ export function gitToolProfile(
   const allows = [
     s.tree,
     ...cloneObjectDirs(s.cloneGitDirs),
-    ...(extra.msgDir ? [extra.msgDir] : []),
+    ...(extra.tmpIndexDir ? [extra.tmpIndexDir] : []),
     ...s.readAllows,
     ...(extra.extraReads ?? []),
   ];
@@ -275,7 +280,7 @@ export function macGitToolRunner(o: { sandboxExec?: string } = {}): GitToolRunne
       const extraReads = isWithin(binDir, req.sandbox.home) ? [binDir] : undefined;
       let profile: string;
       try {
-        profile = gitToolProfile(req.sandbox, req.mode, { msgDir: req.msgDir, extraReads });
+        profile = gitToolProfile(req.sandbox, req.mode, { tmpIndexDir: req.tmpIndexDir, extraReads });
       } catch {
         return {
           exitCode: null,
@@ -295,6 +300,7 @@ export function macGitToolRunner(o: { sandboxExec?: string } = {}): GitToolRunne
         cwd: req.cwd,
         timeoutMs: req.timeoutMs ?? GIT_TIMEOUT_MS,
         killGroupOnExit: true,
+        ...(req.input !== undefined ? { input: req.input } : {}),
         capture: {
           bytes: req.maxBytes ?? GIT_OUTPUT_BYTES,
           ...(req.maxLines !== undefined ? { lines: req.maxLines } : {}),
@@ -805,6 +811,138 @@ function parseNameStatusZ(raw: string): ChangedFile[] {
   return out;
 }
 
+const REV_LIST_LIMIT = 1000;
+
+/**
+ * Refuses `.git/index` entries carrying `assume-unchanged` (lowercase tag in `ls-files -v`), `skip-worktree`
+ * (`S`/`s`), unmerged stages (`M`), or `intent-to-add` (`git add -N`, porcelain XY `" A"`) so forged index
+ * flags can never hide or substitute content during `repo_status` or dirty snapshots (V3a).
+ */
+async function checkIndexFlags(
+  readGit: (args: readonly string[], opts?: { maxBytes?: number }) => Promise<GitToolRunResult>,
+): Promise<string | undefined> {
+  const ls = await readGit(["ls-files", "-v", "-z"], { maxBytes: INDEX_MAX_BYTES });
+  if (ls.refused !== undefined) return ls.refused;
+  if (ls.exitCode !== 0 || ls.stdoutTruncated) return "worktree index flags could not be inspected";
+  for (const entry of ls.stdout.split("\0")) {
+    if (entry === "") continue;
+    if (!entry.startsWith("H ")) {
+      return "worktree `.git/index` carries assume-unchanged, skip-worktree, or unmerged flags; reset the index or use Bash git";
+    }
+  }
+  const ita = await readGit(
+    ["status", "--porcelain=v1", "-z", "--untracked-files=no", "--ignore-submodules=all"],
+    { maxBytes: INDEX_MAX_BYTES },
+  );
+  if (ita.refused !== undefined) return ita.refused;
+  if (ita.exitCode !== 0 || ita.stdoutTruncated) return "worktree index status could not be inspected";
+  const parts = ita.stdout.split("\0");
+  for (let i = 0; i < parts.length; ) {
+    const rec = parts[i];
+    if (!rec || rec.length < 4) {
+      i++;
+      continue;
+    }
+    const xy = rec.slice(0, 2);
+    i += xy[0] === "R" || xy[0] === "C" || xy[1] === "R" || xy[1] === "C" ? 2 : 1;
+    if (xy === " A") {
+      return "worktree `.git/index` carries intent-to-add entries (`git add -N`); reset the index or use Bash git";
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Compares the blob OID recorded in `.git/index` (`ls-files --stage -z`) against the actual bytes on disk
+ * (`git hash-object --no-filters -- <paths>` for regular files; `cat-file blob` vs `readlinkSync` for
+ * symlinks), catching forged index blobs and forged stat-cache entries without trusting `.git/index` (V3a).
+ */
+async function verifyStagedBlobsMatchDisk(
+  readGit: (args: readonly string[], opts?: { maxBytes?: number }) => Promise<GitToolRunResult>,
+  realRoot: string,
+  paths: readonly string[],
+): Promise<string[]> {
+  if (paths.length === 0) return [];
+  const stageRes = await readGit(["ls-files", "--stage", "-z", "--", ...paths], {
+    maxBytes: INDEX_MAX_BYTES,
+  });
+  if (stageRes.exitCode !== 0 || stageRes.stdoutTruncated) return [...paths];
+
+  const staged = new Map<string, { mode: string; oid: string }>();
+  for (const rec of stageRes.stdout.split("\0")) {
+    if (!rec) continue;
+    const tab = rec.indexOf("\t");
+    if (tab < 0) continue;
+    const meta = rec.slice(0, tab).split(" ");
+    const mode = meta[0] ?? "";
+    const oid = meta[1] ?? "";
+    const stage = meta[2] ?? "";
+    const rel = rec.slice(tab + 1);
+    if (stage !== "0") return [...paths];
+    staged.set(rel, { mode, oid });
+  }
+
+  const mismatches = new Set<string>();
+  const toHash: string[] = [];
+  for (const rel of paths) {
+    const entry = staged.get(rel);
+    if (!entry) continue;
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(join(realRoot, rel));
+    } catch {
+      mismatches.add(rel);
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      if (entry.mode !== "120000") {
+        mismatches.add(rel);
+        continue;
+      }
+      const blob = await readGit(["cat-file", "blob", entry.oid], { maxBytes: 4096 });
+      let target = "";
+      try {
+        target = readlinkSync(join(realRoot, rel));
+      } catch {
+        mismatches.add(rel);
+        continue;
+      }
+      if (blob.exitCode !== 0 || blob.stdoutTruncated || blob.stdout !== target) mismatches.add(rel);
+      continue;
+    }
+    if (!st.isFile()) {
+      mismatches.add(rel);
+      continue;
+    }
+    toHash.push(rel);
+  }
+
+  const CHUNK = 100;
+  for (let i = 0; i < toHash.length; i += CHUNK) {
+    const chunk = toHash.slice(i, i + CHUNK);
+    const hashed = await readGit(["hash-object", "--no-filters", "--", ...chunk], {
+      maxBytes: INDEX_MAX_BYTES,
+    });
+    if (hashed.exitCode !== 0 || hashed.stdoutTruncated) {
+      for (const rel of chunk) mismatches.add(rel);
+      continue;
+    }
+    const oids = hashed.stdout.trimEnd().split("\n");
+    if (oids.length !== chunk.length) {
+      for (const rel of chunk) mismatches.add(rel);
+      continue;
+    }
+    for (let j = 0; j < chunk.length; j++) {
+      const rel = chunk[j];
+      if (rel === undefined) continue;
+      const entry = staged.get(rel);
+      if (!entry || oids[j]?.trim() !== entry.oid) mismatches.add(rel);
+    }
+  }
+
+  return [...mismatches];
+}
+
 export interface WorktreeDirtySnapshot {
   /** Plain regular non-vendored worktree files (real path -> { size, mtimeMs }) that are modified or untracked. */
   readonly files: ReadonlyMap<string, { readonly size: number; readonly mtimeMs: number }>;
@@ -813,6 +951,8 @@ export interface WorktreeDirtySnapshot {
 /**
  * Takes a read-only sandboxed snapshot of dirty and untracked plain files in `tree` (used around clean
  * `run_checks` runs so newly created or modified files are explicitly recorded as clean writes, S1).
+ * Returns `undefined` if `.git/index` carries `assume-unchanged`, `skip-worktree`, or `intent-to-add` flags
+ * (V3a) so forged index entries can never vouch for clean writes.
  */
 export async function snapshotWorktreeDirty(o: {
   tree: string;
@@ -827,17 +967,26 @@ export async function snapshotWorktreeDirty(o: {
   const pin = pinTree(realRoot);
   if (!pin.ok) return undefined;
   const runner = o.runner ?? platformGitToolRunner();
-  const res = await runner.run({
-    args: ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=all"],
-    cwd: realRoot,
-    mode: "read",
-    sandbox: { ...o.sandbox, tree: realRoot },
-    env: { ...pin.env, GIT_OPTIONAL_LOCKS: "0" },
-    secrets: o.secrets,
-    baseEnv: o.baseEnv,
-    maxBytes: INDEX_MAX_BYTES,
-    signal: o.signal,
-  });
+  const sandbox: GitToolSandbox = { ...o.sandbox, tree: realRoot };
+  const readGit = (args: readonly string[], opts?: { maxBytes?: number }) =>
+    runner.run({
+      args,
+      cwd: realRoot,
+      mode: "read",
+      sandbox,
+      env: { ...pin.env, GIT_OPTIONAL_LOCKS: "0" },
+      secrets: o.secrets,
+      baseEnv: o.baseEnv,
+      ...(opts?.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {}),
+      signal: o.signal,
+    });
+
+  if ((await checkIndexFlags(readGit)) !== undefined) return undefined;
+
+  const res = await readGit(
+    ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=all"],
+    { maxBytes: INDEX_MAX_BYTES },
+  );
   if (res.exitCode !== 0 || res.stdoutTruncated) return undefined;
 
   const files = new Map<string, { readonly size: number; readonly mtimeMs: number }>();
@@ -874,11 +1023,15 @@ export interface CommitWorktreeOptions extends TreeCheckOptions {
   readonly message: string;
   readonly paths?: readonly string[] | undefined;
   readonly commitAs?: { readonly name?: string | undefined; readonly email: string } | undefined;
-  /** Session scratch dir for the ephemeral `0o600` commit message file (falls back to `tmpdir()`). */
-  readonly scratchDir?: string | undefined;
   /**
-   * Optional hook invoked AFTER staging & inspecting changed files and BEFORE `update-ref` advances `HEAD`,
-   * so callers can run `pathTrust` against the pre-commit `HEAD` (S1).
+   * Parent folder for the fushid-private ephemeral index dir (must NEVER be session-writable; defaults to
+   * OS `tmpdir()`, V1). Overridden only in tests.
+   */
+  readonly privateTmpParent?: string | undefined;
+  /**
+   * Optional hook invoked AFTER staging into the fresh temporary index & inspecting changed files and BEFORE
+   * `write-tree` / `commit-tree` / `update-ref`, so callers can run `pathTrust` against the pre-commit `HEAD`
+   * and apply any untrusted-file mark before `HEAD` moves (S1/V3b).
    */
   readonly beforeCommit?: (files: readonly ChangedFile[], realRoot: string) => Promise<void> | void;
 }
@@ -892,9 +1045,12 @@ export interface CommitWorktreeResult {
 }
 
 /**
- * Stages changes (all changes or the validated `paths`) and creates a commit in the coding worktree using
- * sandboxed plumbing (`write-tree`, `commit-tree -F`, `update-ref` with `core.logAllRefUpdates=false`) so
- * git never writes `COMMIT_EDITMSG` or reflogs, never runs hooks, and never echoes git stderr (B1/B2).
+ * Stages changes (all changes or the validated `paths`) into a fresh fushid-private temporary index and
+ * creates a commit using sandboxed plumbing (`read-tree`, `add -A`, `write-tree`, `commit-tree` with the
+ * message piped on stdin, then `update-ref`) so:
+ *   - fushid writes ZERO files unsandboxed inside any session-writable directory (V1);
+ *   - forged `.git/index` entries (`assume-unchanged`, `skip-worktree`, forged stat cache) are ignored (V3a);
+ *   - git never writes `COMMIT_EDITMSG`, never runs hooks, and never echoes git stderr (B1/B2).
  */
 export async function commitWorktree(o: CommitWorktreeOptions): Promise<CommitWorktreeResult> {
   if (typeof o.message !== "string" || o.message.trim() === "")
@@ -924,14 +1080,15 @@ export async function commitWorktree(o: CommitWorktreeOptions): Promise<CommitWo
     mode: "read" | "write",
     args: readonly string[],
     env?: Readonly<Record<string, string>>,
-    extra?: { msgDir?: string | undefined; maxBytes?: number | undefined },
+    extra?: { tmpIndexDir?: string | undefined; input?: string | undefined; maxBytes?: number | undefined },
   ) =>
     runner.run({
       args,
       cwd: check.realRoot,
       mode,
       sandbox,
-      ...(extra?.msgDir ? { msgDir: extra.msgDir } : {}),
+      ...(extra?.tmpIndexDir ? { tmpIndexDir: extra.tmpIndexDir } : {}),
+      ...(extra?.input !== undefined ? { input: extra.input } : {}),
       env: { ...check.pinEnv, ...(mode === "read" ? { GIT_OPTIONAL_LOCKS: "0" } : {}), ...env },
       secrets: o.secrets,
       baseEnv: o.baseEnv,
@@ -939,23 +1096,27 @@ export async function commitWorktree(o: CommitWorktreeOptions): Promise<CommitWo
       signal: o.signal,
     });
 
-  for (const vp of validatedPaths) {
-    if (!vp.missing) continue;
-    const tracked = await runGit("read", ["ls-files", "--error-unmatch", "--", vp.relative]);
-    if (tracked.exitCode !== 0) {
-      return {
-        ok: false,
-        text: `Refused commit path '${vp.relative}': path does not exist in the worktree and is not tracked by git.`,
-      };
-    }
-  }
-
   // If HEAD has no commit yet, make sure the branch ref itself isn't pointing to a broken non-commit object.
   const parentSha = check.headSha;
   if (parentSha === undefined) {
     const rawRef = await runGit("read", ["rev-parse", "--verify", "--quiet", check.headRef]);
     if (rawRef.exitCode === 0) {
       return { ok: false, text: "Commit refused: branch ref does not point to a commit." };
+    }
+  }
+
+  // Validate missing explicit paths against `HEAD`'s tree directly (never trusting `.git/index`, V3a).
+  for (const vp of validatedPaths) {
+    if (!vp.missing) continue;
+    const tracked =
+      parentSha !== undefined
+        ? await runGit("read", ["cat-file", "-e", `${parentSha}:${vp.relative}`])
+        : { exitCode: 1 };
+    if (tracked.exitCode !== 0) {
+      return {
+        ok: false,
+        text: `Refused commit path '${vp.relative}': path does not exist in the worktree and is not tracked by git.`,
+      };
     }
   }
 
@@ -968,16 +1129,16 @@ export async function commitWorktree(o: CommitWorktreeOptions): Promise<CommitWo
     GIT_COMMITTER_EMAIL: authorEmail,
   };
 
-  const useTmpIndex = validatedPaths.length > 0;
-  const tmpIndex = useTmpIndex
-    ? join(check.realRoot, ".git", `fushi-tmp-index-${randomBytes(8).toString("hex")}`)
-    : undefined;
-  const indexEnv: Record<string, string> = tmpIndex ? { GIT_INDEX_FILE: tmpIndex } : {};
+  // V1 & V3a: always build the commit in a fresh fushid-private temp index (`mkdtempSync` in `tmpdir()`,
+  // `0o700`, never inside session-writable `.git` or `sessions/<id>/tmp`). Only sandboxed git writes the
+  // index file inside `tmpIndexDir`; fushid writes no files at all and pipes the commit message on stdin.
+  const tmpIndexDir = realpathSync(mkdtempSync(join(o.privateTmpParent ?? tmpdir(), "fushi-git-idx-")));
+  const tmpIndex = join(tmpIndexDir, "index");
+  const indexEnv: Record<string, string> = { GIT_INDEX_FILE: tmpIndex };
 
-  let msgDir: string | undefined;
   try {
-    if (tmpIndex !== undefined && parentSha !== undefined) {
-      const rt = await runGit("write", ["read-tree", parentSha], indexEnv);
+    if (parentSha !== undefined) {
+      const rt = await runGit("write", ["read-tree", parentSha], indexEnv, { tmpIndexDir });
       if (rt.exitCode !== 0)
         return { ok: false, text: formatGitFailure("Commit failed while preparing index", rt) };
     }
@@ -986,7 +1147,7 @@ export async function commitWorktree(o: CommitWorktreeOptions): Promise<CommitWo
       validatedPaths.length > 0
         ? ["add", "-A", "--", ...validatedPaths.map((p) => p.relative)]
         : ["add", "-A", "--", "."];
-    const added = await runGit("write", addArgs, indexEnv);
+    const added = await runGit("write", addArgs, indexEnv, { tmpIndexDir });
     if (added.exitCode !== 0)
       return { ok: false, text: formatGitFailure("Commit failed while staging changes", added) };
 
@@ -994,7 +1155,7 @@ export async function commitWorktree(o: CommitWorktreeOptions): Promise<CommitWo
       "read",
       ["diff", "--cached", "--name-status", "-z", "--ignore-submodules=all"],
       indexEnv,
-      { maxBytes: INDEX_MAX_BYTES },
+      { tmpIndexDir, maxBytes: INDEX_MAX_BYTES },
     );
     if (staged.exitCode !== 0 || staged.stdoutTruncated)
       return { ok: false, text: "Commit failed: could not inspect staged changes." };
@@ -1002,29 +1163,18 @@ export async function commitWorktree(o: CommitWorktreeOptions): Promise<CommitWo
     if (files.length === 0)
       return { ok: false, text: "Nothing to commit: no staged changes in the worktree." };
 
-    // Notify caller BEFORE `update-ref` advances `HEAD` so `pathTrust` judges staged files against pre-commit HEAD (S1).
+    // Notify caller BEFORE `write-tree`/`commit-tree`/`update-ref` so `pathTrust` judges staged files
+    // against pre-commit `HEAD` and any untrusted-file mark is applied before `HEAD` moves (S1/V3b).
     if (o.beforeCommit) await o.beforeCommit(files, check.realRoot);
 
-    const treeRes = await runGit("write", ["write-tree"], indexEnv);
+    const treeRes = await runGit("write", ["write-tree"], indexEnv, { tmpIndexDir });
     const treeSha = treeRes.exitCode === 0 ? treeRes.stdout.trim() : "";
     if (treeRes.exitCode !== 0 || !HEX_OID.test(treeSha))
       return { ok: false, text: formatGitFailure("Commit failed while writing tree", treeRes) };
 
-    const msgParent = o.scratchDir ?? tmpdir();
-    if (o.scratchDir !== undefined) mkdirSync(o.scratchDir, { recursive: true, mode: 0o700 });
-    msgDir = mkdtempSync(join(msgParent, "fushi-commit-msg-"));
-    chmodSync(msgDir, 0o700);
-    const msgFile = join(msgDir, "message.txt");
-    writeFileSync(msgFile, o.message, { encoding: "utf8", mode: 0o600 });
-
-    const commitTreeArgs = [
-      "commit-tree",
-      treeSha,
-      ...(parentSha !== undefined ? ["-p", parentSha] : []),
-      "-F",
-      msgFile,
-    ];
-    const ct = await runGit("write", commitTreeArgs, identEnv, { msgDir });
+    // V1: pipe commit message to `commit-tree` over stdin — zero unsandboxed file writes.
+    const commitTreeArgs = ["commit-tree", treeSha, ...(parentSha !== undefined ? ["-p", parentSha] : [])];
+    const ct = await runGit("write", commitTreeArgs, identEnv, { input: o.message });
     const newSha = ct.exitCode === 0 ? ct.stdout.trim() : "";
     if (ct.exitCode !== 0 || !HEX_OID.test(newSha))
       return { ok: false, text: formatGitFailure("Commit failed while creating commit object", ct) };
@@ -1041,9 +1191,11 @@ export async function commitWorktree(o: CommitWorktreeOptions): Promise<CommitWo
     if (upd.exitCode !== 0)
       return { ok: false, text: formatGitFailure("Commit failed while updating branch ref", upd) };
 
-    // Sync the worktree's real index for the committed `paths` so `status` shows them clean.
-    if (tmpIndex !== undefined) {
-      await runGit("write", addArgs);
+    // Sync the worktree's real `.git/index` from `newSha` (clearing any forged index bits on committed paths).
+    if (validatedPaths.length === 0) {
+      await runGit("write", ["read-tree", newSha]);
+    } else {
+      await runGit("write", ["reset", "-q", newSha, "--", ...validatedPaths.map((p) => p.relative)]);
     }
 
     const short = newSha.slice(0, 12);
@@ -1056,11 +1208,9 @@ export async function commitWorktree(o: CommitWorktreeOptions): Promise<CommitWo
     ].join("\n");
     return { ok: true, text: summary, sha: newSha, files, realRoot: check.realRoot };
   } finally {
-    if (msgDir !== undefined) rmSync(msgDir, { recursive: true, force: true });
-    if (tmpIndex !== undefined) {
-      rmSync(tmpIndex, { force: true });
-      rmSync(`${tmpIndex}.lock`, { force: true });
-    }
+    try {
+      rmSync(tmpIndexDir, { recursive: true, force: true });
+    } catch {}
   }
 }
 
@@ -1080,14 +1230,25 @@ export interface RepoStatusResult {
   readonly baseSha?: string | undefined;
   /** Changed files surfaced when `mode === "diff"`. */
   readonly diffFiles?: readonly ChangedFile[] | undefined;
-  /** Paths whose staged index content differs from the working-tree file (for `diff --against staged`, S1). */
+  /**
+   * Paths whose `.git/index` blob differs from the actual working-tree file on disk (for `diff` against
+   * `staged` or `head`, catching both staged-only blobs and forged index stat caches, S1/V3a).
+   */
   readonly stagedMismatches?: readonly string[] | undefined;
+  /**
+   * Every commit SHA in `<base>..HEAD` (or `HEAD` when no base is recorded) for `diff`/`log`, up to
+   * `REV_LIST_LIMIT` entries, so callers verify the full ancestor chain rather than only tip `HEAD` (V4).
+   */
+  readonly commitsSinceBase?: readonly string[] | undefined;
+  /** True when `<base>..HEAD` has more than `REV_LIST_LIMIT` commits (callers must treat as unvouched). */
+  readonly commitsTruncated?: boolean | undefined;
 }
 
 /**
  * Read-only git inspection (`status`, `diff`, `log`) executed by fushid inside the read-only Seatbelt
- * sandbox with locked git env/flags (`--no-ext-diff`, `--no-textconv`, never `--no-index`) and fixed error
- * wording (never returning git stderr, B1/B2).
+ * sandbox with locked git env/flags (`--no-ext-diff`, `--no-textconv`, never `--no-index`), refusing
+ * forged index flags (`assume-unchanged`, `skip-worktree`, `intent-to-add`) and fixed error wording
+ * (never returning git stderr, B1/B2/V3a).
  */
 export async function repoStatusWorktree(o: RepoStatusOptions): Promise<RepoStatusResult> {
   const check = await checkWorktreeGit(o);
@@ -1108,6 +1269,10 @@ export async function repoStatusWorktree(o: RepoStatusOptions): Promise<RepoStat
       ...(opts?.maxLines !== undefined ? { maxLines: opts.maxLines } : {}),
       signal: o.signal,
     });
+
+  // V3a: refuse `.git/index` carrying `assume-unchanged`, `skip-worktree`, unmerged, or `intent-to-add` flags.
+  const indexErr = await checkIndexFlags(readGit);
+  if (indexErr !== undefined) return { ok: false, text: `repo_status refused: ${indexErr}.` };
 
   let scopedPath: string | undefined;
   if (o.path !== undefined) {
@@ -1132,6 +1297,34 @@ export async function repoStatusWorktree(o: RepoStatusOptions): Promise<RepoStat
   let args: string[];
   let diffFiles: ChangedFile[] | undefined;
   let stagedMismatches: string[] | undefined;
+  let commitsSinceBase: string[] | undefined;
+  let commitsTruncated = false;
+
+  // V4: enumerate every commit in `<base>..HEAD` whenever `diff` or `log` may inspect commits beyond base.
+  if (o.mode === "diff" || o.mode === "log") {
+    if (check.headSha === undefined || check.headSha === check.baseSha) {
+      commitsSinceBase = [];
+    } else {
+      const revRange = check.baseSha !== undefined ? `${check.baseSha}..${check.headSha}` : check.headSha;
+      const revRes = await readGit(["rev-list", "--max-count", String(REV_LIST_LIMIT + 1), revRange], {
+        maxBytes: INDEX_MAX_BYTES,
+      });
+      if (revRes.exitCode !== 0 || revRes.stdoutTruncated) {
+        commitsTruncated = true;
+      } else {
+        const shas = revRes.stdout
+          .split("\n")
+          .map((s) => s.trim())
+          .filter((s) => HEX_OID.test(s));
+        if (shas.length > REV_LIST_LIMIT) {
+          commitsTruncated = true;
+          commitsSinceBase = shas.slice(0, REV_LIST_LIMIT);
+        } else {
+          commitsSinceBase = shas;
+        }
+      }
+    }
+  }
 
   if (o.mode === "status") {
     args = ["status", "--short", "--branch", "--untracked-files=normal", "--ignore-submodules=all"];
@@ -1167,9 +1360,10 @@ export async function repoStatusWorktree(o: RepoStatusOptions): Promise<RepoStat
     }
     diffFiles = parseNameStatusZ(listed.stdout);
 
-    // For `against: "staged"`, verify each staged non-deleted file matches the working tree so an index-only
-    // blob cannot slip past working-tree `pathTrust` checks (S1 / index trick).
-    if (against === "staged" && diffFiles.length > 0) {
+    // S1 & V3a: verify index blobs against actual bytes on disk (`hash-object --no-filters`) so neither
+    // staged-only blobs (`against: "staged"`) nor forged index stat caches (`against: "head"`) can smuggle
+    // content past working-tree `pathTrust` checks.
+    if ((against === "staged" || against === "head") && diffFiles.length > 0) {
       const nonDeleted = diffFiles.filter((f) => f.status !== "D").map((f) => f.targetPath);
       if (nonDeleted.length > 0) {
         const wtDiff = await readGit(
@@ -1188,8 +1382,20 @@ export async function repoStatusWorktree(o: RepoStatusOptions): Promise<RepoStat
         if (wtDiff.exitCode !== 0 || wtDiff.stdoutTruncated) {
           stagedMismatches = nonDeleted;
         } else {
-          const mm = wtDiff.stdout.split("\0").filter((p) => p !== "");
-          if (mm.length > 0) stagedMismatches = mm;
+          const wtChanged = new Set(wtDiff.stdout.split("\0").filter((p) => p !== ""));
+          if (against === "staged") {
+            const blobMm = await verifyStagedBlobsMatchDisk(readGit, check.realRoot, nonDeleted);
+            const all = new Set([...wtChanged, ...blobMm]);
+            if (all.size > 0) stagedMismatches = [...all];
+          } else {
+            // For `against: "head"`, git reads the index blob instead of disk for any path that `wtDiff`
+            // reported clean vs the index — verify those index blobs match the real files on disk.
+            const indexTrusted = nonDeleted.filter((p) => !wtChanged.has(p));
+            if (indexTrusted.length > 0) {
+              const blobMm = await verifyStagedBlobsMatchDisk(readGit, check.realRoot, indexTrusted);
+              if (blobMm.length > 0) stagedMismatches = blobMm;
+            }
+          }
         }
       }
     }
@@ -1241,5 +1447,7 @@ export async function repoStatusWorktree(o: RepoStatusOptions): Promise<RepoStat
     ...(check.baseSha !== undefined ? { baseSha: check.baseSha } : {}),
     ...(diffFiles !== undefined ? { diffFiles } : {}),
     ...(stagedMismatches !== undefined ? { stagedMismatches } : {}),
+    ...(commitsSinceBase !== undefined ? { commitsSinceBase } : {}),
+    ...(commitsTruncated ? { commitsTruncated: true } : {}),
   };
 }
