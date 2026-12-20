@@ -65,7 +65,7 @@ const REFUSED_SHELLS = new Set(
 /** Network and remote tools refused as a check's program (sanity net at config load). */
 const REFUSED_NETWORK = new Set(
   words(
-    "curl wget fetch http https xh httpie lynx w3m links aria2c nc ncat netcat socat telnet ftp sftp scp ssh rsh rsync dig nslookup host ping ping6 traceroute tracepath mtr whois nmap openssl gh glab hub aws gcloud gsutil az kubectl helm docker podman nerdctl terraform pulumi ansible vagrant",
+    "curl wget fetch http https xh httpie lynx w3m links aria2c nc ncat netcat socat telnet ftp sftp scp ssh rsh rsync dig nslookup host ping ping6 traceroute tracepath mtr whois nmap openssl git gh glab hub aws gcloud gsutil az kubectl helm docker podman nerdctl terraform pulumi ansible vagrant",
   ),
 );
 

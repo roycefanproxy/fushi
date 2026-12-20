@@ -570,6 +570,12 @@ export function fushiToolsFor(
               };
             }
             const repo = o.repos().find((r) => r.id === coding.repoId);
+            if (repo?.readsHome === true) {
+              return {
+                ok: false,
+                text: `Repo \`${coding.repoId}\` has \`readsHome: true\`; \`run_checks\` is disabled because checks would read the owner's home. List toolchain folders under \`readable\` instead.`,
+              };
+            }
             const checks = repo?.checks;
             if (!checks || Object.keys(checks).length === 0) {
               return {
@@ -843,7 +849,7 @@ export function fushiToolsFor(
  * Where a session's reads stay clean (safeguards §4, ../risk/trust.ts): the owner's trusted folders, the
  * packs and skill sources, FUSHI's CLAUDE.md, the session's own tool results; registered repos' trees (an
  * owner session's: the owner's checkouts; a coding session's: its own tree) for their tracked files at a
- * commit; the files the session wrote while clean; and a coding session's repo's clean commands, in its tree.
+ * commit; and the files the session wrote while clean.
  */
 export function trustedPlaces(
   build: LiveBuild,
@@ -882,7 +888,8 @@ export function trustedPlaces(
 
 /**
  * A coding session's repo's declared checks (owner decision 2026-12-20, repos.yaml `checks`), read live,
- * and empty while repos.yaml doesn't parse (fail closed, not the last good list).
+ * none for a repo with `readsHome: true` (a build reading the owner's home reads private data, not only the
+ * repo), and empty while repos.yaml doesn't parse (fail closed, not the last good list).
  */
 export function repoChecksFor(
   o: Pick<SessionManagerOptions, "repos" | "reposInvalid">,
@@ -890,7 +897,8 @@ export function repoChecksFor(
 ): Readonly<Record<string, CheckEntry>> | undefined {
   if (o.reposInvalid?.() !== undefined) return undefined;
   const repo = o.repos().find((r) => r.id === repoId);
-  return repo?.checks && Object.keys(repo.checks).length > 0 ? repo.checks : undefined;
+  if (repo === undefined || repo.readsHome === true) return undefined;
+  return repo.checks && Object.keys(repo.checks).length > 0 ? repo.checks : undefined;
 }
 
 /** Whose workspace view a session gets: the owner's, a coding session's own repo and tree, a group's. */
