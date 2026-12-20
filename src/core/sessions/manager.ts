@@ -1696,6 +1696,8 @@ export class SessionManager implements SessionsForRouter {
         voiceSeed: def.instructions === "voiceSeed" ? readVoiceSeed(this.#o.paths.claudeMd) : "",
         styleEntries: def.memory === "persona" ? this.#o.memory.styleEntries() : [],
         ...(skillSet?.instructions ? { repoInstructions: skillSet.instructions } : {}),
+        // Owner decision 2026-12-20: a coding session is told its repo's clean commands, as declared now.
+        ...cleanCommandsOf(this.#o, live.coding?.repoId),
         // Owner decision 2026-12-13: a session under `sessions.ownerDm.whenMarked: keep` is told what a mark
         // changes for it.
         ...(live.keep ? { keepWhenMarked: true } : {}),
@@ -3604,4 +3606,17 @@ function isFollowUpRow(q: QueuedInbound): boolean {
 /** A process's sandbox network, compared at each coding turn: a change starts the next process with it. */
 function openedKey(net: { allowed: readonly string[]; denied: readonly string[] }): string {
   return `${net.allowed.join(",")}|${net.denied.join(",")}`;
+}
+
+/**
+ * A coding session's repo's clean commands for its prompt (owner decision 2026-12-20, repos.yaml
+ * `cleanCommands`), or nothing: none declared, or no coding repo.
+ */
+function cleanCommandsOf(
+  o: Pick<SessionManagerOptions, "repos">,
+  repoId: string | undefined,
+): { cleanCommands?: readonly string[] } {
+  if (repoId === undefined) return {};
+  const commands = o.repos().find((r) => r.id === repoId)?.cleanCommands ?? [];
+  return commands.length > 0 ? { cleanCommands: commands } : {};
 }

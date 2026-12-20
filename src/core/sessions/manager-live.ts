@@ -675,7 +675,7 @@ export function fushiToolsFor(
  * Where a session's reads stay clean (safeguards §4, ../risk/trust.ts): the owner's trusted folders, the
  * packs and skill sources, FUSHI's CLAUDE.md, the session's own tool results; registered repos' trees (an
  * owner session's: the owner's checkouts; a coding session's: its own tree) for their tracked files at a
- * commit; and the files the session wrote while clean.
+ * commit; the files the session wrote while clean; and a coding session's repo's clean commands, in its tree.
  */
 export function trustedPlaces(
   build: LiveBuild,
@@ -692,6 +692,9 @@ export function trustedPlaces(
   const repos = o.repos();
   const trees = coding ? [coding.worktree] : repos.flatMap((r) => (r.checkout ? [r.checkout] : []));
   const own = coding ? repos.filter((r) => r.id === coding.repoId) : repos;
+  // Owner decision 2026-12-20: a coding session's repo's clean commands, read live (a removed one marks again
+  // at once), run in its own tree only.
+  const clean = coding ? (own[0]?.cleanCommands ?? []) : [];
   const pack = o.packDirs?.();
   return {
     home: build.home,
@@ -711,6 +714,7 @@ export function trustedPlaces(
     repos: trees,
     gitDirs: [...trees, ...own.flatMap((r) => [r.gitDir, ...(r.clone?.path ? [r.clone.path] : [])])],
     ...(live.cleanWrites ? { wrote: live.cleanWrites } : {}),
+    ...(coding && clean.length > 0 ? { clean: { commands: clean, tree: coding.worktree } } : {}),
   };
 }
 
