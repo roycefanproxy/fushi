@@ -43,6 +43,11 @@ export interface CaptureCap {
   lines?: number;
   /** Also keep the raw bytes (`CapturedStream.bytes`): output that may be binary, e.g. git blobs. */
   binary?: boolean;
+  /**
+   * `head` (default): keep the first `bytes`/`lines`. `headTail`: when output exceeds the cap, keep both the
+   * start and the end (half the budget each) so test summaries and late failures stay visible.
+   */
+  mode?: "head" | "headTail";
 }
 
 export interface SpawnOptions {
@@ -58,6 +63,13 @@ export interface SpawnOptions {
   timeoutMs: number;
   /** Default 2000. */
   killGraceMs?: number;
+  /**
+   * When `true`, after the child exits (even with exit 0) kill any leftover processes still in its process
+   * group (SIGTERM, then SIGKILL) before resolving.
+   */
+  killGroupOnExit?: boolean;
+  /** Called immediately after the child spawns with its PID (= its detached process group ID). */
+  onSpawn?: (pid: number) => void;
   /** Per stream; default 1 MiB and no line cap. Output past the cap is read and counted, not kept. */
   capture?: CaptureCap;
   stderrCapture?: CaptureCap;
@@ -188,7 +200,21 @@ export function spawnProcess(argv: readonly string[], options: SpawnOptions): Pr
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
+    if (child.pid !== undefined && options.onSpawn) {
+      try {
+        options.onSpawn(child.pid);
+      } catch {}
+    }
 
+    const isGroupAlive = (): boolean => {
+      if (child.pid === undefined) return false;
+      try {
+        process.kill(-child.pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
     const killGroup = (sig: NodeJS.Signals) => {
       if (child.pid === undefined) return;
       try {
@@ -210,6 +236,10 @@ export function spawnProcess(argv: readonly string[], options: SpawnOptions): Pr
       );
     };
 
+    let reaping = false;
+    let reaped = false;
+    let closeResult: { code: number | null; sig: NodeJS.Signals | null } | undefined;
+
     const finish = (code: number | null, sig: NodeJS.Signals | null) => {
       if (settled) return;
       settled = true;
@@ -230,6 +260,40 @@ export function spawnProcess(argv: readonly string[], options: SpawnOptions): Pr
       if (spawnError !== undefined) result.error = spawnError;
       if (memoryExceeded) result.memoryExceeded = true;
       resolve(result);
+    };
+
+    /** Kills any process still in the child's process group after the child exited (S3). */
+    const reapLeftovers = (fallbackCode: number | null, fallbackSig: NodeJS.Signals | null) => {
+      if (reaping || reaped || settled || !isGroupAlive()) return;
+      reaping = true;
+      killGroup("SIGTERM");
+      const termDeadline = performance.now() + Math.min(grace, 300);
+      let killed = false;
+      let killDeadline = 0;
+      const done = () => {
+        reaping = false;
+        reaped = true;
+        if (closeResult !== undefined) finish(closeResult.code, closeResult.sig);
+        else timers.push(setTimeout(() => finish(fallbackCode, fallbackSig), grace));
+      };
+      const poll = () => {
+        if (settled) return;
+        if (!isGroupAlive()) {
+          done();
+          return;
+        }
+        const now = performance.now();
+        if (!killed && now >= termDeadline) {
+          killed = true;
+          killGroup("SIGKILL");
+          killDeadline = now + 200;
+        } else if (killed && now >= killDeadline) {
+          done();
+          return;
+        }
+        timers.push(setTimeout(poll, 20));
+      };
+      timers.push(setTimeout(poll, 20));
     };
 
     const onAbort = () => {
@@ -257,7 +321,22 @@ export function spawnProcess(argv: readonly string[], options: SpawnOptions): Pr
       spawnError = e.message;
       if (child.pid === undefined) finish(null, null);
     });
-    child.on("close", (code, sig) => finish(code, sig));
+    child.once("exit", (code, sig) => {
+      if (options.killGroupOnExit && !timedOut && !aborted && !memoryExceeded) {
+        reapLeftovers(code, sig);
+      }
+    });
+    child.on("close", (code, sig) => {
+      if (options.killGroupOnExit && !timedOut && !aborted && !memoryExceeded) {
+        closeResult = { code, sig };
+        if (reaping) return;
+        if (!reaped && isGroupAlive()) {
+          reapLeftovers(code, sig);
+          return;
+        }
+      }
+      finish(code, sig);
+    });
 
     timers.push(
       setTimeout(() => {
@@ -290,7 +369,7 @@ export function spawnProcess(argv: readonly string[], options: SpawnOptions): Pr
   });
 }
 
-/** Keeps the first `cap.lines` lines and `cap.bytes` bytes of a stream and counts the rest. */
+/** Keeps up to `cap.lines` lines and `cap.bytes` bytes (head-only, or head & tail when `cap.mode === "headTail"`). */
 class Capture {
   readonly #cap: CaptureCap;
   readonly #chunks: Buffer[] = [];
@@ -300,15 +379,115 @@ class Capture {
   #totalBytes = 0;
   #newlines = 0;
   #lastByte = -1;
+  // Used only when `cap.mode === "headTail"` and the stream exceeds the cap:
+  #overflowed = false;
+  #headBuf: Buffer = Buffer.alloc(0);
+  readonly #tailChunks: Buffer[] = [];
+  #tailBytes = 0;
+  #tailTrimmed = false;
 
   constructor(cap: CaptureCap) {
     this.#cap = cap;
+  }
+
+  #headBudget(): { bytes: number; lines: number | undefined } {
+    const bytes = Math.max(1, Math.floor(this.#cap.bytes / 2));
+    const lines = this.#cap.lines !== undefined ? Math.max(1, Math.floor(this.#cap.lines / 2)) : undefined;
+    return { bytes, lines };
+  }
+
+  #tailBudget(): { bytes: number; lines: number | undefined } {
+    const head = this.#headBudget();
+    const bytes = Math.max(1, this.#cap.bytes - head.bytes);
+    const lines =
+      this.#cap.lines !== undefined && head.lines !== undefined
+        ? Math.max(1, this.#cap.lines - head.lines)
+        : undefined;
+    return { bytes, lines };
+  }
+
+  #pushTail(buf: Buffer): void {
+    if (buf.length === 0) return;
+    const cap = this.#tailBudget().bytes;
+    if (buf.length >= cap) {
+      this.#tailChunks.length = 0;
+      this.#tailChunks.push(buf.subarray(buf.length - cap));
+      this.#tailBytes = cap;
+      this.#tailTrimmed = true;
+      return;
+    }
+    this.#tailChunks.push(buf);
+    this.#tailBytes += buf.length;
+    while (this.#tailBytes > cap && this.#tailChunks.length > 0) {
+      const excess = this.#tailBytes - cap;
+      const first = this.#tailChunks[0] as Buffer;
+      if (first.length <= excess) {
+        this.#tailChunks.shift();
+        this.#tailBytes -= first.length;
+      } else {
+        this.#tailChunks[0] = first.subarray(excess);
+        this.#tailBytes -= excess;
+      }
+      this.#tailTrimmed = true;
+    }
+  }
+
+  #splitHead(all: Buffer): { head: Buffer; rest: Buffer } {
+    const { bytes, lines } = this.#headBudget();
+    let end = Math.min(all.length, bytes);
+    if (lines !== undefined) {
+      let seen = 0;
+      let i = -1;
+      while (seen < lines) {
+        i = all.indexOf(10, i + 1);
+        if (i === -1 || i >= end) break;
+        seen++;
+        if (seen === lines) end = i + 1;
+      }
+    }
+    return { head: all.subarray(0, end), rest: all.subarray(end) };
   }
 
   push(chunk: Buffer): void {
     this.#totalBytes += chunk.length;
     for (let i = chunk.indexOf(10); i !== -1; i = chunk.indexOf(10, i + 1)) this.#newlines++;
     if (chunk.length > 0) this.#lastByte = chunk[chunk.length - 1] ?? -1;
+
+    if (this.#cap.mode === "headTail") {
+      if (this.#overflowed) {
+        this.#pushTail(chunk);
+        return;
+      }
+      const totalLines = this.#newlines + (this.#totalBytes > 0 && this.#lastByte !== 10 ? 1 : 0);
+      const overBytes = this.#totalBytes > this.#cap.bytes;
+      const overLines = this.#cap.lines !== undefined && totalLines > this.#cap.lines;
+      if (!overBytes && !overLines) {
+        if (chunk.length > 0) {
+          this.#chunks.push(chunk);
+          this.#kept += chunk.length;
+        }
+        return;
+      }
+      this.#overflowed = true;
+      const prior = Buffer.concat(this.#chunks);
+      this.#chunks.length = 0;
+      const headNeed = this.#headBudget().bytes;
+      if (prior.length >= headNeed) {
+        const { head, rest } = this.#splitHead(prior);
+        this.#headBuf = head;
+        this.#pushTail(rest);
+        this.#pushTail(chunk);
+      } else {
+        const takeFromChunk = Math.min(chunk.length, headNeed - prior.length);
+        const combined = Buffer.concat([prior, chunk.subarray(0, takeFromChunk)]);
+        const { head, rest } = this.#splitHead(combined);
+        this.#headBuf = head;
+        this.#pushTail(rest);
+        this.#pushTail(chunk.subarray(takeFromChunk));
+      }
+      return;
+    }
+
     if (this.#full) return;
     let take = Math.min(chunk.length, this.#cap.bytes - this.#kept);
     if (this.#cap.lines !== undefined) {
@@ -331,6 +510,47 @@ class Capture {
 
   result(): CapturedStream {
     const totalLines = this.#newlines + (this.#totalBytes > 0 && this.#lastByte !== 10 ? 1 : 0);
+    if (this.#cap.mode === "headTail" && this.#overflowed) {
+      let headText = this.#headBuf.toString("utf8");
+      if (headText.endsWith("\uFFFD")) headText = headText.slice(0, -1);
+      const hnl = headText.lastIndexOf("\n");
+      if (hnl >= 0) headText = headText.slice(0, hnl + 1);
+
+      let tailRaw = Buffer.concat(this.#tailChunks);
+      // Skip leading UTF-8 continuation bytes if the byte cap cut mid-codepoint.
+      let start = 0;
+      while (start < tailRaw.length && ((tailRaw[start] as number) & 0xc0) === 0x80) start++;
+      if (start > 0) tailRaw = tailRaw.subarray(start);
+      let tailText = tailRaw.toString("utf8");
+      if (this.#tailTrimmed) {
+        const firstNl = tailText.indexOf("\n");
+        if (firstNl >= 0 && firstNl + 1 < tailText.length) tailText = tailText.slice(firstNl + 1);
+      }
+      const tailLineCap = this.#tailBudget().lines;
+      if (tailLineCap !== undefined && tailText !== "") {
+        const hadTrailingNl = tailText.endsWith("\n");
+        const parts = (hadTrailingNl ? tailText.slice(0, -1) : tailText).split("\n");
+        if (parts.length > tailLineCap) {
+          tailText = `${parts.slice(-tailLineCap).join("\n")}${hadTrailingNl ? "\n" : ""}`;
+        }
+      }
+      const countLines = (s: string) => (s === "" ? 0 : s.split("\n").length - (s.endsWith("\n") ? 1 : 0));
+      const keptLines = countLines(headText) + countLines(tailText);
+      const keptBytes = Buffer.byteLength(headText) + Buffer.byteLength(tailText);
+      const omittedLines = Math.max(0, totalLines - keptLines);
+      const omittedBytes = Math.max(0, this.#totalBytes - keptBytes);
+      const sep = `${headText.endsWith("\n") || headText === "" ? "" : "\n"}... [omitted ${omittedLines} lines, ${omittedBytes} bytes] ...\n`;
+      const text = `${headText}${sep}${tailText}`;
+      return {
+        text,
+        truncated: true,
+        lines: keptLines,
+        totalLines,
+        totalBytes: this.#totalBytes,
+        note: `[output truncated: kept ${keptLines} of ${totalLines} lines (head & tail), ${keptBytes} of ${this.#totalBytes} bytes]`,
+      };
+    }
+
     const raw = Buffer.concat(this.#chunks);
     let text = raw.toString("utf8");
     const truncated = this.#kept < this.#totalBytes;

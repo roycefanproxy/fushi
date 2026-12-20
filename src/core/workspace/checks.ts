@@ -12,6 +12,7 @@ import { HostProxy } from "../network/proxy.ts";
 import { developerToolDirs, withDeveloperTools } from "../process/devtools.ts";
 import { gitWriteDenies, treeGitPlace, waysDown } from "../process/git-denies.ts";
 import { spawnProcess } from "../process/spawn.ts";
+import { RUN_VAR } from "../process/tree.ts";
 import type { Secrets } from "../secrets/file.ts";
 import { pathForms } from "../sessions/fspaths.ts";
 
@@ -107,8 +108,8 @@ export function isDotGit(name: string): boolean {
   return cleaned === ".git" || /^git~[0-9]+$/.test(cleaned);
 }
 
-/** Dependency and vendored folder names that session-supplied paths may never enter. */
-const FORBIDDEN_SEGMENTS = new Set([
+/** Dependency and vendored folder names that session-supplied paths may never enter (N2). */
+export const FORBIDDEN_WORKTREE_SEGMENTS: ReadonlySet<string> = new Set([
   "node_modules",
   "vendor",
   "vendored",
@@ -118,11 +119,21 @@ const FORBIDDEN_SEGMENTS = new Set([
   "bower_components",
   ".yarn",
   ".venv",
+  "venv",
+  "site-packages",
+  ".tox",
+  ".gradle",
+  "jspm_packages",
+  "__pypackages__",
+  ".bundle",
+  "pods",
+  "carthage",
+  ".pnpm",
   ".pnpm-store",
 ]);
 
 export function isForbiddenWorktreeSegment(segment: string): boolean {
-  return isDotGit(segment) || FORBIDDEN_SEGMENTS.has(segment.toLowerCase());
+  return isDotGit(segment) || FORBIDDEN_WORKTREE_SEGMENTS.has(segment.toLowerCase());
 }
 
 function isWithin(child: string, parent: string): boolean {
@@ -135,24 +146,26 @@ export type ValidatedWorktreePath =
       readonly ok: true;
       /** Clean relative path with `/` separators (e.g. `pay/retry_test.go`, or `""` for `.`). */
       readonly relative: string;
-      /** Argument form preserving a leading `./` when the caller passed one (e.g. `./pay` for `go test`). */
+      /** Argument form (e.g. `./pay` for folders when `dirDotSlash: true` or when `./` was passed). */
       readonly arg: string;
       /** True only when `allowMissing: true` and the final path does not exist on disk (e.g. deleted file). */
       readonly missing: boolean;
+      /** True when the final existing target is a directory. */
+      readonly isDir: boolean;
     }
   | { readonly ok: false; readonly reason: string };
 
 /**
  * Validates one session-supplied path against `treeRoot`:
- *   - relative path only (no absolute path, no `~`, no `..`, no backslashes, no leading `-` or `:`, no NUL/control chars);
- *   - no segment naming `.git`, `node_modules` or a vendored folder (lexically or after resolving symlinks);
+ *   - relative path only (no absolute path, no `~`, no `..`, no backslashes, no leading `-`, `:`, `@` or `+`, no NUL/control chars);
+ *   - no segment naming `.git`, `node_modules` or a dependency/vendored folder (lexically or after resolving symlinks);
  *   - every existing prefix resolves inside `treeRoot`'s realpath, so no symlink leads out (not even temporarily);
  *   - final target exists as a regular file or folder (unless `allowMissing: true`, for deleted tracked files in `commit`/`repo_status`).
  */
 export function validateWorktreePath(
   treeRoot: string,
   rawPath: unknown,
-  opts: { allowMissing?: boolean; allowDot?: boolean } = {},
+  opts: { allowMissing?: boolean; allowDot?: boolean; dirDotSlash?: boolean } = {},
 ): ValidatedWorktreePath {
   if (typeof rawPath !== "string" || rawPath.trim() === "")
     return { ok: false, reason: "path must be a non-empty string" };
@@ -161,6 +174,8 @@ export function validateWorktreePath(
   if (rawPath.includes("\\")) return { ok: false, reason: "path must use '/' separators" };
   if (rawPath.startsWith("-")) return { ok: false, reason: "path can't start with '-'" };
   if (rawPath.startsWith(":")) return { ok: false, reason: "path can't start with ':'" };
+  if (rawPath.startsWith("@")) return { ok: false, reason: "path can't start with '@'" };
+  if (rawPath.startsWith("+")) return { ok: false, reason: "path can't start with '+'" };
   if (rawPath.startsWith("~")) return { ok: false, reason: "path must be relative to the worktree" };
   if (isAbsolute(rawPath) || rawPath.startsWith("/"))
     return { ok: false, reason: "path must be relative to the worktree, not absolute" };
@@ -181,7 +196,7 @@ export function validateWorktreePath(
   const segments = rest === "" ? [] : rest.split("/");
   if (segments.length === 0) {
     if (!opts.allowDot) return { ok: false, reason: "name a specific file or folder inside the worktree" };
-    return { ok: true, relative: "", arg: ".", missing: false };
+    return { ok: true, relative: "", arg: ".", missing: false, isDir: true };
   }
 
   for (const seg of segments) {
@@ -192,6 +207,7 @@ export function validateWorktreePath(
   }
 
   let cur = realRoot;
+  let targetIsDir = false;
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i] as string;
     cur = join(cur, seg);
@@ -202,7 +218,7 @@ export function validateWorktreePath(
       const code = (err as NodeJS.ErrnoException).code;
       if (code === "ENOENT" && opts.allowMissing && i === segments.length - 1) {
         const rel = segments.join("/");
-        return { ok: true, relative: rel, arg: hadDotSlash ? `./${rel}` : rel, missing: true };
+        return { ok: true, relative: rel, arg: hadDotSlash ? `./${rel}` : rel, missing: true, isDir: false };
       }
       return { ok: false, reason: `path '${rawPath}' does not exist in the worktree` };
     }
@@ -236,11 +252,13 @@ export function validateWorktreePath(
       }
       if (!target.isFile() && !target.isDirectory())
         return { ok: false, reason: `path '${rawPath}' must be a regular file or folder` };
+      targetIsDir = target.isDirectory();
     }
   }
 
   const rel = segments.join("/");
-  return { ok: true, relative: rel, arg: hadDotSlash ? `./${rel}` : rel, missing: false };
+  const arg = hadDotSlash || (opts.dirDotSlash === true && targetIsDir) ? `./${rel}` : rel;
+  return { ok: true, relative: rel, arg, missing: false, isDir: targetIsDir };
 }
 
 /** Toolchain variables a check process inherits from the parent environment (never SSH_AUTH_SOCK or secrets). */
@@ -299,6 +317,13 @@ export interface CheckRunRequest {
     readonly never: readonly RegExp[];
   };
   readonly signal?: AbortSignal | undefined;
+  /** Optional session process-tree tag and pgid recorder so `run_checks` processes die with the session (S3). */
+  readonly run?:
+    | {
+        readonly tag: string;
+        record(pgid: number): void;
+      }
+    | undefined;
 }
 
 export interface CheckRunResult {
@@ -365,11 +390,14 @@ export function checkProfile(s: CheckSandbox, proxyPort?: number, uid = process.
   if (gitDenyParts.length > 0) lines.push(`(deny file-write* ${gitDenyParts.join(" ")})`);
 
   if (s.broadReadDenies.length > 0) {
+    // Also deny `s.fushiHome` broadly so FUSHI state stays unreadable even when FUSHI_HOME sits outside `$HOME`;
+    // `readAllows` re-opens only the repo's clone, scratch, caches, sources, packs and memory (N1/N5).
+    const broadDenies = [...s.broadReadDenies, s.fushiHome];
     const allows = [...s.readAllows, s.tree, s.tmp];
-    lines.push(`(deny file-read* ${subpaths(s.broadReadDenies)})`);
+    lines.push(`(deny file-read* ${subpaths(broadDenies)})`);
     lines.push(`(allow file-read* ${subpaths(allows)})`);
     const expandedAllows = [...new Set(allows.flatMap((p) => pathForms(p)))];
-    const expandedRoots = [...new Set(s.broadReadDenies.flatMap((p) => pathForms(p)))];
+    const expandedRoots = [...new Set(broadDenies.flatMap((p) => pathForms(p)))];
     const ways = new Set<string>();
     for (const root of expandedRoots) for (const w of wayIn(expandedAllows, root)) ways.add(w);
     if (ways.size > 0) lines.push(`(allow file-read-metadata ${literals([...ways].sort())})`);
@@ -408,6 +436,7 @@ export function macCheckRunner(o: { sandboxExec?: string } = {}): CheckRunner {
         npm_config_userconfig: "/dev/null",
         npm_config_update_notifier: "false",
       };
+      if (req.run !== undefined) set[RUN_VAR] = req.run.tag;
       if (s.configHome !== undefined) set.XDG_CONFIG_HOME = s.configHome;
       const basePath = (req.env.baseEnv ?? process.env).PATH;
       const devDirs = developerToolDirs(req.env.baseEnv ?? process.env);
@@ -437,8 +466,10 @@ export function macCheckRunner(o: { sandboxExec?: string } = {}): CheckRunner {
           ...(req.env.baseEnv ? { baseEnv: req.env.baseEnv } : {}),
           cwd: req.cwd,
           timeoutMs: req.timeoutMs,
-          capture: { bytes: CHECK_OUTPUT_BYTES, lines: CHECK_OUTPUT_LINES },
-          stderrCapture: { bytes: CHECK_OUTPUT_BYTES, lines: CHECK_OUTPUT_LINES },
+          killGroupOnExit: true,
+          ...(req.run ? { onSpawn: (pid: number) => req.run?.record(pid) } : {}),
+          capture: { bytes: CHECK_OUTPUT_BYTES, lines: CHECK_OUTPUT_LINES, mode: "headTail" },
+          stderrCapture: { bytes: CHECK_OUTPUT_BYTES, lines: CHECK_OUTPUT_LINES, mode: "headTail" },
           ...(req.signal ? { signal: req.signal } : {}),
         });
         const stderr = run.error ? `${run.error}\n${run.stderr.text}`.trim() : run.stderr.text;
@@ -503,6 +534,7 @@ export async function executeRepoCheck(o: {
   sandbox: Omit<CheckSandbox, "tmp">;
   env: CheckRunRequest["env"];
   signal?: AbortSignal | undefined;
+  run?: CheckRunRequest["run"];
 }): Promise<{ ok: boolean; text: string; result?: CheckRunResult }> {
   const norm = normalizeCheck(o.spec);
   const problem = checkCommandProblem(norm.command);
@@ -516,7 +548,7 @@ export async function executeRepoCheck(o: {
         text: `Check '${o.name}' does not accept a \`path\` argument (set \`pathArg: true\` in repos.yaml if needed).`,
       };
     }
-    const checked = validateWorktreePath(o.tree, o.path, { allowDot: true });
+    const checked = validateWorktreePath(o.tree, o.path, { allowDot: true, dirDotSlash: true });
     if (!checked.ok) return { ok: false, text: `Refused path for check '${o.name}': ${checked.reason}.` };
     argv.push(checked.arg);
   }
@@ -540,6 +572,7 @@ export async function executeRepoCheck(o: {
       sandbox: { ...o.sandbox, tmp },
       env: o.env,
       ...(o.signal ? { signal: o.signal } : {}),
+      ...(o.run ? { run: o.run } : {}),
     });
     return { ok: result.ok, text: formatCheckResult(o.name, argv, result), result };
   } finally {
