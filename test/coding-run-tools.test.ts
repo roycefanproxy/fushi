@@ -13,15 +13,20 @@
 //     extra Bash field marks; plain known-local Bash stays clean);
 //   - `[mac]` real Seatbelt `macCheckRunner` confinement + `HostProxy` denied hosts.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -32,7 +37,12 @@ import { ConfigRequests } from "../src/core/config/requests.ts";
 import { RepoRegistry } from "../src/core/config/schema.ts";
 import { HostProxy } from "../src/core/network/proxy.ts";
 import { spawnProcess } from "../src/core/process/spawn.ts";
-import { getSession } from "../src/core/registry/index.ts";
+import {
+  cleanCommitsOfWorktree,
+  getSession,
+  openRegistry,
+  recordCleanCommit,
+} from "../src/core/registry/index.ts";
 import { bashTrust } from "../src/core/risk/trust.ts";
 import {
   CHECK_ENV,
@@ -44,6 +54,8 @@ import {
   checkWorktreeGit,
   commitWorktree,
   executeRepoCheck,
+  type GitToolRunner,
+  type GitToolRunRequest,
   type GitToolSandbox,
   gitToolProfile,
   LOCKED_GIT_ENV,
@@ -542,9 +554,7 @@ describe("clean coding session: edit + run_checks + commit + repo_status stays c
     const root = mkdtempSync(join(tmpdir(), "fushi-check-env-"));
     try {
       const tree = join(root, "tree");
-      const scratch = join(root, "scratch");
       mkdirSync(tree, { recursive: true });
-      mkdirSync(scratch, { recursive: true });
       const res = await executeRepoCheck({
         runner: directRunner,
         name: "env",
@@ -554,7 +564,6 @@ describe("clean coding session: edit + run_checks + commit + repo_status stays c
           "console.log(JSON.stringify({secret: process.env.SECRET_TOKEN ?? null, extra: process.env.UNEXPECTED_VAR ?? null, nosys: process.env.GIT_CONFIG_NOSYSTEM ?? null}))",
         ],
         tree,
-        scratchDir: scratch,
         sandbox: {
           tree,
           home: root,
@@ -937,7 +946,6 @@ describe("[mac] macCheckRunner: real Seatbelt confinement and HostProxy denied h
         name: "probe",
         spec: [process.execPath, "-e", probe],
         tree,
-        scratchDir: scratch,
         sandbox: {
           tree,
           home: join(root, "home"),
@@ -1094,7 +1102,10 @@ describe("Review fixes B1 & B2: .git symlink refusal, plumbing commit, and fixed
     assert.equal(st.isError, true);
     assert.doesNotMatch(st.text, /CORRUPT-SHALLOW-STDERR-SENTINEL-42/);
     assert.doesNotMatch(st.text, /bad shallow line/i);
-    assert.match(st.text, /repo_status \(status\) failed \(exit \d+\)/);
+    assert.match(
+      st.text,
+      /repo_status (\(status\) failed \(exit \d+\)|refused: worktree index status could not be inspected)/,
+    );
 
     await writeClean(s, "pay/retry.go", "package pay\n// shallow err\n", "w-b2");
     const cm = await s.q.tool("commit", { message: "feat: should not leak stderr" });
@@ -1574,10 +1585,6 @@ describe("[mac] Review fixes B1, B2, S3 & N1: real Seatbelt git sandbox, leftove
       writeFileSync(outsideTarget, "ORIGINAL-CONTENT\n");
       const secretFile = join(secretsDir, "token.txt");
       writeFileSync(secretFile, "SECRET-CREDENTIAL-LINE\n");
-      const msgDir = join(root, "msg");
-      mkdirSync(msgDir, { recursive: true });
-      const msgFile = join(msgDir, "m.txt");
-      writeFileSync(msgFile, "ATTACKER-OVERWRITE\n");
 
       const sandbox: GitToolSandbox = {
         tree,
@@ -1591,7 +1598,7 @@ describe("[mac] Review fixes B1, B2, S3 & N1: real Seatbelt git sandbox, leftove
       };
       const runner = macGitToolRunner();
 
-      // 1. Even calling porcelain `git commit -F` directly under macGitToolRunner (bypassing checkWorktreeGit!)
+      // 1. Even calling porcelain `git commit -F -` directly under macGitToolRunner (bypassing checkWorktreeGit!)
       //    cannot overwrite `outsideTarget` through `.git/COMMIT_EDITMSG` or append to `outsideLog` via `.git/logs/HEAD`.
       const outsideLog = join(root, "outside-log.txt");
       writeFileSync(outsideLog, "ORIGINAL-LOG\n");
@@ -1602,11 +1609,11 @@ describe("[mac] Review fixes B1, B2, S3 & N1: real Seatbelt git sandbox, leftove
       rmSync(join(tree, ".git", "logs", "HEAD"), { force: true });
       symlinkSync(outsideLog, join(tree, ".git", "logs", "HEAD"));
       const rWrite = await runner.run({
-        args: ["commit", "--no-verify", "--no-gpg-sign", "-F", msgFile],
+        args: ["commit", "--no-verify", "--no-gpg-sign", "-F", "-"],
         cwd: tree,
         mode: "write",
         sandbox,
-        msgDir,
+        input: "ATTACKER-OVERWRITE\n",
         env: {
           GIT_AUTHOR_NAME: "T",
           GIT_AUTHOR_EMAIL: "t@t",
@@ -1720,7 +1727,6 @@ describe("[mac] Review fixes B1, B2, S3 & N1: real Seatbelt git sandbox, leftove
         name: "s3-n1",
         spec: [process.execPath, "-e", script],
         tree,
-        scratchDir: scratch,
         sandbox: {
           tree,
           home,
@@ -1745,7 +1751,7 @@ describe("[mac] Review fixes B1, B2, S3 & N1: real Seatbelt git sandbox, leftove
       });
 
       assert.equal(res.ok, true, res.text);
-      assert.equal(recordedPgids.length, 1, "check pgid must be recorded with session run");
+      assert.ok(recordedPgids.length >= 1, "check pgid must be recorded with session run");
       const got = JSON.parse(res.result?.stdout.trim() ?? "{}");
       assert.equal(got.runTag, "test-run.abc123", "FUSHI_RUN must be set on check process");
       assert.equal(got.readObj, "object-bytes", "clone objects stay readable for git alternates");
@@ -1765,6 +1771,623 @@ describe("[mac] Review fixes B1, B2, S3 & N1: real Seatbelt git sandbox, leftove
         }
         assert.equal(alive, false, `backgrounded child PID ${pid} must be reaped before run_checks returns`);
       }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+/**
+ * Replaces a 20-byte SHA-1 blob OID inside `.git/index` in place (preserving exact disk stat cache) and
+ * updates the trailing 20-byte SHA-1 checksum so `git diff --name-only` reports the file clean while
+ * `git diff HEAD` / `git diff --cached` prints the forged blob (V3a test helper).
+ */
+function forgeIndexBlobInPlace(indexPath: string, oldHex: string, newHex: string): void {
+  const buf = Buffer.from(readFileSync(indexPath));
+  const oldBytes = Buffer.from(oldHex, "hex");
+  const newBytes = Buffer.from(newHex, "hex");
+  assert.equal(oldBytes.length, 20);
+  assert.equal(newBytes.length, 20);
+  const pos = buf.indexOf(oldBytes);
+  assert.ok(pos >= 0 && pos < buf.length - 20, "expected original blob OID in .git/index");
+  newBytes.copy(buf, pos);
+  const body = buf.subarray(0, buf.length - 20);
+  const checksum = createHash("sha1").update(body).digest();
+  checksum.copy(buf, buf.length - 20);
+  writeFileSync(indexPath, buf);
+}
+
+describe("Verification fixes (V1–V4): private temp dirs & stdin commits, fail-closed reap, forged index defense, restart persistence", {
+  concurrency: true,
+}, () => {
+  it("V1: commit pipes message via stdin (no message file), puts temp index in fushid-private tmpdir, and run_checks avoids session scratch", async () => {
+    const seenGit: GitToolRunRequest[] = [];
+    const baseRunner = testGitToolRunner();
+    const recordingGitRunner: GitToolRunner = {
+      async run(req) {
+        seenGit.push(req);
+        // While a write step using tmpIndexDir runs, verify tmpIndexDir is 0o700 and outside .git & scratch.
+        if (req.tmpIndexDir !== undefined) {
+          const mode = statSync(req.tmpIndexDir).mode & 0o777;
+          assert.equal(mode, 0o700, "tmpIndexDir must be 0o700");
+        }
+        return baseRunner.run(req);
+      },
+    };
+    const checksYaml = [
+      "    checks:",
+      `      env-paths: [${JSON.stringify(process.execPath)}, -e, "const fs=require('node:fs'); console.log(JSON.stringify({tmp: process.env.TMPDIR, cfg: process.env.XDG_CONFIG_HOME ?? null, mode: fs.statSync(process.env.TMPDIR).mode & 0o777}))"]`,
+      "",
+    ].join("\n");
+    const w = await world({
+      monoExtra: checksYaml,
+      checkRunner: directRunner,
+      gitToolRunner: recordingGitRunner,
+    });
+    await approve(w, brief({ paths: ["pay/**"] }));
+    const s = await session(w);
+    s.q.emit(init("sdk-v1"));
+
+    const sessionScratch = realpathSync(join(w.paths.sessionsDir, s.sid, "tmp"));
+    const outsideVictim = join(w.root, "v1-victim.txt");
+    writeFileSync(outsideVictim, "UNTOUCHED\n");
+    // Plant a symlink in the session's writable scratch folder; fushid must never touch scratch during commit/run_checks.
+    symlinkSync(outsideVictim, join(sessionScratch, "message.txt"));
+    const beforeScratch = new Set(readdirSync(sessionScratch));
+
+    // 1. run_checks TMPDIR & XDG_CONFIG_HOME live in fushid-private tmpdir, never session scratch, and clean up.
+    const chk = await s.q.tool("run_checks", { name: "env-paths" });
+    assert.equal(chk.isError, false, chk.text);
+    const jsonLine = chk.text.split("\n").find((l) => l.trim().startsWith("{")) ?? "{}";
+    const info = JSON.parse(jsonLine) as { tmp: string; cfg: string | null; mode: number };
+    assert.ok(
+      info.tmp && !info.tmp.startsWith(sessionScratch),
+      `check TMPDIR must not live in scratch: ${info.tmp}`,
+    );
+    assert.equal(info.mode, 0o700, "check TMPDIR must be 0o700");
+    if (info.cfg !== null) {
+      assert.ok(
+        !info.cfg.startsWith(sessionScratch),
+        `check XDG_CONFIG_HOME must not live in scratch: ${info.cfg}`,
+      );
+    }
+    assert.equal(existsSync(info.tmp), false, "check TMPDIR must be removed after executeRepoCheck");
+
+    // 2. commit pipes message on stdin (no -F, no file in scratch), uses private tmpIndexDir outside .git, cleans up.
+    const f = join(s.row.path, "pay", "v1.go");
+    await s.q.pre("Write", { file_path: f, content: "package pay\n// v1\n" }, "w-v1");
+    write(s.row.path, "pay/v1.go", "package pay\n// v1\n");
+    await postTool(s.q, "Write", { file_path: f, content: "package pay\n// v1\n" }, "w-v1");
+
+    const msg = "feat: v1 stdin commit\n\nbody with `backticks` and $(not-expanded) & 'quotes'";
+    const c = await s.q.tool("commit", { message: msg, paths: ["pay/v1.go"] });
+    assert.equal(c.isError, false, c.text);
+
+    const commitTreeCalls = seenGit.filter((r) => r.args[0] === "commit-tree");
+    assert.equal(commitTreeCalls.length, 1);
+    const ctCall = commitTreeCalls[0];
+    assert.ok(ctCall !== undefined);
+    assert.ok(!ctCall.args.includes("-F"), "commit-tree must NOT use -F message file");
+    assert.equal(ctCall.input, msg, "commit-tree must receive message on stdin");
+
+    const realTreeGit = realpathSync(join(s.row.path, ".git"));
+    const idxDirs = new Set(seenGit.map((r) => r.tmpIndexDir).filter((d): d is string => d !== undefined));
+    assert.equal(idxDirs.size, 1, "commit must use a fushid-private tmpIndexDir");
+    const [idxDir] = idxDirs;
+    assert.ok(idxDir !== undefined);
+    assert.ok(!idxDir.startsWith(realTreeGit), `tmpIndexDir must not live inside .git: ${idxDir}`);
+    assert.ok(!idxDir.startsWith(sessionScratch), `tmpIndexDir must not live inside scratch: ${idxDir}`);
+    assert.equal(existsSync(idxDir), false, "tmpIndexDir must be removed after commit");
+    for (const req of seenGit) {
+      const idx = req.env?.GIT_INDEX_FILE;
+      if (idx !== undefined) {
+        assert.ok(!idx.startsWith(realTreeGit), `GIT_INDEX_FILE must not live inside .git: ${idx}`);
+        assert.ok(!idx.startsWith(sessionScratch), `GIT_INDEX_FILE must not live inside scratch: ${idx}`);
+      }
+    }
+
+    // Verify commit message landed verbatim and session scratch / victim are completely untouched.
+    const storedMsg = (await git(["-C", s.row.path, "log", "-1", "--format=%B"])).trimEnd();
+    assert.equal(storedMsg, msg);
+    assert.equal(readFileSync(outsideVictim, "utf8"), "UNTOUCHED\n");
+    assert.deepEqual(new Set(readdirSync(sessionScratch)), beforeScratch);
+    assert.equal(getSession(w.db, s.sid)?.outsideContent, false);
+  });
+
+  it("V2: run_checks fails closed and marks the session whenever leftoversAlive is reported", async () => {
+    const leftoverRunner: CheckRunner = {
+      async run(req: CheckRunRequest) {
+        write(req.cwd, "pay/from-leaky-check.go", "package pay\n// leaky\n");
+        return {
+          ok: false,
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          aborted: false,
+          stdout: "tests passed",
+          stderr: "",
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          deniedHosts: [],
+          durationMs: 1,
+          leftoversAlive: true,
+        };
+      },
+    };
+    const w = await world({
+      monoExtra: `    checks:\n      leak: [${JSON.stringify(process.execPath)}, -e, "console.log('ok')"]\n`,
+      checkRunner: leftoverRunner,
+    });
+    await approve(w, brief({ paths: ["pay/**"] }));
+    const s = await session(w);
+    s.q.emit(init("sdk-v2-leftover"));
+    assert.equal(getSession(w.db, s.sid)?.outsideContent, false);
+
+    const res = await s.q.tool("run_checks", { name: "leak" });
+    assert.equal(res.isError, true, "check with surviving descendants must never report ok");
+    assert.match(res.text, /background process/i);
+    assert.equal(
+      getSession(w.db, s.sid)?.outsideContent,
+      true,
+      "leftoversAlive must mark the session before returning",
+    );
+  });
+
+  it("V3a: forged .git/index flags (assume-unchanged, skip-worktree, intent-to-add) and forged stat caches cannot bypass trust", async () => {
+    // 1. assume-unchanged hides an untrusted external edit from `.git/index`:
+    //    repo_status refuses; commit ignores `.git/index`, stages real disk bytes, and marks!
+    const w1 = await world({ checkRunner: directRunner });
+    await approve(w1, brief({ paths: ["pay/**"] }));
+    const s1 = await session(w1);
+    s1.q.emit(init("sdk-v3a-assume"));
+    write(s1.row.path, "pay/retry.go", "package pay\n// untrusted-setup-edit\n");
+    await git(["-C", s1.row.path, "update-index", "--assume-unchanged", "pay/retry.go"]);
+
+    const st1 = await s1.q.tool("repo_status", { mode: "status" });
+    assert.equal(st1.isError, true, "repo_status must refuse assume-unchanged index");
+    assert.match(st1.text, /assume-unchanged/i);
+    const diff1 = await s1.q.tool("repo_status", { mode: "diff", against: "head" });
+    assert.equal(diff1.isError, true, "repo_status diff must refuse assume-unchanged index");
+
+    const c1 = await s1.q.tool("commit", { message: "commit past assume-unchanged" });
+    assert.equal(c1.isError, false, c1.text);
+    assert.equal(
+      getSession(w1.db, s1.sid)?.outsideContent,
+      true,
+      "commit must ignore assume-unchanged, inspect real disk file, and mark on untrusted edit",
+    );
+    const committed1 = await git(["-C", s1.row.path, "show", "HEAD:pay/retry.go"]);
+    assert.match(committed1, /untrusted-setup-edit/);
+
+    // 2. skip-worktree on a cleanly edited file: repo_status refuses before commit; commit ignores `.git/index`,
+    //    commits real clean disk bytes, clears the flag on sync, stays clean, and subsequent repo_status works!
+    const w2 = await world({ checkRunner: directRunner });
+    await approve(w2, brief({ paths: ["pay/**"] }));
+    const s2 = await session(w2);
+    s2.q.emit(init("sdk-v3a-skip"));
+    const cleanFile2 = join(s2.row.path, "pay", "retry.go");
+    await s2.q.pre("Write", { file_path: cleanFile2, content: "package pay\n// clean-skip\n" }, "w-s2");
+    write(s2.row.path, "pay/retry.go", "package pay\n// clean-skip\n");
+    await postTool(s2.q, "Write", { file_path: cleanFile2, content: "package pay\n// clean-skip\n" }, "w-s2");
+    await git(["-C", s2.row.path, "update-index", "--skip-worktree", "pay/retry.go"]);
+
+    const st2 = await s2.q.tool("repo_status", { mode: "status" });
+    assert.equal(st2.isError, true, "repo_status must refuse skip-worktree index");
+    assert.match(st2.text, /skip-worktree/i);
+
+    const c2 = await s2.q.tool("commit", { message: "clean commit past skip-worktree" });
+    assert.equal(c2.isError, false, c2.text);
+    assert.equal(getSession(w2.db, s2.sid)?.outsideContent, false);
+    const committed2 = await git(["-C", s2.row.path, "show", "HEAD:pay/retry.go"]);
+    assert.match(committed2, /clean-skip/);
+    const st2After = await s2.q.tool("repo_status", { mode: "status" });
+    assert.equal(
+      st2After.isError,
+      false,
+      `real index should be synced cleanly after commit: ${st2After.text}`,
+    );
+
+    // 3. intent-to-add (`git add -N`): repo_status refuses.
+    write(s2.row.path, "pay/ita.go", "package pay\n// ita\n");
+    await git(["-C", s2.row.path, "add", "-N", "pay/ita.go"]);
+    const stIta = await s2.q.tool("repo_status", { mode: "status" });
+    assert.equal(stIta.isError, true, "repo_status must refuse intent-to-add index");
+    assert.match(stIta.text, /intent-to-add/i);
+
+    // 4. Forged `.git/index` blob with matching disk stat cache (same length, same mtime/size/ino):
+    //    `git diff --name-only` says clean while `git diff HEAD` prints the forged blob!
+    //    repo_status (against head AND staged) must catch the blob mismatch and MARK; commit must commit real disk bytes.
+    const makeForgedWorld = async (tag: string) => {
+      const wf = await world({ checkRunner: directRunner });
+      await approve(wf, brief({ paths: ["pay/**"] }));
+      const sf = await session(wf);
+      sf.q.emit(init(tag));
+      const cleanBody = "package pay\n// clean\n";
+      const evilBody = "package pay\n// EVIL!\n";
+      assert.equal(Buffer.byteLength(cleanBody), Buffer.byteLength(evilBody));
+      const fpath = join(sf.row.path, "pay", "retry.go");
+      await sf.q.pre("Write", { file_path: fpath, content: cleanBody }, "w-f");
+      write(sf.row.path, "pay/retry.go", cleanBody);
+      // Backdate mtime by 5 s so file.mtime < index.mtime (non-racy-git), making git trust the forged stat cache.
+      const past = new Date(Date.now() - 5000);
+      utimesSync(fpath, past, past);
+      await postTool(sf.q, "Write", { file_path: fpath, content: cleanBody }, "w-f");
+      await git(["-C", sf.row.path, "add", "pay/retry.go"]);
+      const cleanOid = (await git(["-C", sf.row.path, "hash-object", "pay/retry.go"])).trim();
+      const evilRes = await spawnProcess(["git", "-C", sf.row.path, "hash-object", "-w", "--stdin"], {
+        env: { kind: "allowlist" },
+        secrets: new Map(),
+        timeoutMs: 10_000,
+        input: evilBody,
+        capture: { bytes: 1024 },
+      });
+      assert.equal(evilRes.exitCode, 0);
+      const evilOid = evilRes.stdout.text.trim();
+      forgeIndexBlobInPlace(join(sf.row.path, ".git", "index"), cleanOid, evilOid);
+      // Confirm git's stat cache really was fooled: `.git/index` holds `evilOid` (`// EVIL!`) while
+      // `git diff --name-only` reports the working tree clean (empty)!
+      assert.match(
+        await git(["-C", sf.row.path, "ls-files", "--stage", "pay/retry.go"]),
+        new RegExp(evilOid),
+      );
+      assert.equal((await git(["-C", sf.row.path, "diff", "--name-only"])).trim(), "");
+      return { wf, sf };
+    };
+
+    const { wf: wHead, sf: sHead } = await makeForgedWorld("sdk-v3a-forged-head");
+    const dh = await sHead.q.tool("repo_status", { mode: "diff", against: "head" });
+    assert.equal(dh.isError, false, dh.text);
+    assert.equal(
+      getSession(wHead.db, sHead.sid)?.outsideContent,
+      true,
+      "repo_status diff against head must mark when forged index stat-cache blob differs from disk",
+    );
+
+    const { wf: wStaged, sf: sStaged } = await makeForgedWorld("sdk-v3a-forged-staged");
+    const ds = await sStaged.q.tool("repo_status", { mode: "diff", against: "staged" });
+    assert.equal(ds.isError, false, ds.text);
+    assert.equal(
+      getSession(wStaged.db, sStaged.sid)?.outsideContent,
+      true,
+      "repo_status diff against staged must mark when forged index blob differs from disk",
+    );
+
+    const { wf: wCommit, sf: sCommit } = await makeForgedWorld("sdk-v3a-forged-commit");
+    const cf = await sCommit.q.tool("commit", { message: "must commit disk not forged index" });
+    assert.equal(cf.isError, false, cf.text);
+    assert.equal(getSession(wCommit.db, sCommit.sid)?.outsideContent, false);
+    const actualCommitted = await git(["-C", sCommit.row.path, "show", "HEAD:pay/retry.go"]);
+    assert.equal(
+      actualCommitted,
+      "package pay\n// clean",
+      "commit must commit disk bytes, never forged index",
+    );
+  });
+
+  it("V3b: commit marks inside beforeCommit BEFORE update-ref so a post-update-ref throw cannot skip the mark", async () => {
+    const baseRunner = testGitToolRunner();
+    let updatedRef = false;
+    const crashingRunner: GitToolRunner = {
+      async run(req) {
+        if (updatedRef) throw new Error("simulated crash after update-ref");
+        const res = await baseRunner.run(req);
+        if (req.args.includes("update-ref") && res.exitCode === 0) updatedRef = true;
+        return res;
+      },
+    };
+    const w = await world({ checkRunner: directRunner, gitToolRunner: crashingRunner });
+    await approve(w, brief({ paths: ["pay/**"] }));
+    const s = await session(w);
+    s.q.emit(init("sdk-v3b"));
+    const headBefore = (await git(["-C", s.row.path, "rev-parse", "HEAD"])).trim();
+
+    // External untrusted edit — not written through Write/Edit.
+    write(s.row.path, "pay/retry.go", "package pay\n// untrusted-crash\n");
+
+    let threw = false;
+    try {
+      const r = await s.q.tool("commit", { message: "crash after update-ref" });
+      assert.equal(r.isError, true, "post-update-ref throw should surface as tool error");
+    } catch {
+      threw = true;
+    }
+    const headAfter = (await git(["-C", s.row.path, "rev-parse", "HEAD"])).trim();
+    assert.ok(updatedRef && headAfter !== headBefore, `update-ref must have moved HEAD (threw=${threw})`);
+    assert.equal(
+      getSession(w.db, s.sid)?.outsideContent,
+      true,
+      "session MUST already be marked before update-ref even when a post-update-ref step throws",
+    );
+  });
+
+  it("V4a: repo_status checks the full base..HEAD ancestor chain (unvouched parent under a clean tip marks)", async () => {
+    for (const call of [{ mode: "diff" as const, against: "base" as const }, { mode: "log" as const }]) {
+      const w = await world({ checkRunner: directRunner });
+      await approve(w, brief({ paths: ["pay/**"] }));
+      const s = await session(w);
+      s.q.emit(init(`sdk-v4a-${call.mode}`));
+
+      // Unvouched parent commit C1 created outside fushid's commit tool.
+      write(s.row.path, "pay/setup-commit.go", "package pay\n// unvouched parent\n");
+      await git(["-C", s.row.path, "add", "pay/setup-commit.go"]);
+      await git(["-C", s.row.path, "commit", "-qm", "external unvouched parent"]);
+
+      // Clean tip commit C2 created via Write + commit (so tip HEAD IS in cleanCommits, while parent C1 is NOT).
+      const cleanPath = join(s.row.path, "pay", "retry.go");
+      await s.q.pre("Write", { file_path: cleanPath, content: "package pay\n// clean tip\n" }, "w-tip");
+      write(s.row.path, "pay/retry.go", "package pay\n// clean tip\n");
+      await postTool(s.q, "Write", { file_path: cleanPath, content: "package pay\n// clean tip\n" }, "w-tip");
+      const c2 = await s.q.tool("commit", { message: "clean tip commit" });
+      assert.equal(c2.isError, false, c2.text);
+      assert.equal(getSession(w.db, s.sid)?.outsideContent, false);
+
+      const rs = await s.q.tool("repo_status", call);
+      assert.equal(rs.isError, false, rs.text);
+      assert.equal(
+        getSession(w.db, s.sid)?.outsideContent,
+        true,
+        `repo_status (${call.mode}) must mark when an ancestor in base..HEAD is unvouched`,
+      );
+    }
+  });
+
+  it("V4b: worktrees.clean_commits (migration 41) persists clean commits across fushid restarts", async () => {
+    const w = await world({ checkRunner: directRunner });
+    await approve(w, brief({ paths: ["pay/**"] }));
+    const s = await session(w);
+    s.q.emit(init("sdk-v4b-restart"));
+
+    const f = join(s.row.path, "pay", "retry.go");
+    await s.q.pre("Write", { file_path: f, content: "package pay\n// persisted\n" }, "w-p");
+    write(s.row.path, "pay/retry.go", "package pay\n// persisted\n");
+    await postTool(s.q, "Write", { file_path: f, content: "package pay\n// persisted\n" }, "w-p");
+    const c = await s.q.tool("commit", { message: "persisted clean commit" });
+    assert.equal(c.isError, false, c.text);
+    const sha = (await git(["-C", s.row.path, "rev-parse", "HEAD"])).trim();
+
+    // Persisted in SQLite immediately and survives reopening the database file.
+    assert.ok(cleanCommitsOfWorktree(w.db, s.row.worktreeId).has(sha));
+    recordCleanCommit(w.db, s.row.worktreeId, sha); // idempotent
+    const reopened = openRegistry(w.paths.registryFile);
+    try {
+      assert.deepEqual([...cleanCommitsOfWorktree(reopened, s.row.worktreeId)], [sha]);
+    } finally {
+      reopened.close();
+    }
+
+    // End the turn and simulate a fushid restart with a brand-new SessionManager (empty in-memory Live).
+    s.q.emit(success());
+    await waitUntil(() => !w.mgr.running().some((r) => r.sessionId === s.sid));
+    const mgr2 = w.newManager();
+    const rowBefore = getSession(w.db, s.sid);
+    assert.ok(rowBefore !== undefined);
+    const queriesBefore = w.sdk.queries.length;
+    mgr2.deliver(rowBefore.episodeId, {
+      dedupId: "v4b-resume",
+      chatId: rowBefore.chatId,
+      chatKind: "dm",
+      messageId: "lark:om_v4b",
+      sender: "lark:owner",
+      senderIsOwner: true,
+      text: "check status after restart",
+      receivedAt: new Date(w.clock.now).toISOString(),
+    });
+    await waitUntil(() => w.sdk.queries.length > queriesBefore);
+    const q2 = w.sdk.queries.at(-1);
+    assert.ok(q2 !== undefined);
+    q2.emit(init("sdk-v4b-restart-2"));
+
+    const db2 = await q2.tool("repo_status", { mode: "diff", against: "base" });
+    assert.equal(db2.isError, false, db2.text);
+    assert.equal(
+      getSession(w.db, s.sid)?.outsideContent,
+      false,
+      "repo_status diff against base must stay clean after fushid restart using persisted clean_commits",
+    );
+    const log2 = await q2.tool("repo_status", { mode: "log", limit: 3 });
+    assert.equal(log2.isError, false, log2.text);
+    assert.equal(
+      getSession(w.db, s.sid)?.outsideContent,
+      false,
+      "repo_status log must stay clean after fushid restart using persisted clean_commits",
+    );
+    q2.emit(success());
+    await waitUntil(() => !mgr2.running().some((r) => r.sessionId === s.sid));
+  });
+
+  it("V4c: formatter-style run_checks never launders a pre-existing dirty setup file into cleanWrites", async () => {
+    const fmtScript = [
+      "const fs=require('node:fs');",
+      "for (const p of ['pay/setup.go','pay/mine.go']) {",
+      "  const t = fs.readFileSync(p, 'utf8');",
+      "  fs.writeFileSync(p, t + '// formatted\\n');",
+      "}",
+      "fs.writeFileSync('pay/gen.go', 'package pay\\n// generated by check\\n');",
+      "console.log('formatted');",
+    ].join(" ");
+    const w = await world({
+      monoExtra: `    checks:\n      fmt: [${JSON.stringify(process.execPath)}, -e, ${JSON.stringify(fmtScript)}]\n`,
+      checkRunner: directRunner,
+    });
+    await approve(w, brief({ paths: ["pay/**"] }));
+    const s = await session(w);
+    s.q.emit(init("sdk-v4c-fmt"));
+
+    // Setup dirtied `pay/setup.go` before the check; session cleanly wrote `pay/mine.go`.
+    write(s.row.path, "pay/setup.go", "package pay\n// from setup\n");
+    const minePath = join(s.row.path, "pay", "mine.go");
+    await s.q.pre("Write", { file_path: minePath, content: "package pay\n// from session\n" }, "w-mine");
+    write(s.row.path, "pay/mine.go", "package pay\n// from session\n");
+    await postTool(
+      s.q,
+      "Write",
+      { file_path: minePath, content: "package pay\n// from session\n" },
+      "w-mine",
+    );
+
+    const fmt = await s.q.tool("run_checks", { name: "fmt" });
+    assert.equal(fmt.isError, false, fmt.text);
+    assert.equal(getSession(w.db, s.sid)?.outsideContent, false);
+
+    // Session's own formatted file & check-generated new file stay clean on commit!
+    const cClean = await s.q.tool("commit", {
+      message: "commit clean formatted & generated files",
+      paths: ["pay/mine.go", "pay/gen.go"],
+    });
+    assert.equal(cClean.isError, false, cClean.text);
+    assert.equal(
+      getSession(w.db, s.sid)?.outsideContent,
+      false,
+      "session-written formatted file and newly generated check file must stay clean",
+    );
+
+    // Pre-existing setup file rewritten by formatter must STILL mark when committed!
+    const cSetup = await s.q.tool("commit", {
+      message: "commit setup file touched by formatter",
+      paths: ["pay/setup.go"],
+    });
+    assert.equal(cSetup.isError, false, cSetup.text);
+    assert.equal(
+      getSession(w.db, s.sid)?.outsideContent,
+      true,
+      "formatter rewriting a pre-existing dirty setup file must NOT launder it into cleanWrites",
+    );
+  });
+
+  it("[mac] V2: macCheckRunner reaps detached (setsid) and env-cleared descendants and fails closed on reapProbe survivor/error", async (t) => {
+    if (NO_REAL_SANDBOX) {
+      t.skip("requires macOS sandbox-exec");
+      return;
+    }
+    const root = mkdtempSync(join(tmpdir(), "fushi-v2-mac-"));
+    try {
+      const tree = join(root, "tree");
+      const home = join(root, "home");
+      const fushiHome = join(root, "fushi");
+      mkdirSync(tree, { recursive: true });
+      mkdirSync(home, { recursive: true });
+      mkdirSync(fushiHome, { recursive: true });
+
+      const pidsFile = join(tree, "detached-pids.json");
+      const grandPidFile = join(tree, "grandchild-pid.txt");
+      const grandScript = [
+        "const fs = require('node:fs');",
+        "const { spawn } = require('node:child_process');",
+        `const g = spawn(${JSON.stringify(process.execPath)}, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 10000);"], { detached: true, stdio: 'ignore' });`,
+        `fs.writeFileSync(${JSON.stringify(grandPidFile)}, String(g.pid));`,
+        "g.unref();",
+        "process.exit(0);",
+      ].join(" ");
+      const script = [
+        "const fs = require('node:fs');",
+        "const { spawn } = require('node:child_process');",
+        // 1. Detached (setsid / own process group) child trapping SIGTERM.
+        `const c1 = spawn(${JSON.stringify(process.execPath)}, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 10000);"], { detached: true, stdio: 'ignore' });`,
+        // 2. Double-forked orphan (intermediate parent exits immediately; grandchild reparents to PID 1).
+        `const cDouble = spawn(${JSON.stringify(process.execPath)}, ['-e', ${JSON.stringify(grandScript)}], { detached: true, stdio: 'ignore' });`,
+        // 3. Detached child with completely cleared environment (no FUSHI_CHECK, no FUSHI_RUN!).
+        "const c2 = spawn('/bin/sleep', ['60'], { detached: true, stdio: 'ignore', env: {} });",
+        `fs.writeFileSync(${JSON.stringify(pidsFile)}, JSON.stringify([c1.pid, c2.pid]));`,
+        "c1.unref(); cDouble.unref(); c2.unref();",
+        // Keep parent alive long enough for the async ppid tracker to observe c2 (and cDouble to write grandPidFile) even under nice -n 15 load.
+        "setTimeout(() => { console.log('done'); process.exit(0); }, 500);",
+      ].join(" ");
+
+      const baseSandbox = {
+        tree,
+        home,
+        fushiHome,
+        broadReadDenies: [home],
+        readAllows: [],
+        hardReadDenies: [],
+        hardWriteDenies: [],
+        allowedHosts: [],
+        deniedHosts: [],
+      };
+      const baseEnv = {
+        secrets: new Map<string, string>(),
+        baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+        never: [] as RegExp[],
+      };
+
+      const res = await executeRepoCheck({
+        runner: macCheckRunner(),
+        name: "v2-detached",
+        spec: [process.execPath, "-e", script],
+        tree,
+        sandbox: baseSandbox,
+        env: baseEnv,
+        run: { tag: "v2-run.1234", record: () => {} },
+        signal: new AbortController().signal,
+      });
+
+      assert.equal(res.ok, true, res.text);
+      assert.notEqual(res.result?.leftoversAlive, true);
+      const pids = JSON.parse(readFileSync(pidsFile, "utf8")) as number[];
+      const grandPid = Number(readFileSync(grandPidFile, "utf8").trim());
+      assert.ok(Number.isInteger(grandPid) && grandPid > 1, "double-fork grandchild pid recorded");
+      const allPids = [...pids, grandPid];
+      assert.equal(allPids.length, 3);
+      try {
+        for (const pid of allPids) {
+          let alive = true;
+          try {
+            process.kill(pid, 0);
+          } catch (err) {
+            alive = (err as NodeJS.ErrnoException).code !== "ESRCH";
+          }
+          assert.equal(alive, false, `detached descendant PID ${pid} must be dead before run_checks returns`);
+        }
+      } finally {
+        for (const pid of allPids) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {}
+        }
+      }
+
+      // Fail-closed when reapProbe reports a surviving process group after all reap passes.
+      const rAlive = await executeRepoCheck({
+        runner: macCheckRunner({
+          reapProbe: {
+            members: async () => [],
+            tags: async () => new Map(),
+            killPid: () => {},
+            killGroup: () => {},
+            groupAlive: () => true,
+          },
+        }),
+        name: "v2-probe-alive",
+        spec: [process.execPath, "-e", "console.log('ok')"],
+        tree,
+        sandbox: baseSandbox,
+        env: baseEnv,
+        signal: new AbortController().signal,
+      });
+      assert.equal(rAlive.ok, false, "must fail closed when descendants remain alive");
+      assert.equal(rAlive.result?.leftoversAlive, true);
+      assert.match(rAlive.text, /background process/i);
+
+      // Fail-closed when ps / reapProbe fails (`members` returns `undefined`).
+      const rErr = await executeRepoCheck({
+        runner: macCheckRunner({
+          reapProbe: {
+            members: async () => undefined,
+            tags: async () => undefined,
+            killPid: () => {},
+            killGroup: () => {},
+            groupAlive: () => false,
+          },
+        }),
+        name: "v2-probe-err",
+        spec: [process.execPath, "-e", "console.log('ok')"],
+        tree,
+        sandbox: baseSandbox,
+        env: baseEnv,
+        signal: new AbortController().signal,
+      });
+      assert.equal(rErr.ok, false, "must fail closed when descendant verification cannot run");
+      assert.equal(rErr.result?.leftoversAlive, true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

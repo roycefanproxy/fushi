@@ -294,6 +294,7 @@ export function testGitToolRunner(): GitToolRunner {
         cwd: req.cwd,
         timeoutMs: req.timeoutMs ?? 30_000,
         killGroupOnExit: true,
+        ...(req.input !== undefined ? { input: req.input } : {}),
         capture: {
           bytes: req.maxBytes ?? 64 * 1024,
           ...(req.maxLines !== undefined ? { lines: req.maxLines } : {}),
@@ -667,7 +668,7 @@ export async function world(o: WorldOptions = {}) {
     sessions: { addNote: (id, note) => mgr.addNote(id, note) },
     now,
   });
-  mgr = new SessionManager({
+  const mgrOptions = {
     ...LARK_SESSIONS,
     db,
     hub,
@@ -729,7 +730,8 @@ export async function world(o: WorldOptions = {}) {
       commitsSince: (sid, from) => desk().commitsSince(sid, from),
     },
     ...timers,
-  });
+  } satisfies ConstructorParameters<typeof SessionManager>[0];
+  mgr = new SessionManager(mgrOptions);
   const runner = new FakeSetupRunner();
   const deskNotes: Array<{ sid: string; note: string }> = [];
   const reviewerModel = new FakeWriter(CLEAN_REVIEW);
@@ -787,6 +789,8 @@ export async function world(o: WorldOptions = {}) {
     deskNotes,
     /** A second desk on the same registry: fushid after a restart. */
     newDesk: () => new CodingDesk(deskOptions),
+    /** A fresh SessionManager on the same registry (empty in-memory Live state): fushid after a restart. */
+    newManager: () => new SessionManager(mgrOptions),
     root,
     home,
     mono,

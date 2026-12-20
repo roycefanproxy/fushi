@@ -89,6 +89,19 @@ describe("taint (safeguards §4): what FUSHI can vouch for in a file read", () =
     assert.deepEqual(await pathTrust(join(elsewhere, "missing"), "file", p), { trusted: true });
   });
 
+  it("assume-unchanged and skip-worktree index flags cannot disguise a changed repo file or tree (V3a)", async () => {
+    const r = await repo();
+    const p = places({ cwd: r, repos: [r] });
+    // `pay/changed.go` differs from HEAD; setting assume-unchanged hides it from `git diff HEAD` and `git status`.
+    await git(["-C", r, "update-index", "--assume-unchanged", "pay/changed.go"]);
+    assert.match(await why(pathTrust("pay/changed.go", "file", p)), /a changed file, not at a commit/);
+    assert.match(await why(pathTrust("pay", "tree", p)), /untracked, ignored or changed/);
+    await git(["-C", r, "update-index", "--no-assume-unchanged", "pay/changed.go"]);
+    await git(["-C", r, "update-index", "--skip-worktree", "pay/changed.go"]);
+    assert.match(await why(pathTrust("pay/changed.go", "file", p)), /a changed file, not at a commit/);
+    assert.match(await why(pathTrust("pay", "tree", p)), /untracked, ignored or changed/);
+  });
+
   it("a trusted folder trusts all of it, but a link out of it is judged where it leads", async () => {
     const notes = tmp("fushi-taint-notes-");
     const away = tmp("fushi-taint-away-");
