@@ -123,6 +123,7 @@ const ASCII_KEYS = new Set([
   "skillsDir",
   "command",
   "follow",
+  "cleanCommands",
 ]);
 const PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
 
@@ -235,7 +236,9 @@ export const REPOS_CHANGEABLE: readonly Changeable[] = [
     "skillsDir",
     "services",
   ].map((k) => at(`repos.*.${k}`)),
-  ...["follow", "writable", "readable", "hosts", "knowledge", "setup"].map((k) => at(`repos.*.${k}`, "list")),
+  ...["follow", "writable", "readable", "hosts", "knowledge", "setup", "cleanCommands"].map((k) =>
+    at(`repos.*.${k}`, "list"),
+  ),
 ];
 
 const CHANGEABLE: Record<ConfigTarget, readonly Changeable[]> = {
@@ -1319,6 +1322,16 @@ export function reposWidens(a: RepoRegistry, b: RepoRegistry, defaultPrefix: str
       out.push(`\`${r.id}\`'s coding sessions may write \`${w}\`.`);
     for (const w of added(was?.readable, r.readable))
       out.push(`\`${r.id}\`'s coding sessions may read \`${w}\`.`);
+    // Owner decision 2026-12-20: said plainly, whatever else the change does; all of them when the repo
+    // turns to coding with a list it had already.
+    const clean =
+      r.allow === "code" && was?.allow !== "code"
+        ? (r.cleanCommands ?? [])
+        : added(was?.cleanCommands, r.cleanCommands);
+    if (clean.length > 0)
+      out.push(
+        `The output of these commands won't mark \`${r.id}\`'s coding sessions: ${clean.map((c) => `\`${c}\``).join(", ")}. What the repo's own code and its dependencies print when they run counts as clean, so a session that runs only these keeps its pushes card-free.${r.readsHome ? " (Not while `readsHome` is on: those sessions read your home.)" : ""}`,
+      );
     for (const s of r.setup ?? []) {
       const prior = was?.setup?.find((x) => x.name === s.name);
       if (prior && isDeepStrictEqual(prior, s)) continue;

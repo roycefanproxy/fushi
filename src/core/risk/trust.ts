@@ -19,6 +19,7 @@ import { SAFE } from "../process/git-safe.ts";
 import { program } from "../process/programs.ts";
 import { spawnProcess } from "../process/spawn.ts";
 import { inside } from "../util/paths.ts";
+import { cleanBashCall, cleanCommandPaths } from "./clean-commands.ts";
 import { parseShell, type SimpleCommand, type Word } from "./shell.ts";
 
 /** Runs git in `cwd` with `args`: its exit code and stdout. */
@@ -41,6 +42,12 @@ export interface TrustedPlaces {
   gitDirs: readonly string[];
   /** Files the session wrote while it was clean, by real path, with their size and mtime then. */
   wrote?: ReadonlyMap<string, FileStamp>;
+  /**
+   * A coding session's clean commands (owner decision 2026-12-20, repos.yaml `cleanCommands`) and its own
+   * tree: a Bash call that is exactly one of them, run in the tree, keeps the session clean
+   * (./clean-commands.ts). Other sessions have none.
+   */
+  clean?: { commands: readonly string[]; tree: string };
   git?: GitRun;
 }
 
@@ -238,6 +245,12 @@ interface Known {
   refuse?: RegExp;
 }
 
+/** The known-local programs' names, and git's known-local reads (a clean command is never one of them). */
+export const knownLocal = (): { programs: string[]; gitReads: string[] } => ({
+  programs: [...Object.keys(KNOWN), "set"],
+  gitReads: [...GIT_READS],
+});
+
 const KNOWN: Readonly<Record<string, Known>> = {
   echo: { reads: "none" },
   printf: { reads: "none" },
@@ -354,6 +367,16 @@ export async function bashTrust(input: unknown, places: TrustedPlaces): Promise<
   const command =
     typeof input === "object" && input !== null ? (input as { command?: unknown }).command : undefined;
   if (typeof command !== "string" || command.trim() === "") return untrusted("a Bash call with no command");
+  // Owner decision 2026-12-20: a repo's own build and test commands, declared by the owner, run as declared
+  // in the session's own tree. Their output is the repo's code and its dependencies at work.
+  if (places.clean && places.clean.commands.length > 0) {
+    const c = cleanBashCall(input, places.clean.commands);
+    if (c.clean) {
+      const where = cleanPlace(places.cwd, places.clean.tree) ?? cleanPaths(command, places);
+      return where === undefined ? TRUSTED : untrusted(`output of \`${c.pattern}\`, run ${where}`);
+    }
+    if (c.why !== undefined) return untrusted(c.why);
+  }
   const vars: Record<string, string> = {
     HOME: places.home,
     ...(places.tmpdir ? { TMPDIR: places.tmpdir } : {}),
@@ -367,6 +390,42 @@ export async function bashTrust(input: unknown, places: TrustedPlaces): Promise<
     cwd = r.cwd;
   }
   return TRUSTED;
+}
+
+/**
+ * Why a clean command's working folder isn't the session's own tree's root, or undefined, by real path: a
+ * subfolder could hold its own `Makefile`, `package.json` or `./scripts/…` in place of the repo's.
+ */
+function cleanPlace(cwd: string, tree: string): string | undefined {
+  const real = realOf(cwd);
+  const root = realOf(tree);
+  if (real === undefined || root === undefined) return "where FUSHI can't place it";
+  if (real === root) return undefined;
+  return inside(real, root)
+    ? "in a subfolder of the worktree, not its root"
+    : "outside the session's worktree";
+}
+
+/**
+ * Why a clean command's arguments lead somewhere other than the repo's own files, or undefined: every part
+ * of a word that names something on disk (./clean-commands.ts `cleanCommandPaths`), by real path, must be in
+ * the tree and in no vendored or dependency folder or `.git`; a link in the tree can point anywhere.
+ */
+function cleanPaths(command: string, places: TrustedPlaces): string | undefined {
+  const root = realOf(places.clean?.tree ?? "");
+  if (root === undefined) return "where FUSHI can't place it";
+  for (const p of cleanCommandPaths(command)) {
+    const real = realOf(resolve(places.cwd, p));
+    if (real === undefined) continue;
+    if (!inside(real, root)) return "with an argument that leads outside the worktree (a link)";
+    if (
+      relative(root, real)
+        .split(sep)
+        .some((x) => VENDORED.has(x) || x === ".venv")
+    )
+      return "with an argument that leads into a dependency, vendored or `.git` folder";
+  }
+  return undefined;
 }
 
 type CommandTrust = { ok: true; cwd: string } | { ok: false; trust: ReadTrust };

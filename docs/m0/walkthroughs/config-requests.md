@@ -17,7 +17,7 @@ Until now a change to `config.yaml` or `repos.yaml` (a credentialed host, a repo
 | File | May change |
 |---|---|
 | config.yaml | `packs`; `skills.sources.<id>` (an entry, and its `git`, `ref`, `paths`), `skills.checkEveryHours`; `logins`; `backfill.*`; `alerts.pollSeconds`; `sessions.internalHosts`, `publicDocHosts`, `docHosts`, `hostKinds.private`, `hostKinds.multiTenant`, `hostKinds.credentialed`; the session limits (`maxRunningTurns`, `maxCodingTurns`, `maxCodingSessions`, `maxWarmProcesses`, `warmMinutes`, `backgroundLimitMinutes`, `styleEntryMaxChars`, `followUps`, `followUpCap`, `bashTimeoutSeconds`); `coding.*`; `routing.*`; `topics.*`; `voice.*`; `replies.minGapMs`, `progressAfterMs`, `resendWithinMinutes`; `evals.record`; `company.domains`; `research.enabled`; `logs.maxMiB`, `logs.keep` |
-| repos.yaml | `fetch.everyMinutes`; a repo entry (add or remove); a repo's `name`, `purpose`, `groupRead`, `remote`, `checkout`, `commitAs`, `gitDir`, `defaultBranch`, `branchPrefix`, `allow`, `worktreeName`, `skillsDir`, `services`, and its lists `follow`, `writable`, `readable`, `hosts`, `knowledge`, `setup` |
+| repos.yaml | `fetch.everyMinutes`; a repo entry (add or remove); a repo's `name`, `purpose`, `groupRead`, `remote`, `checkout`, `commitAs`, `gitDir`, `defaultBranch`, `branchPrefix`, `allow`, `worktreeName`, `skillsDir`, `services`, and its lists `follow`, `writable`, `readable`, `hosts`, `knowledge`, `setup`, `cleanCommands` (owner decision 2026-12-20, [coding walkthrough §2.12](coding.md#212-clean-commands-the-repos-own-build-and-test-output-owner-decision-2026-12-20)) |
 
 Never through FUSHI, and why:
 
@@ -69,7 +69,7 @@ A new repo entry is owner-only (`groupRead: false`) unless the request says othe
 
 What a change widens is said in words, one line each:
 - config.yaml: a pack loaded, a skill source fetched, a host sessions may reach or read, a host no longer denied, web research turned on (`research.enabled`, or the first `company.domains` entry that makes it ready), eval recording back on;
-- repos.yaml: a repo registered, turned to coding, given a remote, a checkout or a `gitDir`, a new default branch, branch prefix or skills folder, readable by groups, a group-safe knowledge file, hosts, writable or readable folders, setup steps that run outside the sandbox (their whole argv, JSON-quoted), a commit identity.
+- repos.yaml: a repo registered, turned to coding, given a remote, a checkout or a `gitDir`, a new default branch, branch prefix or skills folder, readable by groups, a group-safe knowledge file, hosts, writable or readable folders, setup steps that run outside the sandbox (their whole argv, JSON-quoted), a commit identity, clean commands ("The output of these commands won't mark `<repo>`'s coding sessions: …").
 
 The change itself follows in a code block by key path (`+` added, `-` removed, `~` changed): a new or removed map key by key, a list of maps item by item, so no value is ever cut; a single line over 400 characters refuses the request instead. For repos.yaml the loader's own notes follow too (coding stays off until the clone is ready, and why). A card is shown whole or not at all: the approval desk keeps 8,000 characters of a card, and the plan refuses anything near that (§2.2, 9).
 

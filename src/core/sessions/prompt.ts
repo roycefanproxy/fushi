@@ -195,6 +195,25 @@ export interface SystemPromptParts {
    * owner rules say what a mark then changes (`OWNER_RULES_KEPT`). Ignored for the other rule sets.
    */
   keepWhenMarked?: boolean;
+  /**
+   * A coding session's repo's clean commands (owner decision 2026-12-20, repos.yaml `cleanCommands`): listed
+   * after its rules (`cleanCommandsBlock`). Only for the coding rule set.
+   */
+  cleanCommands?: readonly string[];
+}
+
+/**
+ * A coding session's repo's clean commands (owner decision 2026-12-20): the owner's patterns, which
+ * repos.yaml's schema checked (plain words, no backtick), and how to run one so its output stays clean
+ * (src/core/risk/clean-commands.ts).
+ */
+export function cleanCommandsBlock(commands: readonly string[]): string {
+  if (commands.length === 0) return "";
+  return [
+    "The repo's clean commands (the owner declared them): the output of one of these, run exactly as listed, doesn't mark this session as having read outside content.",
+    ...commands.map((c) => `- \`${c}\``),
+    "Run each as a Bash call of its own, in the foreground, from your worktree's root (`cd` back there first, as a call of its own), with nothing around it: no `cd … &&`, `;`, `&&`, pipe, redirect, quote, `$` or `NAME=value` prefix. A trailing ` *` takes further arguments, each a plain word (letters, digits and `_ . , : = @ + / -`) naming only the repo's own files: no absolute path, `~`, `..`, URL, `name@version`, `@file`, `NAME=value` word, dependency or `.git` folder, or option that runs other code (`-exec`, `-e`). Any other command's output marks the session, and then each push_branch, draft_mr and update_mr waits for the owner's card.",
+  ].join("\n");
 }
 
 /** The repo's own instructions, framed: they guide the work and never widen what the session may do. */
@@ -227,13 +246,14 @@ export function systemPrompt(
   const rules =
     def.prompt.rules === "owner" && parts.keepWhenMarked ? OWNER_RULES_KEPT : RULES[def.prompt.rules];
   const base = def.prompt.base;
+  const clean = def.prompt.rules === "coding" ? cleanCommandsBlock(parts.cleanCommands ?? []) : "";
   if (base !== "runtime") {
     // fushid's own text for `custom`, and for a base this doesn't know.
     const seed = def.instructions === "voiceSeed" ? parts.voiceSeed : "";
-    const prompt = [core, seed, rules, style].filter((p) => p !== "");
+    const prompt = [core, seed, rules, clean, style].filter((p) => p !== "");
     return { type: "custom", prompt, snapshot: true };
   }
-  const extra = [rules, style].filter((p) => p !== "").join("\n\n");
+  const extra = [rules, clean, style].filter((p) => p !== "").join("\n\n");
   const repo =
     def.instructions === "repo" && parts.repoInstructions
       ? repoInstructionsBlock(parts.repoInstructions)

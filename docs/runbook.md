@@ -337,6 +337,8 @@ sessions:
 
 A session that read outside content gets a host card with only **Deny**, never an allow. If you need that host, add it to `sessions.internalHosts` at the terminal (or `sessions.companyHosts`, its old name, while your file still uses that). Hosts you allowed for one session stop applying once that session reads outside content.
 
+**A repo's own build and test commands** (`cleanCommands` in `repos.yaml`, per repo): their output doesn't mark the repo's coding sessions, so their pushes stay card-free while they run only these. Write each as you'd run it, a literal (`pnpm typecheck`) or a prefix and ` *` for further arguments (`go test *`, `node --test *`, `python3 -m pytest *`); a session's call counts only exactly like that, from its tree's root. A repo with `readsHome` gets none. A shell, a network tool, `npx` and its kin, an interpreter with no script, a subcommand that fetches or runs anything, or a known-local command is refused when the file loads, with the reason. **Rollback:** a release older than the one that added it refuses a `repos.yaml` with `cleanCommands`. Remove it before you deploy an older release (its prepare check refuses until you do), and don't add it by hand while an upgrade is on trial.
+
 **A coding toolchain installed in your home** (`~/.nvm`, `~/go/pkg/mod`): list its folder under the repo's `readable:` in `repos.yaml`. If a toolchain can't work that way at all, set `readsHome: true` on the repo: its coding sessions then read your home as before, and every push and MR of theirs asks first. `readOwnerMemory` is retired: coding sessions no longer read your own Claude Code memory, and the start log says so if it is still set.
 
 ## Web research (`research`, `/fushi research`)

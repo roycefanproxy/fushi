@@ -628,6 +628,8 @@ export async function world(o: WorldOptions = {}) {
     paths,
     persona,
     repos: () => repos.current(),
+    // As fushid wires it (owner decision 2026-12-20: clean commands apply only while repos.yaml parses).
+    reposInvalid: () => repos.invalid(),
     secrets: () => new Map(),
     manifest: () => tools,
     chat,
