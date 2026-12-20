@@ -28,6 +28,7 @@ import type { SessionReads } from "../replychecks/reads.ts";
 import { CLEAN } from "../risk/outside.ts";
 import type { TrustedPlaces } from "../risk/trust.ts";
 import type { StickerUpdateInput } from "../stickers/update.ts";
+import type { PushReviewPart } from "../workspace/starter.ts";
 import { FETCH_ERROR_SHOWN, type WorkspaceScope } from "../workspace/workspace.ts";
 import { expandPaths, type FileScope } from "./fspaths.ts";
 import { groupPostHold, postsOnCardFor } from "./group-post.ts";
@@ -118,6 +119,7 @@ import {
   publishNeedsCard,
   publishTool,
   pushHold,
+  REVIEW_CLEAN_LINE,
   type ReviewShown,
   takeApproved,
   updateMrHold,
@@ -1213,14 +1215,27 @@ async function publishHold(
     case "push_branch": {
       if (!o.coding?.pushCard || coding?.layout !== "clone")
         return { refused: "fushid can't push this session's branch" };
-      return pushHold(
-        await o.coding.pushCard(row.sessionId, {
+      const pushCard = o.coding.pushCard;
+      const plan = (part?: PushReviewPart) =>
+        pushCard(row.sessionId, {
           widen: input.widen,
           why: input.why,
           card: readsHome,
           ...(marked !== undefined ? { marked } : {}),
-        }),
-      );
+          ...(part ? { review: part } : {}),
+        });
+      const first = await plan();
+      if (!first.ok) return pushHold(first);
+      // Clean writers step 5 (independent review): while the PR is open, a push changes what it shows, so it
+      // is reviewed as a PR step is; its review joins the push's card, never a second one.
+      const r = o.coding.pushReview ? await o.coding.pushReview(row.sessionId, { again: true }) : undefined;
+      if (r === undefined) return pushHold(first);
+      if (!r.ok) return { refused: r.text };
+      if (!first.card && r.decision !== "blocking") return undefined;
+      const second = await plan({ part: r.card ?? REVIEW_CLEAN_LINE, blocking: r.decision === "blocking" });
+      if (second.ok && second.card && second.tip !== r.tip)
+        return { refused: "The branch moved while FUSHI's reviewer read it: call push_branch again." };
+      return pushHold(second, r);
     }
   }
 }

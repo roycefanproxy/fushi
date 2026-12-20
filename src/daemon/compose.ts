@@ -2508,6 +2508,7 @@ function sessionsAndRouting(
       pushCard: (sessionId, o) => coding.pushCard(sessionId, o),
       mrCard: (sessionId) => coding.mrCard(sessionId),
       mrReview: (sessionId, tool, o) => coding.mrReview(sessionId, tool, o),
+      pushReview: (sessionId, o) => coding.pushReview(sessionId, o),
       draftCheck: (sessionId, a) => coding.draftCheck(sessionId, a),
       updateCheck: (sessionId, a) => coding.updateCheck(sessionId, a),
       requestSetup: (sessionId) => coding.requestSetup(sessionId),

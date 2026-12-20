@@ -19,7 +19,7 @@
 // publishes nothing.
 import { actionHash } from "../approvals/hash.ts";
 import { APPROVAL_DETAIL_MAX } from "../approvals/store.ts";
-import { DISCARDED_TEXT } from "../workspace/review.ts";
+import { DISCARDED_PUSH_TEXT, DISCARDED_TEXT } from "../workspace/review.ts";
 import type { MrReview, PushPlan } from "../workspace/starter.ts";
 import { PUBLISH_REASON, type PublishHold } from "./guard.ts";
 import { mcpName } from "./profiles.ts";
@@ -93,26 +93,27 @@ export interface MrContext {
 export type ReviewShown = Extract<MrReview, { ok: true }>;
 
 /** A blocked PR step's reason on its card (clean writers step 5): why it blocks, and what each button does. */
-export function reviewReason(r: ReviewShown, tool: "draft_mr" | "update_mr"): string {
+export function reviewReason(r: ReviewShown, tool: "draft_mr" | "update_mr" | "push_branch"): string {
   const why =
     r.failed !== undefined
       ? "it couldn't review this change"
       : r.marked !== undefined
         ? "this session read outside content"
         : "a finding is in a sensitive file";
-  const open = tool === "draft_mr" ? "Open anyway opens the PR" : "Change anyway changes the PR";
-  return `FUSHI's independent reviewer blocks this PR step: ${why}. ${open}, with the findings as review notes in its description; ${r.sendBack !== undefined ? "Send back gives the session the findings to fix, and it tries again; " : `Send back isn't offered: the session was sent back ${r.sendBacksLeft === 0 ? "as often as it may be" : "already"}; `}Discard drops this PR step.`;
+  const open =
+    tool === "draft_mr"
+      ? "Open anyway opens the PR, with the findings as review notes in its description"
+      : tool === "update_mr"
+        ? "Change anyway changes the PR, with the findings as review notes in its description"
+        : "Push anyway pushes it to the open PR";
+  return `FUSHI's independent reviewer blocks this ${tool === "push_branch" ? "push to the open PR" : "PR step"}: ${why}. ${open}; ${r.sendBack !== undefined ? "Send back gives the session the findings to fix, and it tries again; " : `Send back isn't offered: the session was sent back ${r.sendBacksLeft === 0 ? "as often as it may be" : "already"}; `}Discard drops this PR step.`;
 }
 
 /** A PR card's review lines (clean writers step 5): its findings first, or, last, that there are none. */
 function reviewLines(r: ReviewShown | undefined, where: "first" | "last"): string[] {
   if (!r) return [];
   if (r.card !== undefined) return where === "first" ? [r.card] : [];
-  return where === "last"
-    ? [
-        "**FUSHI's independent reviewer**, a fresh session that read only the brief and this diff, found nothing the brief doesn't explain.",
-      ]
-    : [];
+  return where === "last" ? [REVIEW_CLEAN_LINE] : [];
 }
 
 /** A card's first reason for a marked coding session (clean writers step 4); `source`: what marked it. */
@@ -173,6 +174,7 @@ export function draftMrHold(
         ].join("\n\n"),
         run: blocked ? "Open anyway" : "Open",
         ...(blocked ? { review: { sendBack: review.sendBack !== undefined } } : {}),
+        ...(review ? { verdict: review.verdict } : {}),
       },
       reasons: [
         ...(blocked ? [reviewReason(review, "draft_mr")] : []),
@@ -186,9 +188,16 @@ export function draftMrHold(
 }
 
 /** What a blocked step's session reads on Send back and on Discard. */
-function reviewAnswers(r: ReviewShown): { sendBack?: string; denied: string } {
-  return { ...(r.sendBack !== undefined ? { sendBack: r.sendBack } : {}), denied: DISCARDED_TEXT };
+function reviewAnswers(r: ReviewShown, push = false): { sendBack?: string; denied: string } {
+  return {
+    ...(r.sendBack !== undefined ? { sendBack: r.sendBack } : {}),
+    denied: push ? DISCARDED_PUSH_TEXT : DISCARDED_TEXT,
+  };
 }
+
+/** The clean review's line on a card that is there for another reason (the mark, a sensitive file). */
+export const REVIEW_CLEAN_LINE =
+  "**FUSHI's independent reviewer**, a fresh session that read only the brief and this diff, found nothing the brief doesn't explain.";
 
 /** A blocked step's summary tail: what the reviewer found. */
 function findingCount(r: ReviewShown): string {
@@ -252,6 +261,7 @@ export function updateMrHold(
         ].join("\n\n"),
         run: blocked ? "Change anyway" : "Change",
         ...(blocked ? { review: { sendBack: review.sendBack !== undefined } } : {}),
+        ...(review ? { verdict: review.verdict } : {}),
       },
       reasons: [
         ...(blocked ? [reviewReason(review, "update_mr")] : []),
@@ -270,16 +280,27 @@ export function updateMrHold(
  * `push_branch`'s card from the starter's review of the branch (its pinned commit, what it carries, and what
  * it asks), none when the push needs none, or why it is refused.
  */
-export function pushHold(p: PushPlan): PublishHold | undefined {
+export function pushHold(p: PushPlan, review?: ReviewShown): PublishHold | undefined {
   if (!p.ok) return { refused: p.text };
   if (!p.card) return undefined;
+  // Clean writers step 5: a push to an open PR carries its review (its part is in the plan's detail already).
+  const blocked = review?.decision === "blocking";
   return {
     input: { tip: p.tip, ...(p.widen.length > 0 ? { widen: p.widen, why: p.why } : {}) },
-    shown: { title: p.title, summary: p.summary, detail: p.detail, run: "Push" },
+    shown: {
+      title: p.title,
+      summary: `${p.summary}${blocked ? ` (${findingCount(review)})` : ""}`,
+      detail: p.detail,
+      run: blocked ? "Push anyway" : "Push",
+      ...(blocked ? { review: { sendBack: review.sendBack !== undefined } } : {}),
+      ...(review ? { verdict: review.verdict } : {}),
+    },
     reasons: [
+      ...(blocked ? [reviewReason(review, "push_branch")] : []),
       `Only the commit shown (${p.tip.slice(0, 7)}) is pushed: if the branch moves first, the session asks again.`,
       ...p.reasons,
     ],
+    ...(blocked ? { answers: reviewAnswers(review, true) } : {}),
     // The `readsHome` reason, and the mark's, lead only a card that is there for them: one card for all.
     lead: publishLead({ readsHome: p.readsHome, marked: p.marked }),
   };

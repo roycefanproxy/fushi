@@ -17,12 +17,16 @@ import { describe, it } from "node:test";
 import type { Approval } from "../protocol/v1.ts";
 import { DISCARD_REASON, SEND_BACK_REASON, type ToolCallAction } from "../src/core/approvals/store.ts";
 import {
+  DISCARDED_PUSH_TEXT,
   DISCARDED_TEXT,
+  type Finding,
   finalDescription,
+  findingLines,
   MAX_SEND_BACKS,
   MrReviewer,
   provenanceLine,
   type ReviewDiff,
+  reviewCardPart,
 } from "../src/core/workspace/review.ts";
 import { WRITER_PROFILES } from "../src/core/writers/profiles.ts";
 import { waitUntil } from "./support/clock.ts";
@@ -175,7 +179,10 @@ describe("clean writers step 5: a failed or malformed review is never clean", { 
       }
     };
     const p = await published(w.approvals, q, "draft_mr", { title: "fix", description: "d" }, "deny");
-    assert.match(said[0] ?? "", /line: 40 isn't a line the diff shows for "pay\/retry\.go"/);
+    assert.match(
+      said[0] ?? "",
+      /line: 40 isn't a new or unchanged \(\+ or space\) line the diff shows for "pay\/retry\.go"/,
+    );
     assert.equal(said.length, 1 + WRITER_PROFILES.reviewer.limits.checks);
     assert.ok(p.approval);
     assert.match(p.approval.action.detail, /didn't submit findings that pass FUSHI's checks/);
@@ -496,5 +503,223 @@ describe("clean writers step 5: the provenance line and the verdict cache", { co
     const v = await q.tool("update_mr", { title: "fix: retry once, logged" });
     assert.equal(v.isError, false, v.text);
     assert.equal(w.reviewerModel.prompts.length, 2);
+  });
+});
+
+describe("clean writers step 5: what the independent review of this step found", {
+  concurrency: true,
+}, () => {
+  it("a branch that merged newer default-branch commits is refused: its PR would show a diff no one reviewed", async () => {
+    const { w, q, row } = await ready();
+    // Upstream, a check is added after the session's base; FUSHI's clone fetches it.
+    write(w.mono, "pay/check.go", "package pay\n// the check\n");
+    await git(["-C", w.mono, "add", "-A"]);
+    await git(["-C", w.mono, "commit", "-qm", "add a check"]);
+    await git(["-C", w.mono, "push", "-q", "origin", "master"]);
+    const m = await git(["-C", w.mono, "rev-parse", "HEAD"]);
+    await w.clones.fetch("mono", "coding");
+    // The session merges it, then removes the check: base → tip shows nothing of it; the PR would show it gone.
+    await git(["-C", row.path, "merge", "-q", "--no-edit", m]);
+    await git(["-C", row.path, "rm", "-q", "pay/check.go"]);
+    await git(["-C", row.path, "commit", "-qm", "tidy"]);
+    const push = await q.tool("push_branch", {});
+    assert.equal(push.isError, true);
+    assert.match(push.text, /merged commits of the default branch newer than its base/);
+    const pr = await q.tool("draft_mr", { title: "fix", description: "d" });
+    assert.equal(pr.isError, true);
+    assert.match(pr.text, /merged commits of the default branch newer than its base/);
+    assert.deepEqual(opens(w), []);
+    assert.equal(w.reviewerModel.prompts.length, 0);
+  });
+
+  it("a stray byte that isn't UTF-8 hides no file: shown as text, and a finding of fushid's own; any path can be cited", async () => {
+    const { w, q, row, briefId } = await ready();
+    writeFileSync(
+      join(row.path, "pay/retry.go"),
+      Buffer.concat([Buffer.from("package pay\n// retry once \n"), Buffer.from([0xff]), Buffer.from("\n")]),
+    );
+    write(row.path, "pay/a\u200b.go", "package pay\n");
+    const tip = await commitPush(row.path, row.branch, "a byte and a name");
+    w.answers.change_open_draft = answer({ url: URL1, id: 41, draft: true, sha: tip });
+    w.reviewerModel.script = finds({
+      file: "pay/a\\u{200B}.go",
+      line: 1,
+      category: "unexplained",
+      note: "A file the brief doesn't name.",
+    });
+    const p = await call(w, q, "draft_mr", { title: "fix", description: "d" });
+    assert.equal(p.ran?.isError, false, p.ran?.text ?? "");
+    const prompt = w.reviewerModel.prompts[0] as string;
+    assert.match(prompt, /=== pay\/retry\.go: changed ===\n\(not clean UTF-8 text/);
+    assert.match(prompt, /\+\s+3 \| \\xff/);
+    const sent = opens(w)[0]?.description as string;
+    assert.match(sent, /- `pay\/a\\u\{200B\}\.go:1`: a change the brief doesn't explain/);
+    assert.match(sent, /- `pay\/retry\.go`: a change the brief doesn't explain/, "fushid's own finding");
+    assert.ok(sent.endsWith(provenanceLine(briefId, false)));
+  });
+
+  it("the code host's commit is fushid's own last push: a lagging clone can't pass an older commit as what the PR shows", async () => {
+    const { w, q, row } = await ready();
+    const a = await git(["-C", row.path, "rev-parse", "HEAD"]);
+    assert.equal((await q.tool("push_branch", {})).isError, false);
+    write(row.path, "pay/retry.go", "package pay\n// retry once\n// and log it\n");
+    const b = await commitPush(row.path, row.branch, "log it").then(async () => {
+      await git(["-C", row.path, "reset", "-q", "--soft", "HEAD~1"]);
+      await git(["-C", row.path, "commit", "-qm", "log it"]);
+      return git(["-C", row.path, "rev-parse", "HEAD"]);
+    });
+    assert.equal((await q.tool("push_branch", {})).isError, false, "fushid pushes b");
+    // The clone lags behind, its fetches paused; the tree goes back to a.
+    const clone = w.clones.path("mono") as string;
+    await git([`--git-dir=${clone}`, "update-ref", `refs/remotes/origin/${row.branch}`, a]);
+    w.free.bytes = 0;
+    await git(["-C", row.path, "reset", "-q", "--hard", a]);
+    const r = await q.tool("draft_mr", { title: "fix", description: "d" });
+    assert.equal(r.isError, true);
+    assert.match(
+      r.text,
+      new RegExp(
+        `on the code host is at ${b.slice(0, 7)}, not at your branch's last commit ${a.slice(0, 7)}`,
+      ),
+    );
+    assert.deepEqual(opens(w), []);
+  });
+
+  it("a push to the open PR is reviewed as a PR step: advisory goes on with a DM; blocking joins the push's card; Discard sticks", async () => {
+    const { w, q, row } = await ready();
+    assert.equal((await call(w, q, "draft_mr", { title: "fix", description: "d" })).ran?.isError, false);
+    // Advisory: no card, pushed, the owner's DM has it.
+    write(row.path, "pay/retry.go", "package pay\n// retry once\n// and a flag\n");
+    await git(["-C", row.path, "commit", "-qam", "a flag"]);
+    w.reviewerModel.script = finds({ ...UNEXPLAINED, line: 3 });
+    const adv = await call(w, q, "push_branch", {});
+    assert.equal(adv.approval, undefined);
+    assert.equal(adv.ran?.isError, false, adv.ran?.text ?? "");
+    assert.equal(w.reviewerModel.prompts.length, 2);
+    assert.ok(
+      w.owner
+        .texts()
+        .some((t) => t.startsWith("FUSHI's independent reviewer found 1 thing") && t.includes(URL1)),
+    );
+    // Blocking (a sensitive file): one card, the step 3 card with the review's part and three buttons.
+    write(row.path, "pay/go.mod", "module example.test/pay\n");
+    await git(["-C", row.path, "add", "-A"]);
+    await git(["-C", row.path, "commit", "-qm", "a module"]);
+    const tip = await git(["-C", row.path, "rev-parse", "HEAD"]);
+    w.reviewerModel.script = finds({
+      file: "pay/go.mod",
+      line: 1,
+      category: "dependency",
+      note: "A new module.",
+    });
+    const before = w.approvals.list({}, undefined, 100).length;
+    const held = q.pre("mcp__fushi__push_branch", {}, "p1");
+    await waitUntil(() => pending(w).length === 1);
+    assert.equal(w.approvals.list({}, undefined, 100).length, before + 1, "one card for the push");
+    const [card] = pending(w) as [Approval];
+    assert.match(card.action.detail, /^\*\*FUSHI's independent reviewer\*\*, a fresh session/);
+    assert.match(
+      card.action.detail,
+      /`pay\/go\.mod`: new, sensitive as dependency manifests/,
+      "step 3's full diff",
+    );
+    assert.deepEqual(shownOf(w, card.approvalId)?.review, { sendBack: true });
+    assert.equal(shownOf(w, card.approvalId)?.run, "Push anyway");
+    w.approvals.denyWith(card.approvalId, card.actionHash, DISCARD_REASON, "owner");
+    assert.equal((await held).permissionDecisionReason, DISCARDED_PUSH_TEXT);
+    assert.doesNotMatch(
+      await git(["--git-dir", w.origin, "rev-parse", `refs/heads/${row.branch}`]),
+      new RegExp(tip),
+    );
+    // Discarded at this commit: asked again, no card, refused.
+    const again = await published(w.approvals, q, "push_branch", {});
+    assert.equal(again.approval, undefined);
+    assert.match(
+      again.decision.permissionDecisionReason ?? "",
+      /The owner discarded a PR step of .* at [0-9a-f]{7}/,
+    );
+  });
+
+  it("an approval holds for the verdict its card showed: a review run again since isn't it", async () => {
+    const { w, q } = await ready({ outside: true });
+    w.reviewerModel.script = async () => {};
+    const h1 = q.pre("mcp__fushi__draft_mr", { title: "fix", description: "d" }, "v1");
+    await waitUntil(() => pending(w).length === 1);
+    const [c1] = pending(w) as [Approval];
+    // The step is asked again: the failed review runs again, and finds something.
+    w.reviewerModel.script = finds(UNEXPLAINED);
+    const h2 = q.pre("mcp__fushi__draft_mr", { title: "fix", description: "d" }, "v2");
+    await waitUntil(() => pending(w).length === 2);
+    w.approvals.decide(c1.approvalId, c1.actionHash, "approve", "chat", "owner");
+    const d1 = await h1;
+    assert.equal(d1.permissionDecision, "allow");
+    const r = await q.tool("draft_mr", d1.updatedInput as Record<string, unknown>);
+    assert.equal(r.isError, true);
+    assert.match(r.text, /runs only from the owner's card/);
+    assert.deepEqual(opens(w), []);
+    const [c2] = pending(w) as [Approval];
+    w.approvals.decide(c2.approvalId, c2.actionHash, "deny", "chat", "owner");
+    await h2;
+  });
+
+  it("units: a removed line is cited on its side; descriptions can't hide fushid's lines; a long list never dead-ends the card", async () => {
+    const diff: ReviewDiff = {
+      files: [
+        {
+          path: "t.go",
+          status: "M",
+          lines: [
+            { op: "-", n: 5, text: "assert(x)" },
+            { op: "+", n: 5, text: "// nothing" },
+          ],
+        },
+      ],
+      text: "=== t.go: changed ===\n-     5 | assert(x)\n+     5 | // nothing",
+    };
+    const req = {
+      sessionId: "s1",
+      worktreeId: "w1",
+      repoId: "mono",
+      briefId: "b1",
+      brief: brief({ paths: ["t.go"] }),
+      base: "a".repeat(40),
+      tip: "b".repeat(40),
+      diff,
+    };
+    const out = await new MrReviewer({
+      model: new FakeWriter(
+        finds({ file: "t.go", line: 5, removed: true, category: "test", note: "drops it" }),
+      ),
+    }).review(req);
+    assert.deepEqual(out.findings[0], {
+      file: "t.go",
+      line: 5,
+      removed: true,
+      category: "test",
+      note: "drops it",
+    });
+    assert.deepEqual(findingLines(out.findings[0] as Finding, diff, 0, 1), ["-     5 | assert(x)"]);
+    // A description that leaves a comment or a fence open, or forges the line with a no-break space.
+    const d = finalDescription(
+      "Fix.\n<!-- hidden\n```\nOpened\u00a0by a FUSHI coding session from brief #b1.",
+      {
+        briefId: "b9",
+        marked: true,
+      },
+    );
+    assert.equal(
+      d,
+      "Fix.\n<!-- hidden\n```\n-->\n```\n\nOpened by a FUSHI coding session from brief #b9, drafted after outside content.",
+    );
+    // Forty findings on a card with no reviews folder: the card lists what fits and says how many more.
+    const many: Finding[] = Array.from({ length: 40 }, (_, i) => ({
+      file: `src/some/long/folder/name/file-${i}.go`,
+      line: i + 1,
+      category: "unexplained",
+      note: "x",
+    }));
+    const part = reviewCardPart(many, undefined, { budget: 2_800, reviewsDir: undefined, fileName: "f" });
+    assert.ok(part.text.length <= 2_800);
+    assert.match(part.text, /… and \d+ more findings\./);
   });
 });

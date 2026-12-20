@@ -44,7 +44,7 @@ import type { AgentRuntime, RuntimeSession, TurnContent, TurnInput } from "../ru
 import type { Secrets } from "../secrets/file.ts";
 import type { StickerUpdates } from "../stickers/update.ts";
 import type { TopicLinker } from "../topics/linker.ts";
-import type { MrReview, PushPlan } from "../workspace/starter.ts";
+import type { MrReview, PushPlan, PushReviewPart } from "../workspace/starter.ts";
 import type { Workspace } from "../workspace/workspace.ts";
 import type { GroupEntry } from "./groups.ts";
 import type { Guard } from "./guard.ts";
@@ -895,7 +895,7 @@ export interface CodingHooks {
    */
   pushCard?(
     sessionId: string,
-    o: { widen?: unknown; why?: unknown; card?: boolean; marked?: string },
+    o: { widen?: unknown; why?: unknown; card?: boolean; marked?: string; review?: PushReviewPart },
   ): Promise<PushPlan>;
   /**
    * An MR card's view of the branch (clean writers step 4): the commit it pins, and lines naming the branch,
@@ -912,6 +912,11 @@ export interface CodingHooks {
    * `draft_mr` and `update_mr` is refused before a card (the starter refuses one its reviewer didn't review).
    */
   mrReview?(sessionId: string, tool: "draft_mr" | "update_mr", o?: { again?: boolean }): Promise<MrReview>;
+  /**
+   * A push's review while the session's PR is open (clean writers step 5): as `mrReview`, of the commit the push
+   * sends; undefined when no PR is open. Optional: without it a push to an open PR is refused by the starter.
+   */
+  pushReview?(sessionId: string, o?: { again?: boolean; tip?: string }): Promise<MrReview | undefined>;
   /**
    * Before `draft_mr`'s card (safeguards §2.3): what the call says when it would open no MR, so no card is
    * made; undefined when it would. Optional: without it every call gets its card.

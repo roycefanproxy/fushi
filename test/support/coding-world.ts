@@ -663,6 +663,7 @@ export async function world(o: WorldOptions = {}) {
       pushCard: (sid, o) => desk().pushCard(sid, o),
       mrCard: (sid) => desk().mrCard(sid),
       mrReview: (sid, tool, o) => desk().mrReview(sid, tool, o),
+      pushReview: (sid, o) => desk().pushReview(sid, o),
       draftCheck: (sid, a) => desk().draftCheck(sid, a),
       updateCheck: (sid, a) => desk().updateCheck(sid, a),
       requestSetup: (sid) => desk().requestSetup(sid),

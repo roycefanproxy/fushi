@@ -100,6 +100,11 @@ export interface PublishShown {
    * anyway), Send back when `sendBack` (the session gets the findings and tries again) and Discard.
    */
   review?: { sendBack: boolean };
+  /**
+   * The review verdict the card showed (clean writers step 5): its approval holds for that verdict only (a
+   * review run again since, or a new one, isn't it).
+   */
+  verdict?: string;
 }
 
 /**

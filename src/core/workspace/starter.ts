@@ -44,7 +44,7 @@ import type { OwnerDm } from "../adapter/owner.ts";
 import { checkOwnerTap, sendOwnerCard, sentCard } from "../adapter/owner-card.ts";
 import { type Brief, renderBrief } from "../approvals/brief.ts";
 import type { CodingStarter } from "../approvals/desk.ts";
-import { SEND_BACK_REASON } from "../approvals/store.ts";
+import { DISCARD_REASON, SEND_BACK_REASON } from "../approvals/store.ts";
 import type { AuditLog } from "../audit/index.ts";
 import { isLocalRemote, type PersonaConfig, type ResolvedRepo, type SetupStep } from "../config/schema.ts";
 import type { Emit, EventHub } from "../protocol/hub.ts";
@@ -1154,7 +1154,10 @@ export class CodingDesk implements CodingStarter {
     // Clean writers step 4: from a marked session, only at the commit the owner's card was made at (after the
     // answers that open nothing, which need no card: `draftCheck` gives them before one); step 5: so for a
     // step the review blocked.
-    const pin = await this.#pinRefusal(sessionId, row, repo, "draft_mr", a, approvalId, rv.decision);
+    const pin = await this.#pinRefusal(sessionId, row, repo, "draft_mr", a, approvalId, {
+      decision: rv.decision,
+      verdict: rv.verdict.id,
+    });
     if (pin) {
       this.#audit("mr.refused", "pin", refs);
       return { ok: false, text: pin };
@@ -1309,7 +1312,10 @@ export class CodingDesk implements CodingStarter {
     }
     // Clean writers step 4: from a marked session, only at the commit the owner's card was made at; step 5: so
     // for a step the review blocked.
-    const pin = await this.#pinRefusal(sessionId, row, repo, "update_mr", a, approvalId, rv.decision);
+    const pin = await this.#pinRefusal(sessionId, row, repo, "update_mr", a, approvalId, {
+      decision: rv.decision,
+      verdict: rv.verdict.id,
+    });
     if (pin) {
       this.#audit("mr.update_refused", "pin", refs);
       return { ok: false, text: pin };
@@ -1375,7 +1381,7 @@ export class CodingDesk implements CodingStarter {
    * it, and a sensitive file needs the owner's card with its full diff. `approved`: what the owner's card
    * pinned (its commit, and the globs its tap adds to the scope), with its approval.
    */
-  pushBranch(
+  async pushBranch(
     sessionId: string,
     signal: AbortSignal,
     approved?: {
@@ -1384,6 +1390,8 @@ export class CodingDesk implements CodingStarter {
       approvalId?: string | undefined;
     },
   ): Promise<{ ok: boolean; text: string; outside?: string }> {
+    // Clean writers step 5: while the PR is open, a push is reviewed first, outside the queue (as `draftMr`).
+    await this.pushReview(sessionId, approved?.tip ? { tip: approved.tip } : {}).catch(() => undefined);
     return this.#serial.run(() => this.#pushBranch(sessionId, signal, approved));
   }
 
@@ -1396,14 +1404,14 @@ export class CodingDesk implements CodingStarter {
    */
   pushCard(
     sessionId: string,
-    o: { widen?: unknown; why?: unknown; card?: boolean; marked?: string },
+    o: { widen?: unknown; why?: unknown; card?: boolean; marked?: string; review?: PushReviewPart },
   ): Promise<PushPlan> {
     return this.#serial.run(() => this.#pushCard(sessionId, o));
   }
 
   async #pushCard(
     sessionId: string,
-    o: { widen?: unknown; why?: unknown; card?: boolean; marked?: string },
+    o: { widen?: unknown; why?: unknown; card?: boolean; marked?: string; review?: PushReviewPart },
   ): Promise<PushPlan> {
     const p = await this.#pushable(sessionId, false);
     if (!p.ok) return p;
@@ -1426,10 +1434,13 @@ export class CodingDesk implements CodingStarter {
     const sensitive = r.review.sensitive;
     // Clean writers step 4: a marked session's push always has a card; the starter checks the mark itself too.
     const marked = o.marked ?? sessionMarkNow(this.#o.db, sessionId);
-    const whole = o.card === true || marked !== undefined;
+    // Clean writers step 5: a push to an open PR that its review blocks has a card, with the review's part.
+    const blocked = o.review?.blocking === true;
+    const whole = o.card === true || marked !== undefined || blocked;
     if (!whole && added.length === 0 && sensitive.length === 0) return { ok: true, card: false };
     const redact = this.#o.redact ?? ((t: string) => t);
     const parts: string[] = [];
+    if (o.review?.part !== undefined) parts.push(o.review.part);
     // A marked session's card names the brief it works from: its ID, its goal and its scope.
     if (marked !== undefined) parts.push(this.#briefLines(row, r.scope).join("\n"));
     if (added.length > 0) {
@@ -1504,8 +1515,9 @@ export class CodingDesk implements CodingStarter {
           : `${preview.slice(0, Math.max(0, room - 80 - (shown.length - preview.length)))}\n… (the branch's summary is cut here to fit the card)`,
       );
     }
-    const title =
-      added.length > 0
+    const title = blocked
+      ? `Push \`${row.branch}\` to its open PR? FUSHI's reviewer flagged it`
+      : added.length > 0
         ? `Widen this session's scope and push \`${row.branch}\`?`
         : sensitive.length > 0
           ? `Push \`${row.branch}\`, which changes sensitive files?`
@@ -1596,14 +1608,14 @@ export class CodingDesk implements CodingStarter {
     tool: "draft_mr" | "update_mr",
     a: { title?: string; description?: string; draft?: boolean; tip?: string },
     approvalId: string | undefined,
-    review: ReviewDecision,
+    review: { decision: ReviewDecision; verdict: string },
   ): Promise<string | undefined> {
     const needs =
       sessionMarkNow(this.#o.db, sessionId) !== undefined ||
       repo.readsHome === true ||
       row.layout !== "clone" ||
       // Clean writers step 5: a step FUSHI's reviewer blocked goes only on the owner's Open anyway.
-      review === "blocking";
+      review.decision === "blocking";
     if (
       needs &&
       !this.#approvedCall(
@@ -1611,6 +1623,8 @@ export class CodingDesk implements CodingStarter {
         tool,
         { title: a.title, description: a.description, draft: a.draft, tip: a.tip },
         approvalId,
+        // The card's approval holds for the verdict it showed: a review run again since, or a new one, isn't it.
+        review.verdict,
       )
     )
       return "This runs only from the owner's card: call the tool again and wait for the tap.";
@@ -1641,6 +1655,7 @@ export class CodingDesk implements CodingStarter {
     tool: "push_branch" | "draft_mr" | "update_mr",
     fields: Record<string, unknown>,
     approvalId: string | undefined,
+    verdict?: string,
   ): boolean {
     if (!approvalId || this.#usedApprovals.has(approvalId)) return false;
     const r = this.#o.db
@@ -1648,13 +1663,19 @@ export class CodingDesk implements CodingStarter {
       .get(approvalId) as { session_id: string; kind: string; status: string; action: string } | undefined;
     if (!r || r.session_id !== sessionId || r.kind !== "risky_action" || r.status !== "approved")
       return false;
-    let act: { kind?: unknown; tool?: unknown; input?: Record<string, unknown> };
+    let act: {
+      kind?: unknown;
+      tool?: unknown;
+      input?: Record<string, unknown>;
+      publish?: { verdict?: unknown };
+    };
     try {
       act = JSON.parse(r.action) as typeof act;
     } catch {
       return false;
     }
     if (act.kind !== "tool_call" || act.tool !== `mcp__fushi__${tool}`) return false;
+    if (verdict !== undefined && act.publish?.verdict !== verdict) return false;
     const input = act.input ?? {};
     for (const [k, v] of Object.entries(fields))
       if (JSON.stringify(input[k] ?? null) !== JSON.stringify(v ?? null)) return false;
@@ -1687,8 +1708,26 @@ export class CodingDesk implements CodingStarter {
     tool: "draft_mr" | "update_mr",
     o: { again?: boolean } = {},
   ): Promise<MrReview> {
-    const p = await this.#serial.run(() => this.#reviewPrep(sessionId, tool));
-    if (!p.ok) return p;
+    const r = await this.#reviewOf(sessionId, tool, o);
+    return r ?? { ok: false, text: "This session has no open PR fushid can change." };
+  }
+
+  /**
+   * A push's review while the session's PR is open (clean writers step 5, independent review): its commits
+   * change what the PR shows, so they are reviewed as a PR step is, before they go (`tip`: the commit the
+   * push's card pins; else the tree's). Undefined when no PR is open: a push before the PR needs none.
+   */
+  pushReview(sessionId: string, o: { again?: boolean; tip?: string } = {}): Promise<MrReview | undefined> {
+    return this.#reviewOf(sessionId, "push_branch", o);
+  }
+
+  async #reviewOf(
+    sessionId: string,
+    tool: ReviewTool,
+    o: { again?: boolean; tip?: string },
+  ): Promise<MrReview | undefined> {
+    const p = await this.#serial.run(() => this.#reviewPrep(sessionId, tool, o.tip));
+    if (p === undefined || !p.ok) return p;
     const hit = this.#verdicts.get(p.key);
     let v: Verdict;
     if (hit && !(hit.failed !== undefined && o.again === true)) v = hit;
@@ -1714,15 +1753,24 @@ export class CodingDesk implements CodingStarter {
     return this.#reviewPlan(p, v, tool);
   }
 
-  /** What a review needs, read in the desk's queue; or why there is nothing to review. */
+  /**
+   * What a review needs, read in the desk's queue; or why there is nothing to review (undefined: a push with
+   * no PR open).
+   */
   async #reviewPrep(
     sessionId: string,
-    tool: "draft_mr" | "update_mr",
-  ): Promise<ReviewPrep | { ok: false; text: string }> {
+    tool: ReviewTool,
+    pinned?: string,
+  ): Promise<ReviewPrep | { ok: false; text: string } | undefined> {
     const row = worktreeOfSession(this.#o.db, sessionId);
     const repo = row ? this.#o.repos.get(row.repoId) : undefined;
-    if (!row || !repo) return { ok: false, text: "this session has no recorded worktree" };
-    if (tool === "draft_mr") {
+    if (!row || !repo)
+      return tool === "push_branch"
+        ? undefined
+        : { ok: false, text: "this session has no recorded worktree" };
+    if (tool === "push_branch") {
+      if (row.mrState !== "opened" || !row.mrUrl) return undefined;
+    } else if (tool === "draft_mr") {
       if (row.mrState === "opened" && row.mrUrl) return { ok: false, text: alreadyOpen(row.mrUrl) };
       if (this.#brief(row.briefId)?.goal === "reproduce")
         return { ok: false, text: "This is a reproduce brief: it ends with a report, never a PR." };
@@ -1731,13 +1779,19 @@ export class CodingDesk implements CodingStarter {
     } else if (!row.mrUrl || row.mrState !== "opened" || !this.#o.host.tool("change_update"))
       return { ok: false, text: "This session has no open PR fushid can change." };
     const brief = this.#brief(row.briefId);
-    const tip = await this.#tip(row, repo);
+    const tip = pinned ?? (await this.#tip(row, repo));
     if (!brief || tip === undefined)
       return {
         ok: false,
         text: !brief
           ? "fushid can't read this session's brief, so it can't review its branch"
           : `fushid couldn't read ${row.branch}: the tree has no such branch.`,
+      };
+    // The owner discarded a PR step at this very commit: it isn't asked for again (independent review).
+    if (this.#discardedAt(sessionId, tip))
+      return {
+        ok: false,
+        text: `The owner discarded a PR step of \`${row.branch}\` at ${tip.slice(0, 7)}: don't ask again for this commit. Change the branch only if the owner asks for it; otherwise say so in your reply and stop.`,
       };
     const marked = sessionMarkNow(this.#o.db, sessionId);
     const common = { ok: true as const, sessionId, row, repo, tip, ...(marked ? { marked } : {}) };
@@ -1752,25 +1806,37 @@ export class CodingDesk implements CodingStarter {
       };
     }
     const r = await this.#review(row, repo, tip);
+    const push = tool === "push_branch";
     if (!r.ok)
-      return { ok: false, text: r.text.replace("nothing was pushed", "no PR was opened or changed") };
-    const refused = this.#scopeRefusal(row, r.review, r.scope, false);
+      return {
+        ok: false,
+        text: push ? r.text : r.text.replace("nothing was pushed", "no PR was opened or changed"),
+      };
+    // A push's own checks keep it in its scope, a widening on the owner's card included: its review doesn't
+    // refuse what that card may widen (the reviewer reports it as outside the scope).
+    const refused = push ? undefined : this.#scopeRefusal(row, r.review, r.scope, false);
     if (refused)
       return { ok: false, text: refused.replace("Nothing was pushed", "No PR was opened or changed") };
-    const away = await this.#notPushed(repo, row.branch, tip, tool, true);
-    if (away) return { ok: false, text: away };
+    // A PR step reviews what the code host has; a push reviews what it is about to send.
+    if (!push) {
+      const away = await this.#notPushed(row, repo, tip, tool, true);
+      if (away) return { ok: false, text: away };
+    }
     const { paths: _old, ...rest } = brief;
     return {
       ...common,
       key: this.#reviewKey(row, repo, tip, r.scope.globs),
       // The reviewer measures against the scope the session has now: the brief's globs and the owner's widenings.
       brief: r.scope.legacy ? rest : { ...rest, paths: r.scope.globs },
-      net: r.net,
+      changes: r.changes,
       blobs: r.blobs,
     };
   }
 
-  /** A verdict's key: the repo, the tip, the base, the brief (its hash) and the scope with its widenings. */
+  /**
+   * A verdict's key: the repo, the tip, the base, the brief (its hash), the scope with its widenings and the
+   * repo's sensitive paths (they decide what blocks).
+   */
   #reviewKey(row: WorktreeRow, repo: ResolvedRepo, tip: string, scope: readonly string[]): string {
     return createHash("sha256")
       .update(
@@ -1780,27 +1846,51 @@ export class CodingDesk implements CodingStarter {
           base: row.baseCommit ?? row.base,
           brief: this.#briefHash(row.briefId),
           scope,
+          sensitive: sensitiveGlobs(repo).map((g) => g.glob),
         }),
       )
       .digest("hex");
   }
+
+  /** Whether the owner discarded a PR step (or a push to the open PR) of this session at `tip`. */
+  #discardedAt(sessionId: string, tip: string): boolean {
+    const rows = this.#o.db
+      .prepare(
+        "SELECT action FROM approvals WHERE session_id = ? AND status = 'denied' AND resolved_reason = ?",
+      )
+      .all(sessionId, DISCARD_REASON) as Array<{ action: string }>;
+    return rows.some((r) => {
+      try {
+        return (JSON.parse(r.action) as { input?: { tip?: unknown } }).input?.tip === tip;
+      } catch {
+        return false;
+      }
+    });
+  }
+
+  /** The commits fushid itself pushed, by worktree (clean writers step 5: what the code host has, by fushid's own push). */
+  readonly #pushedTips = new Map<string, string>();
 
   /**
    * Why the code host doesn't have the branch as the tree has it (the PR shows what was pushed, and that is
    * what fushid reviews), or undefined. `fetch`: fetch FUSHI's clone once before saying so.
    */
   async #notPushed(
+    row: WorktreeRow,
     repo: ResolvedRepo,
-    branch: string,
     tip: string,
     tool: "draft_mr" | "update_mr",
     fetch: boolean,
   ): Promise<string | undefined> {
-    const clones = this.#o.clones;
-    if (!clones) return "fushid has no clone of this repo to check the branch on the code host";
-    let at = await clones.remoteTip(repo.id, branch);
-    if (at !== tip && fetch) {
-      await clones.fetch(repo.id, "coding").catch(() => undefined);
+    const branch = row.branch;
+    // fushid's own last push of the branch is what the code host has (independent review: FUSHI's clone can
+    // lag a push, its fetch joined to one already running). Without one since fushid started (a restart, a
+    // push by hand), the clone's view, fetched first.
+    let at = this.#pushedTips.get(row.worktreeId);
+    if (at === undefined) {
+      const clones = this.#o.clones;
+      if (!clones) return "fushid has no clone of this repo to check the branch on the code host";
+      if (fetch) await clones.fetch(repo.id, "coding").catch(() => undefined);
       at = await clones.remoteTip(repo.id, branch);
     }
     return at === tip
@@ -1810,12 +1900,13 @@ export class CodingDesk implements CodingStarter {
 
   /** One review: FUSHI's reviewer on the diff fushid computed, or a failed verdict (never clean) without one. */
   async #runReview(p: ReviewPrep): Promise<Verdict> {
-    const verdictOf = (why: string): Verdict => ({
-      key: p.key,
-      tip: p.tip,
-      findings: [{ file: "", line: 0, category: "failed", note: why }],
-      failed: why,
-    });
+    const verdictOf = (why: string): Verdict =>
+      withId({
+        key: p.key,
+        tip: p.tip,
+        findings: [{ file: "", line: 0, category: "failed", note: why }],
+        failed: why,
+      });
     // A review that never reached the reviewer: audited here (the reviewer audits its own runs).
     const failed = (why: string): Verdict => {
       this.#audit(
@@ -1826,16 +1917,16 @@ export class CodingDesk implements CodingStarter {
       );
       return verdictOf(why);
     };
-    if (p.cannot !== undefined || !p.net || !p.blobs) return failed(p.cannot ?? "nothing to review");
+    if (p.cannot !== undefined || !p.changes || !p.blobs) return failed(p.cannot ?? "nothing to review");
     if (!this.#o.reviewer) return failed("FUSHI has no reviewer here");
     const ids = new Set<string>();
-    for (const c of p.net) {
+    for (const c of p.changes) {
       if (!/^0+$/.test(c.oldSha) && c.oldMode !== GITLINK_MODE) ids.add(c.oldSha);
       if (!/^0+$/.test(c.newSha) && c.newMode !== GITLINK_MODE) ids.add(c.newSha);
     }
     const blobs = await p.blobs([...ids]);
     if (!blobs) return failed("fushid couldn't read the change's files");
-    const diff = reviewDiff(p.net, blobs, sensitiveGlobs(p.repo));
+    const diff = reviewDiff(p.changes, blobs, sensitiveGlobs(p.repo));
     if ("tooLarge" in diff) return failed(`${diff.tooLarge}: split the change`);
     let out: Awaited<ReturnType<MrReviewer["review"]>>;
     try {
@@ -1855,30 +1946,29 @@ export class CodingDesk implements CodingStarter {
     // The reviewer's findings, each in its file as fushid's diff has it (a sensitive file blocks).
     if (out.failed !== undefined || out.findings.some((f) => f.category === "failed"))
       return { ...verdictOf(out.failed ?? "FUSHI's reviewer failed"), diff };
-    return { key: p.key, tip: p.tip, findings: out.findings, diff };
+    return { ...withId({ key: p.key, tip: p.tip, findings: out.findings }), diff };
   }
 
   /** What a verdict means for this PR step now: fushid's decision, the card's part, the session's words. */
-  #reviewPlan(p: ReviewPrep, v: Verdict, tool: "draft_mr" | "update_mr"): MrReview {
+  #reviewPlan(p: ReviewPrep, v: Verdict, tool: ReviewTool): MrReview {
     const marked = p.marked !== undefined;
     const decision = reviewDecision(v, marked);
     const left = Math.max(0, MAX_SEND_BACKS - this.#sendBacks(p.sessionId));
-    let card: string | undefined;
-    if (decision !== "clean") {
-      const part = reviewCardPart(v.findings, v.diff, {
-        budget: REVIEW_CARD_MAX,
-        reviewsDir: this.#o.reviewsDir,
-        fileName: `${p.row.worktreeId}-${p.tip.slice(0, 12)}`,
-        ...(this.#o.redact ? { redact: this.#o.redact } : {}),
-      });
-      if (!part.ok) return { ok: false, text: `No PR was opened or changed: ${part.reason}.` };
-      card = part.text;
-    }
+    const card =
+      decision === "clean"
+        ? undefined
+        : reviewCardPart(v.findings, v.diff, {
+            budget: REVIEW_CARD_MAX,
+            reviewsDir: this.#o.reviewsDir,
+            fileName: `${p.row.worktreeId}-${p.tip.slice(0, 12)}`,
+            ...(this.#o.redact ? { redact: this.#o.redact } : {}),
+          }).text;
     const briefId = p.row.briefId;
     const notes = decision === "clean" ? [] : v.findings;
     return {
       ok: true,
       tip: p.tip,
+      verdict: v.id,
       decision,
       findings: v.findings,
       ...(v.failed !== undefined ? { failed: v.failed } : {}),
@@ -1911,16 +2001,14 @@ export class CodingDesk implements CodingStarter {
     sessionId: string,
     row: WorktreeRow,
     repo: ResolvedRepo,
-    tool: "draft_mr" | "update_mr",
-  ): Promise<
-    | { ok: true; tip: string; verdict: Verdict; decision: ReviewDecision; marked: boolean }
-    | { ok: false; text: string }
-  > {
-    const tip = await this.#tip(row, repo);
+    tool: ReviewTool,
+    pinned?: string,
+  ): Promise<Reviewed> {
+    const tip = pinned ?? (await this.#tip(row, repo));
     if (tip === undefined)
       return { ok: false, text: `fushid couldn't read ${row.branch}: the tree has no such branch.` };
-    if (row.layout === "clone") {
-      const away = await this.#notPushed(repo, row.branch, tip, tool, false);
+    if (row.layout === "clone" && tool !== "push_branch") {
+      const away = await this.#notPushed(row, repo, tip, tool, false);
       if (away) return { ok: false, text: away };
     }
     const key = this.#reviewKey(row, repo, tip, this.#scope(row)?.globs ?? []);
@@ -1996,7 +2084,7 @@ export class CodingDesk implements CodingStarter {
         review: PushReview;
         scope: BriefScope;
         /** The net changes, base → tip (clean writers step 5: the reviewer's diff is made from them). */
-        net: PathChange[];
+        changes: PathChange[];
         blobs: (ids: readonly string[]) => Promise<Map<string, Buffer> | undefined>;
       }
     | { ok: false; text: string }
@@ -2042,7 +2130,7 @@ export class CodingDesk implements CodingStarter {
     }
     const { net: changes, history, blobs } = r;
     const review = reviewPush(changes, history, [...scope.globs, ...extra], sensitiveGlobs(repo));
-    return { ok: true, review, scope, net: changes, blobs };
+    return { ok: true, review, scope, changes, blobs };
   }
 
   /** Why a reviewed push is refused for its scope or its history, in words for the session; undefined: it isn't. */
@@ -2119,10 +2207,27 @@ export class CodingDesk implements CodingStarter {
     if (!p.ok) return p;
     const { row, repo } = p;
     const refs = { worktreeId: row.worktreeId, sessionId, repoId: row.repoId, branch: row.branch };
+    // Clean writers step 5: while the PR is open, a push changes what it shows, so it goes only as reviewed:
+    // a verdict for the commit it sends, and a blocking one only on the owner's tap.
+    let rv: Reviewed | undefined;
+    if (row.mrState === "opened" && row.mrUrl) {
+      const at = approved?.tip ?? (await this.#o.trees.treeTip(row.path, row.branch));
+      rv = at === undefined ? undefined : await this.#reviewed(sessionId, row, repo, "push_branch", at);
+      if (!rv?.ok) {
+        this.#audit("branch.push", "refused", refs, "review");
+        return {
+          ok: false,
+          text: rv?.text ?? `The push of ${row.branch} failed: the tree has no such branch.`,
+        };
+      }
+    }
     // Safeguards §2.3: a repo whose sessions read the owner's home pushes only the commit a card pinned; so
     // does a marked session (clean writers step 4), whatever the session manager let through. A card's commit
     // and globs count only as the approvals' own record has them (`#approvedCall`).
-    const needs = repo.readsHome === true || sessionMarkNow(this.#o.db, sessionId) !== undefined;
+    const needs =
+      repo.readsHome === true ||
+      sessionMarkNow(this.#o.db, sessionId) !== undefined ||
+      (rv?.ok === true && rv.decision === "blocking");
     if (
       (needs || approved !== undefined) &&
       !this.#approvedCall(
@@ -2130,6 +2235,7 @@ export class CodingDesk implements CodingStarter {
         "push_branch",
         { tip: approved?.tip, ...(approved?.widen ? { widen: [...approved.widen] } : {}) },
         approved?.approvalId,
+        rv?.ok ? rv.verdict.id : undefined,
       )
     ) {
       this.#audit("branch.push", "refused", refs, "no approved commit");
@@ -2219,6 +2325,8 @@ export class CodingDesk implements CodingStarter {
       };
     }
     updateWorktree(this.#o.db, row.worktreeId, { lastActivityAt: this.#now().toISOString() });
+    // What the code host has now, by fushid's own push (clean writers step 5: a PR step checks against it).
+    this.#pushedTips.set(row.worktreeId, pushed.tip);
     this.#audit("branch.push", pushed.upToDate ? "up_to_date" : "pushed", {
       ...refs,
       tip: pushed.tip,
@@ -2227,6 +2335,8 @@ export class CodingDesk implements CodingStarter {
         : {}),
       ...(approved?.approvalId ? { approvalId: approved.approvalId } : {}),
     });
+    if (rv?.ok && rv.decision === "advisory" && row.mrUrl)
+      await this.#tellAdvisory(sessionId, row, rv.verdict, row.mrUrl, false);
     // FUSHI's clone learns the branch now, not at the next scheduled fetch.
     const fetched = await this.#o.clones?.fetch(repo.id, "coding").catch(() => undefined);
     const short = pushed.tip.slice(0, 7);
@@ -3189,14 +3299,39 @@ export const PUSH_ANSWER = "git's answer to a push";
 
 /** An MR card's summary of the branch, at most: the title and description get the rest of the card. */
 const MR_PREVIEW_MAX = 2_000;
+/** A verdict with its ID: its key and what it says, hashed. */
+function withId(v: Omit<Verdict, "id">): Verdict {
+  const id = createHash("sha256")
+    .update(JSON.stringify({ key: v.key, findings: v.findings, failed: v.failed ?? null }))
+    .digest("hex")
+    .slice(0, 32);
+  return { ...v, id };
+}
+
 /** A PR card's review part, at most (clean writers step 5): past it the findings go whole to a file. */
 const REVIEW_CARD_MAX = 2_800;
 /** Verdicts kept (clean writers step 5), the newest. */
 const VERDICTS_KEPT = 200;
 
+/** The verdict a PR step or a push sends with (clean writers step 5), or why it doesn't go. */
+type Reviewed =
+  | { ok: true; tip: string; verdict: Verdict; decision: ReviewDecision; marked: boolean }
+  | { ok: false; text: string };
+
+/** A push card's review part (clean writers step 5): the findings to show, and whether they block. */
+export interface PushReviewPart {
+  part: string;
+  blocking: boolean;
+}
+
+/** What is reviewed (clean writers step 5): a PR step, or a push while the PR is open. */
+type ReviewTool = "draft_mr" | "update_mr" | "push_branch";
+
 /** A verdict of FUSHI's reviewer (clean writers step 5): for one key (tip, base, brief, scope). */
 interface Verdict {
   key: string;
+  /** The key and what the verdict says, hashed: a card pins it, so its approval holds for that verdict only. */
+  id: string;
   tip: string;
   /** The findings; a failed review is one `failed` finding, and `failed` says why. */
   findings: Finding[];
@@ -3220,7 +3355,7 @@ interface ReviewPrep {
   marked?: string;
   /** Why fushid can't compute the diff (a tree in the owner's checkout): the review fails without a run. */
   cannot?: string;
-  net?: PathChange[];
+  changes?: PathChange[];
   blobs?: (ids: readonly string[]) => Promise<Map<string, Buffer> | undefined>;
 }
 
@@ -3232,8 +3367,10 @@ export type MrReview =
   | { ok: false; text: string }
   | {
       ok: true;
-      /** The commit reviewed: the branch's tip, as the code host has it. */
+      /** The commit reviewed: the branch's tip, as the code host has it (a push's: the commit it sends). */
       tip: string;
+      /** The verdict's ID: a card pins it (`PublishShown.verdict`). */
+      verdict: string;
       decision: ReviewDecision;
       findings: Finding[];
       /** The review failed: why (one `failed` finding). */

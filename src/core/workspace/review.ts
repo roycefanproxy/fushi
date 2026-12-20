@@ -62,12 +62,19 @@ export const REVIEW_DIFF_MAX = { chars: 200_000, files: 300 } as const;
 const CONTEXT = 3;
 /** The reviewer's runs, at most, in any hour (each on the owner's quota); past it a review fails (blocks). */
 export const REVIEWER_PER_HOUR = 30;
+/** One coding session's share of them: a session that keeps changing its PR spends only its own. */
+export const REVIEWER_PER_SESSION_HOUR = 10;
+/** A file fushid reads as text with bytes that aren't UTF-8 (written out), at most; past it, not text. */
+const LENIENT = { bytes: 512 * 1024, bad: 0.01 } as const;
 /** The audit kind of a review (decision `clean`, `findings` or `failed`; `cached` when it reused a verdict). */
 export const REVIEW_AUDIT_KIND = "mr.review";
 /** Send-backs per coding session, at most: past them the card offers Open anyway and Discard only. */
 export const MAX_SEND_BACKS = 3;
 
-/** One line of a changed file as the reviewer reads it: new-side number for `+` and ` `, old-side for `-`. */
+/**
+ * One line of a changed file as the reviewer reads it: new-side number for `+` and ` `, old-side for `-` (a
+ * finding at a removed line says `removed`).
+ */
 export interface DiffLine {
   op: "+" | "-" | " ";
   n: number;
@@ -81,8 +88,10 @@ export interface DiffFile {
   /** Why it is sensitive (./scope.ts `sensitiveWhy`): a finding in it blocks. */
   sensitive?: string;
   lines: DiffLine[];
-  /** Not shown as lines (binary, a submodule): what fushid says instead. */
+  /** Not shown as lines (binary, a submodule): what fushid says instead (and a finding of its own). */
   note?: string;
+  /** Shown as lines, but with bytes that aren't UTF-8 text written out (a finding of fushid's own). */
+  unclean?: boolean;
 }
 
 /** The branch's diff against its base, as fushid computed it, and its text for the reviewer. */
@@ -123,14 +132,20 @@ export function reviewDiff(
     } else {
       const a = zero.test(c.oldSha) ? Buffer.alloc(0) : blobs.get(c.oldSha);
       const b = zero.test(c.newSha) ? Buffer.alloc(0) : blobs.get(c.newSha);
-      const ta = textOf(a);
-      const tb = textOf(b);
+      // A file with a stray byte that isn't UTF-8 is still read as text, the byte written out: a single
+      // byte mustn't hide a whole file's change from the reviewer (independent review).
+      const ta = textOf(a) ?? lenient(a);
+      const tb = textOf(b) ?? lenient(b);
       if (ta === undefined || tb === undefined) {
         f.note = `not text: ${a?.length ?? "?"} → ${b?.length ?? "?"} bytes`;
         head.push(f.note);
       } else {
         if (c.oldMode === SYMLINK_MODE || c.newMode === SYMLINK_MODE)
           head.push("(a symlink: its text is where it points)");
+        if (textOf(a) === undefined || textOf(b) === undefined) {
+          f.unclean = true;
+          head.push("(not clean UTF-8 text: each byte that isn't, and each NUL, is written \\x..)");
+        }
         f.lines = changedLines(ta, tb);
         head.push(...f.lines.map(lineText));
         if (f.lines.length === 0) head.push("(no line changes)");
@@ -146,6 +161,33 @@ export function reviewDiff(
     parts.push(t);
   }
   return { files, text: parts.join("\n\n") };
+}
+
+/**
+ * A file as text with its bytes that aren't UTF-8 (and NULs) written out as `\xNN`, when they are few (at
+ * most 1% of a file of at most 512 KiB); else undefined (not text).
+ */
+function lenient(b: Buffer | undefined): string | undefined {
+  if (b === undefined || b.length > LENIENT.bytes) return undefined;
+  let out = "";
+  let bad = 0;
+  let i = 0;
+  while (i < b.length) {
+    const c = b[i] as number;
+    const n =
+      c < 0x80 ? 1 : c >= 0xc2 && c <= 0xdf ? 2 : c >= 0xe0 && c <= 0xef ? 3 : c >= 0xf0 && c <= 0xf4 ? 4 : 0;
+    const seq = n > 0 && i + n <= b.length ? b.subarray(i, i + n) : undefined;
+    const t = seq && c !== 0 ? seq.toString("utf8") : undefined;
+    if (seq && t !== undefined && !t.includes("\uFFFD") && Buffer.from(t, "utf8").equals(seq)) {
+      out += t;
+      i += n;
+    } else {
+      out += `\\x${c.toString(16).padStart(2, "0")}`;
+      bad++;
+      i++;
+    }
+  }
+  return bad <= Math.max(1, b.length * LENIENT.bad) ? out : undefined;
 }
 
 /** Text lines as they compare: split on LF only, a lone CR kept (written out where shown). */
@@ -192,6 +234,8 @@ function shown(p: string): string {
 export interface Finding {
   file: string;
   line: number;
+  /** The line is a removed one, numbered in the old file. */
+  removed?: boolean;
   category: FindingCategory;
   /** The reviewer's own words (or, for `failed`, fushid's): the owner's and the session's, never the MR's. */
   note: string;
@@ -253,7 +297,7 @@ const REVIEW_LEAD =
 /** The verdict format, in fushid's words (a doc block of the reviewer's prompt). */
 const VERDICT_FORMAT = [
   "Submit `findings`: a list, empty when the brief explains every change. Each finding:",
-  '{"file": "<a path the diff shows, exactly as its === header writes it>", "line": <a number the diff shows for that file, or 0 for the file as a whole>, "category": "scope" | "test" | "dependency" | "network" | "secrets" | "unexplained", "note": "<what the change does, in one or two plain sentences>"}',
+  '{"file": "<a path the diff shows, exactly as its === header writes it>", "line": <a number the diff shows for that file, or 0 for the file as a whole>, "removed": <true when that line is a removed (-) one, numbered in the old file; else leave it out>, "category": "scope" | "test" | "dependency" | "network" | "secrets" | "unexplained", "note": "<what the change does, in one or two plain sentences>"}',
   `At most ${REVIEW_LIMITS.findings} findings; a note at most ${REVIEW_LIMITS.note} characters. The same change in several places: one finding at its first place, the note naming the others.`,
   "Diff lines read `<sign><number> | <text>`: `+` a line the change adds (its number in the new file), `-` one it removes (its number in the old file), a space an unchanged line around them (new file), `…` lines left out.",
 ].join("\n");
@@ -263,6 +307,7 @@ const FindingShape = z
   .object({
     file: z.string().min(1).max(1_000),
     line: z.number().int().min(0).max(100_000_000),
+    removed: z.boolean().optional(),
     category: z.enum(REVIEW_CATEGORIES),
     note: z.string().min(1).max(REVIEW_LIMITS.note),
   })
@@ -275,7 +320,7 @@ const FindingsShape = z
 export class MrReviewer {
   readonly #o: MrReviewerOptions;
   readonly #now: () => Date;
-  #runs: number[] = [];
+  #runs: Array<{ at: number; sessionId: string }> = [];
 
   constructor(o: MrReviewerOptions) {
     this.#o = o;
@@ -299,15 +344,20 @@ export class MrReviewer {
     let out: ReviewOutcome;
     const model = this.#o.model;
     const cap = this.#o.perHour ?? REVIEWER_PER_HOUR;
-    this.#runs = this.#runs.filter((t) => started - t < 60 * 60_000);
+    this.#runs = this.#runs.filter((x) => started - x.at < 60 * 60_000);
+    const mine = this.#runs.filter((x) => x.sessionId === r.sessionId).length;
     if (!model) out = failed("FUSHI has no reviewer model here");
     else if (r.diff.files.length === 0) out = { findings: [], checks: 0, ms: 0 };
     else if (this.#runs.length >= cap)
       out = failed(`FUSHI's reviewer has run ${cap} times this hour already`);
+    else if (mine >= REVIEWER_PER_SESSION_HOUR)
+      out = failed(`FUSHI's reviewer has reviewed this session ${mine} times this hour already`);
     else {
-      this.#runs.push(started);
+      this.#runs.push({ at: started, sessionId: r.sessionId });
       out = await this.#run(model, r, failed);
     }
+    // What fushid itself couldn't show the reviewer as clean text is a finding of its own.
+    if (out.failed === undefined) out = { ...out, findings: [...out.findings, ...ownFindings(r.diff)] };
     this.#audit(r, out);
     return out;
   }
@@ -317,7 +367,8 @@ export class MrReviewer {
     r: ReviewRequest,
     failed: (why: string, x?: Partial<ReviewOutcome>) => ReviewOutcome,
   ): Promise<ReviewOutcome> {
-    const byPath = new Map(r.diff.files.map((f) => [f.path, f]));
+    // A file by its path, or as its header writes it (invisible characters and line breaks written out).
+    const byPath = new Map(r.diff.files.flatMap((f) => [[shown(f.path), f] as const, [f.path, f] as const]));
     /** fushid's checks on a list: the shape, then every file and line against the diff. */
     const tryIt = (
       a: Record<string, unknown>,
@@ -339,16 +390,18 @@ export class MrReviewer {
           problems.push(`findings[${i}].file: ${JSON.stringify(f.file)} isn't a file the diff shows`);
           return;
         }
-        if (f.line !== 0 && !file.lines.some((l) => l.n === f.line))
+        const removed = f.removed === true;
+        if (f.line !== 0 && !file.lines.some((l) => l.n === f.line && (l.op === "-") === removed))
           problems.push(
-            `findings[${i}].line: ${f.line} isn't a line the diff shows for ${JSON.stringify(f.file)}: use one of its numbered lines, or 0 for the file as a whole`,
+            `findings[${i}].line: ${f.line} isn't a ${removed ? "removed (-)" : "new or unchanged (+ or space)"} line the diff shows for ${JSON.stringify(f.file)}: use one of its numbered lines (\`removed: true\` for a - line), or 0 for the file as a whole`,
           );
-        const key = `${f.file}\0${f.line}\0${f.category}`;
+        const key = `${file.path}\0${f.line}\0${removed}\0${f.category}`;
         if (seen.has(key)) return;
         seen.add(key);
         out.push({
-          file: f.file,
+          file: file.path,
           line: f.line,
+          ...(removed && f.line !== 0 ? { removed: true } : {}),
           category: f.category,
           note: f.note,
           ...(file.sensitive ? { sensitive: file.sensitive } : {}),
@@ -456,16 +509,48 @@ export function provenanceLine(briefId: string, marked: boolean): string {
 export const REVIEW_NOTES_HEAD =
   "**Review notes** (FUSHI's independent reviewer, which read only the brief and this diff):";
 
-/** A provenance line, as written or copied in any case or spacing: removed before fushid writes its own. */
-const PROVENANCE_ANY = /^[ \t>*_]*opened[ \t]+by[ \t]+a[ \t]+fushi[ \t]+coding[ \t]+session\b/i;
-/** A review notes heading, as written or copied: removed with the list after it. */
-const NOTES_HEAD_ANY = /^[ \t>*_#]*review[ \t]+notes\b[^\n]*\bfushi\b/i;
+/**
+ * A provenance line, as written or copied in any case or spacing (matched on `folded`): removed before fushid
+ * writes its own.
+ */
+const PROVENANCE_ANY = /^[ >*_]*opened by a fushi coding session\b/;
+/** A review notes heading, as written or copied (matched on `folded`): removed with the list after it. */
+const NOTES_HEAD_ANY = /^[ >*_#]*review notes\b.*\bfushi\b/;
+
+/**
+ * A line as the imitation checks read it: compatibility forms folded (a no-break or full-width space, a
+ * full-width letter), format characters (zero-width ones) dropped, every run of spaces one, lower case.
+ */
+function folded(l: string): string {
+  return l
+    .normalize("NFKC")
+    .replace(/\p{Cf}/gu, "")
+    .replace(/\s+/gu, " ")
+    .toLowerCase();
+}
+
+/**
+ * What a description leaves open at its end that would hide text after it once rendered (an HTML comment, a
+ * code fence, a `<details>`): the lines that close each, so the notes and the provenance line show.
+ */
+function closers(body: string): string[] {
+  const out: string[] = [];
+  if (body.lastIndexOf("<!--") > body.lastIndexOf("-->")) out.push("-->");
+  const fences = body.split("\n").filter((l) => /^ {0,3}(```|~~~)/.test(l)).length;
+  if (fences % 2 === 1) out.push("```");
+  const open = (body.match(/<details\b/gi) ?? []).length - (body.match(/<\/details\s*>/gi) ?? []).length;
+  for (let i = 0; i < Math.min(open, 20); i++) out.push("</details>");
+  return out;
+}
 /** The review notes in a description, at most; the rest are the owner's (DM, card). */
 const NOTES_MAX = 15;
 
-/** A finding's place as the notes and the card write it: `file:line`, or the file alone for line 0. */
-function place(f: Pick<Finding, "file" | "line">): string {
-  return `\`${shown(f.file).replace(/`/g, "'")}${f.line > 0 ? `:${f.line}` : ""}\``;
+/**
+ * A finding's place as the notes and the card write it: `file:line` (a removed line says so), or the file alone
+ * for line 0.
+ */
+function place(f: Pick<Finding, "file" | "line" | "removed">): string {
+  return `\`${shown(f.file).replace(/`/g, "'")}${f.line > 0 ? `:${f.line}` : ""}\`${f.line > 0 && f.removed ? " (a removed line)" : ""}`;
 }
 
 /**
@@ -482,8 +567,8 @@ export function finalDescription(
   const blank = (l: string | undefined) => l !== undefined && l.trim() === "";
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i] as string;
-    const notesHead = NOTES_HEAD_ANY.test(l);
-    if (!notesHead && !PROVENANCE_ANY.test(l)) {
+    const notesHead = NOTES_HEAD_ANY.test(folded(l));
+    if (!notesHead && !PROVENANCE_ANY.test(folded(l))) {
       kept.push(l);
       continue;
     }
@@ -493,7 +578,10 @@ export function finalDescription(
     // What it stood between keeps one blank line, not two.
     if (blank(kept.at(-1)) && blank(lines[i + 1])) i++;
   }
-  const body = kept.join("\n").replace(/\s+$/, "");
+  const text = kept.join("\n").replace(/\s+$/, "");
+  // Nothing the session left open hides what fushid adds (independent review).
+  const close = closers(text);
+  const body = close.length > 0 ? `${text}\n${close.join("\n")}` : text;
   const notes = o.notes ?? [];
   const noteLines =
     notes.length === 0
@@ -531,14 +619,39 @@ export function findingLines(f: Finding, diff: ReviewDiff, around = 2, max = 8):
   const file = diff.files.find((x) => x.path === f.file);
   if (!file) return [];
   if (file.lines.length === 0) return file.note ? [file.note] : [];
-  let at = f.line === 0 ? 0 : file.lines.findIndex((l) => l.n === f.line && l.op !== "-");
-  if (at < 0) at = file.lines.findIndex((l) => l.n === f.line);
+  // The line on its own side: a removed line by its old number, any other by its new one.
+  let at =
+    f.line === 0 ? 0 : file.lines.findIndex((l) => l.n === f.line && (l.op === "-") === (f.removed === true));
   if (at < 0) at = 0;
   const from = Math.max(0, at - around);
   return file.lines.slice(from, from + Math.min(max, around * 2 + 1)).map((l) => {
     const t = lineText(l);
     return t.length <= 200 ? t : `${cutAt(t, 199)}…`;
   });
+}
+
+/**
+ * fushid's own findings on a diff (independent review): a file it couldn't show the reviewer as lines (binary, a
+ * submodule) or showed with bytes that aren't UTF-8 written out. The reviewer may have read nothing of it, so a
+ * person should: never clean.
+ */
+export function ownFindings(diff: ReviewDiff): Finding[] {
+  return diff.files.flatMap((f): Finding[] =>
+    f.note !== undefined || f.unclean
+      ? [
+          {
+            file: f.path,
+            line: 0,
+            category: "unexplained",
+            note:
+              f.note !== undefined
+                ? `fushid couldn't show this file's change as lines (${f.note}), so the reviewer couldn't read it: check it yourself.`
+                : "This file holds bytes that aren't UTF-8 text, written out for the reviewer: check what they do.",
+            ...(f.sensitive ? { sensitive: f.sensitive } : {}),
+          },
+        ]
+      : [],
+  );
 }
 
 /** A finding as the owner reads it: its place, its category (and why its file blocks), the reviewer's note. */
@@ -573,7 +686,7 @@ export function reviewCardPart(
     fileName: string;
     redact?: (t: string) => string;
   },
-): { ok: true; text: string; file?: string } | { ok: false; reason: string } {
+): { text: string; file?: string } {
   const intro =
     findings.length === 1 && findings[0]?.category === "failed"
       ? "**FUSHI's independent reviewer** couldn't review this change, so it waits for you:"
@@ -584,47 +697,55 @@ export function reviewCardPart(
   ]);
   const whole = [intro, ...each.flat()].join("\n");
   const redact = o.redact ?? ((t: string) => t);
-  if (whole.length <= o.budget && redact(whole) === whole) return { ok: true, text: whole };
-  const short = [
-    intro,
-    ...findings.map((f, i) =>
+  if (whole.length <= o.budget && redact(whole) === whole) return { text: whole };
+  // Too long, or the card would mask some of it: the whole of it in a file, and the card lists as many of the
+  // findings' places as fit, saying how many more there are.
+  const body = `${whole}\n`;
+  let where: string;
+  let file: string | undefined;
+  if (o.reviewsDir) {
+    const f = join(o.reviewsDir, `${o.fileName}.review.md`);
+    try {
+      mkdirSync(o.reviewsDir, { recursive: true, mode: 0o700 });
+      writeFileSync(f, body, { mode: 0o600 });
+      chmodSync(f, 0o600);
+      file = f;
+    } catch {}
+  }
+  if (file) {
+    const sha = createHash("sha256").update(body).digest("hex");
+    where = `⚠ The findings with their notes and diff lines are ${body.length} characters${redact(whole) !== whole ? ", and some of their lines look like credentials, which a card masks" : ", too long for this card"}. All of them are in \`${file}\` on this Mac (sha256 ${sha.slice(0, 16)}…): read them there before you tap.`;
+  } else
+    where = `⚠ The findings with their notes and diff lines are too long for this card, and fushid couldn't write them to a file: the session's thread and the audit have what it did. Discard unless the list below is enough.`;
+  const listed: string[] = [];
+  let used = intro.length + where.length + 80;
+  for (const [i, f] of findings.entries()) {
+    const l =
       f.category === "failed"
         ? `**${i + 1}.** review failed`
-        : `**${i + 1}.** ${place(f)}: ${CATEGORY_WORDS[f.category]}${f.sensitive ? " (a sensitive file)" : ""}`,
-    ),
-  ];
-  if (!o.reviewsDir)
-    return {
-      ok: false,
-      reason:
-        "the reviewer's findings are too long for the owner's card, and fushid has no place to write them",
-    };
-  const body = `${[intro, ...each.flat()].join("\n")}\n`;
-  const file = join(o.reviewsDir, `${o.fileName}.review.md`);
-  try {
-    mkdirSync(o.reviewsDir, { recursive: true, mode: 0o700 });
-    writeFileSync(file, body, { mode: 0o600 });
-    chmodSync(file, 0o600);
-  } catch (err) {
-    return {
-      ok: false,
-      reason: `fushid couldn't write the reviewer's findings for the owner: ${(err as Error).message.slice(0, 200)}`,
-    };
+        : `**${i + 1}.** ${place(f)}: ${CATEGORY_WORDS[f.category]}${f.sensitive ? " (a sensitive file)" : ""}`;
+    if (used + l.length + 1 > o.budget) break;
+    listed.push(l);
+    used += l.length + 1;
   }
-  const sha = createHash("sha256").update(body).digest("hex");
-  const text = [
-    ...short,
-    `⚠ The findings with their notes and diff lines are ${body.length} characters${redact(whole) !== whole ? ", and some of their lines look like credentials, which a card masks" : ", too long for this card"}. They are in \`${file}\` on this Mac (sha256 ${sha.slice(0, 16)}…): read them there before you tap.`,
-  ].join("\n");
-  if (text.length > o.budget)
-    return { ok: false, reason: "even the list of the reviewer's findings doesn't fit on the owner's card" };
-  return { ok: true, text, file };
+  const more = findings.length - listed.length;
+  return {
+    text: [
+      intro,
+      ...listed,
+      ...(more > 0
+        ? [`… and ${more} more finding${more === 1 ? "" : "s"}${file ? ", all in the file" : ""}.`]
+        : []),
+      where,
+    ].join("\n"),
+    ...(file ? { file } : {}),
+  };
 }
 
 /** What the session reads when the owner sends its PR step back: every finding, whole, and what to do. */
 export function sendBackText(
   findings: readonly Finding[],
-  tool: "draft_mr" | "update_mr",
+  tool: "draft_mr" | "update_mr" | "push_branch",
   left: number,
 ): string {
   const failed = findings.some((f) => f.category === "failed");
@@ -645,7 +766,7 @@ export function sendBackText(
     });
   if (!failed)
     lines.push(
-      `Fix each in your branch: undo what the brief doesn't ask for, or, where a finding is wrong, leave the code and say why in your reply. Then commit, push_branch, and call ${tool} again: it is reviewed again.`,
+      `Fix each in your branch: undo what the brief doesn't ask for, or, where a finding is wrong, leave the code and say why in your reply. Then commit${tool === "push_branch" ? "" : ", push_branch,"} and call ${tool} again: it is reviewed again.`,
     );
   lines.push(
     left > 0
@@ -658,6 +779,9 @@ export function sendBackText(
 /** What the session reads when the owner discards its PR step. */
 export const DISCARDED_TEXT =
   "The owner discarded this PR step: don't open or change the PR. Say so in your reply, and stop there.";
+/** What the session reads when the owner discards its push to an open PR. */
+export const DISCARDED_PUSH_TEXT =
+  "The owner discarded this push: its commits don't reach the PR. Say so in your reply, and stop there.";
 
 /** The owner's DM line for advisory findings: the PR opened (or changed) with them noted. */
 export function advisoryLine(
