@@ -272,3 +272,35 @@ export function closeReasonOf(db: Db, sessionId: string): string | undefined {
     | undefined;
   return r?.close_reason ?? undefined;
 }
+
+const MAX_CLEAN_COMMITS = 2000;
+
+/**
+ * Records a commit SHA created cleanly via fushid's locked `commit` tool on `worktreeId` so `repo_status`
+ * remembers vouched commits across fushid restarts (migration 41, V4).
+ */
+export function recordCleanCommit(db: Db, worktreeId: string, sha: string): void {
+  const existing = cleanCommitsOfWorktree(db, worktreeId);
+  if (existing.has(sha)) return;
+  const list = [...existing, sha];
+  if (list.length > MAX_CLEAN_COMMITS) list.splice(0, list.length - MAX_CLEAN_COMMITS);
+  db.prepare("UPDATE worktrees SET clean_commits = ? WHERE worktree_id = ?").run(
+    JSON.stringify(list),
+    worktreeId,
+  );
+}
+
+/** Returns the set of commit SHAs recorded as clean for `worktreeId` (migration 41, V4). */
+export function cleanCommitsOfWorktree(db: Db, worktreeId: string): Set<string> {
+  const r = db.prepare("SELECT clean_commits FROM worktrees WHERE worktree_id = ?").get(worktreeId) as
+    | { clean_commits: string | null }
+    | undefined;
+  if (!r?.clean_commits) return new Set();
+  try {
+    const parsed = JSON.parse(r.clean_commits) as unknown;
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((v): v is string => typeof v === "string"));
+  } catch {
+    return new Set();
+  }
+}

@@ -473,13 +473,15 @@ describe("sessions: one filesystem list for Bash and the file tools (T7)", () =>
 describe("sessions: the Bash time limit per profile (T10)", () => {
   it("owner and coding get their own limit in Claude Code's env and the guard's cap, background calls included", async () => {
     const h = harness({ persona: { sessions: { bashTimeoutSeconds: { owner: 90, coding: 300 } } } });
-    const { q } = await started(h, "e1", dm("hi"));
+    // Plain `ls`, `timeout`, and `run_in_background` all stay clean on known-local commands (owner chose B,
+    // 2026-12-21: background calls are judged like foreground).
+    const { q, sid } = await started(h, "e1", dm("hi"));
     assert.deepEqual(
       [q.options.env?.BASH_DEFAULT_TIMEOUT_MS, q.options.env?.BASH_MAX_TIMEOUT_MS],
       ["90000", "90000"],
     );
-    // `ls` prints names only, so the session stays clean (a read that marked it would deny the next call).
     for (const [i, input] of [
+      { command: "ls" },
       { command: "ls", timeout: 900_000 },
       { command: "ls", run_in_background: true },
       { command: "ls", run_in_background: true, timeout: 600_000 },
@@ -491,6 +493,7 @@ describe("sessions: the Bash time limit per profile (T10)", () => {
     const small = await q.pre("Bash", { command: "ls", timeout: 5_000 }, "b9");
     const ran = small.updatedInput as { command: string; timeout: number };
     assert.equal(ran.timeout, 5_000, "a shorter timeout is left alone");
+    assert.equal(getSession(h.db, sid)?.outsideContent, false, "known-local bg/timeout calls stay clean");
     // Every command runs with the session's own $TMPDIR set first (guard.ts `withTmpdir`), then waits at
     // its gate until its process group is recorded (src/core/process/tree.ts `RunProcesses`).
     assert.match(

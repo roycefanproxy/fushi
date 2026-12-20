@@ -186,11 +186,10 @@ describe("a session's process tree: the tree walk", () => {
  * A real owner session (the session manager, the real CLI against the scripted API) that started a
  * background command and is running a foreground one, each writing its shell's pid; then `end` ends it.
  */
-async function realSession(end: (h: Harness, sid: string) => void): Promise<number[]> {
+async function realSession(end: (h: Harness, sid: string) => void): Promise<boolean[]> {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "fushi-stop-")));
-  // Each command writes its shell's pid in the session's own `$TMPDIR` (a known-local write to its own
-  // place: no card, and the session stays clean, so no restart at a mark). No `$$` (a variable marks the
-  // session): each runs a sleep of its own length, found by it.
+  // Each command writes a marker in the session's own `$TMPDIR` and runs a sleep of its own length (known-local
+  // in both foreground and background under Option B, 2026-12-21, so the session stays clean with no restart).
   const n = 3000 + Math.floor(Math.random() * 900);
   const w = await realOwnerSession({
     home: join(home, "home"),
@@ -232,7 +231,8 @@ async function realSession(end: (h: Harness, sid: string) => void): Promise<numb
     );
     end(h, sid);
     await waitUntil(() => pids.every((p) => !alive(p)), 10_000).catch(() => {});
-    return pids;
+    // Sample before `finally` calls `shutdown()`, so the assertion tests `end`, not teardown.
+    return pids.map(alive);
   } finally {
     // Whatever happened above (a failure, the test's timeout), the CLI and its commands end here: a CLI left
     // running keeps this file's process, and so the whole test run, waiting forever.
@@ -245,17 +245,19 @@ describe("every way a session's process ends kills its commands too [mac]", () =
   it("[mac] a session stop: its foreground command and its background task are gone", {
     skip: NO_REAL_SANDBOX,
   }, async () => {
-    const pids = await realSession((h, sid) => h.hub.transaction((emit) => h.mgr.stop(sid, "console", emit)));
-    assert.deepEqual(pids.map(alive), [false, false]);
+    const after = await realSession((h, sid) =>
+      h.hub.transaction((emit) => h.mgr.stop(sid, "console", emit)),
+    );
+    assert.deepEqual(after, [false, false]);
   });
 
   it("[mac] the kill switch (`/fushi stop all`): its foreground command and its background task are gone", {
     skip: NO_REAL_SANDBOX,
   }, async () => {
-    const pids = await realSession((h) => {
+    const after = await realSession((h) => {
       h.hub.transaction((emit) => h.mgr.interruptAll("console", emit));
     });
-    assert.deepEqual(pids.map(alive), [false, false]);
+    assert.deepEqual(after, [false, false]);
   });
 });
 

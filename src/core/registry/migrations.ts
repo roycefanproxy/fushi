@@ -2046,6 +2046,14 @@ CREATE TABLE brief_scope (
 ALTER TABLE worktrees ADD COLUMN scope_notice_at TEXT;
 `;
 
+// Migration 41 (coding run tools, V4): persist commit SHAs created cleanly through fushid's locked `commit`
+// tool so `repo_status` (diff against base / head / staged and log) remembers vouched commits across fushid
+// restarts and upgrades without falsely marking clean sessions. Nullable JSON array; older releases ignore it.
+const v41 = `
+ALTER TABLE worktrees ADD COLUMN clean_commits TEXT
+  CHECK (clean_commits IS NULL OR (json_valid(clean_commits) AND json_type(clean_commits) = 'array'));
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, sql: v1 },
   { version: 2, sql: v2 },
@@ -2113,4 +2121,5 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 38, sql: v38, kind: "expand", name: "the release a session last ran on" },
   { version: 39, sql: v39, kind: "expand", name: "a coding session's MR is a draft or ready" },
   { version: 40, sql: v40, kind: "expand", name: "a coding brief's scope and its widenings" },
+  { version: 41, sql: v41, kind: "expand", name: "a coding worktree's clean commits" },
 ];

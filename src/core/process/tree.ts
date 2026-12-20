@@ -372,9 +372,9 @@ class Lines {
   }
 }
 
-/** The longest tag word, ` FUSHI_RUN=<16>.<32>`, and the character after it. */
+/** ` FUSHI_RUN=<16hex>.<32hex>` delimited on both sides; `CARRY` keeps a match split across chunks whole. */
 const TAG_WORD = new RegExp(` ${RUN_VAR}=([0-9a-f]{16}\\.[0-9a-f]{32})(?=[ \\n])`, "g");
-const CARRY = 70;
+const CARRY = RUN_VAR.length + 60;
 
 /**
  * The run tags in each process's environment, from `ps -Aww -o pid=,command=` (`plain`, fed first) and the

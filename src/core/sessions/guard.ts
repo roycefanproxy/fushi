@@ -143,7 +143,7 @@ export interface GuardOptions {
     tool: string,
     input: unknown,
     phase: "before" | "after",
-    o?: { failed?: boolean; cwd?: string },
+    o?: { failed?: boolean; cwd?: string; toolUseId?: string; response?: unknown },
   ): Promise<void> | void;
   /** PostToolUse: a tool result the session read (T9's overlap check reads `response`). */
   toolResult?(tool: string, input: unknown, toolUseId: string, failed: boolean, response?: unknown): void;
@@ -343,7 +343,10 @@ export class Guard implements ToolHooks {
    * Calls the guard passed, by tool-use ID: the input that may run and its hash, and the hash of the input
    * the model sent when the guard changed it (a capped Bash `timeout`).
    */
-  readonly #passed = new Map<string, { hash: string; alt?: string; input: Record<string, unknown> }>();
+  readonly #passed = new Map<
+    string,
+    { hash: string; alt?: string; input: Record<string, unknown>; model: Record<string, unknown> }
+  >();
   /** Released approvals waiting for their call's result, by tool-use ID. */
   readonly #released = new Map<string, string>();
   /**
@@ -368,7 +371,10 @@ export class Guard implements ToolHooks {
     // Safeguards §4: an allowed call marks the session before it runs, by what its input decides.
     const marked = async (d: ToolAllow | ToolDeny): Promise<ToolAllow | ToolDeny> => {
       if (d.decision !== "allow" || !this.#o.mark) return d;
-      await this.#o.mark(call.name, this.#modelInput(call.name, d.input), "before", {
+      const passed = this.#passed.get(call.id);
+      const input = call.name === "Bash" && passed ? passed.model : this.#modelInput(call.name, d.input);
+      await this.#o.mark(call.name, input, "before", {
+        toolUseId: call.id,
         ...(call.cwd !== undefined ? { cwd: call.cwd } : {}),
       });
       return d;
@@ -417,6 +423,8 @@ export class Guard implements ToolHooks {
     try {
       await this.#o.mark?.(ran.name, ran.input, "after", {
         failed: ran.failed,
+        toolUseId: ran.id,
+        ...(ran.failed ? {} : { response: ran.response }),
         ...(ran.cwd !== undefined ? { cwd: ran.cwd } : {}),
       });
     } finally {
@@ -739,6 +747,7 @@ export class Guard implements ToolHooks {
         hash: actionHash({ tool, input: run }),
         alt: actionHash({ tool, input: sent }),
         input: run,
+        model: sent,
       });
       return allow(run, `Approved by the owner (${approval.approvalId}).`, true);
     })();
@@ -912,12 +921,17 @@ export class Guard implements ToolHooks {
       hash: actionHash({ tool, input: run }),
       ...(run !== model ? { alt: actionHash({ tool, input: model }) } : {}),
       input: run,
+      model,
     });
     if (run === model) return allow(run, why);
     return allow(run, sent ? `${why}; Bash timeout capped` : why, true);
   }
 
   #asWritten(ran: ToolRan): ToolRan {
+    if (ran.name === "Bash") {
+      const passed = this.#passed.get(ran.id);
+      if (passed) return { ...ran, input: passed.model };
+    }
     const input = ran.input as Record<string, unknown> | undefined;
     if (ran.name !== "Bash" || typeof input?.command !== "string") return ran;
     const command = withoutTmpdir(input.command, this.#o.risk().tmpdir);

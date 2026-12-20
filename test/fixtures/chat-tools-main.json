@@ -600,6 +600,9 @@
         "push_branch",
         "update_mr",
         "request_setup",
+        "run_checks",
+        "commit",
+        "repo_status",
         "topic_add",
         "workspace",
         "workspace_fetch",
@@ -610,6 +613,9 @@
         "mcp__fushi__reply",
         "mcp__fushi__session_note",
         "mcp__fushi__topic_add",
+        "mcp__fushi__run_checks",
+        "mcp__fushi__commit",
+        "mcp__fushi__repo_status",
         "mcp__fushi__push_branch",
         "mcp__fushi__draft_mr",
         "mcp__fushi__update_mr",
@@ -652,6 +658,9 @@
         "push_branch",
         "update_mr",
         "request_setup",
+        "run_checks",
+        "commit",
+        "repo_status",
         "topic_add",
         "workspace",
         "workspace_fetch",
@@ -663,6 +672,9 @@
         "mcp__fushi__reply",
         "mcp__fushi__session_note",
         "mcp__fushi__topic_add",
+        "mcp__fushi__run_checks",
+        "mcp__fushi__commit",
+        "mcp__fushi__repo_status",
         "mcp__fushi__push_branch",
         "mcp__fushi__draft_mr",
         "mcp__fushi__update_mr",
@@ -706,6 +718,9 @@
         "push_branch",
         "update_mr",
         "request_setup",
+        "run_checks",
+        "commit",
+        "repo_status",
         "topic_add",
         "workspace",
         "workspace_fetch",
@@ -716,6 +731,9 @@
         "mcp__fushi__reply",
         "mcp__fushi__session_note",
         "mcp__fushi__topic_add",
+        "mcp__fushi__run_checks",
+        "mcp__fushi__commit",
+        "mcp__fushi__repo_status",
         "mcp__fushi__push_branch",
         "mcp__fushi__draft_mr",
         "mcp__fushi__update_mr",
@@ -2710,6 +2728,106 @@
         "properties": {}
       },
       "alwaysLoad": true
+    },
+    "run_checks": {
+      "description": "Run a declared repo check (test, lint, typecheck, build) from repos.yaml `checks`. fushid executes the configured argv directly with no shell in your worktree root inside your sandbox with a clean environment, timeout and output cap. Its output does not mark the session.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "The check's name as declared under `checks` in repos.yaml (e.g. `test`, `lint`)."
+          },
+          "path": {
+            "description": "Optional worktree-relative file or folder passed as the final argument when the check declares `pathArg: true`.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          }
+        },
+        "required": [
+          "name"
+        ]
+      },
+      "alwaysLoad": true
+    },
+    "commit": {
+      "description": "Stage and commit changes in your worktree through fushid. fushid checks the worktree's git integrity first, disables hooks and fsmonitor, stages all changes (or only the validated `paths` you list), commits using your message, and returns a summary. Its output does not mark the session.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16000,
+            "description": "The commit message (subject line, optionally a blank line and body)."
+          },
+          "paths": {
+            "description": "Optional worktree-relative paths to stage and commit. Omit to stage all changes.",
+            "minItems": 1,
+            "maxItems": 200,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 500
+            }
+          }
+        },
+        "required": [
+          "message"
+        ]
+      },
+      "alwaysLoad": true
+    },
+    "repo_status": {
+      "description": "Read-only git inspection of your worktree through fushid (`status`, `diff` against HEAD/staged/base, or `log`) with locked git settings and safe flags. Its output does not mark the session.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "mode": {
+            "default": "status",
+            "description": "What to inspect: `status`, `diff` or `log`.",
+            "type": "string",
+            "enum": [
+              "status",
+              "diff",
+              "log"
+            ]
+          },
+          "against": {
+            "description": "For `diff`: `head` (working tree vs HEAD, default), `staged` (index vs HEAD), or `base` (branch HEAD vs the session's base commit).",
+            "type": "string",
+            "enum": [
+              "head",
+              "staged",
+              "base"
+            ]
+          },
+          "stat": {
+            "description": "For `diff`: when true, return `--stat` summary instead of the full patch.",
+            "type": "boolean"
+          },
+          "limit": {
+            "description": "For `log`: number of recent commits to show (1 to 50, default 10).",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50
+          },
+          "path": {
+            "description": "Optional worktree-relative file or folder to scope the output.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          }
+        }
+      },
+      "alwaysLoad": true
     }
   },
   "answers": {
@@ -3355,6 +3473,42 @@
     "request_setup bare all": {"calls":[{"call":"requestSetup","on":"unbound","args":[]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
     "request_setup throws none": {"calls":[{"call":"requestSetup","on":"unbound","args":[]}],"failed":[["request_setup","requestSetup threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
     "request_setup throws all": {"calls":[{"call":"requestSetup","on":"unbound","args":[]}],"failed":[["request_setup","requestSetup threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
+    "run_checks ok none": {"calls":[{"call":"runChecks","on":"unbound","args":[{"name":"<undefined>"}]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
+    "run_checks ok all": {"calls":[{"call":"runChecks","on":"unbound","args":[{"name":"svc","path":"chart.png"}]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
+    "run_checks alt none": {"calls":[{"call":"runChecks","on":"unbound","args":[{"name":"<undefined>"}]}],"failed":[],"result":{"content":[{"type":"text","text":"T2"}]}},
+    "run_checks alt all": {"calls":[{"call":"runChecks","on":"unbound","args":[{"name":"svc","path":"chart.png"}]}],"failed":[],"result":{"content":[{"type":"text","text":"T2"}]}},
+    "run_checks empty none": {"calls":[{"call":"runChecks","on":"unbound","args":[{"name":"<undefined>"}]}],"failed":[],"result":{"content":[{"type":"text","text":""}]}},
+    "run_checks empty all": {"calls":[{"call":"runChecks","on":"unbound","args":[{"name":"svc","path":"chart.png"}]}],"failed":[],"result":{"content":[{"type":"text","text":""}]}},
+    "run_checks refused none": {"calls":[{"call":"runChecks","on":"unbound","args":[{"name":"<undefined>"}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
+    "run_checks refused all": {"calls":[{"call":"runChecks","on":"unbound","args":[{"name":"svc","path":"chart.png"}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
+    "run_checks bare none": {"calls":[{"call":"runChecks","on":"unbound","args":[{"name":"<undefined>"}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
+    "run_checks bare all": {"calls":[{"call":"runChecks","on":"unbound","args":[{"name":"svc","path":"chart.png"}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
+    "run_checks throws none": {"calls":[{"call":"runChecks","on":"unbound","args":[{"name":"<undefined>"}]}],"failed":[["run_checks","runChecks threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
+    "run_checks throws all": {"calls":[{"call":"runChecks","on":"unbound","args":[{"name":"svc","path":"chart.png"}]}],"failed":[["run_checks","runChecks threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
+    "commit ok none": {"calls":[{"call":"commit","on":"unbound","args":[{"message":"<undefined>"}]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
+    "commit ok all": {"calls":[{"call":"commit","on":"unbound","args":[{"message":"fix: retry once","paths":["pay/retry.go"]}]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
+    "commit alt none": {"calls":[{"call":"commit","on":"unbound","args":[{"message":"<undefined>"}]}],"failed":[],"result":{"content":[{"type":"text","text":"T2"}]}},
+    "commit alt all": {"calls":[{"call":"commit","on":"unbound","args":[{"message":"fix: retry once","paths":["pay/retry.go"]}]}],"failed":[],"result":{"content":[{"type":"text","text":"T2"}]}},
+    "commit empty none": {"calls":[{"call":"commit","on":"unbound","args":[{"message":"<undefined>"}]}],"failed":[],"result":{"content":[{"type":"text","text":""}]}},
+    "commit empty all": {"calls":[{"call":"commit","on":"unbound","args":[{"message":"fix: retry once","paths":["pay/retry.go"]}]}],"failed":[],"result":{"content":[{"type":"text","text":""}]}},
+    "commit refused none": {"calls":[{"call":"commit","on":"unbound","args":[{"message":"<undefined>"}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
+    "commit refused all": {"calls":[{"call":"commit","on":"unbound","args":[{"message":"fix: retry once","paths":["pay/retry.go"]}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
+    "commit bare none": {"calls":[{"call":"commit","on":"unbound","args":[{"message":"<undefined>"}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
+    "commit bare all": {"calls":[{"call":"commit","on":"unbound","args":[{"message":"fix: retry once","paths":["pay/retry.go"]}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
+    "commit throws none": {"calls":[{"call":"commit","on":"unbound","args":[{"message":"<undefined>"}]}],"failed":[["commit","commit threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
+    "commit throws all": {"calls":[{"call":"commit","on":"unbound","args":[{"message":"fix: retry once","paths":["pay/retry.go"]}]}],"failed":[["commit","commit threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
+    "repo_status ok none": {"calls":[{"call":"repoStatus","on":"unbound","args":[{"mode":"status"}]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
+    "repo_status ok all": {"calls":[{"call":"repoStatus","on":"unbound","args":[{"mode":"diff","against":"head","stat":true,"limit":5,"path":"chart.png"}]}],"failed":[],"result":{"content":[{"type":"text","text":"T"}]}},
+    "repo_status alt none": {"calls":[{"call":"repoStatus","on":"unbound","args":[{"mode":"status"}]}],"failed":[],"result":{"content":[{"type":"text","text":"T2"}]}},
+    "repo_status alt all": {"calls":[{"call":"repoStatus","on":"unbound","args":[{"mode":"diff","against":"head","stat":true,"limit":5,"path":"chart.png"}]}],"failed":[],"result":{"content":[{"type":"text","text":"T2"}]}},
+    "repo_status empty none": {"calls":[{"call":"repoStatus","on":"unbound","args":[{"mode":"status"}]}],"failed":[],"result":{"content":[{"type":"text","text":""}]}},
+    "repo_status empty all": {"calls":[{"call":"repoStatus","on":"unbound","args":[{"mode":"diff","against":"head","stat":true,"limit":5,"path":"chart.png"}]}],"failed":[],"result":{"content":[{"type":"text","text":""}]}},
+    "repo_status refused none": {"calls":[{"call":"repoStatus","on":"unbound","args":[{"mode":"status"}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
+    "repo_status refused all": {"calls":[{"call":"repoStatus","on":"unbound","args":[{"mode":"diff","against":"head","stat":true,"limit":5,"path":"chart.png"}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
+    "repo_status bare none": {"calls":[{"call":"repoStatus","on":"unbound","args":[{"mode":"status"}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
+    "repo_status bare all": {"calls":[{"call":"repoStatus","on":"unbound","args":[{"mode":"diff","against":"head","stat":true,"limit":5,"path":"chart.png"}]}],"failed":[],"result":{"content":[{"type":"text","text":"<undefined>"}],"isError":true}},
+    "repo_status throws none": {"calls":[{"call":"repoStatus","on":"unbound","args":[{"mode":"status"}]}],"failed":[["repo_status","repoStatus threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
+    "repo_status throws all": {"calls":[{"call":"repoStatus","on":"unbound","args":[{"mode":"diff","against":"head","stat":true,"limit":5,"path":"chart.png"}]}],"failed":[["repo_status","repoStatus threw"]],"result":{"content":[{"type":"text","text":"not done: FUSHI hit an unexpected error in this tool. Its message stays out of this conversation (it can quote outside text): the owner can read it in fushid's log at the terminal"}],"isError":true}},
     "remember without rememberPerson": {"calls":[],"failed":[],"result":{"content":[{"type":"text","text":"not remembered: people notes aren't available"}],"isError":true}},
     "undo without stickerUndo": {"calls":[],"failed":[],"result":{"content":[{"type":"text","text":"not undone: sticker changes aren't available"}],"isError":true}}
   }

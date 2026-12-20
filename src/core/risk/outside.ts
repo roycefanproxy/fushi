@@ -147,6 +147,11 @@ export const FILE_READ_TOOLS: ReadonlySet<string> = new Set([
   "NotebookEdit",
 ]);
 /**
+ * Built-in tools that read a background Bash command's output (owner chose B, 2026-12-21): clean only when
+ * the trust check vouched for the originating background Bash command, judged like foreground.
+ */
+export const BASH_OUTPUT_TOOLS: ReadonlySet<string> = new Set(["BashOutput", "TaskOutput"]);
+/**
  * Manifest data classes whose results aren't outside content (safeguards §4): code, curated docs, and
  * aggregate data (owner decision 2026-11-20: numbers and service-defined labels from owner-reviewed pack
  * tools). `user-level` marks, and so does any class this set doesn't name.
@@ -199,6 +204,12 @@ export const FUSHI_RESULTS: Readonly<Record<string, "local" | "self" | "outside"
   update_mr: "self",
   push_branch: "self",
   request_setup: "local",
+  // Owner decision 2026-12-20: fushid executes checks, commits and read-only git inspection itself.
+  // `commit` and `repo_status` check every changed/diffed file against `pathTrust` + clean writes/commits
+  // and mark the session themselves (`self`) when unvouched content is staged or surfaced (S1/N3).
+  run_checks: "local",
+  commit: "self",
+  repo_status: "self",
   topic_read: "self",
   topic_add: "local",
   suggest_topic: "local",
@@ -280,6 +291,10 @@ function toolSource(
   if (tool === "Bash") {
     if (trusted) return { outside: false };
     return { outside: true, source: why ?? bashSource(input, rules) };
+  }
+  if (BASH_OUTPUT_TOOLS.has(tool)) {
+    if (trusted) return { outside: false };
+    return { outside: true, source: why ?? `output of an unknown background task (${tool})` };
   }
   if (FILE_READ_TOOLS.has(tool)) {
     if (trusted) return { outside: false };

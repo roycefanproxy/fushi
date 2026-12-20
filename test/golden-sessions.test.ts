@@ -25,7 +25,7 @@ import { keepWhenMarked } from "../src/core/sessions/profile-registry.ts";
 import {
   CODING_RULES,
   CORE_RULES,
-  cleanCommandsBlock,
+  checksBlock,
   KNOWLEDGE_RULE,
   OWNER_RULES,
   OWNER_RULES_KEPT,
@@ -123,8 +123,11 @@ const GROUP_RULES = (() => {
   return p.type === "custom" ? (p.prompt.at(-1) ?? "") : "";
 })();
 
-/** The clean commands of the restricted coding sessions' repo (owner decision 2026-12-20). */
-const REPO_CLEAN = ["go test *", "make lint"];
+/** The declared checks of the restricted coding sessions' repo (owner decision 2026-12-20). */
+const REPO_CHECKS = {
+  test: { command: ["go", "test"], pathArg: true },
+  lint: ["make", "lint"],
+} as const;
 
 /** The rule sets a session's prompt is made of, each by its name in src/core/sessions/prompt.ts. */
 const RULE_SETS: ReadonlyArray<readonly [name: string, text: string]> = [
@@ -135,8 +138,8 @@ const RULE_SETS: ReadonlyArray<readonly [name: string, text: string]> = [
   ["GROUP_RULES", GROUP_RULES],
   ["CODING_RULES", CODING_RULES],
   ["RESEARCH_INSTRUCTIONS", RESEARCH_INSTRUCTIONS],
-  // A coding session's repo's clean commands, as `cleanCommandsBlock` lists `REPO_CLEAN`.
-  ["CLEAN_COMMANDS", cleanCommandsBlock(REPO_CLEAN)],
+  // A coding session's repo's declared checks, as `checksBlock` lists `REPO_CHECKS`.
+  ["REPO_CHECKS", checksBlock(REPO_CHECKS)],
 ];
 
 /**
@@ -454,7 +457,8 @@ describe("goldens: coding session options", () => {
       .path(w.root, "<root>");
     return optionsGolden(q, n);
   }
-  const REPO = `    hosts: [git.example.internal]\n    writable: [~/.cache/mono-build]\n    readable: [~/.local/share/mono-sdk]\n    cleanCommands:\n${REPO_CLEAN.map((c) => `      - ${c}\n`).join("")}`;
+  const REPO =
+    "    hosts: [git.example.internal]\n    writable: [~/.cache/mono-build]\n    readable: [~/.local/share/mono-sdk]\n    checks:\n      test: { command: [go, test], pathArg: true }\n      lint: [make, lint]\n";
 
   it("bare: no hosts, the git pack only", async () => {
     assertGolden("session-options/coding-bare.json", await coding({ codehost: false }));

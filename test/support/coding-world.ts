@@ -38,6 +38,8 @@ import { resolvePaths } from "../../src/core/config/load.ts";
 import { aclSchema, PersonaConfig } from "../../src/core/config/schema.ts";
 import type { ToolSpec } from "../../src/core/manifests/schema.ts";
 import { loadPacks } from "../../src/core/packs/index.ts";
+import { program } from "../../src/core/process/programs.ts";
+import { spawnProcess } from "../../src/core/process/spawn.ts";
 import { EventHub } from "../../src/core/protocol/hub.ts";
 import {
   getSession,
@@ -50,6 +52,7 @@ import {
 import { type ChatPort, FUSHI_TOOLS, PersonaMemory, SessionManager } from "../../src/core/sessions/index.ts";
 import { declaredTopicPolicy, TopicLinker } from "../../src/core/topics/index.ts";
 import {
+  type CheckRunner,
   CloneBook,
   Clones,
   CodeHost,
@@ -59,6 +62,10 @@ import {
   dirBytes,
   GIB,
   type GitExec,
+  type GitToolRunner,
+  LOCKED_GIT_ENV,
+  LOCKED_GIT_FLAGS,
+  macGitToolRunner,
   RepoSource,
   type SetupPlaces,
   type SetupRunner,
@@ -264,6 +271,49 @@ export interface WorldOptions {
   fakeGit?: boolean;
   /** How cards mask secrets (the approval store's redactor), for the coding desk's push cards. */
   redact?: (text: string) => string;
+  /** Optional `run_checks` runner (defaults to `platformCheckRunner()`, macOS Seatbelt). */
+  checkRunner?: CheckRunner;
+  /** Optional locked git tool runner (defaults to `testGitToolRunner()`: real Seatbelt on macOS). */
+  gitToolRunner?: GitToolRunner;
+}
+
+/**
+ * Git tool runner for tests: uses real macOS Seatbelt (`macGitToolRunner()`) on `darwin` so every macOS
+ * test exercises the real sandbox, and a test-only unsandboxed runner on Linux CI where Seatbelt is absent.
+ */
+export function testGitToolRunner(): GitToolRunner {
+  if (process.platform === "darwin") return macGitToolRunner();
+  return {
+    async run(req) {
+      const gitBin = program("git", (req.baseEnv ?? process.env).PATH);
+      const res = await spawnProcess([gitBin, ...LOCKED_GIT_FLAGS, ...req.args], {
+        env: { kind: "allowlist" },
+        set: { ...LOCKED_GIT_ENV, ...req.env },
+        secrets: req.secrets,
+        ...(req.baseEnv ? { baseEnv: req.baseEnv } : {}),
+        cwd: req.cwd,
+        timeoutMs: req.timeoutMs ?? 30_000,
+        killGroupOnExit: true,
+        ...(req.input !== undefined ? { input: req.input } : {}),
+        capture: {
+          bytes: req.maxBytes ?? 64 * 1024,
+          ...(req.maxLines !== undefined ? { lines: req.maxLines } : {}),
+        },
+        stderrCapture: { bytes: 4096, lines: 20 },
+        ...(req.signal ? { signal: req.signal } : {}),
+      });
+      return {
+        exitCode: res.exitCode,
+        signal: res.signal,
+        timedOut: res.timedOut,
+        aborted: res.aborted,
+        stdout: res.stdout.text,
+        stdoutTruncated: res.stdout.truncated,
+        ...(res.stdout.note ? { stdoutNote: res.stdout.note } : {}),
+        ...(res.error !== undefined ? { error: true } : {}),
+      };
+    },
+  };
 }
 
 interface WorldTemplate {
@@ -618,7 +668,7 @@ export async function world(o: WorldOptions = {}) {
     sessions: { addNote: (id, note) => mgr.addNote(id, note) },
     now,
   });
-  mgr = new SessionManager({
+  const mgrOptions = {
     ...LARK_SESSIONS,
     db,
     hub,
@@ -628,8 +678,10 @@ export async function world(o: WorldOptions = {}) {
     paths,
     persona,
     repos: () => repos.current(),
-    // As fushid wires it (owner decision 2026-12-20: clean commands apply only while repos.yaml parses).
+    // As fushid wires it (owner decision 2026-12-20: checks run only while repos.yaml parses).
     reposInvalid: () => repos.invalid(),
+    ...(o.checkRunner ? { checkRunner: o.checkRunner } : {}),
+    gitToolRunner: o.gitToolRunner ?? testGitToolRunner(),
     secrets: () => new Map(),
     manifest: () => tools,
     chat,
@@ -678,7 +730,8 @@ export async function world(o: WorldOptions = {}) {
       commitsSince: (sid, from) => desk().commitsSince(sid, from),
     },
     ...timers,
-  });
+  } satisfies ConstructorParameters<typeof SessionManager>[0];
+  mgr = new SessionManager(mgrOptions);
   const runner = new FakeSetupRunner();
   const deskNotes: Array<{ sid: string; note: string }> = [];
   const reviewerModel = new FakeWriter(CLEAN_REVIEW);
@@ -736,6 +789,8 @@ export async function world(o: WorldOptions = {}) {
     deskNotes,
     /** A second desk on the same registry: fushid after a restart. */
     newDesk: () => new CodingDesk(deskOptions),
+    /** A fresh SessionManager on the same registry (empty in-memory Live state): fushid after a restart. */
+    newManager: () => new SessionManager(mgrOptions),
     root,
     home,
     mono,

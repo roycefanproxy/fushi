@@ -131,6 +131,27 @@ export interface FushiToolsOptions {
    */
   requestSetup?(): Promise<{ ok: boolean; text: string }>;
   /**
+   * `run_checks` (clone-layout coding sessions, owner decision 2026-12-20): runs a named check from
+   * repos.yaml `checks` directly (no shell) inside the coding sandbox with a clean environment.
+   */
+  runChecks?(args: { name: string; path?: string | undefined }): Promise<{ ok: boolean; text: string }>;
+  /**
+   * `commit` (clone-layout coding sessions, owner decision 2026-12-20): checks tree git integrity, stages all
+   * changes or the validated paths, and commits with locked git env/flags and `-F`.
+   */
+  commit?(args: { message: string; paths?: string[] | undefined }): Promise<{ ok: boolean; text: string }>;
+  /**
+   * `repo_status` (clone-layout coding sessions, owner decision 2026-12-20): read-only `status`, `diff` or
+   * `log` run by fushid with locked git env/flags (`--no-ext-diff`, `--no-textconv`, never `--no-index`).
+   */
+  repoStatus?(args: {
+    mode: "status" | "diff" | "log";
+    against?: "head" | "staged" | "base" | undefined;
+    stat?: boolean | undefined;
+    limit?: number | undefined;
+    path?: string | undefined;
+  }): Promise<{ ok: boolean; text: string }>;
+  /**
    * `session_note`: the session card's facts; `now` (not in groups) is the session's status line on its
    * progress card, checked first: a blocked `now` refuses the whole call with the reason.
    */

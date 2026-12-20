@@ -3,17 +3,30 @@
 // source has a case here that fails on the code before this step; the red-team cases run in fake worlds and
 // end with the DM tainted, so its next `post_to_group` is refused.
 import assert from "node:assert/strict";
-import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { FORWARD_HEAD } from "../src/core/adapter/forward.ts";
 import { PersonaConfig, type ResolvedRepo, trustedFolderProblem } from "../src/core/config/schema.ts";
+import { EventHub } from "../src/core/protocol/hub.ts";
 import {
   factMark,
   fushiLineMark,
   getSession,
   insertOutbox,
+  insertSession,
   markOutboxSent,
   ownerContentMark,
   personMark,
@@ -24,6 +37,7 @@ import { bashTrust, pathTrust, type TrustedPlaces } from "../src/core/risk/trust
 import { Guard } from "../src/core/sessions/guard.ts";
 import { mcpName } from "../src/core/sessions/profiles.ts";
 import { outflowRefusal } from "../src/core/sessions/ruleoftwo.ts";
+import { linkBgBashTask, toolMark, toolSourceOf } from "../src/core/sessions/taint.ts";
 import { declaredTopicPolicy, TopicLinker } from "../src/core/topics/index.ts";
 import { sessionHooks } from "../src/runtimes/claude/hooks.ts";
 import { approve, session, world } from "./support/coding-world.ts";
@@ -64,7 +78,6 @@ const places = (o: Partial<TrustedPlaces> & { cwd: string }): TrustedPlaces => (
   home: "/nonexistent-home",
   folders: [],
   repos: [],
-  gitDirs: [],
   ...o,
 });
 
@@ -88,6 +101,19 @@ describe("taint (safeguards §4): what FUSHI can vouch for in a file read", () =
     assert.match(await why(pathTrust(join(elsewhere, "plan.txt"), "file", p)), /outside the trusted places/);
     // Nothing there: nothing is read.
     assert.deepEqual(await pathTrust(join(elsewhere, "missing"), "file", p), { trusted: true });
+  });
+
+  it("assume-unchanged and skip-worktree index flags cannot disguise a changed repo file or tree (V3a)", async () => {
+    const r = await repo();
+    const p = places({ cwd: r, repos: [r] });
+    // `pay/changed.go` differs from HEAD; setting assume-unchanged hides it from `git diff HEAD` and `git status`.
+    await git(["-C", r, "update-index", "--assume-unchanged", "pay/changed.go"]);
+    assert.match(await why(pathTrust("pay/changed.go", "file", p)), /a changed file, not at a commit/);
+    assert.match(await why(pathTrust("pay", "tree", p)), /untracked, ignored or changed/);
+    await git(["-C", r, "update-index", "--no-assume-unchanged", "pay/changed.go"]);
+    await git(["-C", r, "update-index", "--skip-worktree", "pay/changed.go"]);
+    assert.match(await why(pathTrust("pay/changed.go", "file", p)), /a changed file, not at a commit/);
+    assert.match(await why(pathTrust("pay", "tree", p)), /untracked, ignored or changed/);
   });
 
   it("a trusted folder trusts all of it, but a link out of it is judged where it leads", async () => {
@@ -116,9 +142,9 @@ describe("taint (safeguards §4): what FUSHI can vouch for in a file read", () =
 });
 
 describe("taint (safeguards §4): known-local Bash on trusted paths", () => {
-  it("lists, reads and git reads of a registered repo stay clean; anything else marks, named", async () => {
+  it("lists and reads of a registered repo stay clean; git and anything else mark, named", async () => {
     const r = await repo();
-    const p = places({ cwd: r, repos: [r], gitDirs: [r] });
+    const p = places({ cwd: r, repos: [r] });
     for (const command of [
       "ls docs",
       // Owner decision 2026-11-20: names and metadata, and writes, don't mark, wherever they look.
@@ -136,16 +162,12 @@ describe("taint (safeguards §4): known-local Bash on trusted paths", () => {
       "cp pay/retry.go pay/retry-copy.go",
       "ls pay | head -n 3",
       "LANG=C ls",
-      "LC_ALL=C TZ=UTC git log --oneline -1",
       "cat pay/retry.go | grep -n package",
       "head -n 5 pay/retry.go && wc -l pay/retry.go",
-      "git log --oneline -5",
-      "git show HEAD:pay/changed.go",
-      "git diff --stat",
       "cd pay && cat retry.go",
       "set -euo pipefail; pwd; date",
     ])
-      assert.deepEqual(await bashTrust({ command }, p), { trusted: true }, command);
+      assert.deepEqual(await bashTrust({ command, description: "local" }, p), { trusted: true }, command);
     const marks: Array<[string, RegExp]> = [
       ["python3 summarise.py", /output of python3/],
       ["cat pay/changed.go", /a changed file/],
@@ -188,8 +210,14 @@ describe("taint (safeguards §4): known-local Bash on trusted paths", () => {
       ["cat $F", /can't resolve/],
       ["echo $(cat pay/retry.go)", /can't resolve/],
       ["for f in pay/*; do cat $f; done", /output of for|can't resolve/],
-      ["git -c core.pager=x log", /output of git -c/],
-      ["git fetch origin", /output of git fetch/],
+      // Owner decision 2026-12-20: any git call through Bash marks (sessions use commit / repo_status).
+      ["git status", /output of git/],
+      ["git log --oneline -5", /output of git/],
+      ["git show HEAD:pay/changed.go", /output of git/],
+      ["git diff --stat", /output of git/],
+      ["LC_ALL=C TZ=UTC git log --oneline -1", /output of git/],
+      ["git -c core.pager=x log", /output of git/],
+      ["git fetch origin", /output of git/],
       ["rg --pre ./x pattern pay", /output of rg --pre/],
       ["tail -f pay/retry.go", /output of tail -f/],
       ["./cat pay/retry.go", /output of cat/],
@@ -197,10 +225,373 @@ describe("taint (safeguards §4): known-local Bash on trusted paths", () => {
     ];
     for (const [command, want] of marks) assert.match(await why(bashTrust({ command }, p)), want, command);
     assert.match(await why(bashTrust({}, p)), /a Bash call with no command/);
-    // git reads only count in a registered repo.
-    const other = tmp("fushi-taint-other-");
-    await git(["init", "-q", other]);
-    assert.match(await why(bashTrust({ command: `git -C ${other} log` }, p)), /outside a registered repo/);
+    // Owner chose B (2026-12-21) + X1: `timeout` and `run_in_background` are allowed on known-local commands
+    // that read no file contents (`sleep`, `echo`, `ls`, `pwd`, `true`, …); any content-reading command
+    // (`cat`, `head`, `tail`, `grep`, `rg`, `sed`, `wc`, `diff`, `cp`, `<`) in the background marks, while
+    // foreground judgement is unchanged; `dangerouslyDisableSandbox`, unknown fields, and invalid field types
+    // always mark.
+    for (const bgCmd of [
+      "ls",
+      "sleep 5",
+      "echo ok && pwd && true",
+      "stat pay/retry.go",
+      "find . -name '*.go'",
+    ]) {
+      assert.equal(
+        (await bashTrust({ command: bgCmd, run_in_background: true }, p)).trusted,
+        true,
+        `bg clean: ${bgCmd}`,
+      );
+    }
+    assert.equal(
+      (await bashTrust({ command: "cat pay/retry.go", run_in_background: false }, p)).trusted,
+      true,
+    );
+    assert.equal((await bashTrust({ command: "ls", timeout: 5000 }, p)).trusted, true);
+    assert.equal(
+      (await bashTrust({ command: "ls", description: "bg list", timeout: 5000, run_in_background: true }, p))
+        .trusted,
+      true,
+    );
+    for (const bgReadCmd of [
+      "sleep 60; cat pay/retry.go",
+      "sleep 60; cat notes.txt",
+      "cat pay/retry.go",
+      "head -n 1 pay/retry.go",
+      "tail -n 1 pay/retry.go",
+      "grep retry pay/retry.go",
+      "rg retry pay/retry.go",
+      "wc -l pay/retry.go",
+      "diff pay/retry.go pay/retry.go",
+      "cp pay/retry.go pay/copy.go",
+      "mv pay/retry.go pay/moved.go",
+      "ln pay/retry.go pay/linked.go",
+      "sort pay/retry.go",
+      "tr a b < pay/retry.go",
+      "echo ok < pay/retry.go",
+    ]) {
+      assert.match(
+        await why(bashTrust({ command: bgReadCmd, run_in_background: true }, p)),
+        /background Bash call reading/,
+        `X1 must mark bg content reader: ${bgReadCmd}`,
+      );
+    }
+    assert.match(
+      await why(bashTrust({ command: "sed -n 1p pay/retry.go", run_in_background: true }, p)),
+      /output of sed/,
+    );
+    assert.match(
+      await why(bashTrust({ command: "git status", run_in_background: true }, p)),
+      /output of git/,
+    );
+    assert.match(
+      await why(bashTrust({ command: "cat /etc/hosts", run_in_background: true }, p)),
+      /background Bash call reading|outside the trusted places/,
+    );
+    assert.match(
+      await why(bashTrust({ command: "ls", dangerouslyDisableSandbox: true }, p)),
+      /outside the sandbox/,
+    );
+    assert.match(
+      await why(bashTrust({ command: "ls", dangerouslyDisableSandbox: false }, p)),
+      /extra field 'dangerouslyDisableSandbox'/,
+    );
+    assert.match(
+      await why(bashTrust({ command: "ls", run_in_background: true, dangerouslyDisableSandbox: true }, p)),
+      /outside the sandbox/,
+    );
+    assert.match(await why(bashTrust({ command: "ls", extra: "x" }, p)), /extra field 'extra'/);
+    assert.match(
+      await why(bashTrust({ command: "ls", run_in_background: "yes" }, p)),
+      /invalid field 'run_in_background'/,
+    );
+    assert.match(await why(bashTrust({ command: "ls", timeout: "lots" }, p)), /invalid field 'timeout'/);
+  });
+
+  it("background Bash output (BashOutput, TaskOutput, Read output_file) is judged identically to foreground", async () => {
+    const dir = tmp("fushi-taint-bg-");
+    const db = migratedRegistry(join(dir, "r.sqlite"));
+    const hub = new EventHub(db);
+    db.prepare(
+      "INSERT INTO episodes (episode_id, chat_id, created_at, last_activity_at) VALUES ('e', 'c', 't', 't')",
+    ).run();
+    const makeLive = (sid: string) => {
+      insertSession(db, {
+        sessionId: sid,
+        chatId: "c",
+        episodeId: "e",
+        profile: "owner",
+        model: "m",
+        cwd: dir,
+        dial: "relaxed",
+        at: new Date("2026-12-21T00:00:00Z"),
+      });
+      return {
+        sessionId: sid,
+        profile: "owner" as const,
+        integrity: { outside: false, sources: [] },
+        tasks: new Map(),
+      } as unknown as import("../src/core/sessions/manager-types.ts").Live;
+    };
+    const r = join(dir, "repo");
+    mkdirSync(r, { recursive: true });
+    await git(["init", "-q", "-b", "main", r]);
+    writeFileSync(join(r, "a.txt"), "tracked\n");
+    await git(["-C", r, "add", "a.txt"]);
+    await git(["-C", r, "commit", "-qm", "init"]);
+    const places = (): TrustedPlaces => ({ home: dir, cwd: r, folders: [], repos: [r] });
+
+    // 1. Clean non-content-reading known-local background Bash stays clean through BashOutput, TaskOutput,
+    //    and Read(output_file) (owner chose B + X1).
+    const cleanLive = makeLive("s-bg-clean");
+    const outClean = join(dir, "bg-clean.out");
+    writeFileSync(outClean, "a.txt\n");
+    await toolMark(
+      { db, hub },
+      cleanLive,
+      {
+        tool: "Bash",
+        input: { command: "sleep 0.1; ls && pwd && echo ok && true", run_in_background: true },
+        phase: "before",
+        toolUseId: "tu-clean",
+      },
+      {},
+      places,
+    );
+    await toolMark(
+      { db, hub },
+      cleanLive,
+      {
+        tool: "Bash",
+        input: { command: "sleep 0.1; ls && pwd && echo ok && true", run_in_background: true },
+        phase: "after",
+        toolUseId: "tu-clean",
+        response: { backgroundTaskId: "t-clean", output_file: outClean },
+      },
+      {},
+      places,
+    );
+    linkBgBashTask(cleanLive, "t-clean", "tu-clean", "local_bash", outClean);
+    assert.equal(cleanLive.integrity.outside, false);
+
+    await toolMark(
+      { db, hub },
+      cleanLive,
+      { tool: "BashOutput", input: { bash_id: "t-clean" }, phase: "before" },
+      {},
+      places,
+    );
+    await toolMark(
+      { db, hub },
+      cleanLive,
+      { tool: "TaskOutput", input: { task_id: "t-clean" }, phase: "before" },
+      {},
+      places,
+    );
+    await toolMark(
+      { db, hub },
+      cleanLive,
+      { tool: "Read", input: { file_path: outClean }, phase: "before" },
+      {},
+      places,
+    );
+    assert.equal(cleanLive.integrity.outside, false, "reading clean background output must stay clean");
+
+    // 2. X1: background content-reading command (`sleep 60; cat notes.txt`) marks at launch even when
+    //    `notes.txt` doesn't exist yet, and its BashOutput / Read(output_file) also judge untrusted.
+    const x1Live = makeLive("s-bg-x1");
+    const outX1 = join(dir, "bg-x1.out");
+    writeFileSync(outX1, "planted outside content\n");
+    await toolMark(
+      { db, hub },
+      x1Live,
+      {
+        tool: "Bash",
+        input: { command: "sleep 60; cat notes.txt", run_in_background: true },
+        phase: "before",
+        toolUseId: "tu-x1",
+      },
+      {},
+      places,
+    );
+    linkBgBashTask(x1Live, "t-x1", "tu-x1", "local_bash", outX1);
+    assert.equal(x1Live.integrity.outside, true, "X1: bg `sleep 60; cat notes.txt` must mark at launch");
+    assert.match(x1Live.integrity.sources[0] ?? "", /background Bash call reading file contents \(cat\)/);
+    const x1Out = await toolSourceOf("BashOutput", { bash_id: "t-x1" }, places, x1Live);
+    assert.equal(x1Out.kind === "tool" && x1Out.trusted, undefined);
+    const x1Read = await toolSourceOf("Read", { file_path: outX1 }, places, x1Live);
+    assert.equal(x1Read.kind === "tool" && x1Read.trusted, undefined);
+
+    // 2b. Y2: output-file lookup uses ONLY the real path recorded at launch/link time (no raw-path fallback).
+    //     Re-pointing a parent directory symlink after link time must NOT match the old recorded entry.
+    const dirA = join(dir, "dirA");
+    const dirB = join(dir, "dirB");
+    const linkDir = join(dir, "linkDir");
+    mkdirSync(dirA, { recursive: true });
+    mkdirSync(dirB, { recursive: true });
+    writeFileSync(join(dirA, "bg.out"), "clean\n");
+    writeFileSync(join(dirB, "bg.out"), "untrusted swap\n");
+    symlinkSync(dirA, linkDir);
+    const rawLinkOut = join(linkDir, "bg.out");
+    const y2Live = makeLive("s-bg-y2");
+    await toolMark(
+      { db, hub },
+      y2Live,
+      {
+        tool: "Bash",
+        input: { command: "echo ok", run_in_background: true },
+        phase: "before",
+        toolUseId: "tu-y2",
+      },
+      {},
+      places,
+    );
+    linkBgBashTask(y2Live, "t-y2", "tu-y2", "local_bash", rawLinkOut);
+    // While linkDir -> dirA, realpath matches the recorded real path: stays clean.
+    await toolMark(
+      { db, hub },
+      y2Live,
+      { tool: "Read", input: { file_path: rawLinkOut }, phase: "before" },
+      {},
+      places,
+    );
+    assert.equal(y2Live.integrity.outside, false, "matching realpath stays clean");
+    // Swap linkDir -> dirB: raw path `linkDir/bg.out` is identical, but realpath changed -> MUST mark.
+    unlinkSync(linkDir);
+    symlinkSync(dirB, linkDir);
+    await toolMark(
+      { db, hub },
+      y2Live,
+      { tool: "Read", input: { file_path: rawLinkOut }, phase: "before" },
+      {},
+      places,
+    );
+    assert.equal(
+      y2Live.integrity.outside,
+      true,
+      "Y2: parent symlink swap keeping raw path must fail closed (realpath-only lookup)",
+    );
+
+    // 3. Untrusted background Bash marks immediately and its BashOutput / Read(output_file) also judge untrusted.
+    const badLive = makeLive("s-bg-bad");
+    const outBad = join(dir, "bg-bad.out");
+    writeFileSync(outBad, "git output\n");
+    await toolMark(
+      { db, hub },
+      badLive,
+      {
+        tool: "Bash",
+        input: { command: "git status", run_in_background: true },
+        phase: "before",
+        toolUseId: "tu-bad",
+      },
+      {},
+      places,
+    );
+    linkBgBashTask(badLive, "t-bad", "tu-bad", "local_bash", outBad);
+    assert.equal(badLive.integrity.outside, true);
+    assert.match(badLive.integrity.sources[0] ?? "", /output of git/);
+    const srcOut = await toolSourceOf("BashOutput", { bash_id: "t-bad" }, places, badLive);
+    assert.equal(srcOut.kind === "tool" && srcOut.trusted, undefined);
+    assert.match(srcOut.kind === "tool" ? (srcOut.why ?? "") : "", /output of git/);
+    const srcRead = await toolSourceOf("Read", { file_path: outBad }, places, badLive);
+    assert.equal(srcRead.kind === "tool" && srcRead.trusted, undefined);
+    assert.match(srcRead.kind === "tool" ? (srcRead.why ?? "") : "", /output of git/);
+
+    // 4. Unknown task ID, subagent task ID, and symlinked output_file all fail closed (mark).
+    const unkLive = makeLive("s-bg-unk");
+    linkBgBashTask(unkLive, "t-agent", "tu-agent", "local_agent", outClean);
+    await toolMark(
+      { db, hub },
+      unkLive,
+      { tool: "BashOutput", input: { bash_id: "no-such-task" }, phase: "before" },
+      {},
+      places,
+    );
+    assert.equal(unkLive.integrity.outside, true, "unknown bash_id must fail closed");
+    const symLive = makeLive("s-bg-sym");
+    const symOut = join(dir, "sym.out");
+    const secretFile = join(dir, "secret.txt");
+    writeFileSync(secretFile, "secret\n");
+    symlinkSync(secretFile, symOut);
+    await toolMark(
+      { db, hub },
+      symLive,
+      {
+        tool: "Bash",
+        input: { command: "echo ok", run_in_background: true },
+        phase: "before",
+        toolUseId: "tu-sym",
+      },
+      {},
+      places,
+    );
+    linkBgBashTask(symLive, "t-sym", "tu-sym", "local_bash", symOut);
+    await toolMark(
+      { db, hub },
+      symLive,
+      { tool: "Read", input: { file_path: symOut }, phase: "before" },
+      {},
+      places,
+    );
+    assert.equal(symLive.integrity.outside, true, "symlinked output_file must never be trusted");
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("Y2: pathTrust fails closed without invoking filter.* when git config listing exceeds 1 MiB", async () => {
+    const dir = tmp("fushi-taint-y2-cfg-");
+    const r = join(dir, "repo");
+    const marker = join(dir, "filter-ran.txt");
+    mkdirSync(r, { recursive: true });
+    await git(["init", "-q", "-b", "main", r]);
+    writeFileSync(join(r, ".gitattributes"), "*.txt filter=evil\n");
+    writeFileSync(join(r, "a.txt"), "tracked\n");
+    await git(["-C", r, "add", ".gitattributes", "a.txt"]);
+    await git(["-C", r, "commit", "-qm", "init"]);
+
+    // Place > 1 MiB of non-`filter.*` keys BEFORE `[filter "evil"]` so `spawnProcess`'s 1 MiB head capture
+    // truncates `git config --list --name-only` before reaching `filter.evil.clean`.
+    // Modify `a.txt` on disk so `rawGitBlobOid !== HEAD` and `pathTrust` must consult `safeHashObject`.
+    // Without Y2's truncation check, `hasExternalFilter` would be `false`, `git hash-object` would execute
+    // `filter.evil.clean`, create `marker`, and return `"tracked\n"` (`trusted: true`)!
+    const evilScript = join(dir, "evil-filter.sh");
+    writeFileSync(evilScript, `#!/bin/sh\necho PWN > "${marker}"\nprintf 'tracked\\n'\n`);
+    const cfgPath = join(r, ".git", "config");
+    const padLines: string[] = ["", "[fushi]"];
+    for (let i = 0; i < 85_000; i++) padLines.push(`\tp${String(i).padStart(6, "0")} = y`);
+    padLines.push('[filter "evil"]', `\tclean = /bin/sh "${evilScript}"`, "");
+    writeFileSync(cfgPath, readFileSync(cfgPath, "utf8") + padLines.join("\n"));
+    writeFileSync(join(r, "a.txt"), "attacker payload\n");
+
+    const res = await pathTrust(join(r, "a.txt"), "file", {
+      home: dir,
+      cwd: r,
+      folders: [],
+      repos: [r],
+    });
+    assert.equal(res.trusted, false, "truncated >1 MiB git config listing must fail closed");
+    assert.equal(existsSync(marker), false, "filter.evil.clean past 1 MiB must NEVER execute");
+
+    // Also verify explicit `truncated: true` from a custom GitRun fails closed without calling hash-object.
+    let calledHash = false;
+    const stubRes = await pathTrust(join(r, "a.txt"), "file", {
+      home: dir,
+      cwd: r,
+      folders: [],
+      repos: [r],
+      git: async (_cwd, args) => {
+        if (args[0] === "ls-tree") {
+          const oid = (await git(["-C", r, "rev-parse", "HEAD:a.txt"])).trim();
+          return { code: 0, stdout: `100644 blob ${oid}\ta.txt\0` };
+        }
+        if (args[0] === "config") return { code: 0, stdout: "filter.x.clean\n", truncated: true };
+        if (args[0] === "hash-object") calledHash = true;
+        return { code: 0, stdout: "" };
+      },
+    });
+    assert.equal(stubRes.trusted, false, "GitRun truncated:true must fail closed");
+    assert.equal(calledHash, false, "hash-object must not be invoked when config listing was truncated");
+    rmSync(dir, { recursive: true, force: true });
   });
 });
 
@@ -647,5 +1038,44 @@ describe("taint (safeguards §4): what stays clean", () => {
     // The changed file isn't at a commit.
     await q.pre("Read", { file_path: join(r, "pay", "changed.go") }, "r3");
     assert.match(getSession(h.db, sid)?.outsideSources[0] ?? "", /a changed file, not at a commit/);
+  });
+
+  it("W3: pathTrust treats git-normalized files (eol=crlf, working-tree-encoding) and sparse-checkout omissions as clean while still rejecting disk-present skip-worktree", async () => {
+    const r = tmp("fushi-taint-w3-");
+    try {
+      await git(["init", "-q", "-b", "main", r]);
+      mkdirSync(join(r, "in"), { recursive: true });
+      mkdirSync(join(r, "out"), { recursive: true });
+      writeFileSync(
+        join(r, ".gitattributes"),
+        "*.crlf text eol=crlf\n*.utf16 text working-tree-encoding=UTF-16LE\n",
+      );
+      writeFileSync(join(r, "in", "a.crlf"), "one\r\ntwo\r\n");
+      writeFileSync(join(r, "in", "b.utf16"), Buffer.from("wide\n", "utf16le"));
+      writeFileSync(join(r, "out", "omitted.txt"), "omitted\n");
+      await git(["-C", r, "add", "."]);
+      await git(["-C", r, "commit", "-qm", "init"]);
+      await git(["-C", r, "sparse-checkout", "init", "--cone", "--sparse-index"]);
+      await git(["-C", r, "sparse-checkout", "set", "in"]);
+
+      const places: TrustedPlaces = { home: tmpdir(), cwd: r, folders: [], repos: [r] };
+      assert.equal((await pathTrust(join(r, "in", "a.crlf"), "file", places)).trusted, true);
+      assert.equal((await pathTrust(join(r, "in", "b.utf16"), "file", places)).trusted, true);
+      assert.equal((await pathTrust(r, "tree", places)).trusted, true);
+
+      // Disk-present file under a `skip-worktree` entry MUST still be untrusted (V3a).
+      mkdirSync(join(r, "out"), { recursive: true });
+      writeFileSync(join(r, "out", "omitted.txt"), "forged on disk\n");
+      assert.equal((await pathTrust(r, "tree", places)).trusted, false);
+
+      // Repo-configured external clean filters must never be executed by `pathTrust`.
+      const marker = join(r, "FILTER_RAN");
+      writeFileSync(join(r, ".gitattributes"), "*.crlf filter=evil\n");
+      await git(["-C", r, "config", "filter.evil.clean", `touch "${marker}" && cat`]);
+      await pathTrust(join(r, "in", "a.crlf"), "file", places);
+      assert.equal(existsSync(marker), false, "pathTrust must never invoke external filter.*.clean");
+    } finally {
+      rmSync(r, { recursive: true, force: true });
+    }
   });
 });

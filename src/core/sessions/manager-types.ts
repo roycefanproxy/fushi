@@ -39,11 +39,13 @@ import type { ChatPort } from "../replychecks/port.ts";
 import type { ResearchCardAsk, ResearchCardResult } from "../research/card.ts";
 import type { ResearchAnswer, ResearchAsk } from "../research/researcher.ts";
 import type { OwnerUpload, RanTool, SessionIntegrity } from "../risk/outside.ts";
-import type { FileStamp } from "../risk/trust.ts";
+import type { FileStamp, ReadTrust } from "../risk/trust.ts";
 import type { AgentRuntime, RuntimeSession, TurnContent, TurnInput } from "../runtime/port.ts";
 import type { Secrets } from "../secrets/file.ts";
 import type { StickerUpdates } from "../stickers/update.ts";
 import type { TopicLinker } from "../topics/linker.ts";
+import type { CheckRunner } from "../workspace/checks.ts";
+import type { GitToolRunner } from "../workspace/repo-tools.ts";
 import type { MrReview, PushPlan, PushReviewPart } from "../workspace/starter.ts";
 import type { Workspace } from "../workspace/workspace.ts";
 import type { GroupEntry } from "./groups.ts";
@@ -212,9 +214,13 @@ export interface SessionManagerOptions {
   repos: () => readonly ResolvedRepo[];
   /**
    * Why repos.yaml doesn't parse now (the registry keeps its last good version), or undefined. A coding
-   * session's clean commands apply only while it parses (owner decision 2026-12-20).
+   * session's declared checks (`run_checks`) run only while it parses (owner decision 2026-12-20).
    */
   reposInvalid?: () => string | undefined;
+  /** Runs `run_checks` calls (defaults to macOS Seatbelt `platformCheckRunner()`; tests may inject a runner). */
+  checkRunner?: CheckRunner;
+  /** Optional runner for locked `commit` and `repo_status` git calls (defaults to `platformGitToolRunner()`). */
+  gitToolRunner?: GitToolRunner;
   secrets: () => Secrets;
   /** Adapter prefixes of internal IDs (a reply's user identifiers): the names in fushid's module map. */
   adapters: readonly string[];
@@ -697,6 +703,23 @@ export interface LiveTask {
   background: boolean;
 }
 
+/**
+ * Trust record for a Bash call in this process (owner chose B, 2026-12-21): background output read later
+ * through `BashOutput`/`TaskOutput` or `Read` on the task's `output_file` is judged identically to
+ * foreground output of that command. Reset when a new CLI process starts.
+ */
+export interface BgBashRecord {
+  readonly input: unknown;
+  readonly cwd: string;
+  trust: ReadTrust;
+}
+
+export interface BgBashState {
+  readonly byCall: Map<string, BgBashRecord>;
+  readonly byTask: Map<string, BgBashRecord>;
+  readonly byFile: Map<string, BgBashRecord>;
+}
+
 export interface Live {
   sessionId: string;
   profile: SessionProfile;
@@ -740,6 +763,17 @@ export interface Live {
    * then (safeguards §4): its later reads of them, unchanged, keep it clean. In this process only.
    */
   cleanWrites?: Map<string, FileStamp>;
+  /**
+   * Files written by this session's file tools or modified by its `run_checks` (clean or marked), by real
+   * path (Y3). Never used for trust: used only so `commit` always restages the session's own writes even if
+   * `.git/index`'s stat cache was forged. In this process only.
+   */
+  sessionWrites?: Set<string>;
+  /**
+   * Commits this session created through `commit` while clean (S1/N3): `repo_status` (`diff --against base`
+   * and `log`) trusts `HEAD` when it matches `base` or one of these SHAs. In this process only.
+   */
+  cleanCommits?: Set<string>;
   /** `post_to_group` calls the owner approved (T14 marks), by `postKey`, each used once. */
   approvedPosts?: Set<string>;
   /**
@@ -838,6 +872,11 @@ export interface Live {
    * signal `background_tasks_changed`); ambient ones are left out. Reset when a process starts.
    */
   tasks: Map<string, LiveTask>;
+  /**
+   * Background Bash calls' trust state in this process (owner chose B, 2026-12-21), keyed by `tool_use_id`,
+   * `task_id` and `output_file`. Reset whenever a new CLI process starts.
+   */
+  bgBash?: BgBashState;
   /** The CLI's last `session_state_changed` in this process, when it sends them (its `idle` ends a turn). */
   state?: "idle" | "running" | "requires_action";
   /**

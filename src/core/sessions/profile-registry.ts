@@ -480,11 +480,15 @@ const CODING: ProfileDef = {
     // with `draft_mr` (fushid runs the code-host pack's `change_open_draft` tool, D6; a draft, or ready for
     // review when the session asks, owner decision 2026-12-19) and change it with `update_mr` (its
     // `change_update` tool, on the session's own recorded MR only); `request_setup` asks the owner to run
-    // the repo's setup again (a card bound to the dependency files the session changed).
+    // the repo's setup again (a card bound to the dependency files the session changed); `run_checks`,
+    // `commit` and `repo_status` run repo checks and local git through fushid so the session stays clean.
     fushi: [
       "reply",
       "session_note",
       "topic_add",
+      "run_checks",
+      "commit",
+      "repo_status",
       "push_branch",
       "draft_mr",
       "update_mr",

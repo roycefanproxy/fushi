@@ -13,17 +13,20 @@
 // reads nothing and counts as trusted (the after-tool check sees it again once the call ran).
 // Known-local commands print only their arguments, the system's own facts, or the trusted files they name:
 // a command line FUSHI's shell parser can't resolve (a variable, a substitution, a loop) is untrusted.
-import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { SAFE } from "../process/git-safe.ts";
 import { program } from "../process/programs.ts";
 import { spawnProcess } from "../process/spawn.ts";
 import { inside } from "../util/paths.ts";
-import { cleanBashCall, cleanCommandPaths } from "./clean-commands.ts";
 import { parseShell, type SimpleCommand, type Word } from "./shell.ts";
 
-/** Runs git in `cwd` with `args`: its exit code and stdout. */
-export type GitRun = (cwd: string, args: readonly string[]) => Promise<{ code: number; stdout: string }>;
+/** Runs git in `cwd` with `args`: its exit code, stdout, and whether stdout hit the capture cap. */
+export type GitRun = (
+  cwd: string,
+  args: readonly string[],
+) => Promise<{ code: number; stdout: string; truncated?: boolean }>;
 
 export interface TrustedPlaces {
   /** The owner's home: `~` and `$HOME` in a command. */
@@ -38,22 +41,16 @@ export interface TrustedPlaces {
   files?: readonly string[];
   /** Registered repos' working trees: their tracked files at a commit are trusted. */
   repos: readonly string[];
-  /** Where `git log`, `git show`, `git diff` … count as known-local: the trees, and FUSHI's clones. */
-  gitDirs: readonly string[];
   /** Files the session wrote while it was clean, by real path, with their size and mtime then. */
   wrote?: ReadonlyMap<string, FileStamp>;
-  /**
-   * A coding session's clean commands (owner decision 2026-12-20, repos.yaml `cleanCommands`) and its own
-   * tree: a Bash call that is exactly one of them, run in the tree, keeps the session clean
-   * (./clean-commands.ts). Other sessions have none.
-   */
-  clean?: { commands: readonly string[]; tree: string };
   git?: GitRun;
 }
 
 export interface FileStamp {
   size: number;
   mtimeMs: number;
+  /** Normalized git blob OID recorded at write time (W2), judged directly against staged index OIDs in `commit`. */
+  oid?: string | undefined;
 }
 
 /** A trusted read, or why it is outside content (a source for the mark). */
@@ -73,6 +70,15 @@ function realOf(p: string): string | undefined {
   }
 }
 
+function entryExists(p: string): boolean {
+  try {
+    lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** `p` resolved against `dir`, with `~` as the home. */
 function absolute(p: string, dir: string, home: string): string {
   if (p === "~") return home;
@@ -87,19 +93,52 @@ function shown(p: string, home: string): string {
   return s.length > 80 ? `…${s.slice(-79)}` : s;
 }
 
+const GIT_CAPTURE_BYTES = 1_048_576;
+
 /** The real git, read-only and hardened (no hooks, no fsmonitor), with no secrets in its environment. */
 const defaultGit: GitRun = async (cwd, args) => {
   const r = await spawnProcess([program("git"), ...SAFE, "-C", cwd, ...args], {
     env: { kind: "allowlist" },
-    set: { GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_OPTIONAL_LOCKS: "0", LANG: "C" },
+    set: {
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_OPTIONAL_LOCKS: "0",
+      LANG: "C",
+    },
     secrets: new Map(),
     cwd,
     timeoutMs: 5_000,
-    capture: { bytes: 1_048_576 },
+    capture: { bytes: GIT_CAPTURE_BYTES },
     stderrCapture: { bytes: 4096, lines: 10 },
   });
-  return { code: r.error !== undefined || r.timedOut ? -1 : (r.exitCode ?? -1), stdout: r.stdout.text };
+  return {
+    code: r.error !== undefined || r.timedOut ? -1 : (r.exitCode ?? -1),
+    stdout: r.stdout.text,
+    truncated: r.stdout.truncated,
+  };
 };
+
+/**
+ * Hashes `spec` with git's built-in normalization (`eol`, `autocrlf`, `working-tree-encoding`, W3) while
+ * refusing to invoke any repo-configured external `filter.<driver>.clean`/`.process` program: if local
+ * config defines any `filter.*` key, falls back to `--no-filters` (fail closed for filtered files), and if
+ * the config listing fails or is truncated (>= 1 MiB, Y2), fails closed without invoking `hash-object`.
+ */
+async function safeHashObject(
+  git: GitRun,
+  repo: string,
+  spec: string,
+): Promise<{ code: number; stdout: string }> {
+  const cfg = await git(repo, ["config", "--list", "--name-only"]);
+  if (cfg.code !== 0 || cfg.truncated === true || Buffer.byteLength(cfg.stdout, "utf8") >= GIT_CAPTURE_BYTES)
+    return { code: -1, stdout: "" };
+  const hasExternalFilter = cfg.stdout.split("\n").some((k) => k.trim().toLowerCase().startsWith("filter."));
+  return git(
+    repo,
+    hasExternalFilter ? ["hash-object", "--no-filters", "--", spec] : ["hash-object", "--", spec],
+  );
+}
 
 /** The registered tree a real path is in, by its real path, or undefined. */
 function repoOf(real: string, places: TrustedPlaces): string | undefined {
@@ -108,6 +147,32 @@ function repoOf(real: string, places: TrustedPlaces): string | undefined {
     if (rr && inside(real, rr)) return rr;
   }
   return undefined;
+}
+
+/**
+ * Computes the git blob OID for plain file `real` (W2): uses `git hash-object -- <rel>` inside a registered
+ * repo so line-ending (`eol`) and `working-tree-encoding` normalization matches what `git add` stages,
+ * falling back to raw SHA-1 git blob hashing when outside a repo or when git is unavailable.
+ */
+export async function gitBlobOid(real: string, places: TrustedPlaces): Promise<string | undefined> {
+  const repo = repoOf(real, places);
+  if (repo !== undefined) {
+    const rel = relative(repo, real).split(sep).join("/");
+    if (rel !== "" && !rel.startsWith("..")) {
+      const git = places.git ?? defaultGit;
+      const res = await safeHashObject(git, repo, rel);
+      if (res.code === 0) {
+        const oid = res.stdout.trim();
+        if (/^[0-9a-f]{40,64}$/.test(oid)) return oid;
+      }
+    }
+  }
+  try {
+    const data = readFileSync(real);
+    return createHash("sha1").update(`blob ${data.length}\0`).update(data).digest("hex");
+  } catch {
+    return undefined;
+  }
 }
 
 /** A file the session wrote itself while clean, unchanged since. */
@@ -165,13 +230,68 @@ export async function pathTrust(
     if (rel.split(sep).some((s) => VENDORED.has(s)))
       return untrusted(`vendored or dependency files (${shown(real, places.home)})`);
     const git = places.git ?? defaultGit;
-    const spec = rel === "" ? "." : rel;
-    if (k === "file") {
-      const tracked = await git(repo, ["ls-files", "--error-unmatch", "--", spec]);
-      if (tracked.code !== 0) return untrusted(`an untracked file (${shown(real, places.home)})`);
-      const same = await git(repo, ["diff", "--quiet", "HEAD", "--", spec]);
-      if (same.code !== 0) return untrusted(`a changed file, not at a commit (${shown(real, places.home)})`);
+    const spec = rel === "" ? "." : rel.split(sep).join("/");
+    if (k === "file" && !isDir) {
+      // V3a: compare actual bytes on disk directly against HEAD's blob (`ls-tree` + `hash-object`),
+      // never trusting `.git/index` (`assume-unchanged`, `skip-worktree`, or a forged stat cache).
+      const headEntry = await git(repo, ["ls-tree", "-z", "HEAD", "--", spec]);
+      const rec = headEntry.code === 0 ? (headEntry.stdout.split("\0")[0] ?? "") : "";
+      const tab = rec.indexOf("\t");
+      const meta = tab >= 0 ? rec.slice(0, tab).split(" ") : [];
+      const mode = meta[0];
+      const type = meta[1];
+      const headOid = meta[2];
+      const headPath = tab >= 0 ? rec.slice(tab + 1) : "";
+      if (
+        headEntry.code !== 0 ||
+        type !== "blob" ||
+        (mode !== "100644" && mode !== "100755") ||
+        !headOid ||
+        headPath !== spec
+      ) {
+        return untrusted(`an untracked file (${shown(real, places.home)})`);
+      }
+      // Apply git's built-in normalization (`text`/`eol`/`working-tree-encoding`, W3) without executing any
+      // external clean filter, comparing directly against HEAD's blob OID (V3a).
+      const diskObj = await safeHashObject(git, repo, spec);
+      if (diskObj.code !== 0 || diskObj.stdout.trim() !== headOid)
+        return untrusted(`a changed file, not at a commit (${shown(real, places.home)})`);
       return TRUSTED;
+    }
+    const flags = await git(repo, ["ls-files", "-v", "--sparse", "-z", "--", spec]);
+    if (flags.code !== 0)
+      return untrusted(`untracked, ignored or changed files (${shown(real, places.home)})`);
+    const sparseEntries: string[] = [];
+    let hasVendored = false;
+    for (const entry of flags.stdout.split("\0")) {
+      if (entry === "") continue;
+      const relEntry = entry.slice(2);
+      if (entry.startsWith("H ")) {
+        if (relEntry.split("/").some((s) => VENDORED.has(s))) hasVendored = true;
+        continue;
+      }
+      if (entry.startsWith("S ")) {
+        // W3: genuine sparse-checkout omissions (`S <path>` or collapsed `S <dir>/`) do not exist on disk
+        // and match HEAD in `.git/index`. Forged `--skip-worktree` on an existing file (V3a) stays untrusted.
+        const diskPath = relEntry.endsWith("/") ? relEntry.slice(0, -1) : relEntry;
+        if (diskPath === "" || entryExists(join(repo, diskPath))) {
+          return untrusted(`untracked, ignored or changed files (${shown(real, places.home)})`);
+        }
+        sparseEntries.push(relEntry);
+        continue;
+      }
+      return untrusted(`untracked, ignored or changed files (${shown(real, places.home)})`);
+    }
+    if (sparseEntries.length > 0) {
+      const cachedDiff = await git(repo, ["diff-index", "--cached", "--name-only", "-z", "HEAD", "--", spec]);
+      if (cachedDiff.code !== 0)
+        return untrusted(`untracked, ignored or changed files (${shown(real, places.home)})`);
+      const stagedChanged = cachedDiff.stdout.split("\0").filter((p) => p !== "");
+      if (
+        stagedChanged.some((p) => sparseEntries.some((s) => (s.endsWith("/") ? p.startsWith(s) : p === s)))
+      ) {
+        return untrusted(`untracked, ignored or changed files (${shown(real, places.home)})`);
+      }
     }
     const status = await git(repo, [
       "status",
@@ -183,10 +303,7 @@ export async function pathTrust(
     ]);
     if (status.code !== 0 || status.stdout.trim() !== "")
       return untrusted(`untracked, ignored or changed files (${shown(real, places.home)})`);
-    const files = await git(repo, ["ls-files", "--", spec]);
-    if (files.code !== 0) return untrusted(`files git can't list (${shown(real, places.home)})`);
-    if (files.stdout.split("\n").some((l) => l.split("/").some((s) => VENDORED.has(s))))
-      return untrusted(`vendored or dependency files (${shown(real, places.home)})`);
+    if (hasVendored) return untrusted(`vendored or dependency files (${shown(real, places.home)})`);
     return TRUSTED;
   }
   return untrusted(`a file outside the trusted places (${shown(real, places.home)})`);
@@ -245,10 +362,9 @@ interface Known {
   refuse?: RegExp;
 }
 
-/** The known-local programs' names, and git's known-local reads (a clean command is never one of them). */
-export const knownLocal = (): { programs: string[]; gitReads: string[] } => ({
+/** The known-local programs' names. */
+export const knownLocal = (): { programs: string[] } => ({
   programs: [...Object.keys(KNOWN), "set"],
-  gitReads: [...GIT_READS],
 });
 
 const KNOWN: Readonly<Record<string, Known>> = {
@@ -330,25 +446,15 @@ const KNOWN: Readonly<Record<string, Known>> = {
   },
 };
 
-/** git commands that only read a registered repo's history and tracked files (decision 1). */
-const GIT_READS = new Set([
-  "log",
-  "show",
-  "diff",
-  "status",
-  "branch",
-  "rev-parse",
-  "ls-files",
-  "blame",
-  "describe",
-  "shortlog",
-]);
-/** git options that run a program or write a file: never known-local. */
-const GIT_REFUSE =
-  /^(-c|--config-env|--exec-path|--ext-diff|--textconv|--output|-o|--git-dir|--work-tree)(=|$)/;
-
 /** Folders a known-local program may be named by: the system's and Homebrew's. */
 const PROGRAM_DIRS = ["/bin", "/usr/bin", "/opt/homebrew/bin", "/usr/local/bin"];
+
+/**
+ * The only Bash tool input fields a known-local call may carry (owner chose B, 2026-12-21 + X1: background
+ * calls stay clean only if every command in them is known-local and reads no file contents);
+ * `dangerouslyDisableSandbox` and any other field always mark.
+ */
+const BASH_LOCAL_KEYS = new Set(["command", "description", "timeout", "run_in_background"]);
 
 /**
  * The assignment prefixes a known-local command may take: locale, time zone, terminal and colour settings,
@@ -360,23 +466,34 @@ const SAFE_ASSIGNMENTS = /^(LC_[A-Z]+|LANG|TZ|NO_COLOR|TERM|COLUMNS|LINES|FORCE_
 const SET_OPTION = /^[-+][a-zA-Z]+$|^(pipefail|errexit|nounset|xtrace)$/;
 
 /**
- * Whether a Bash call keeps the session clean: every command in it known-local and every path it reads
- * trusted. A call with no command string, or one the parser can't resolve, is outside content.
+ * Whether a Bash call keeps the session clean: every command in it known-local, every path it reads trusted,
+ * and no input field other than `command`, `description`, `timeout` and `run_in_background` (owner chose B,
+ * 2026-12-21: background calls are judged like foreground, except that a background call reads after launch
+ * and stays clean only when every command in it reads no file contents — X1; `dangerouslyDisableSandbox`
+ * and any unknown field always mark). A call with no command string, or one the parser can't resolve, is
+ * outside content.
  */
 export async function bashTrust(input: unknown, places: TrustedPlaces): Promise<ReadTrust> {
-  const command =
-    typeof input === "object" && input !== null ? (input as { command?: unknown }).command : undefined;
+  if (typeof input !== "object" || input === null || Array.isArray(input))
+    return untrusted("a Bash call with no command");
+  const rec = input as Record<string, unknown>;
+  const command = rec.command;
   if (typeof command !== "string" || command.trim() === "") return untrusted("a Bash call with no command");
-  // Owner decision 2026-12-20: a repo's own build and test commands, declared by the owner, run as declared
-  // in the session's own tree. Their output is the repo's code and its dependencies at work.
-  if (places.clean && places.clean.commands.length > 0) {
-    const c = cleanBashCall(input, places.clean.commands);
-    if (c.clean) {
-      const where = cleanPlace(places.cwd, places.clean.tree) ?? cleanPaths(command, places);
-      return where === undefined ? TRUSTED : untrusted(`output of \`${c.pattern}\`, run ${where}`);
+  for (const [k, v] of Object.entries(rec)) {
+    if (v === undefined) continue;
+    if (!BASH_LOCAL_KEYS.has(k)) {
+      if (k === "dangerouslyDisableSandbox" && v === true)
+        return untrusted("a Bash call outside the sandbox");
+      return untrusted(`a Bash call with extra field '${k}'`);
     }
-    if (c.why !== undefined) return untrusted(c.why);
+    if (k === "description" && typeof v !== "string")
+      return untrusted("a Bash call with invalid field 'description'");
+    if (k === "timeout" && (typeof v !== "number" || !Number.isFinite(v)))
+      return untrusted("a Bash call with invalid field 'timeout'");
+    if (k === "run_in_background" && typeof v !== "boolean")
+      return untrusted("a Bash call with invalid field 'run_in_background'");
   }
+  const background = rec.run_in_background === true;
   const vars: Record<string, string> = {
     HOME: places.home,
     ...(places.tmpdir ? { TMPDIR: places.tmpdir } : {}),
@@ -385,54 +502,22 @@ export async function bashTrust(input: unknown, places: TrustedPlaces): Promise<
   if (parsed.substitutions.length > 0) return untrusted("a command FUSHI can't resolve (a substitution)");
   let cwd = places.cwd;
   for (const cmd of parsed.commands) {
-    const r = await commandTrust(cmd, { ...places, cwd });
+    const r = await commandTrust(cmd, { ...places, cwd }, background);
     if (!r.ok) return r.trust;
     cwd = r.cwd;
   }
   return TRUSTED;
 }
 
-/**
- * Why a clean command's working folder isn't the session's own tree's root, or undefined, by real path: a
- * subfolder could hold its own `Makefile`, `package.json` or `./scripts/…` in place of the repo's.
- */
-function cleanPlace(cwd: string, tree: string): string | undefined {
-  const real = realOf(cwd);
-  const root = realOf(tree);
-  if (real === undefined || root === undefined) return "where FUSHI can't place it";
-  if (real === root) return undefined;
-  return inside(real, root)
-    ? "in a subfolder of the worktree, not its root"
-    : "outside the session's worktree";
-}
-
-/**
- * Why a clean command's arguments lead somewhere other than the repo's own files, or undefined: every part
- * of a word that names something on disk (./clean-commands.ts `cleanCommandPaths`), by real path, must be in
- * the tree and in no vendored or dependency folder or `.git`; a link in the tree can point anywhere.
- */
-function cleanPaths(command: string, places: TrustedPlaces): string | undefined {
-  const root = realOf(places.clean?.tree ?? "");
-  if (root === undefined) return "where FUSHI can't place it";
-  for (const p of cleanCommandPaths(command)) {
-    const real = realOf(resolve(places.cwd, p));
-    if (real === undefined) continue;
-    if (!inside(real, root)) return "with an argument that leads outside the worktree (a link)";
-    if (
-      relative(root, real)
-        .split(sep)
-        .some((x) => VENDORED.has(x) || x === ".venv")
-    )
-      return "with an argument that leads into a dependency, vendored or `.git` folder";
-  }
-  return undefined;
-}
-
 type CommandTrust = { ok: true; cwd: string } | { ok: false; trust: ReadTrust };
 
 const no = (why: string): CommandTrust => ({ ok: false, trust: untrusted(why) });
 
-async function commandTrust(cmd: SimpleCommand, places: TrustedPlaces): Promise<CommandTrust> {
+async function commandTrust(
+  cmd: SimpleCommand,
+  places: TrustedPlaces,
+  background = false,
+): Promise<CommandTrust> {
   const words = cmd.words;
   let i = 0;
   while (i < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]?.text ?? "")) {
@@ -446,6 +531,8 @@ async function commandTrust(cmd: SimpleCommand, places: TrustedPlaces): Promise<
   for (const r of cmd.redirects) {
     if (r.target.unresolved) return no("a command FUSHI can't resolve (a variable)");
     if (r.op === "<" || r.op === "<>") {
+      // X1: background calls read files after fushid's launch judgement, so any file-reading redirect marks.
+      if (background) return no("a background Bash call reading a file");
       const t = await pathTrust(r.target.text, "file", places);
       if (!t.trusted) return { ok: false, trust: t };
     }
@@ -459,7 +546,6 @@ async function commandTrust(cmd: SimpleCommand, places: TrustedPlaces): Promise<
     return no(`output of ${prog.slice(0, 40)}`);
   const args = words.slice(i + 1);
   if (prog === "set" && args.every((a) => SET_OPTION.test(a.text))) return { ok: true, cwd: places.cwd };
-  if (prog === "git") return gitTrust(args, places);
   const k = Object.hasOwn(KNOWN, prog) ? KNOWN[prog] : undefined;
   if (k === undefined) return no(`output of ${prog.slice(0, 40) || "a command"}`);
   if (prog === "cd") {
@@ -471,8 +557,14 @@ async function commandTrust(cmd: SimpleCommand, places: TrustedPlaces): Promise<
   if (k.reads === "names") {
     // Nothing of a file's contents: only the options that run something or read a list from a file count.
     for (const a of args) if (k.refuse?.test(a.text)) return no(`output of ${prog} ${a.text.slice(0, 20)}`);
+    // X1: `wc` opens and reads file bytes (unlike pure metadata/name commands such as `ls` or `stat`), so
+    // running it in the background marks.
+    if (background && prog === "wc") return no("a background Bash call reading file contents (wc)");
     return { ok: true, cwd: places.cwd };
   }
+  // X1: any content-reading command (`cat`, `head`, `tail`, `grep`, `rg`, `diff`, `cp`, …) run in the
+  // background reads after fushid's judgement and always marks; foreground judgement is unchanged.
+  if (background) return no(`a background Bash call reading file contents (${prog})`);
   const operands: Array<{ word: Word; path: true }> = [];
   let patternTaken = false;
   let ends = false;
@@ -531,39 +623,4 @@ async function globTrust(pattern: string, places: TrustedPlaces): Promise<ReadTr
   const fixed = at === -1 ? pattern : pattern.slice(0, at);
   const dir = fixed.endsWith("/") ? fixed : dirname(fixed) || ".";
   return pathTrust(dir === "" ? "." : dir, "tree", places);
-}
-
-async function gitTrust(args: readonly Word[], places: TrustedPlaces): Promise<CommandTrust> {
-  let j = 0;
-  let dir = places.cwd;
-  while (j < args.length && (args[j] as Word).text.startsWith("-")) {
-    const t = (args[j] as Word).text;
-    if (GIT_REFUSE.test(t)) return no(`output of git ${t.slice(0, 20)}`);
-    if (t === "-C") {
-      const d = args[j + 1];
-      if (!d) return no("a command FUSHI can't resolve (git -C)");
-      dir = absolute(d.text, dir, places.home);
-      j += 2;
-      continue;
-    }
-    if (t === "--no-pager" || t === "-P" || t === "--no-optional-locks") {
-      j++;
-      continue;
-    }
-    return no(`output of git ${t.slice(0, 20)}`);
-  }
-  const sub = args[j]?.text;
-  if (sub === undefined || !GIT_READS.has(sub)) return no(`output of git ${sub?.slice(0, 20) ?? ""}`.trim());
-  for (const a of args.slice(j + 1))
-    if (GIT_REFUSE.test(a.text)) return no(`output of git ${sub} ${a.text.slice(0, 20)}`);
-  // `branch` with arguments may make or delete one: only a listing is a read.
-  if (sub === "branch" && args.slice(j + 1).some((a) => !a.text.startsWith("-")))
-    return no("output of git branch");
-  const real = realOf(dir);
-  const known = places.gitDirs.some((g) => {
-    const rg = realOf(g);
-    return rg !== undefined && real !== undefined && inside(real, rg);
-  });
-  if (!known) return no("output of git outside a registered repo");
-  return { ok: true, cwd: places.cwd };
 }
