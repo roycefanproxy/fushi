@@ -202,6 +202,7 @@ import {
   withGateNote,
 } from "../core/workspace/index.ts";
 import { gitRepoReader } from "../core/workspace/repo-reader.ts";
+import { MrReviewer } from "../core/workspace/review.ts";
 import { Workspace } from "../core/workspace/workspace.ts";
 import type { WriterModel } from "../core/writers/model.ts";
 import { adapterNames, type Modules, neverPassedOf, pickAdapter } from "./adapters.ts";
@@ -2506,6 +2507,8 @@ function sessionsAndRouting(
       pushBranch: (sessionId, signal, approved) => coding.pushBranch(sessionId, signal, approved),
       pushCard: (sessionId, o) => coding.pushCard(sessionId, o),
       mrCard: (sessionId) => coding.mrCard(sessionId),
+      mrReview: (sessionId, tool, o) => coding.mrReview(sessionId, tool, o),
+      pushReview: (sessionId, o) => coding.pushReview(sessionId, o),
       draftCheck: (sessionId, a) => coding.draftCheck(sessionId, a),
       updateCheck: (sessionId, a) => coding.updateCheck(sessionId, a),
       requestSetup: (sessionId) => coding.requestSetup(sessionId),
@@ -2623,6 +2626,9 @@ function sessionsAndRouting(
     personaPrefix: `${paths.persona}/`,
     // Clean writers step 3: a sensitive diff too long for its card, written where no session writes.
     reviewsDir: join(paths.home, "reviews"),
+    // Clean writers step 5: FUSHI's reviewer, a fresh writer session that reads only the brief and the
+    // branch's diff, before every PR step.
+    reviewer: new MrReviewer({ model: writerModel, audit, log, ...(b.now ? { now: b.now } : {}) }),
     redact,
     // Setup (coordinator §2.9): steps under their own write-limited sandbox (macOS only in M0).
     setup: {

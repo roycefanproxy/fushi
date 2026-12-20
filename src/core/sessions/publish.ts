@@ -19,7 +19,8 @@
 // publishes nothing.
 import { actionHash } from "../approvals/hash.ts";
 import { APPROVAL_DETAIL_MAX } from "../approvals/store.ts";
-import type { PushPlan } from "../workspace/starter.ts";
+import { DISCARDED_PUSH_TEXT, DISCARDED_TEXT } from "../workspace/review.ts";
+import type { MrReview, PushPlan } from "../workspace/starter.ts";
 import { PUBLISH_REASON, type PublishHold } from "./guard.ts";
 import { mcpName } from "./profiles.ts";
 
@@ -88,6 +89,33 @@ export interface MrContext {
   lines: string[];
 }
 
+/** An MR step's review (clean writers step 5), as its card shows it: fushid's decision on the findings. */
+export type ReviewShown = Extract<MrReview, { ok: true }>;
+
+/** A blocked PR step's reason on its card (clean writers step 5): why it blocks, and what each button does. */
+export function reviewReason(r: ReviewShown, tool: "draft_mr" | "update_mr" | "push_branch"): string {
+  const why =
+    r.failed !== undefined
+      ? "it couldn't review this change"
+      : r.marked !== undefined
+        ? "this session read outside content"
+        : "a finding is in a sensitive file";
+  const open =
+    tool === "draft_mr"
+      ? "Open anyway opens the PR, with the findings as review notes in its description"
+      : tool === "update_mr"
+        ? "Change anyway changes the PR, with the findings as review notes in its description"
+        : "Push anyway pushes it to the open PR";
+  return `FUSHI's independent reviewer blocks this ${tool === "push_branch" ? "push to the open PR" : "PR step"}: ${why}. ${open}; ${r.sendBack !== undefined ? "Send back gives the session the findings to fix, and it tries again; " : `Send back isn't offered: the session was sent back ${r.sendBacksLeft === 0 ? "as often as it may be" : "already"}; `}Discard drops this PR step.`;
+}
+
+/** A PR card's review lines (clean writers step 5): its findings first, or, last, that there are none. */
+function reviewLines(r: ReviewShown | undefined, where: "first" | "last"): string[] {
+  if (!r) return [];
+  if (r.card !== undefined) return where === "first" ? [r.card] : [];
+  return where === "last" ? [REVIEW_CLEAN_LINE] : [];
+}
+
 /** A card's first reason for a marked coding session (clean writers step 4); `source`: what marked it. */
 export function markedReason(source: string): string {
   return `This coding session read outside content (${source}), so what it pushes or opens needs your tap: check it against its brief.`;
@@ -101,8 +129,16 @@ export function publishLead(o: { readsHome: boolean; marked?: string | undefined
   ];
 }
 
-/** `draft_mr`'s card: a draft unless the call gives `draft: false`. */
-export function draftMrHold(input: Record<string, unknown>, ctx?: MrContext): PublishHold {
+/**
+ * `draft_mr`'s card: a draft unless the call gives `draft: false`. With its review (clean writers step 5), the
+ * card shows the description as fushid sends it (the review notes and the provenance line added), and a step
+ * the review blocked gets Open anyway, Send back and Discard.
+ */
+export function draftMrHold(
+  input: Record<string, unknown>,
+  ctx?: MrContext,
+  review?: ReviewShown,
+): PublishHold {
   const title = typeof input.title === "string" ? input.title.trim() : "";
   const description = typeof input.description === "string" ? input.description : "";
   if (title === "" || description.trim() === "")
@@ -110,6 +146,7 @@ export function draftMrHold(input: Record<string, unknown>, ctx?: MrContext): Pu
   if (input.draft !== undefined && typeof input.draft !== "boolean")
     return { refused: "draft_mr's draft is true or false" };
   const ready = input.draft === false;
+  const blocked = review?.decision === "blocking";
   return whole(
     {
       input: {
@@ -119,27 +156,62 @@ export function draftMrHold(input: Record<string, unknown>, ctx?: MrContext): Pu
         ...(ctx ? { tip: ctx.tip } : {}),
       },
       shown: {
-        title: ready ? "Open this PR, ready for review?" : "Open this draft PR?",
-        summary: `${ready ? "PR (ready for review)" : "Draft PR"}: ${oneLine(title, 200)}`,
+        title: blocked
+          ? `Open this ${ready ? "PR, ready for review" : "draft PR"}? FUSHI's reviewer flagged it`
+          : ready
+            ? "Open this PR, ready for review?"
+            : "Open this draft PR?",
+        summary: `${ready ? "PR (ready for review)" : "Draft PR"}: ${oneLine(title, 200)}${blocked ? ` (${findingCount(review)})` : ""}`,
         detail: [
+          ...reviewLines(review, "first"),
           `Title: ${title}`,
           `Opens as: ${ready ? "ready for review" : "a draft"}`,
-          `Description:\n\n${description}`,
+          review
+            ? `Description, as it is sent (FUSHI adds ${review.decision === "clean" ? "" : "the review notes and "}the provenance line):\n\n${review.describe(description)}`
+            : `Description:\n\n${description}`,
           ...(ctx ? [ctx.lines.join("\n")] : []),
+          ...reviewLines(review, "last"),
         ].join("\n\n"),
-        run: "Open",
+        run: blocked ? "Open anyway" : "Open",
+        ...(blocked ? { review: { sendBack: review.sendBack !== undefined } } : {}),
+        ...(review ? { verdict: review.verdict } : {}),
       },
       reasons: [
+        ...(blocked ? [reviewReason(review, "draft_mr")] : []),
         "The code host shows the title and the description to everyone who can read the repo.",
         ...(ready ? ["Ready for review: the code host may ask its reviewers for a review now."] : []),
       ],
+      ...(blocked ? { answers: reviewAnswers(review) } : {}),
     },
     "draft_mr",
   );
 }
 
-/** `update_mr`'s card: what it changes on the session's open MR. */
-export function updateMrHold(input: Record<string, unknown>, ctx?: MrContext): PublishHold {
+/** What a blocked step's session reads on Send back and on Discard. */
+function reviewAnswers(r: ReviewShown, push = false): { sendBack?: string; denied: string } {
+  return {
+    ...(r.sendBack !== undefined ? { sendBack: r.sendBack } : {}),
+    denied: push ? DISCARDED_PUSH_TEXT : DISCARDED_TEXT,
+  };
+}
+
+/** The clean review's line on a card that is there for another reason (the mark, a sensitive file). */
+export const REVIEW_CLEAN_LINE =
+  "**FUSHI's independent reviewer**, a fresh session that read only the brief and this diff, found nothing the brief doesn't explain.";
+
+/** A blocked step's summary tail: what the reviewer found. */
+function findingCount(r: ReviewShown): string {
+  return r.failed !== undefined
+    ? "the review failed"
+    : `${r.findings.length} finding${r.findings.length === 1 ? "" : "s"}`;
+}
+
+/** `update_mr`'s card: what it changes on the session's open MR (with its review: as `draftMrHold`). */
+export function updateMrHold(
+  input: Record<string, unknown>,
+  ctx?: MrContext,
+  review?: ReviewShown,
+): PublishHold {
   const title = typeof input.title === "string" ? input.title.trim() : undefined;
   const description = typeof input.description === "string" ? input.description : undefined;
   if (input.draft !== undefined && typeof input.draft !== "boolean")
@@ -159,6 +231,7 @@ export function updateMrHold(input: Record<string, unknown>, ctx?: MrContext): P
     ...(description !== undefined ? ["description"] : []),
     ...(state !== undefined ? [input.draft ? "draft" : "ready"] : []),
   ];
+  const blocked = review?.decision === "blocking";
   return whole(
     {
       input: {
@@ -168,22 +241,36 @@ export function updateMrHold(input: Record<string, unknown>, ctx?: MrContext): P
         ...(ctx ? { tip: ctx.tip } : {}),
       },
       shown: {
-        title: "Change this session's PR?",
-        summary: `PR change (${what.join(", ")})${title !== undefined ? `: ${oneLine(title, 200)}` : ""}`,
+        title: blocked
+          ? "Change this session's PR? FUSHI's reviewer flagged it"
+          : "Change this session's PR?",
+        summary: `PR change (${what.join(", ")})${title !== undefined ? `: ${oneLine(title, 200)}` : ""}${blocked ? ` (${findingCount(review)})` : ""}`,
         detail: [
+          ...reviewLines(review, "first"),
           ...(title !== undefined ? [`Title: ${title}`] : []),
           ...(state !== undefined ? [`${state}.`] : []),
-          ...(description !== undefined ? [`Description:\n\n${description}`] : []),
+          ...(description !== undefined
+            ? [
+                review
+                  ? `Description, as it is sent (FUSHI adds ${review.decision === "clean" ? "" : "the review notes and "}the provenance line):\n\n${review.describe(description)}`
+                  : `Description:\n\n${description}`,
+              ]
+            : []),
           ...(ctx ? [ctx.lines.join("\n")] : []),
+          ...reviewLines(review, "last"),
         ].join("\n\n"),
-        run: "Change",
+        run: blocked ? "Change anyway" : "Change",
+        ...(blocked ? { review: { sendBack: review.sendBack !== undefined } } : {}),
+        ...(review ? { verdict: review.verdict } : {}),
       },
       reasons: [
+        ...(blocked ? [reviewReason(review, "update_mr")] : []),
         "The code host shows the title and the description to everyone who can read the repo.",
         ...(input.draft === false
           ? ["Ready for review: the code host may ask its reviewers for a review now."]
           : []),
       ],
+      ...(blocked ? { answers: reviewAnswers(review) } : {}),
     },
     "update_mr",
   );
@@ -193,16 +280,27 @@ export function updateMrHold(input: Record<string, unknown>, ctx?: MrContext): P
  * `push_branch`'s card from the starter's review of the branch (its pinned commit, what it carries, and what
  * it asks), none when the push needs none, or why it is refused.
  */
-export function pushHold(p: PushPlan): PublishHold | undefined {
+export function pushHold(p: PushPlan, review?: ReviewShown): PublishHold | undefined {
   if (!p.ok) return { refused: p.text };
   if (!p.card) return undefined;
+  // Clean writers step 5: a push to an open PR carries its review (its part is in the plan's detail already).
+  const blocked = review?.decision === "blocking";
   return {
     input: { tip: p.tip, ...(p.widen.length > 0 ? { widen: p.widen, why: p.why } : {}) },
-    shown: { title: p.title, summary: p.summary, detail: p.detail, run: "Push" },
+    shown: {
+      title: p.title,
+      summary: `${p.summary}${blocked ? ` (${findingCount(review)})` : ""}`,
+      detail: p.detail,
+      run: blocked ? "Push anyway" : "Push",
+      ...(blocked ? { review: { sendBack: review.sendBack !== undefined } } : {}),
+      ...(review ? { verdict: review.verdict } : {}),
+    },
     reasons: [
+      ...(blocked ? [reviewReason(review, "push_branch")] : []),
       `Only the commit shown (${p.tip.slice(0, 7)}) is pushed: if the branch moves first, the session asks again.`,
       ...p.reasons,
     ],
+    ...(blocked ? { answers: reviewAnswers(review, true) } : {}),
     // The `readsHome` reason, and the mark's, lead only a card that is there for them: one card for all.
     lead: publishLead({ readsHome: p.readsHome, marked: p.marked }),
   };

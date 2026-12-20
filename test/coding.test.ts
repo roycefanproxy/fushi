@@ -221,7 +221,8 @@ describe("coding (b): an approved brief becomes a coding session and a draft MR;
         branch: row.branch,
         target: "master",
         title: "fix: retry once on timeout",
-        description: "Retry once.\nTests pass.",
+        // Clean writers step 5: every description fushid sends ends with its provenance line.
+        description: `Retry once.\nTests pass.\n\nOpened by a FUSHI coding session from brief #${briefId}.`,
         draft: "true",
       },
     });
@@ -338,10 +339,12 @@ describe("coding (b): an approved brief becomes a coding session and a draft MR;
     );
     assert.match(await w.coding.command(["mr", "1", "https://code.example/mr/7"], OWNER), /Recorded the PR/);
     assert.equal(worktreesIn(w.db, ["active"])[0]?.mrUrl, "https://code.example/mr/7");
-    // With the pack: a non-draft answer, then an MR without the branch's tip.
+    // With the pack: a non-draft answer, then an MR without the branch's tip (pushed: an unpushed branch is
+    // refused before any PR tool runs, clean writers step 5).
     const v = await world();
     await approve(v);
     const s = await session(v);
+    await commitAndPush(s.row.path, s.row.branch);
     v.answers.change_open_draft = () =>
       JSON.stringify({ url: "https://code.example/mr/8", draft: false, sha: "a".repeat(40) });
     assert.equal((await s.q.tool("draft_mr", { title: "fix", description: "d" })).isError, true);

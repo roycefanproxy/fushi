@@ -684,6 +684,20 @@ export class Trees {
             reason:
               "the branch holds commits that are neither the session's own nor its base's, which fushid didn't review",
           };
+      // A commit of the default branch newer than the base, merged in, would pass as the session's own: the
+      // code host's PR then shows the branch against that newer commit, a diff this review never saw (a check
+      // the merge brought in and a later commit removed shows nowhere here). So the branch keeps to its base.
+      if (o.onDefault !== undefined && o.onDefault !== o.base) {
+        const newer = new Set(
+          (await text(["rev-list", `${o.base}..${o.onDefault}`], false)).split("\n").filter((l) => l !== ""),
+        );
+        if ([...mine].some((c) => newer.has(c)))
+          return {
+            ok: false,
+            reason:
+              "the branch merged commits of the default branch newer than its base, so its PR would show a diff fushid didn't review: keep the branch on its base (drop the merge, and redo what you need on top of the base)",
+          };
+      }
       const tipTree = (await commitOf(o.tip)).tree;
       const net = await diffTrees((await commitOf(o.base)).tree, tipTree, "");
       const history: PathChange[] = [];

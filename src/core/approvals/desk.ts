@@ -61,14 +61,18 @@ import { BRIEF_UNTRUSTED_LINE, type BriefWriter, briefWriterLine } from "./brief
 import { actionHash } from "./hash.ts";
 import {
   type Approvals,
+  DISCARD_REASON,
   GROUP_POST_KIND,
   type GroupRequestAction,
   type JobAction,
   type PublishShown,
+  SEND_BACK_REASON,
   type ToolCallAction,
 } from "./store.ts";
 
 export const APPROVAL_CHOICES = ["approve", "deny"] as const;
+/** A PR step FUSHI's reviewer blocked (clean writers step 5): Open anyway, Send back, Discard. */
+export const REVIEW_CHOICES = ["approve", "deny", "send_back"] as const;
 /** A brief suggestion's card: only Discard (its reply has it written; clean writers step 3). */
 const SUGGESTION_CHOICES = ["deny"] as const;
 const BUTTONS: CardButton[] = [
@@ -542,6 +546,24 @@ export class ApprovalDesk {
       this.#switchPosts(i.approvalId, i.by);
       return;
     }
+    // Clean writers step 5: a blocked PR step's Send back (only where its card offered it) and Discard.
+    const a = this.#o.approvals.get(i.approvalId);
+    const review = a ? this.#publishShown(a)?.review : undefined;
+    if (review && (i.choice === "deny" || (i.choice === "send_back" && review.sendBack))) {
+      try {
+        this.#o.approvals.denyWith(
+          i.approvalId,
+          i.actionHash,
+          i.choice === "send_back" ? SEND_BACK_REASON : DISCARD_REASON,
+          i.by,
+        );
+      } catch (err) {
+        const why = err instanceof HandlerError ? err.error.message : (err as Error).message;
+        this.#audit("approval.click", "rejected", { approvalId: i.approvalId, choice: i.choice }, why, i.by);
+        this.#log(`click on ${i.approvalId} not decided: ${why}`);
+      }
+      return;
+    }
     if (i.choice !== "approve" && i.choice !== "deny") {
       this.#audit(
         "approval.click",
@@ -757,7 +779,9 @@ export class ApprovalDesk {
           ? JOB_CHOICES
           : this.#isSuggestion(current)
             ? SUGGESTION_CHOICES
-            : APPROVAL_CHOICES,
+            : this.#publishShown(current)?.review?.sendBack === true
+              ? REVIEW_CHOICES
+              : APPROVAL_CHOICES,
       hash: current.actionHash,
       ttlMs,
       now: () => this.#now(),
@@ -1039,10 +1063,16 @@ export class ApprovalDesk {
       action: a.action.detail,
       reasons,
       token,
-      buttons: [
-        { label: p.run, choice: "approve", style: "primary" },
-        { label: "No", choice: "deny", style: "danger" },
-      ],
+      buttons: p.review
+        ? [
+            { label: p.run, choice: "approve", style: "primary" },
+            ...(p.review.sendBack ? [{ label: "Send back", choice: "send_back" }] : []),
+            { label: "Discard", choice: "deny", style: "danger" },
+          ]
+        : [
+            { label: p.run, choice: "approve", style: "primary" },
+            { label: "No", choice: "deny", style: "danger" },
+          ],
     };
   }
 
@@ -1460,6 +1490,10 @@ export function outcomeLine(a: Approval): string {
       return "↻ Changed: the new card has the changed brief";
     case WRITTEN:
       return "↻ Written: FUSHI's brief writer wrote it from your reply; its card is below";
+    case SEND_BACK_REASON:
+      return "↩ Sent back: the session has the findings to fix";
+    case DISCARD_REASON:
+      return "✗ Discarded: no PR step";
     default:
       return `✗ Denied (${a.resolvedReason})`;
   }

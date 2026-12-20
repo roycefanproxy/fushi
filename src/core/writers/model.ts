@@ -62,14 +62,17 @@ export interface WriterLimits {
   checks: number;
 }
 
-/** The writers, by id: each has one profile (./profiles.ts). */
-export const WRITER_IDS = ["pack_editor", "brief_writer"] as const;
+/**
+ * The writers, by id: each has one profile (./profiles.ts). The reviewer (clean writers step 5) writes nothing
+ * but its findings: the same mechanism, a fresh session with only its job's tools.
+ */
+export const WRITER_IDS = ["pack_editor", "brief_writer", "reviewer"] as const;
 export type WriterId = (typeof WRITER_IDS)[number];
 
 /** A writer's profile: who it is, its fixed instructions, its model tier and its limits. */
 export interface WriterProfile {
   readonly id: WriterId;
-  /** What the owner and the audit call it: "FUSHI's pack editor", "FUSHI's brief writer". */
+  /** What the owner and the audit call it: "FUSHI's pack editor", "FUSHI's brief writer", "FUSHI's reviewer". */
   readonly title: string;
   /** Its fixed instructions (no persona, no memory, no repo or owner text). */
   readonly instructions: string;

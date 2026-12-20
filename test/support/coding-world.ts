@@ -67,6 +67,7 @@ import {
   Trees,
   Workspace,
 } from "../../src/core/workspace/index.ts";
+import { MrReviewer } from "../../src/core/workspace/review.ts";
 import { claudeRuntime } from "../../src/runtimes/claude/index.ts";
 import { ManualClock, waitUntil } from "./clock.ts";
 import { type FakeQuery, FakeSdk } from "./fake-sdk.ts";
@@ -75,6 +76,12 @@ import { LARK_ADAPTERS, LARK_SESSIONS } from "./modules.ts";
 import { BUNDLED, IDENTIFIERS, writePack } from "./packs.ts";
 import { migratedRegistry } from "./registry.ts";
 import { CAPS, dm, OwnerDmLog } from "./sessions-world.ts";
+import { FakeWriter, type WriterScript } from "./writers.ts";
+
+/** FUSHI's reviewer finding nothing (clean writers step 5): the world's default. */
+export const CLEAN_REVIEW: WriterScript = async (call) => {
+  await call("submit", { findings: [] });
+};
 
 export const T0 = Date.parse("2026-11-14T09:00:00.000Z");
 export const OWNER = "lark:owner";
@@ -655,6 +662,8 @@ export async function world(o: WorldOptions = {}) {
       pushBranch: (sid, signal, approved) => desk().pushBranch(sid, signal, approved),
       pushCard: (sid, o) => desk().pushCard(sid, o),
       mrCard: (sid) => desk().mrCard(sid),
+      mrReview: (sid, tool, o) => desk().mrReview(sid, tool, o),
+      pushReview: (sid, o) => desk().pushReview(sid, o),
       draftCheck: (sid, a) => desk().draftCheck(sid, a),
       updateCheck: (sid, a) => desk().updateCheck(sid, a),
       requestSetup: (sid) => desk().requestSetup(sid),
@@ -670,6 +679,7 @@ export async function world(o: WorldOptions = {}) {
   });
   const runner = new FakeSetupRunner();
   const deskNotes: Array<{ sid: string; note: string }> = [];
+  const reviewerModel = new FakeWriter(CLEAN_REVIEW);
   const deskOptions: CodingDeskOptions = {
     db,
     hub,
@@ -695,6 +705,8 @@ export async function world(o: WorldOptions = {}) {
     config: () => ({ maxCodingSessions: persona.sessions.maxCodingSessions, coding: persona.coding }),
     personaPrefix: "fushi/",
     reviewsDir: join(paths.home, "reviews"),
+    // Clean writers step 5: FUSHI's reviewer, scripted (`reviewerModel.script`): clean unless a test says.
+    reviewer: new MrReviewer({ model: reviewerModel, audit, now }),
     ...(o.redact ? { redact: o.redact } : {}),
     setup: { runner, git: baseGit, cachesDir: paths.cachesDir, home, fushiHome: paths.home },
     now,
@@ -742,6 +754,8 @@ export async function world(o: WorldOptions = {}) {
     tools,
     hostRuns,
     answers,
+    /** FUSHI's reviewer's model (clean writers step 5): set `script` to have it find things. */
+    reviewerModel,
     free,
     persona,
     owner,

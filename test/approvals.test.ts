@@ -32,6 +32,7 @@ import { type Db, openRegistry } from "../src/core/registry/index.ts";
 import type { RiskContext } from "../src/core/risk/classify.ts";
 import { FLOOR_REASON, Guard, PUBLISH_REASON, type PublishHold } from "../src/core/sessions/guard.ts";
 import { renderHeld } from "../src/core/sessions/memory.ts";
+import { DISCARDED_TEXT } from "../src/core/workspace/review.ts";
 import { UNTRUSTED_SUGGESTION } from "../src/core/writers/inputs.ts";
 import { claudeToolHooks } from "../src/runtimes/claude/index.ts";
 import { ManualClock, settle } from "./support/clock.ts";
@@ -409,6 +410,69 @@ describe("approvals: the publish card (safeguards §3)", () => {
     const out = await held;
     assert.equal(out.permissionDecision, "allow");
     assert.deepEqual(out.updatedInput, { group: GROUP, text: "Deploy at 3 https://x.example.test/a" });
+  });
+
+  it("a PR step FUSHI's reviewer blocked (clean writers step 5): Open anyway, Send back, Discard; each answers the session its way", async () => {
+    const s = setup();
+    const blocked =
+      (sendBack: boolean) =>
+      (tool: string): PublishHold | undefined =>
+        tool !== "mcp__fushi__draft_mr"
+          ? undefined
+          : {
+              input: { title: "fix", description: "d", tip: "a".repeat(40) },
+              shown: {
+                title: "Open this draft PR? FUSHI's reviewer flagged it",
+                summary: "Draft PR: fix (1 finding)",
+                detail: "**1.** `a.go:3`: a new network call or host",
+                run: "Open anyway",
+                review: { sendBack },
+              },
+              reasons: [],
+              lead: [],
+              answers: {
+                ...(sendBack ? { sendBack: "THE FINDINGS, FOR THE SESSION" } : {}),
+                denied: DISCARDED_TEXT,
+              },
+            };
+    const allowed = new Set(["mcp__fushi__draft_mr"]);
+    const g = guardFor(s, 60_000, { publish: blocked(true), allowed });
+    const held = g.pre("mcp__fushi__draft_mr", { title: "fix", description: "d" }, "m1");
+    await s.flush();
+    const [card] = s.cards;
+    assert.ok(card);
+    assert.deepEqual(
+      card.message.buttons.map((b) => [b.label, b.choice]),
+      [
+        ["Open anyway", "approve"],
+        ["Send back", "send_back"],
+        ["Discard", "deny"],
+      ],
+    );
+    assert.equal(await s.click(card, { choice: "send_back" }), "accepted");
+    const out = await held;
+    assert.deepEqual(
+      [out.permissionDecision, out.permissionDecisionReason],
+      ["deny", "THE FINDINGS, FOR THE SESSION"],
+    );
+    await s.flush();
+    assert.equal(s.edits.at(-1)?.message.resolved, "↩ Sent back: the session has the findings to fix");
+    // No send-back left: the card offers none, and a Send back tap isn't taken. Discard ends the step.
+    const g2 = guardFor(s, 60_000, { publish: blocked(false), allowed });
+    const h2 = g2.pre("mcp__fushi__draft_mr", { title: "fix", description: "d" }, "m2");
+    await s.flush();
+    const c2 = s.cards.at(-1);
+    assert.ok(c2 && c2 !== card);
+    assert.deepEqual(
+      c2.message.buttons.map((b) => b.choice),
+      ["approve", "deny"],
+    );
+    assert.equal(await s.click(c2, { choice: "send_back" }), "rejected");
+    assert.equal(await s.click(c2, { choice: "deny" }), "accepted");
+    const o2 = await h2;
+    assert.deepEqual([o2.permissionDecision, o2.permissionDecisionReason], ["deny", DISCARDED_TEXT]);
+    await s.flush();
+    assert.equal(s.edits.at(-1)?.message.resolved, "✗ Discarded: no PR step");
   });
 
   it("a refused call gets no card; a job run's publish is denied without one; other tools never ask the hook twice", async () => {
