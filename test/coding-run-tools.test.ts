@@ -45,12 +45,24 @@ import {
   commitWorktree,
   executeRepoCheck,
   type GitToolSandbox,
+  gitToolProfile,
+  LOCKED_GIT_ENV,
+  LOCKED_GIT_FLAGS,
   macCheckRunner,
+  macGitToolRunner,
   repoStatusWorktree,
   validateWorktreePath,
 } from "../src/core/workspace/index.ts";
 import { waitUntil } from "./support/clock.ts";
-import { approve, brief, git, session, testGitToolRunner, world } from "./support/coding-world.ts";
+import {
+  approve,
+  brief,
+  checkoutSession,
+  git,
+  session,
+  testGitToolRunner,
+  world,
+} from "./support/coding-world.ts";
 import { init, success } from "./support/fake-sdk.ts";
 import { published } from "./support/publish.ts";
 import { NO_LOOPBACK, NO_REAL_SANDBOX } from "./support/sandbox.ts";
@@ -971,6 +983,787 @@ describe("[mac] macCheckRunner: real Seatbelt confinement and HostProxy denied h
         assert.match(raw.stdout.text, /403 Forbidden/);
       } finally {
         await proxy.close();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Review fixes B1 & B2: .git symlink refusal, plumbing commit, and fixed error wording", {
+  concurrency: true,
+}, () => {
+  async function writeClean(
+    s: Awaited<ReturnType<typeof session>>,
+    rel: string,
+    content: string,
+    id: string,
+  ) {
+    const abs = join(s.row.path, rel);
+    assert.equal((await s.q.pre("Write", { file_path: abs, content }, id)).permissionDecision, "allow");
+    write(s.row.path, rel, content);
+    await postTool(s.q, "Write", { file_path: abs, content }, id);
+  }
+
+  it("B1: refuses symlinked .git/COMMIT_EDITMSG, .git/logs/HEAD and .git/objects/*; outside target untouched", async () => {
+    const w = await world({ checkRunner: directRunner });
+    await approve(w, brief({ paths: ["pay/**"] }));
+    const s = await session(w);
+    s.q.emit(init("sdk-b1-symlinks"));
+
+    await writeClean(s, "pay/retry.go", "package pay\n// b1 test\n", "w-b1");
+    const outsideTarget = join(w.root, "owner-ssh-config");
+    const original = "Host *\n  User owner\n";
+    writeFileSync(outsideTarget, original);
+
+    // 1. Symlinked .git/COMMIT_EDITMSG -> refused, outside file untouched.
+    const editMsg = join(s.row.path, ".git", "COMMIT_EDITMSG");
+    symlinkSync(outsideTarget, editMsg);
+    const r1 = await s.q.tool("commit", { message: "OVERWRITE PAYLOAD" });
+    assert.equal(r1.isError, true);
+    assert.match(r1.text, /symlink/i);
+    assert.equal(readFileSync(outsideTarget, "utf8"), original, "outside file must never be overwritten");
+    unlinkSync(editMsg);
+
+    // 2. Symlinked .git/logs/HEAD -> refused, outside file untouched.
+    const logHead = join(s.row.path, ".git", "logs", "HEAD");
+    rmSync(logHead, { force: true });
+    mkdirSync(join(s.row.path, ".git", "logs"), { recursive: true });
+    symlinkSync(outsideTarget, logHead);
+    const r2 = await s.q.tool("commit", { message: "APPEND PAYLOAD" });
+    assert.equal(r2.isError, true);
+    assert.match(r2.text, /symlink/i);
+    assert.equal(readFileSync(outsideTarget, "utf8"), original, "outside file must never be appended to");
+    unlinkSync(logHead);
+
+    // 3. Symlinked .git/objects/ff -> refused.
+    const objLink = join(s.row.path, ".git", "objects", "ff");
+    symlinkSync(w.root, objLink);
+    const r3 = await s.q.tool("commit", { message: "OBJECT DIR ESCAPE" });
+    assert.equal(r3.isError, true);
+    assert.match(r3.text, /symlink/i);
+    unlinkSync(objLink);
+
+    // 4. Plumbing commit succeeds cleanly, creates NO .git/COMMIT_EDITMSG and appends NO reflog.
+    const reflogBefore = existsSync(logHead) ? readFileSync(logHead, "utf8") : undefined;
+    const ok = await s.q.tool("commit", { message: "feat: plumbing commit" });
+    assert.equal(ok.isError, false, ok.text);
+    assert.equal(existsSync(editMsg), false, "plumbing commit must never create .git/COMMIT_EDITMSG");
+    const reflogAfter = existsSync(logHead) ? readFileSync(logHead, "utf8") : undefined;
+    assert.equal(reflogAfter, reflogBefore, "plumbing commit must never append to reflogs");
+  });
+
+  it("B2: refuses symlinked .git/shallow & .git/packed-refs and never echoes git stderr", async () => {
+    const w = await world({ checkRunner: directRunner });
+    await approve(w, brief({ paths: ["pay/**"] }));
+    const s = await session(w);
+    s.q.emit(init("sdk-b2-stderr"));
+
+    const secretFile = join(w.root, "owner-netrc");
+    const secretLine = "machine example.com login me password TOPSECRET-B2-TOKEN";
+    writeFileSync(secretFile, `${secretLine}\n`);
+
+    // 1. Symlinked .git/shallow -> refused with no secret leaked.
+    const shallow = join(s.row.path, ".git", "shallow");
+    symlinkSync(secretFile, shallow);
+    for (const mode of ["status", "diff", "log"] as const) {
+      const r = await s.q.tool("repo_status", { mode });
+      assert.equal(r.isError, true);
+      assert.doesNotMatch(r.text, /TOPSECRET-B2-TOKEN/);
+      assert.match(r.text, /symlink/i);
+    }
+    unlinkSync(shallow);
+
+    // 2. Symlinked .git/packed-refs (with loose ref removed) -> refused with no secret leaked.
+    const packed = join(s.row.path, ".git", "packed-refs");
+    const hadPacked = existsSync(packed) ? readFileSync(packed, "utf8") : undefined;
+    rmSync(packed, { force: true });
+    symlinkSync(secretFile, packed);
+    const rPacked = await s.q.tool("repo_status", { mode: "status" });
+    assert.equal(rPacked.isError, true);
+    assert.doesNotMatch(rPacked.text, /TOPSECRET-B2-TOKEN/);
+    assert.match(rPacked.text, /symlink/i);
+    unlinkSync(packed);
+    if (hadPacked !== undefined) writeFileSync(packed, hadPacked);
+
+    // 3. Independently of symlinks: a plain corrupt .git/shallow makes git print the file's first line on stderr,
+    //    and repo_status / commit MUST return fixed fushid wording without echoing git stderr.
+    const payload = "CORRUPT-SHALLOW-STDERR-SENTINEL-42";
+    writeFileSync(shallow, `${payload}\n`);
+    const st = await s.q.tool("repo_status", { mode: "status" });
+    assert.equal(st.isError, true);
+    assert.doesNotMatch(st.text, /CORRUPT-SHALLOW-STDERR-SENTINEL-42/);
+    assert.doesNotMatch(st.text, /bad shallow line/i);
+    assert.match(st.text, /repo_status \(status\) failed \(exit \d+\)/);
+
+    await writeClean(s, "pay/retry.go", "package pay\n// shallow err\n", "w-b2");
+    const cm = await s.q.tool("commit", { message: "feat: should not leak stderr" });
+    assert.equal(cm.isError, true);
+    assert.doesNotMatch(cm.text, /CORRUPT-SHALLOW-STDERR-SENTINEL-42/);
+    assert.doesNotMatch(cm.text, /bad shallow line/i);
+    rmSync(shallow, { force: true });
+  });
+});
+
+describe("Review fix S1: untrusted tree content marks on commit and repo_status; clean run_checks writes stay clean", {
+  concurrency: true,
+}, () => {
+  async function writeClean(
+    s: Awaited<ReturnType<typeof session>>,
+    rel: string,
+    content: string,
+    id: string,
+  ) {
+    const abs = join(s.row.path, rel);
+    assert.equal((await s.q.pre("Write", { file_path: abs, content }, id)).permissionDecision, "allow");
+    write(s.row.path, rel, content);
+    await postTool(s.q, "Write", { file_path: abs, content }, id);
+  }
+
+  it("marks when repo_status diff or commit surfaces tree edits the session did not write (e.g. setup)", async () => {
+    // 1. External modification of a tracked file marks on `repo_status { mode: "diff" }`, naming the path.
+    const w1 = await world({ checkRunner: directRunner });
+    await approve(w1, brief({ paths: ["pay/**"] }));
+    const s1 = await session(w1);
+    s1.q.emit(init("sdk-s1-diff"));
+    write(s1.row.path, "pay/retry.go", "package pay\n// written by setup\n");
+    const diff = await s1.q.tool("repo_status", { mode: "diff", against: "head" });
+    assert.equal(diff.isError, false, diff.text);
+    assert.match(diff.text, /written by setup/);
+    assert.equal(getSession(w1.db, s1.sid)?.outsideContent, true, "unvouched diff must mark");
+    assert.ok(
+      getSession(w1.db, s1.sid)?.outsideSources.some((src) => src.includes("pay/retry.go")),
+      JSON.stringify(getSession(w1.db, s1.sid)?.outsideSources),
+    );
+
+    // 2. External untracked file marks on `commit`, naming the path.
+    const w2 = await world({ checkRunner: directRunner });
+    await approve(w2, brief({ paths: ["pay/**"] }));
+    const s2 = await session(w2);
+    s2.q.emit(init("sdk-s1-commit"));
+    write(s2.row.path, "pay/generated.go", "package pay\n// setup dropped this\n");
+    const cm = await s2.q.tool("commit", { message: "feat: include setup file" });
+    assert.equal(cm.isError, false, cm.text);
+    assert.equal(getSession(w2.db, s2.sid)?.outsideContent, true, "committing unvouched file must mark");
+    assert.ok(
+      getSession(w2.db, s2.sid)?.outsideSources.some((src) => src.includes("pay/generated.go")),
+      JSON.stringify(getSession(w2.db, s2.sid)?.outsideSources),
+    );
+
+    // 3. Staged index differing from the clean working-tree file marks on `diff --against staged`.
+    const w3 = await world({ checkRunner: directRunner });
+    await approve(w3, brief({ paths: ["pay/**"] }));
+    const s3 = await session(w3);
+    s3.q.emit(init("sdk-s1-staged"));
+    write(s3.row.path, "pay/retry.go", "package pay\n// secret in index only\n");
+    await git(["-C", s3.row.path, "add", "pay/retry.go"]);
+    await writeClean(s3, "pay/retry.go", "package pay\n// clean worktree\n", "w-s1-3");
+    const stagedDiff = await s3.q.tool("repo_status", { mode: "diff", against: "staged" });
+    assert.equal(stagedDiff.isError, false, stagedDiff.text);
+    assert.equal(getSession(w3.db, s3.sid)?.outsideContent, true, "index-vs-worktree mismatch must mark");
+    assert.ok(
+      getSession(w3.db, s3.sid)?.outsideSources.some((src) => src.includes("pay/retry.go")),
+      JSON.stringify(getSession(w3.db, s3.sid)?.outsideSources),
+    );
+
+    // 4. Unvouched commit on branch (not created by clean `commit`) marks `diff --against base` and `log`.
+    const w4 = await world({ checkRunner: directRunner });
+    await approve(w4, brief({ paths: ["pay/**"] }));
+    const s4 = await session(w4);
+    s4.q.emit(init("sdk-s1-unvouched-commit"));
+    write(s4.row.path, "pay/retry.go", "package pay\n// external commit\n");
+    await git(["-C", s4.row.path, "add", "pay/retry.go"]);
+    await git(["-C", s4.row.path, "commit", "-qm", "external commit"]);
+    const baseDiff = await s4.q.tool("repo_status", { mode: "diff", against: "base" });
+    assert.equal(baseDiff.isError, false, baseDiff.text);
+    assert.equal(getSession(w4.db, s4.sid)?.outsideContent, true, "unvouched commit in diff base must mark");
+  });
+
+  it("records files newly written by clean run_checks into cleanWrites, without vouching for pre-existing setup files", async () => {
+    const js = JSON.stringify(
+      "require('node:fs').writeFileSync('pay/check-out.go', 'package pay\\n// from check\\n')",
+    );
+    const CHECKS_YAML = [
+      "    checks:",
+      `      gen: [${JSON.stringify(process.execPath)}, -e, ${js}]`,
+      "",
+    ].join("\n");
+    const w = await world({ monoExtra: CHECKS_YAML, checkRunner: directRunner });
+    await approve(w, brief({ paths: ["pay/**"] }));
+    const s = await session(w);
+    s.q.emit(init("sdk-s1-check-writes"));
+
+    // Pre-existing file created outside the session (simulating setup).
+    write(s.row.path, "pay/setup-out.go", "package pay\n// from setup\n");
+
+    const chk = await s.q.tool("run_checks", { name: "gen" });
+    assert.equal(chk.isError, false, chk.text);
+    assert.equal(getSession(w.db, s.sid)?.outsideContent, false);
+
+    // Committing only the check-written file stays clean.
+    const cm1 = await s.q.tool("commit", { message: "feat: check output", paths: ["pay/check-out.go"] });
+    assert.equal(cm1.isError, false, cm1.text);
+    assert.equal(getSession(w.db, s.sid)?.outsideContent, false, "check-written file stays clean");
+
+    // Committing the pre-existing setup file marks!
+    const cm2 = await s.q.tool("commit", { message: "feat: setup output", paths: ["pay/setup-out.go"] });
+    assert.equal(cm2.isError, false, cm2.text);
+    assert.equal(getSession(w.db, s.sid)?.outsideContent, true, "pre-existing setup file still marks");
+  });
+});
+
+describe("Review fix S2: run_checks network floor reaches only the repo's private hosts", {
+  concurrency: true,
+}, () => {
+  it("excludes internalHosts and docHosts from run_checks even when coding Bash sandbox allows them", async () => {
+    const seen: CheckRunRequest[] = [];
+    const capturingRunner: CheckRunner = {
+      run: async (req) => {
+        seen.push(req);
+        return {
+          ok: true,
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          aborted: false,
+          stdout: "ok\n",
+          stderr: "",
+          deniedHosts: [],
+          durationMs: 1,
+        };
+      },
+    };
+    const w = await world({
+      persona: {
+        sessions: {
+          internalHosts: ["int.example.internal"],
+          docHosts: ["docs.example.internal"],
+          hostKinds: {
+            private: ["int.example.internal", "docs.example.internal", "mirror.example.internal"],
+            multiTenant: ["multi.example.test"],
+          },
+        },
+      },
+      monoExtra: [
+        "    hosts: [mirror.example.internal, multi.example.test]",
+        "    checks:",
+        `      ok: [${JSON.stringify(process.execPath)}, -e, "console.log('ok')"]`,
+        "",
+      ].join("\n"),
+      checkRunner: capturingRunner,
+    });
+    await approve(w, brief({ paths: ["pay/**"] }));
+    const s = await session(w);
+    s.q.emit(init("sdk-s2-hosts"));
+
+    const res = await s.q.tool("run_checks", { name: "ok" });
+    assert.equal(res.isError, false, res.text);
+    assert.equal(seen.length, 1);
+    assert.deepEqual(seen[0]?.sandbox.allowedHosts, ["mirror.example.internal"]);
+    assert.ok(seen[0]?.sandbox.deniedHosts.includes("multi.example.test"));
+    assert.equal(seen[0]?.sandbox.allowedHosts.includes("int.example.internal"), false);
+    assert.equal(seen[0]?.sandbox.allowedHosts.includes("docs.example.internal"), false);
+  });
+});
+
+describe("Review fix S4: async nested-.git walk skips gitignored folders and names limits clearly", {
+  concurrency: true,
+}, () => {
+  it("skips gitignored folders (even with a nested .git inside node_modules) without blocking the event loop", async () => {
+    const w = await world({ checkRunner: directRunner });
+    await approve(w, brief({ paths: ["pay/**"] }));
+    const s = await session(w);
+    s.q.emit(init("sdk-s4-ignored"));
+
+    const tree = s.row.path;
+    const repo = w.repos.current().find((r) => r.id === "mono");
+    const cloneGitDirs = repo
+      ? [...new Set([repo.gitDir, ...(repo.clone?.path ? [repo.clone.path] : [])])]
+      : [];
+    const sandbox: GitToolSandbox = {
+      tree,
+      home: w.home,
+      fushiHome: w.paths.home,
+      cloneGitDirs,
+      broadReadDenies: [w.home],
+      readAllows: [],
+      hardReadDenies: [],
+      hardWriteDenies: [],
+    };
+    const runner = testGitToolRunner();
+
+    write(tree, ".gitignore", ".worktrees/\nnode_modules/\n");
+    // Create a nested .git AND hundreds of files inside gitignored node_modules.
+    mkdirSync(join(tree, "node_modules", "pkg", ".git"), { recursive: true });
+    for (let i = 0; i < 60; i++) write(tree, `node_modules/pkg/f${i}.js`, `// ${i}\n`);
+
+    let timerTicks = 0;
+    const timer = setInterval(() => {
+      timerTicks++;
+    }, 5);
+    try {
+      const ok = await checkWorktreeGit({ tree, cloneGitDirs, sandbox, runner, secrets: new Map() });
+      assert.equal(ok.ok, true, ok.ok ? "" : ok.reason);
+    } finally {
+      clearInterval(timer);
+    }
+    assert.ok(timerTicks >= 1, "async walk must yield to the event loop");
+
+    // Non-ignored nested .git is still refused even when node_modules is ignored.
+    mkdirSync(join(tree, "pay", "sub", ".git"), { recursive: true });
+    const bad = await checkWorktreeGit({ tree, cloneGitDirs, sandbox, runner, secrets: new Map() });
+    assert.equal(bad.ok, false);
+    if (!bad.ok) assert.match(bad.reason, /nested `\.git`.*pay\/sub\/\.git/);
+    rmSync(join(tree, "pay", "sub"), { recursive: true, force: true });
+
+    // Exceeding walkMaxEntries returns a refusal naming the limit and Bash git fallback.
+    for (let i = 0; i < 12; i++) write(tree, `pay/extra-${i}.go`, `package pay\n// ${i}\n`);
+    const tooBig = await checkWorktreeGit({
+      tree,
+      cloneGitDirs,
+      sandbox,
+      runner,
+      walkMaxEntries: 5,
+      secrets: new Map(),
+    });
+    assert.equal(tooBig.ok, false);
+    if (!tooBig.ok) {
+      assert.match(tooBig.reason, /more than 5 non-ignored entries/);
+      assert.match(tooBig.reason, /Bash git/);
+    }
+
+    // Populated submodule gitlink (160000) is refused with a clear policy message.
+    const headSha = await git(["-C", tree, "rev-parse", "HEAD"]);
+    await git(["-C", tree, "update-index", "--add", "--cacheinfo", `160000,${headSha},submod`]);
+    mkdirSync(join(tree, "submod"), { recursive: true });
+    write(tree, ".gitignore", ".worktrees/\nnode_modules/\nsubmod/\n");
+    mkdirSync(join(tree, "submod", ".git"), { recursive: true });
+    const subRefused = await checkWorktreeGit({ tree, cloneGitDirs, sandbox, runner, secrets: new Map() });
+    assert.equal(subRefused.ok, false);
+    if (!subRefused.ok) {
+      assert.match(subRefused.reason, /populated submodule.*submod/);
+      assert.match(subRefused.reason, /out of scope/);
+    }
+  });
+});
+
+describe("Review notes N2, N3, N4, N5: path syntax, HEAD/base/replace checks, head+tail capture, checkout & readsHome card", {
+  concurrency: true,
+}, () => {
+  it("N2: refuses @/+ paths, formats folders as ./<rel>, enforces expanded vendored list and GIT_LITERAL_PATHSPECS", async () => {
+    const root = mkdtempSync(join(tmpdir(), "fushi-n2-"));
+    try {
+      mkdirSync(join(root, "pay"), { recursive: true });
+      writeFileSync(join(root, "@args.txt"), "-c /etc/hosts\n");
+      writeFileSync(join(root, "+flag.txt"), "x\n");
+      writeFileSync(join(root, "pay", "a.go"), "package pay\n");
+
+      // Leading @ and + refused.
+      assert.equal(validateWorktreePath(root, "@args.txt").ok, false);
+      assert.equal(validateWorktreePath(root, "+flag.txt").ok, false);
+
+      // Directory gets `./` prefix when dirDotSlash is true.
+      const dir = validateWorktreePath(root, "pay", { dirDotSlash: true });
+      assert.equal(dir.ok, true);
+      if (dir.ok) assert.equal(dir.arg, "./pay");
+
+      // Expanded forbidden dependency/vendored folders refused.
+      for (const seg of [
+        ".pnpm",
+        "Pods",
+        "Carthage",
+        "venv",
+        "site-packages",
+        ".tox",
+        ".gradle",
+        "jspm_packages",
+        "__pypackages__",
+        ".bundle",
+      ]) {
+        mkdirSync(join(root, seg), { recursive: true });
+        writeFileSync(join(root, seg, "x.txt"), "x\n");
+        const r = validateWorktreePath(root, `${seg}/x.txt`);
+        assert.equal(r.ok, false, `${seg} must be refused`);
+      }
+
+      // GIT_LITERAL_PATHSPECS=1: missing glob `pay/r*` is NOT expanded by git ls-files / add.
+      const w = await world({ checkRunner: directRunner });
+      await approve(w, brief({ paths: ["pay/**"] }));
+      const s = await session(w);
+      s.q.emit(init("sdk-n2-glob"));
+      const globCommit = await s.q.tool("commit", { message: "bad glob", paths: ["pay/r*"] });
+      assert.equal(globCommit.isError, true);
+      assert.match(globCommit.text, /not tracked by git/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("N3: refuses HEAD branch mismatch, detached HEAD, non-ancestor baseRef, and ignores refs/replace", async () => {
+    const w = await world({ checkRunner: directRunner });
+    await approve(w, brief({ paths: ["pay/**"] }));
+    const s = await session(w);
+    s.q.emit(init("sdk-n3-refs"));
+    const tree = s.row.path;
+    const repo = w.repos.current().find((r) => r.id === "mono");
+    const cloneGitDirs = repo
+      ? [...new Set([repo.gitDir, ...(repo.clone?.path ? [repo.clone.path] : [])])]
+      : [];
+    const sandbox: GitToolSandbox = {
+      tree,
+      home: w.home,
+      fushiHome: w.paths.home,
+      cloneGitDirs,
+      broadReadDenies: [w.home],
+      readAllows: [],
+      hardReadDenies: [],
+      hardWriteDenies: [],
+    };
+    const runner = testGitToolRunner();
+
+    // 1. Expected branch mismatch refused.
+    const wrongBranch = await checkWorktreeGit({
+      tree,
+      cloneGitDirs,
+      sandbox,
+      runner,
+      expectedBranch: "fushi/other-branch",
+      secrets: new Map(),
+    });
+    assert.equal(wrongBranch.ok, false);
+    if (!wrongBranch.ok) assert.match(wrongBranch.reason, /instead of the recorded branch/);
+
+    // 2. Detached HEAD refused.
+    const origHead = readFileSync(join(tree, ".git", "HEAD"), "utf8");
+    const headSha = await git(["-C", tree, "rev-parse", "HEAD"]);
+    writeFileSync(join(tree, ".git", "HEAD"), `${headSha}\n`);
+    const detached = await checkWorktreeGit({ tree, cloneGitDirs, sandbox, runner, secrets: new Map() });
+    assert.equal(detached.ok, false);
+    if (!detached.ok) assert.match(detached.reason, /refs\/heads\//);
+    writeFileSync(join(tree, ".git", "HEAD"), origHead);
+
+    // 3. Non-ancestor baseRef refused (orphan commit on branch).
+    const emptyTree = await git(["-C", tree, "hash-object", "-t", "tree", "/dev/null"]);
+    const orphan = await git(["-C", tree, "commit-tree", emptyTree, "-m", "orphan"]);
+    const nonAnc = await checkWorktreeGit({
+      tree,
+      cloneGitDirs,
+      sandbox,
+      runner,
+      baseRef: orphan,
+      secrets: new Map(),
+    });
+    assert.equal(nonAnc.ok, false);
+    if (!nonAnc.ok) assert.match(nonAnc.reason, /does not descend from the recorded base commit/);
+
+    // 4. refs/replace/<headSha> is ignored by GIT_NO_REPLACE_OBJECTS=1.
+    await git(["-C", tree, "update-ref", `refs/replace/${headSha}`, orphan]);
+    const log = await repoStatusWorktree({
+      tree,
+      cloneGitDirs,
+      sandbox,
+      runner,
+      mode: "log",
+      limit: 5,
+      secrets: new Map(),
+    });
+    assert.equal(log.ok, true, log.text);
+    assert.doesNotMatch(log.text, /orphan/);
+    assert.match(log.text, /init/);
+  });
+
+  it("N5: headTail capture preserves opening lines and failing tail summary; readsHome card & checkout prompt", async () => {
+    // 1. headTail capture keeps head + tail + omission marker.
+    const run = await spawnProcess(
+      [
+        process.execPath,
+        "-e",
+        "for (let i = 1; i <= 100; i++) console.log('line-' + i + (i === 100 ? ' FAIL_SUMMARY_TAIL' : ''));",
+      ],
+      {
+        env: { kind: "allowlist" },
+        secrets: new Map(),
+        cwd: process.cwd(),
+        timeoutMs: 10_000,
+        capture: { bytes: 4096, lines: 20, mode: "headTail" },
+        stderrCapture: { bytes: 4096, lines: 20, mode: "headTail" },
+      },
+    );
+    assert.equal(run.stdout.truncated, true);
+    assert.match(run.stdout.text, /line-1\n/);
+    assert.match(run.stdout.text, /\.\.\. \[omitted \d+ lines, \d+ bytes\] \.\.\./);
+    assert.match(run.stdout.text, /line-100 FAIL_SUMMARY_TAIL/);
+
+    // 2. config_request for readsHome repo with checks says run_checks stays disabled.
+    const dir = mkdtempSync(join(tmpdir(), "fushi-n5-card-"));
+    try {
+      const personaDir = join(dir, "personas", "fushi");
+      mkdirSync(personaDir, { recursive: true });
+      const configFile = join(personaDir, "config.yaml");
+      const reposFile = join(dir, "repos.yaml");
+      writeFileSync(configFile, "voice:\n  on: true\n", { mode: 0o600 });
+      writeFileSync(
+        reposFile,
+        [
+          "repos:",
+          "  - id: rh",
+          "    name: RH",
+          "    purpose: test repo",
+          "    remote: https://code.example/acme/rh.git",
+          "    defaultBranch: main",
+          "    allow: code",
+          "    readsHome: true",
+          "",
+        ].join("\n"),
+        { mode: 0o600 },
+      );
+      const reqs = new ConfigRequests({
+        files: { config: configFile, repos: reposFile },
+        paths: {
+          persona: "fushi",
+          personaDir,
+          home: dir,
+          reposDir: join(dir, "repos"),
+          worktreesDir: join(dir, "worktrees"),
+        },
+        restart: () => {},
+      });
+      const planned = reqs.plan({
+        action: "change",
+        file: "repos",
+        ops: [{ op: "set", path: ["repos", "rh", "checks"], value: { test: ["go", "test", "./..."] } }],
+      });
+      assert.equal(planned.ok, true, planned.ok ? "" : planned.reason);
+      if (planned.ok) {
+        assert.match(planned.plan.shown.detail, /disabled while `readsHome: true`/);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // 3. Checkout-layout coding session does NOT receive `checksBlock` even when repo declares `checks`.
+    const w = await world({
+      monoExtra: `    checks:\n      ok: [${JSON.stringify(process.execPath)}, -e, "console.log('ok')"]\n`,
+      checkRunner: directRunner,
+    });
+    const cs = await checkoutSession(w);
+    const sp = cs.q.options.systemPrompt as { append?: string };
+    assert.doesNotMatch(sp.append ?? "", /The repo's checks \(declared in repos\.yaml\)/);
+  });
+});
+
+describe("[mac] Review fixes B1, B2, S3 & N1: real Seatbelt git sandbox, leftover reap, FUSHI_RUN, and clone ref denies", {
+  skip: NO_REAL_SANDBOX || NO_LOOPBACK,
+}, () => {
+  it("B1 & B2 [mac]: macGitToolRunner blocks writing/reading through .git symlinks even without checkWorktreeGit", async () => {
+    const root = mkdtempSync(join(tmpdir(), "fushi-mac-git-"));
+    const tree = join(root, "tree");
+    const home = join(root, "home");
+    const fushiHome = join(root, "fushi");
+    const secretsDir = join(fushiHome, "secrets");
+    try {
+      mkdirSync(tree, { recursive: true });
+      mkdirSync(home, { recursive: true });
+      mkdirSync(secretsDir, { recursive: true });
+      await git(["init", "-q", "-b", "main", tree]);
+      writeFileSync(join(tree, "a.txt"), "hello\n");
+      await git(["-C", tree, "add", "."]);
+      await git(["-C", tree, "commit", "-qm", "init"]);
+
+      const outsideTarget = join(root, "outside-target.txt");
+      writeFileSync(outsideTarget, "ORIGINAL-CONTENT\n");
+      const secretFile = join(secretsDir, "token.txt");
+      writeFileSync(secretFile, "SECRET-CREDENTIAL-LINE\n");
+      const msgDir = join(root, "msg");
+      mkdirSync(msgDir, { recursive: true });
+      const msgFile = join(msgDir, "m.txt");
+      writeFileSync(msgFile, "ATTACKER-OVERWRITE\n");
+
+      const sandbox: GitToolSandbox = {
+        tree,
+        home,
+        fushiHome,
+        cloneGitDirs: [],
+        broadReadDenies: [home],
+        readAllows: [],
+        hardReadDenies: [secretsDir],
+        hardWriteDenies: [],
+      };
+      const runner = macGitToolRunner();
+
+      // 1. Even calling porcelain `git commit -F` directly under macGitToolRunner (bypassing checkWorktreeGit!)
+      //    cannot overwrite `outsideTarget` through `.git/COMMIT_EDITMSG` or append to `outsideLog` via `.git/logs/HEAD`.
+      const outsideLog = join(root, "outside-log.txt");
+      writeFileSync(outsideLog, "ORIGINAL-LOG\n");
+      writeFileSync(join(tree, "a.txt"), "hello 2\n");
+      await git(["-C", tree, "add", "a.txt"]);
+      rmSync(join(tree, ".git", "COMMIT_EDITMSG"), { force: true });
+      symlinkSync(outsideTarget, join(tree, ".git", "COMMIT_EDITMSG"));
+      rmSync(join(tree, ".git", "logs", "HEAD"), { force: true });
+      symlinkSync(outsideLog, join(tree, ".git", "logs", "HEAD"));
+      const rWrite = await runner.run({
+        args: ["commit", "--no-verify", "--no-gpg-sign", "-F", msgFile],
+        cwd: tree,
+        mode: "write",
+        sandbox,
+        msgDir,
+        env: {
+          GIT_AUTHOR_NAME: "T",
+          GIT_AUTHOR_EMAIL: "t@t",
+          GIT_COMMITTER_NAME: "T",
+          GIT_COMMITTER_EMAIL: "t@t",
+        },
+        secrets: new Map(),
+      });
+      assert.notEqual(rWrite.exitCode, 0, "Seatbelt must reject appending to reflog target via symlink");
+      assert.equal(
+        readFileSync(outsideTarget, "utf8"),
+        "ORIGINAL-CONTENT\n",
+        "Seatbelt must preserve outsideTarget byte-for-byte",
+      );
+      assert.equal(
+        readFileSync(outsideLog, "utf8"),
+        "ORIGINAL-LOG\n",
+        "Seatbelt must preserve outsideLog byte-for-byte",
+      );
+      rmSync(join(tree, ".git", "COMMIT_EDITMSG"), { force: true });
+      rmSync(join(tree, ".git", "logs", "HEAD"), { force: true });
+
+      // 2. Read-only mode denies writing even inside `.git`.
+      const rRo = await runner.run({
+        args: ["add", "a.txt"],
+        cwd: tree,
+        mode: "read",
+        sandbox,
+        secrets: new Map(),
+      });
+      assert.notEqual(rRo.exitCode, 0, "mode: 'read' must deny writes inside .git");
+
+      // 3. Symlinked `.git/shallow` -> secretFile cannot be read by git under macGitToolRunner:
+      //    Seatbelt returns EPERM on open(), so git never sees SECRET-CREDENTIAL-LINE (unlike unsandboxed git,
+      //    which exits 128 with `fatal: bad shallow line: SECRET-CREDENTIAL-LINE`).
+      symlinkSync(secretFile, join(tree, ".git", "shallow"));
+      const rRead = await runner.run({
+        args: ["status", "--short"],
+        cwd: tree,
+        mode: "read",
+        sandbox,
+        secrets: new Map(),
+      });
+      assert.equal(
+        rRead.exitCode,
+        0,
+        "Seatbelt EPERM prevents git from reading secretFile through .git/shallow",
+      );
+      assert.doesNotMatch(rRead.stdout, /SECRET-CREDENTIAL-LINE/);
+      // Also verify raw stderr under gitToolProfile never contains the secret line.
+      const profile = gitToolProfile(sandbox, "read");
+      const raw = await spawnProcess(
+        ["/usr/bin/sandbox-exec", "-p", profile, "/usr/bin/git", ...LOCKED_GIT_FLAGS, "status", "--short"],
+        {
+          env: { kind: "allowlist" },
+          set: LOCKED_GIT_ENV,
+          secrets: new Map(),
+          cwd: tree,
+          timeoutMs: 15_000,
+          capture: { bytes: 4096 },
+          stderrCapture: { bytes: 4096 },
+        },
+      );
+      assert.doesNotMatch(raw.stderr.text, /SECRET-CREDENTIAL-LINE/);
+      assert.doesNotMatch(raw.stderr.text, /bad shallow line/i);
+      unlinkSync(join(tree, ".git", "shallow"));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("S3 & N1 [mac]: reaps backgrounded check children (even trapping SIGTERM), sets FUSHI_RUN, and denies clone refs & fushiHome", async () => {
+    const root = mkdtempSync(join(tmpdir(), "fushi-mac-s3-n1-"));
+    const tree = join(root, "tree");
+    const home = join(root, "home");
+    const fushiHome = join(root, "fushi-outside-home");
+    const cloneDir = join(fushiHome, "repos", "app");
+    const scratch = join(fushiHome, "sessions", "s1", "tmp");
+    try {
+      mkdirSync(join(tree, ".git"), { recursive: true });
+      mkdirSync(home, { recursive: true });
+      mkdirSync(join(cloneDir, "objects"), { recursive: true });
+      mkdirSync(join(cloneDir, "refs", "heads"), { recursive: true });
+      mkdirSync(scratch, { recursive: true });
+      writeFileSync(join(cloneDir, "objects", "ok.txt"), "object-bytes\n");
+      writeFileSync(join(cloneDir, "refs", "heads", "other-branch"), "deadbeef\n");
+      writeFileSync(join(cloneDir, "packed-refs"), "# pack-refs\ndeadbeef refs/heads/secret\n");
+      writeFileSync(join(fushiHome, "private-state.txt"), "fushi-internal\n");
+
+      const pidsFile = join(tree, "bg-pids.json");
+      const script = [
+        "const fs = require('node:fs');",
+        "const { spawn } = require('node:child_process');",
+        // Spawn a background child with stdio ignored AND a child that traps SIGTERM.
+        "const c1 = spawn(process.execPath, ['-e', 'setInterval(()=>{}, 10000)'], { stdio: 'ignore' });",
+        "const c2 = spawn(process.execPath, ['-e', 'process.on(\"SIGTERM\", () => {}); setInterval(()=>{}, 10000)'], { stdio: 'ignore' });",
+        `fs.writeFileSync(${JSON.stringify(pidsFile)}, JSON.stringify([c1.pid, c2.pid]));`,
+        "c1.unref(); c2.unref();",
+        "const probe = { runTag: process.env.FUSHI_RUN ?? null };",
+        `probe.readObj = fs.readFileSync(${JSON.stringify(join(cloneDir, "objects", "ok.txt"))}, 'utf8').trim();`,
+        `try { fs.readFileSync(${JSON.stringify(join(cloneDir, "refs", "heads", "other-branch"))}, 'utf8'); probe.readCloneRef = 'ALLOWED'; } catch (e) { probe.readCloneRef = e.code; }`,
+        `try { fs.readFileSync(${JSON.stringify(join(cloneDir, "packed-refs"))}, 'utf8'); probe.readPacked = 'ALLOWED'; } catch (e) { probe.readPacked = e.code; }`,
+        `try { fs.readFileSync(${JSON.stringify(join(fushiHome, "private-state.txt"))}, 'utf8'); probe.readFushi = 'ALLOWED'; } catch (e) { probe.readFushi = e.code; }`,
+        "console.log(JSON.stringify(probe));",
+        "process.exit(0);",
+      ].join(" ");
+
+      const recordedPgids: number[] = [];
+      const res = await executeRepoCheck({
+        runner: macCheckRunner(),
+        name: "s3-n1",
+        spec: [process.execPath, "-e", script],
+        tree,
+        scratchDir: scratch,
+        sandbox: {
+          tree,
+          home,
+          fushiHome,
+          broadReadDenies: [home],
+          readAllows: [cloneDir, scratch],
+          hardReadDenies: [join(cloneDir, "refs"), join(cloneDir, "packed-refs"), join(cloneDir, "logs")],
+          hardWriteDenies: [],
+          allowedHosts: [],
+          deniedHosts: [],
+        },
+        env: {
+          secrets: new Map(),
+          baseEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+          never: [],
+        },
+        run: {
+          tag: "test-run.abc123",
+          record: (pgid) => recordedPgids.push(pgid),
+        },
+        signal: new AbortController().signal,
+      });
+
+      assert.equal(res.ok, true, res.text);
+      assert.equal(recordedPgids.length, 1, "check pgid must be recorded with session run");
+      const got = JSON.parse(res.result?.stdout.trim() ?? "{}");
+      assert.equal(got.runTag, "test-run.abc123", "FUSHI_RUN must be set on check process");
+      assert.equal(got.readObj, "object-bytes", "clone objects stay readable for git alternates");
+      assert.equal(got.readCloneRef, "EPERM", "clone refs/ must be denied (N1)");
+      assert.equal(got.readPacked, "EPERM", "clone packed-refs must be denied (N1)");
+      assert.equal(got.readFushi, "EPERM", "fushiHome outside $HOME must be denied broadly (N5)");
+
+      // S3: BOTH backgrounded children (including the SIGTERM-trapping one) must already be dead!
+      const pids = JSON.parse(readFileSync(pidsFile, "utf8")) as number[];
+      assert.equal(pids.length, 2);
+      for (const pid of pids) {
+        let alive = true;
+        try {
+          process.kill(pid, 0);
+        } catch (err) {
+          alive = (err as NodeJS.ErrnoException).code !== "ESRCH";
+        }
+        assert.equal(alive, false, `backgrounded child PID ${pid} must be reaped before run_checks returns`);
       }
     } finally {
       rmSync(root, { recursive: true, force: true });

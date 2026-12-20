@@ -716,6 +716,23 @@ export async function checkWorktreeGit(o: TreeCheckOptions): Promise<TreeCheckRe
     }
   }
 
+  // Check for populated submodules before the generic nested-`.git` walk so submodules get a clear policy message (S4).
+  const index = await readGit(["ls-files", "--stage", "-z"], pin.env, INDEX_MAX_BYTES);
+  if (index.refused !== undefined) return { ok: false, reason: index.refused };
+  if (index.exitCode !== 0) return { ok: false, reason: "worktree index could not be inspected" };
+  if (index.stdoutTruncated)
+    return { ok: false, reason: "worktree index is too large to check for submodules" };
+  for (const entry of index.stdout.split("\0")) {
+    if (!entry.startsWith("160000 ")) continue;
+    const subPath = entry.slice(entry.indexOf("\t") + 1);
+    if (entryExists(join(realRoot, subPath, ".git"))) {
+      return {
+        ok: false,
+        reason: `worktree has a populated submodule (${subPath.slice(0, 80)}); repos with initialized submodules are out of scope for commit and repo_status (use Bash git, which marks the session)`,
+      };
+    }
+  }
+
   // Collect gitignored folders git won't descend into, then run the async nested-`.git` walk (S4).
   const ignoredRes = await readGit(
     ["ls-files", "-o", "--directory", "-i", "--exclude-standard", "-z"],
@@ -742,22 +759,6 @@ export async function checkWorktreeGit(o: TreeCheckOptions): Promise<TreeCheckRe
   }
   if (nested.found !== undefined)
     return { ok: false, reason: `worktree contains a nested \`.git\` entry (${nested.found})` };
-
-  const index = await readGit(["ls-files", "--stage", "-z"], pin.env, INDEX_MAX_BYTES);
-  if (index.refused !== undefined) return { ok: false, reason: index.refused };
-  if (index.exitCode !== 0) return { ok: false, reason: "worktree index could not be inspected" };
-  if (index.stdoutTruncated)
-    return { ok: false, reason: "worktree index is too large to check for submodules" };
-  for (const entry of index.stdout.split("\0")) {
-    if (!entry.startsWith("160000 ")) continue;
-    const subPath = entry.slice(entry.indexOf("\t") + 1);
-    if (entryExists(join(realRoot, subPath, ".git"))) {
-      return {
-        ok: false,
-        reason: `worktree has a populated submodule (${subPath.slice(0, 80)}); repos with initialized submodules are out of scope for commit and repo_status (use Bash git, which marks the session)`,
-      };
-    }
-  }
 
   return {
     ok: true,
