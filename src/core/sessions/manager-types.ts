@@ -764,6 +764,12 @@ export interface Live {
    */
   cleanWrites?: Map<string, FileStamp>;
   /**
+   * Files written by this session's file tools or modified by its `run_checks` (clean or marked), by real
+   * path (Y3). Never used for trust: used only so `commit` always restages the session's own writes even if
+   * `.git/index`'s stat cache was forged. In this process only.
+   */
+  sessionWrites?: Set<string>;
+  /**
    * Commits this session created through `commit` while clean (S1/N3): `repo_status` (`diff --against base`
    * and `log`) trusts `HEAD` when it matches `base` or one of these SHAs. In this process only.
    */

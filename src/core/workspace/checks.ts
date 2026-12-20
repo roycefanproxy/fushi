@@ -12,7 +12,7 @@ import { baseProfile, proxyEnv, SANDBOX_EXEC, wayIn } from "../manifests/sandbox
 import { HostProxy } from "../network/proxy.ts";
 import { developerToolDirs, withDeveloperTools } from "../process/devtools.ts";
 import { gitWriteDenies, treeGitPlace, waysDown } from "../process/git-denies.ts";
-import { type CheckVerifyProbe, spawnSupervisedCheck } from "../process/supervised.ts";
+import { spawnSupervisedCheck } from "../process/supervised.ts";
 import { RUN_VAR } from "../process/tree.ts";
 import type { Secrets } from "../secrets/file.ts";
 import { pathForms } from "../sessions/fspaths.ts";
@@ -340,11 +340,9 @@ export interface CheckRunResult {
   readonly deniedHosts: readonly string[];
   readonly durationMs: number;
   readonly refused?: string | undefined;
-  /** True when the in-sandbox supervisor could not confirm all check processes exited (W1/V2). */
+  /** True when the in-sandbox supervisor could not confirm all check processes exited (W1/V2/Y1). */
   readonly leftoversAlive?: boolean | undefined;
 }
-
-export type { CheckVerifyProbe } from "../process/supervised.ts";
 
 export interface CheckRunner {
   run(req: CheckRunRequest): Promise<CheckRunResult>;
@@ -413,15 +411,10 @@ export function checkProfile(s: CheckSandbox, proxyPort?: number, uid = process.
 
 /**
  * Runs checks on macOS inside Seatbelt (`checkProfile`) under the in-sandbox supervisor
- * (`spawnSupervisedCheck`, W1/V2), with a per-call HostProxy for allowed private hosts.
+ * (`spawnSupervisedCheck`, W1/V2/Y1), with a per-call HostProxy for allowed private hosts.
  */
 export function macCheckRunner(
-  o: {
-    sandboxExec?: string;
-    verifyProbe?: CheckVerifyProbe;
-    maxScanRounds?: number;
-    reapDeadlineMs?: number;
-  } = {},
+  o: { sandboxExec?: string; maxReapRounds?: number; reapDeadlineMs?: number } = {},
 ): CheckRunner {
   const exe = o.sandboxExec ?? SANDBOX_EXEC;
   return {
@@ -491,8 +484,7 @@ export function macCheckRunner(
           capture: { bytes: CHECK_OUTPUT_BYTES, lines: CHECK_OUTPUT_LINES, mode: "headTail" },
           stderrCapture: { bytes: CHECK_OUTPUT_BYTES, lines: CHECK_OUTPUT_LINES, mode: "headTail" },
           ...(req.signal ? { signal: req.signal } : {}),
-          ...(o.verifyProbe ? { verifyProbe: o.verifyProbe } : {}),
-          ...(o.maxScanRounds !== undefined ? { maxScanRounds: o.maxScanRounds } : {}),
+          ...(o.maxReapRounds !== undefined ? { maxReapRounds: o.maxReapRounds } : {}),
           ...(o.reapDeadlineMs !== undefined ? { reapDeadlineMs: o.reapDeadlineMs } : {}),
         });
 

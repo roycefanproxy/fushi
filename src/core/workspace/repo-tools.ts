@@ -1211,6 +1211,12 @@ export async function snapshotWorktreeDirty(o: {
 export interface CommitWorktreeOptions extends TreeCheckOptions {
   readonly message: string;
   readonly paths?: readonly string[] | undefined;
+  /**
+   * Additional worktree-relative POSIX paths (the session's own writes and check outputs) to always include
+   * as staging candidates when inside the commit's path scope, so a forged `.git/index` stat cache can never
+   * make `commit` silently drop one of the session's changes (Y3).
+   */
+  readonly extraCandidates?: readonly string[] | undefined;
   readonly commitAs?: { readonly name?: string | undefined; readonly email: string } | undefined;
   /**
    * Parent folder for the fushid-private ephemeral index dir (must NEVER be session-writable; defaults to
@@ -1428,6 +1434,81 @@ export async function commitWorktree(o: CommitWorktreeOptions): Promise<CommitWo
         assumeUnchangedPaths.add(rel);
         if (stagedAdded.has(rel) && !entryExists(join(check.realRoot, rel))) continue;
         candidates.add(rel);
+      }
+
+      // Y3: always restage files written by the session itself (or modified by `run_checks`) inside the
+      // commit's path scope, so a forged `.git/index` stat cache can never make `commit` silently drop
+      // one of the session's own changes.
+      if (!sparseInspectFailed && o.extraCandidates !== undefined && o.extraCandidates.length > 0) {
+        const scopedExtra: string[] = [];
+        const seenExtra = new Set<string>();
+        for (const raw of o.extraCandidates) {
+          if (
+            raw === "" ||
+            raw.startsWith("/") ||
+            raw === "." ||
+            raw.includes("\0") ||
+            raw.split("/").some((s) => s === "" || s === "." || s === ".." || s === ".git")
+          ) {
+            continue;
+          }
+          if (candidates.has(raw) || seenExtra.has(raw)) continue;
+          if (
+            validatedPaths.length > 0 &&
+            !validatedPaths.some(
+              (vp) => vp.relative === "." || raw === vp.relative || raw.startsWith(`${vp.relative}/`),
+            )
+          ) {
+            continue;
+          }
+          seenExtra.add(raw);
+          scopedExtra.push(raw);
+        }
+        if (scopedExtra.length > 0) {
+          const trackedInParent = new Set<string>();
+          for (let i = 0; i < scopedExtra.length; i += 500) {
+            const chunk = scopedExtra.slice(i, i + 500);
+            const lt = await runGit(
+              "read",
+              ["ls-tree", "-r", "--name-only", "-z", parentSha, "--", ...chunk],
+              undefined,
+              { maxBytes: INDEX_MAX_BYTES },
+            );
+            if (lt.exitCode !== 0 || lt.stdoutTruncated) {
+              sparseInspectFailed = true;
+              break;
+            }
+            for (const p of lt.stdout.split("\0")) if (p !== "") trackedInParent.add(p);
+          }
+          if (!sparseInspectFailed) {
+            const untrackedPresent: string[] = [];
+            for (const rel of scopedExtra) {
+              if (trackedInParent.has(rel)) candidates.add(rel);
+              else if (entryExists(join(check.realRoot, rel))) untrackedPresent.push(rel);
+            }
+            if (untrackedPresent.length > 0) {
+              const ignoredExtra = new Set<string>();
+              for (let i = 0; i < untrackedPresent.length; i += 500) {
+                const chunk = untrackedPresent.slice(i, i + 500);
+                const ign = await runGit("read", ["check-ignore", "-z", "--", ...chunk], undefined, {
+                  maxBytes: INDEX_MAX_BYTES,
+                });
+                if ((ign.exitCode !== 0 && ign.exitCode !== 1) || ign.stdoutTruncated) {
+                  sparseInspectFailed = true;
+                  break;
+                }
+                if (ign.exitCode === 0) {
+                  for (const p of ign.stdout.split("\0")) if (p !== "") ignoredExtra.add(p);
+                }
+              }
+              if (!sparseInspectFailed) {
+                for (const rel of untrackedPresent) {
+                  if (!ignoredExtra.has(rel)) candidates.add(rel);
+                }
+              }
+            }
+          }
+        }
       }
 
       if (!sparseInspectFailed) {

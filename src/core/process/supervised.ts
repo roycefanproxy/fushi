@@ -1,39 +1,37 @@
-// In-sandbox supervisor for `run_checks` on macOS Seatbelt (W1 / V2).
+// In-sandbox supervisor for `run_checks` on macOS Seatbelt (W1 / V2 / Y1).
 //
 // Each check runs under a tiny `/usr/bin/perl` supervisor started INSIDE the same Seatbelt sandbox
 // (`sandbox-exec -p <profile> /usr/bin/perl -e <script> -- <checkArgv...>`). While the check runs, the
 // supervisor blocks in `select()` on a `SIGCHLD` self-pipe and dedicated control fd 3 (0% CPU polling).
 // When the check's main process exits (or fushid writes `ABORT` on timeout/abort):
-//   1. The supervisor sends `kill(15, -1)` (`SIGTERM` to every process in this exact Seatbelt sandbox; the
-//      supervisor ignores `SIGTERM`) and reports `EXITED <code> <sig>` on dedicated control fd 4.
-//   2. fushid lists live non-zombie PIDs owned by the current user (`ps -A -o pid=,uid=,stat=`, excluding
-//      zombies because macOS/XNU allows `kill(pid, 0)` on root `<defunct>` zombies), generates a fresh
-//      128-bit random nonce, and sends `SCAN <nonce> <pids...>` on fd 3.
-//   3. Inside Seatbelt, `kill(0, $p)` succeeds ONLY for live processes in this exact sandbox (`EPERM` for
-//      same-user processes outside the sandbox and for processes in another sandbox with the same profile).
-//      Any surviving PID (`$p != $$`) receives `kill(9, $p)` and the supervisor replies `ALIVE <n>`.
-//   4. Once a scan finds zero survivors, the supervisor writes `CLEAR <nonce>` on fd 4, closes fd 4, and
-//      executes `kill(9, -1)` — an atomic kernel sandbox-wide `SIGKILL` covering any sub-ms fork relay AND
-//      terminating the supervisor itself with `SIGKILL`.
+//   1. The supervisor sends `SIGTERM` to every other process in this exact Seatbelt sandbox via XNU's
+//      non-POSIX `kill(-1, SIGTERM, posix=0)` (`syscall(37, -1, 15, 0)`, which excludes the caller) and
+//      reports `EXITED <code> <sig>` on dedicated control fd 4.
+//   2. fushid generates a fresh 128-bit random nonce and sends `REAP <nonce> <maxRounds>` on fd 3 (so the
+//      nonce never exists in the sandbox while the check is running; fds 3 and 4 are closed before exec).
+//   3. Inside Seatbelt, the supervisor loops `syscall(37, -1, 9, 0)` (with a `SIGSTOP` pass before retries
+//      to freeze fast fork relays) and `waitpid(-1, WNOHANG)` until BOTH `kill(-1, SIGKILL, posix=0)` and a
+//      confirming `kill(-1, 0, posix=0)` return `-1` with `errno == ESRCH` — kernel proof that ZERO other
+//      processes remain anywhere in this Seatbelt sandbox, with no `ps` round-trip or zombie filtering.
+//   4. ONLY AFTER `ESRCH` is confirmed does the supervisor write `CLEAR <nonce>` last on fd 4, close its
+//      control pipes, and exit cleanly (`_exit(0)`).
 // fushid reports the check clean ONLY when it receives `EXITED`, reads the matching `CLEAR <nonce>` on fd 4,
-// and observes the supervisor terminate with `SIGKILL`. If the supervisor dies early, times out, fails `ps`,
-// or never confirms the nonce, fushid fails closed (`leftoversAlive: true`).
+// and observes the supervisor exit cleanly with code 0 and no signal (`supCode === 0 && supSig === null`).
+// If the supervisor dies early, is killed by a signal (even after `CLEAR`), times out, or exhausts its reap
+// passes without reaching `ESRCH`, fushid fails closed (`leftoversAlive: true`).
 import { spawn as nodeSpawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { constants as osConstants } from "node:os";
 import type { Readable, Writable } from "node:stream";
 import type { Secrets } from "../secrets/file.ts";
 import { Capture, type CaptureCap, type CapturedStream, type EnvPolicy, streamingEnv } from "./spawn.ts";
-import { liveOwnPidsAsync } from "./tree.ts";
 
 /** Apple-signed SIP platform Perl binary on macOS. */
 export const SUPERVISOR_PERL_BIN = "/usr/bin/perl";
 
 const DEFAULT_CAPTURE: CaptureCap = { bytes: 1_048_576 };
-const DEFAULT_MAX_SCAN_ROUNDS = 8;
+const DEFAULT_MAX_REAP_ROUNDS = 80;
 const DEFAULT_REAP_DEADLINE_MS = 4_000;
-const SCAN_RETRY_MS = 25;
-const PS_TIMEOUT_MS = 3_000;
 
 const SIGNAL_BY_NUM = new Map<number, NodeJS.Signals>();
 for (const [name, num] of Object.entries(osConstants.signals)) {
@@ -46,11 +44,15 @@ for (const [name, num] of Object.entries(osConstants.signals)) {
  * Self-contained Perl supervisor executed inside `sandbox-exec -p <profile>`.
  * Uses dedicated fds 3 (fushid -> supervisor) and 4 (supervisor -> fushid), both closed in the check child
  * before `exec` so the check can never spoof control messages.
+ *
+ * Uses XNU `SYS_kill` (37) with `posix=0` (`syscall(37, -1, $sig, 0)`), which signals every other process in
+ * this Seatbelt sandbox while excluding the supervisor itself, returning `-1` with `ESRCH` iff zero other
+ * processes remain in the sandbox (Y1).
  */
 export const SUPERVISOR_SCRIPT = [
   "use strict;",
   "use warnings;",
-  "use POSIX qw(WNOHANG _exit);",
+  "use POSIX qw(WNOHANG _exit ESRCH);",
   "$SIG{$_} = 'IGNORE' for qw(TERM INT HUP QUIT PIPE);",
   "open my $ci, '<&=', 3 or _exit(97);",
   "open my $co, '>&=', 4 or _exit(97);",
@@ -109,43 +111,48 @@ export const SUPERVISOR_SCRIPT = [
   "}",
   "$SIG{CHLD} = 'DEFAULT';",
   "close $cr; close $cw;",
-  "kill(15, -1);",
+  "syscall(37, -1, 15, 0);",
   'print $co "EXITED $code $sig\\n";',
   "while (1) {",
   "  while ($in_buf !~ /\\n/ && !$in_eof) {",
-  "    my $r = sysread($ci, my $chunk, 65536);",
+  "    my $r = sysread($ci, my $chunk, 4096);",
   "    if (!defined($r) || $r == 0) { $in_eof = 1; last; }",
   "    $in_buf .= $chunk;",
   "  }",
   "  last if $in_buf !~ s/^([^\\n]*)\\n//;",
   "  my $line = $1;",
   "  next if $line eq '' || $line eq 'ABORT';",
-  "  if ($line =~ /^SCAN ([0-9a-f]{32})(?: (.*))?$/) {",
-  "    my ($nonce, $rest) = ($1, defined($2) ? $2 : '');",
-  "    my $alive = 0;",
-  "    for my $p (split(/ /, $rest)) {",
-  "      next if $p !~ /^\\d+$/ || $p <= 1 || $p == $$;",
-  "      if (kill(0, $p)) { $alive++; kill(9, $p); }",
+  "  if ($line =~ /^REAP ([0-9a-f]{32}) (\\d+)$/) {",
+  "    my ($nonce, $max) = ($1, int($2));",
+  "    $max = 1 if $max < 1;",
+  "    for my $round (1 .. $max) {",
+  "      while (waitpid(-1, WNOHANG) > 0) {}",
+  "      syscall(37, -1, 17, 0) if $round > 1;",
+  "      $! = 0;",
+  "      my $rk = syscall(37, -1, 9, 0);",
+  "      my $ek = int($!);",
+  "      while (waitpid(-1, WNOHANG) > 0) {}",
+  "      if ($rk == -1 && $ek == ESRCH) {",
+  "        $! = 0;",
+  "        my $r0 = syscall(37, -1, 0, 0);",
+  "        my $e0 = int($!);",
+  "        if ($r0 == -1 && $e0 == ESRCH) {",
+  '          print $co "CLEAR $nonce\\n";',
+  "          close $co; close $ci;",
+  "          _exit(0);",
+  "        }",
+  "      }",
+  "      select(undef, undef, undef, 0.01) if $round < $max;",
   "    }",
-  "    if ($alive > 0) {",
-  '      print $co "ALIVE $alive\\n";',
-  "    } else {",
-  '      print $co "CLEAR $nonce\\n";',
-  "      close $co; close $ci;",
-  "      kill(9, -1);",
-  "      _exit(0);",
-  "    }",
+  '    print $co "SURVIVED $max\\n";',
+  "    syscall(37, -1, 9, 0);",
+  "    close $co; close $ci;",
+  "    _exit(99);",
   "  }",
   "}",
-  "kill(9, -1);",
+  "syscall(37, -1, 9, 0);",
   "_exit(98);",
 ].join("\n");
-
-/** Process listing probe used by `spawnSupervisedCheck` to feed candidate PIDs into the sandbox scan. */
-export interface CheckVerifyProbe {
-  /** Lists live non-zombie PIDs owned by the current user; `undefined` fails closed. */
-  readonly liveOwnPids: () => Promise<readonly number[] | undefined>;
-}
 
 export interface SupervisedSpawnOptions {
   readonly sandboxExec: string;
@@ -161,10 +168,8 @@ export interface SupervisedSpawnOptions {
   readonly capture?: CaptureCap | undefined;
   readonly stderrCapture?: CaptureCap | undefined;
   readonly signal?: AbortSignal | undefined;
-  /** Optional probe override for tests; defaults to `liveOwnPidsAsync`. */
-  readonly verifyProbe?: CheckVerifyProbe | undefined;
-  /** Maximum verification scan rounds before failing closed (default 8). */
-  readonly maxScanRounds?: number | undefined;
+  /** Maximum in-sandbox `kill(-1)` reap passes before failing closed (default 80). */
+  readonly maxReapRounds?: number | undefined;
   /** Maximum wall time allowed for post-exit reap verification (default 4000 ms). */
   readonly reapDeadlineMs?: number | undefined;
 }
@@ -185,7 +190,8 @@ export interface SupervisedSpawnResult {
 
 /**
  * Starts `options.argv` under the in-sandbox Perl supervisor (`sandbox-exec -p <profile>`) and waits until
- * the check exits AND the supervisor confirms zero remaining processes in the sandbox with a fresh nonce.
+ * the check exits AND the supervisor confirms `ESRCH` on `kill(-1, *, posix=0)` with a fresh nonce before
+ * exiting cleanly.
  */
 export function spawnSupervisedCheck(options: SupervisedSpawnOptions): Promise<SupervisedSpawnResult> {
   if (options.argv.length === 0) return Promise.reject(new Error("spawnSupervisedCheck: empty argv"));
@@ -195,10 +201,7 @@ export function spawnSupervisedCheck(options: SupervisedSpawnOptions): Promise<S
     ...(options.set ? { set: options.set } : {}),
     ...(options.baseEnv ? { baseEnv: options.baseEnv } : {}),
   });
-  const probe: CheckVerifyProbe = options.verifyProbe ?? {
-    liveOwnPids: () => liveOwnPidsAsync(PS_TIMEOUT_MS),
-  };
-  const maxScanRounds = Math.max(1, options.maxScanRounds ?? DEFAULT_MAX_SCAN_ROUNDS);
+  const maxReapRounds = Math.max(1, options.maxReapRounds ?? DEFAULT_MAX_REAP_ROUNDS);
   const reapDeadlineMs = Math.max(200, options.reapDeadlineMs ?? DEFAULT_REAP_DEADLINE_MS);
   const started = performance.now();
   const out = new Capture(options.capture ?? DEFAULT_CAPTURE);
@@ -214,8 +217,6 @@ export function spawnSupervisedCheck(options: SupervisedSpawnOptions): Promise<S
     let checkSignal: NodeJS.Signals | null = null;
     let expectedNonce: string | undefined;
     let clearedNonce: string | undefined;
-    let scanRound = 0;
-    let scanInFlight = false;
     let reapFailed = false;
     let reapReason: string | undefined;
     let ctrlOutBuf = "";
@@ -307,38 +308,15 @@ export function spawnSupervisedCheck(options: SupervisedSpawnOptions): Promise<S
       );
     };
 
-    const startScanRound = () => {
-      if (settled || reapFailed || scanInFlight || clearedNonce !== undefined) return;
-      if (scanRound >= maxScanRounds) {
-        failReap(`check left surviving background processes after ${scanRound} reap pass(es)`);
-        return;
+    const requestReap = () => {
+      if (settled || reapFailed || expectedNonce !== undefined) return;
+      const nonce = randomBytes(16).toString("hex");
+      expectedNonce = nonce;
+      try {
+        ctrlIn?.write(`REAP ${nonce} ${maxReapRounds}\n`);
+      } catch {
+        failReap("check supervisor control pipe closed before cleanup verification");
       }
-      scanInFlight = true;
-      scanRound++;
-      void probe
-        .liveOwnPids()
-        .then((pids) => {
-          scanInFlight = false;
-          if (settled || reapFailed || clearedNonce !== undefined) return;
-          if (pids === undefined) {
-            failReap("could not verify check process cleanup (process listing failed)");
-            return;
-          }
-          const nonce = randomBytes(16).toString("hex");
-          expectedNonce = nonce;
-          const selfPid = child.pid;
-          const filtered = pids.filter((p) => Number.isInteger(p) && p > 1 && p !== selfPid);
-          const line = filtered.length > 0 ? `SCAN ${nonce} ${filtered.join(" ")}\n` : `SCAN ${nonce}\n`;
-          try {
-            ctrlIn?.write(line);
-          } catch {
-            failReap("check supervisor control pipe closed before cleanup verification");
-          }
-        })
-        .catch(() => {
-          scanInFlight = false;
-          failReap("could not verify check process cleanup (process listing failed)");
-        });
     };
 
     const handleControlLine = (line: string) => {
@@ -356,19 +334,12 @@ export function spawnSupervisedCheck(options: SupervisedSpawnOptions): Promise<S
           checkSignal = null;
         }
         ensureReapDeadline(reapDeadlineMs, "check supervisor timed out verifying sandbox cleanup");
-        startScanRound();
+        requestReap();
         return;
       }
-      const alive = /^ALIVE (\d+)$/.exec(line);
-      if (alive) {
-        const count = Number(alive[1]);
-        if (scanRound >= maxScanRounds) {
-          failReap(
-            `check left surviving background processes after ${scanRound} reap pass(es) (${count} pid(s) still alive)`,
-          );
-          return;
-        }
-        timers.push(setTimeout(() => startScanRound(), SCAN_RETRY_MS));
+      const survived = /^SURVIVED (\d+)$/.exec(line);
+      if (survived) {
+        failReap(`check left surviving background processes after ${survived[1]} reap pass(es)`);
         return;
       }
       const clear = /^CLEAR ([0-9a-f]{32})$/.exec(line);
@@ -431,18 +402,21 @@ export function spawnSupervisedCheck(options: SupervisedSpawnOptions): Promise<S
       );
     });
 
-    child.on("close", (_supCode, supSig) => {
+    child.on("close", (supCode, supSig) => {
       if (settled) return;
       if (spawnError !== undefined && !sawExited) {
         finish(false);
         return;
       }
+      // Y1: supervisor prints CLEAR <nonce> LAST (only after kill(-1, *, posix=0) returns ESRCH) and exits 0.
+      // Any signal death (including SIGKILL) or non-zero exit fails closed.
       const verifiedClean =
         !reapFailed &&
         sawExited &&
         expectedNonce !== undefined &&
         clearedNonce === expectedNonce &&
-        supSig === "SIGKILL";
+        supCode === 0 &&
+        supSig === null;
       if (verifiedClean) {
         finish(false);
         return;
@@ -454,7 +428,7 @@ export function spawnSupervisedCheck(options: SupervisedSpawnOptions): Promise<S
           ? "check supervisor exited before reporting check completion"
           : clearedNonce !== expectedNonce
             ? "check supervisor did not confirm sandbox cleanup"
-            : "check supervisor did not complete final sandbox kill");
+            : "check supervisor did not exit cleanly after confirming sandbox cleanup");
       finish(true, reason);
     });
 

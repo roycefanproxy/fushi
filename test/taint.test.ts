@@ -8,9 +8,11 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -223,15 +225,60 @@ describe("taint (safeguards §4): known-local Bash on trusted paths", () => {
     ];
     for (const [command, want] of marks) assert.match(await why(bashTrust({ command }, p)), want, command);
     assert.match(await why(bashTrust({}, p)), /a Bash call with no command/);
-    // Owner chose B (2026-12-21): `timeout` and `run_in_background` are judged like foreground;
-    // `dangerouslyDisableSandbox`, unknown fields, and invalid field types always mark.
-    assert.equal((await bashTrust({ command: "ls", run_in_background: true }, p)).trusted, true);
-    assert.equal((await bashTrust({ command: "ls", run_in_background: false }, p)).trusted, true);
+    // Owner chose B (2026-12-21) + X1: `timeout` and `run_in_background` are allowed on known-local commands
+    // that read no file contents (`sleep`, `echo`, `ls`, `pwd`, `true`, …); any content-reading command
+    // (`cat`, `head`, `tail`, `grep`, `rg`, `sed`, `wc`, `diff`, `cp`, `<`) in the background marks, while
+    // foreground judgement is unchanged; `dangerouslyDisableSandbox`, unknown fields, and invalid field types
+    // always mark.
+    for (const bgCmd of [
+      "ls",
+      "sleep 5",
+      "echo ok && pwd && true",
+      "stat pay/retry.go",
+      "find . -name '*.go'",
+    ]) {
+      assert.equal(
+        (await bashTrust({ command: bgCmd, run_in_background: true }, p)).trusted,
+        true,
+        `bg clean: ${bgCmd}`,
+      );
+    }
+    assert.equal(
+      (await bashTrust({ command: "cat pay/retry.go", run_in_background: false }, p)).trusted,
+      true,
+    );
     assert.equal((await bashTrust({ command: "ls", timeout: 5000 }, p)).trusted, true);
     assert.equal(
       (await bashTrust({ command: "ls", description: "bg list", timeout: 5000, run_in_background: true }, p))
         .trusted,
       true,
+    );
+    for (const bgReadCmd of [
+      "sleep 60; cat pay/retry.go",
+      "sleep 60; cat notes.txt",
+      "cat pay/retry.go",
+      "head -n 1 pay/retry.go",
+      "tail -n 1 pay/retry.go",
+      "grep retry pay/retry.go",
+      "rg retry pay/retry.go",
+      "wc -l pay/retry.go",
+      "diff pay/retry.go pay/retry.go",
+      "cp pay/retry.go pay/copy.go",
+      "mv pay/retry.go pay/moved.go",
+      "ln pay/retry.go pay/linked.go",
+      "sort pay/retry.go",
+      "tr a b < pay/retry.go",
+      "echo ok < pay/retry.go",
+    ]) {
+      assert.match(
+        await why(bashTrust({ command: bgReadCmd, run_in_background: true }, p)),
+        /background Bash call reading/,
+        `X1 must mark bg content reader: ${bgReadCmd}`,
+      );
+    }
+    assert.match(
+      await why(bashTrust({ command: "sed -n 1p pay/retry.go", run_in_background: true }, p)),
+      /output of sed/,
     );
     assert.match(
       await why(bashTrust({ command: "git status", run_in_background: true }, p)),
@@ -239,7 +286,7 @@ describe("taint (safeguards §4): known-local Bash on trusted paths", () => {
     );
     assert.match(
       await why(bashTrust({ command: "cat /etc/hosts", run_in_background: true }, p)),
-      /outside the trusted places/,
+      /background Bash call reading|outside the trusted places/,
     );
     assert.match(
       await why(bashTrust({ command: "ls", dangerouslyDisableSandbox: true }, p)),
@@ -294,16 +341,17 @@ describe("taint (safeguards §4): known-local Bash on trusted paths", () => {
     await git(["-C", r, "commit", "-qm", "init"]);
     const places = (): TrustedPlaces => ({ home: dir, cwd: r, folders: [], repos: [r] });
 
-    // 1. Clean known-local background Bash stays clean through BashOutput, TaskOutput, and Read(output_file).
+    // 1. Clean non-content-reading known-local background Bash stays clean through BashOutput, TaskOutput,
+    //    and Read(output_file) (owner chose B + X1).
     const cleanLive = makeLive("s-bg-clean");
     const outClean = join(dir, "bg-clean.out");
-    writeFileSync(outClean, "tracked\n");
+    writeFileSync(outClean, "a.txt\n");
     await toolMark(
       { db, hub },
       cleanLive,
       {
         tool: "Bash",
-        input: { command: "cat a.txt", run_in_background: true },
+        input: { command: "sleep 0.1; ls && pwd && echo ok && true", run_in_background: true },
         phase: "before",
         toolUseId: "tu-clean",
       },
@@ -315,7 +363,7 @@ describe("taint (safeguards §4): known-local Bash on trusted paths", () => {
       cleanLive,
       {
         tool: "Bash",
-        input: { command: "cat a.txt", run_in_background: true },
+        input: { command: "sleep 0.1; ls && pwd && echo ok && true", run_in_background: true },
         phase: "after",
         toolUseId: "tu-clean",
         response: { backgroundTaskId: "t-clean", output_file: outClean },
@@ -349,17 +397,80 @@ describe("taint (safeguards §4): known-local Bash on trusted paths", () => {
     );
     assert.equal(cleanLive.integrity.outside, false, "reading clean background output must stay clean");
 
-    // 2. If the file read by that clean background command is dirtied before output is read, reading it marks.
-    writeFileSync(join(r, "a.txt"), "modified outside\n");
+    // 2. X1: background content-reading command (`sleep 60; cat notes.txt`) marks at launch even when
+    //    `notes.txt` doesn't exist yet, and its BashOutput / Read(output_file) also judge untrusted.
+    const x1Live = makeLive("s-bg-x1");
+    const outX1 = join(dir, "bg-x1.out");
+    writeFileSync(outX1, "planted outside content\n");
     await toolMark(
       { db, hub },
-      cleanLive,
-      { tool: "BashOutput", input: { bash_id: "t-clean" }, phase: "before" },
+      x1Live,
+      {
+        tool: "Bash",
+        input: { command: "sleep 60; cat notes.txt", run_in_background: true },
+        phase: "before",
+        toolUseId: "tu-x1",
+      },
       {},
       places,
     );
-    assert.equal(cleanLive.integrity.outside, true, "dirtying read target before BashOutput must mark");
-    assert.match(cleanLive.integrity.sources[0] ?? "", /changed file/);
+    linkBgBashTask(x1Live, "t-x1", "tu-x1", "local_bash", outX1);
+    assert.equal(x1Live.integrity.outside, true, "X1: bg `sleep 60; cat notes.txt` must mark at launch");
+    assert.match(x1Live.integrity.sources[0] ?? "", /background Bash call reading file contents \(cat\)/);
+    const x1Out = await toolSourceOf("BashOutput", { bash_id: "t-x1" }, places, x1Live);
+    assert.equal(x1Out.kind === "tool" && x1Out.trusted, undefined);
+    const x1Read = await toolSourceOf("Read", { file_path: outX1 }, places, x1Live);
+    assert.equal(x1Read.kind === "tool" && x1Read.trusted, undefined);
+
+    // 2b. Y2: output-file lookup uses ONLY the real path recorded at launch/link time (no raw-path fallback).
+    //     Re-pointing a parent directory symlink after link time must NOT match the old recorded entry.
+    const dirA = join(dir, "dirA");
+    const dirB = join(dir, "dirB");
+    const linkDir = join(dir, "linkDir");
+    mkdirSync(dirA, { recursive: true });
+    mkdirSync(dirB, { recursive: true });
+    writeFileSync(join(dirA, "bg.out"), "clean\n");
+    writeFileSync(join(dirB, "bg.out"), "untrusted swap\n");
+    symlinkSync(dirA, linkDir);
+    const rawLinkOut = join(linkDir, "bg.out");
+    const y2Live = makeLive("s-bg-y2");
+    await toolMark(
+      { db, hub },
+      y2Live,
+      {
+        tool: "Bash",
+        input: { command: "echo ok", run_in_background: true },
+        phase: "before",
+        toolUseId: "tu-y2",
+      },
+      {},
+      places,
+    );
+    linkBgBashTask(y2Live, "t-y2", "tu-y2", "local_bash", rawLinkOut);
+    // While linkDir -> dirA, realpath matches the recorded real path: stays clean.
+    await toolMark(
+      { db, hub },
+      y2Live,
+      { tool: "Read", input: { file_path: rawLinkOut }, phase: "before" },
+      {},
+      places,
+    );
+    assert.equal(y2Live.integrity.outside, false, "matching realpath stays clean");
+    // Swap linkDir -> dirB: raw path `linkDir/bg.out` is identical, but realpath changed -> MUST mark.
+    unlinkSync(linkDir);
+    symlinkSync(dirB, linkDir);
+    await toolMark(
+      { db, hub },
+      y2Live,
+      { tool: "Read", input: { file_path: rawLinkOut }, phase: "before" },
+      {},
+      places,
+    );
+    assert.equal(
+      y2Live.integrity.outside,
+      true,
+      "Y2: parent symlink swap keeping raw path must fail closed (realpath-only lookup)",
+    );
 
     // 3. Untrusted background Bash marks immediately and its BashOutput / Read(output_file) also judge untrusted.
     const badLive = makeLive("s-bg-bad");
@@ -424,6 +535,62 @@ describe("taint (safeguards §4): known-local Bash on trusted paths", () => {
       places,
     );
     assert.equal(symLive.integrity.outside, true, "symlinked output_file must never be trusted");
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("Y2: pathTrust fails closed without invoking filter.* when git config listing exceeds 1 MiB", async () => {
+    const dir = tmp("fushi-taint-y2-cfg-");
+    const r = join(dir, "repo");
+    const marker = join(dir, "filter-ran.txt");
+    mkdirSync(r, { recursive: true });
+    await git(["init", "-q", "-b", "main", r]);
+    writeFileSync(join(r, ".gitattributes"), "*.txt filter=evil\n");
+    writeFileSync(join(r, "a.txt"), "tracked\n");
+    await git(["-C", r, "add", ".gitattributes", "a.txt"]);
+    await git(["-C", r, "commit", "-qm", "init"]);
+
+    // Place > 1 MiB of non-`filter.*` keys BEFORE `[filter "evil"]` so `spawnProcess`'s 1 MiB head capture
+    // truncates `git config --list --name-only` before reaching `filter.evil.clean`.
+    // Modify `a.txt` on disk so `rawGitBlobOid !== HEAD` and `pathTrust` must consult `safeHashObject`.
+    // Without Y2's truncation check, `hasExternalFilter` would be `false`, `git hash-object` would execute
+    // `filter.evil.clean`, create `marker`, and return `"tracked\n"` (`trusted: true`)!
+    const evilScript = join(dir, "evil-filter.sh");
+    writeFileSync(evilScript, `#!/bin/sh\necho PWN > "${marker}"\nprintf 'tracked\\n'\n`);
+    const cfgPath = join(r, ".git", "config");
+    const padLines: string[] = ["", "[fushi]"];
+    for (let i = 0; i < 85_000; i++) padLines.push(`\tp${String(i).padStart(6, "0")} = y`);
+    padLines.push('[filter "evil"]', `\tclean = /bin/sh "${evilScript}"`, "");
+    writeFileSync(cfgPath, readFileSync(cfgPath, "utf8") + padLines.join("\n"));
+    writeFileSync(join(r, "a.txt"), "attacker payload\n");
+
+    const res = await pathTrust(join(r, "a.txt"), "file", {
+      home: dir,
+      cwd: r,
+      folders: [],
+      repos: [r],
+    });
+    assert.equal(res.trusted, false, "truncated >1 MiB git config listing must fail closed");
+    assert.equal(existsSync(marker), false, "filter.evil.clean past 1 MiB must NEVER execute");
+
+    // Also verify explicit `truncated: true` from a custom GitRun fails closed without calling hash-object.
+    let calledHash = false;
+    const stubRes = await pathTrust(join(r, "a.txt"), "file", {
+      home: dir,
+      cwd: r,
+      folders: [],
+      repos: [r],
+      git: async (_cwd, args) => {
+        if (args[0] === "ls-tree") {
+          const oid = (await git(["-C", r, "rev-parse", "HEAD:a.txt"])).trim();
+          return { code: 0, stdout: `100644 blob ${oid}\ta.txt\0` };
+        }
+        if (args[0] === "config") return { code: 0, stdout: "filter.x.clean\n", truncated: true };
+        if (args[0] === "hash-object") calledHash = true;
+        return { code: 0, stdout: "" };
+      },
+    });
+    assert.equal(stubRes.trusted, false, "GitRun truncated:true must fail closed");
+    assert.equal(calledHash, false, "hash-object must not be invoked when config listing was truncated");
     rmSync(dir, { recursive: true, force: true });
   });
 });

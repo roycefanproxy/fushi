@@ -172,20 +172,22 @@ function recordBgBashCall(
 function linkBgBashFile(state: BgBashState, rawPath: string, rec: BgBashRecord): void {
   if (!isAbsolute(rawPath)) return;
   const abs = resolve(rawPath);
+  let real: string;
   try {
     const st = lstatSync(abs);
     if (st.isSymbolicLink() || !st.isFile()) return;
-  } catch {
-    // Output file may not be flushed yet when a runtime event arrives; symlink/file check runs again on Read.
-  }
-  setBounded(state.byFile, abs, rec);
-  try {
-    setBounded(state.byFile, realpathSync(abs), rec);
-  } catch {
+    real = realpathSync(abs);
+  } catch (err) {
+    // Output file may not be flushed yet when a runtime event arrives: resolve its parent dir's realpath
+    // and re-verify symlink/regular-file on Read. Never record or fall back to the raw path (Y2).
+    if ((err as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") return;
     try {
-      setBounded(state.byFile, join(realpathSync(dirname(abs)), basename(abs)), rec);
-    } catch {}
+      real = join(realpathSync(dirname(abs)), basename(abs));
+    } catch {
+      return;
+    }
   }
+  setBounded(state.byFile, real, rec);
 }
 
 function recordBgBashResponse(live: Live, toolUseId: string, response: unknown): void {
@@ -231,15 +233,11 @@ function lookupBgBashFile(
   try {
     const st = lstatSync(abs);
     if (st.isSymbolicLink() || !st.isFile()) return undefined;
+    // Y2: match only the real path recorded at launch/link time; never fall back to the raw path.
+    return state.byFile.get(realpathSync(abs));
   } catch {
     return undefined;
   }
-  try {
-    const real = realpathSync(abs);
-    const byReal = state.byFile.get(real);
-    if (byReal !== undefined) return byReal;
-  } catch {}
-  return state.byFile.get(abs);
 }
 
 async function judgeBgBashOutput(rec: BgBashRecord, places: TrustedPlaces): Promise<ReadTrust> {
@@ -335,8 +333,10 @@ export async function toolMark(
   // Safeguards §5: before it runs too, so a question written while it does is carded (fail closed). The
   // result is read after it ran: its override's audit row then.
   markRead(o, live, source, rules, call.phase === "after");
-  if (call.phase === "after" && !call.failed && !live.integrity.outside)
-    await rememberWrite(live, call.tool, call.input, places);
+  if (call.phase === "after" && !call.failed) {
+    rememberSessionWrite(live, call.tool, call.input, places);
+    if (!live.integrity.outside) await rememberWrite(live, call.tool, call.input, places);
+  }
 }
 
 /**
@@ -378,6 +378,31 @@ export function auditTrusted(
     decision: "clean",
     refs: { pack: t.pack, tool: t.tool, dataClass: t.dataClass, hash: t.hash, sessionId: live.sessionId },
   });
+}
+
+const SESSION_WRITES_MAX = 2_000;
+
+/**
+ * Records any file written by a file tool (clean or marked) by real path so `commit` always restages the
+ * session's own edits even against a forged `.git/index` stat cache (Y3). Never used for trust.
+ */
+function rememberSessionWrite(live: Live, tool: string, input: unknown, places: () => TrustedPlaces): void {
+  const field = WRITE_TARGET[tool];
+  if (!field) return;
+  const p = (input as Record<string, unknown> | undefined)?.[field];
+  if (typeof p !== "string" || p === "") return;
+  try {
+    const pl = places();
+    const abs = p.startsWith("/") ? p : join(pl.cwd, p);
+    const real = realpathSync(abs);
+    if (!statSync(real).isFile()) return;
+    live.sessionWrites ??= new Set<string>();
+    if (live.sessionWrites.has(real)) live.sessionWrites.delete(real);
+    live.sessionWrites.add(real);
+    while (live.sessionWrites.size > SESSION_WRITES_MAX) {
+      live.sessionWrites.delete(live.sessionWrites.values().next().value as string);
+    }
+  } catch {}
 }
 
 /** A clean session's Write or Edit: its file, as it is now (stat + normalized git blob OID, W2), is trusted. */

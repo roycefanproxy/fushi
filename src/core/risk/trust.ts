@@ -22,8 +22,11 @@ import { spawnProcess } from "../process/spawn.ts";
 import { inside } from "../util/paths.ts";
 import { parseShell, type SimpleCommand, type Word } from "./shell.ts";
 
-/** Runs git in `cwd` with `args`: its exit code and stdout. */
-export type GitRun = (cwd: string, args: readonly string[]) => Promise<{ code: number; stdout: string }>;
+/** Runs git in `cwd` with `args`: its exit code, stdout, and whether stdout hit the capture cap. */
+export type GitRun = (
+  cwd: string,
+  args: readonly string[],
+) => Promise<{ code: number; stdout: string; truncated?: boolean }>;
 
 export interface TrustedPlaces {
   /** The owner's home: `~` and `$HOME` in a command. */
@@ -90,6 +93,8 @@ function shown(p: string, home: string): string {
   return s.length > 80 ? `…${s.slice(-79)}` : s;
 }
 
+const GIT_CAPTURE_BYTES = 1_048_576;
+
 /** The real git, read-only and hardened (no hooks, no fsmonitor), with no secrets in its environment. */
 const defaultGit: GitRun = async (cwd, args) => {
   const r = await spawnProcess([program("git"), ...SAFE, "-C", cwd, ...args], {
@@ -104,16 +109,21 @@ const defaultGit: GitRun = async (cwd, args) => {
     secrets: new Map(),
     cwd,
     timeoutMs: 5_000,
-    capture: { bytes: 1_048_576 },
+    capture: { bytes: GIT_CAPTURE_BYTES },
     stderrCapture: { bytes: 4096, lines: 10 },
   });
-  return { code: r.error !== undefined || r.timedOut ? -1 : (r.exitCode ?? -1), stdout: r.stdout.text };
+  return {
+    code: r.error !== undefined || r.timedOut ? -1 : (r.exitCode ?? -1),
+    stdout: r.stdout.text,
+    truncated: r.stdout.truncated,
+  };
 };
 
 /**
  * Hashes `spec` with git's built-in normalization (`eol`, `autocrlf`, `working-tree-encoding`, W3) while
  * refusing to invoke any repo-configured external `filter.<driver>.clean`/`.process` program: if local
- * config defines any `filter.*` key, falls back to `--no-filters` (fail closed for filtered files).
+ * config defines any `filter.*` key, falls back to `--no-filters` (fail closed for filtered files), and if
+ * the config listing fails or is truncated (>= 1 MiB, Y2), fails closed without invoking `hash-object`.
  */
 async function safeHashObject(
   git: GitRun,
@@ -121,7 +131,8 @@ async function safeHashObject(
   spec: string,
 ): Promise<{ code: number; stdout: string }> {
   const cfg = await git(repo, ["config", "--list", "--name-only"]);
-  if (cfg.code !== 0) return { code: -1, stdout: "" };
+  if (cfg.code !== 0 || cfg.truncated === true || Buffer.byteLength(cfg.stdout, "utf8") >= GIT_CAPTURE_BYTES)
+    return { code: -1, stdout: "" };
   const hasExternalFilter = cfg.stdout.split("\n").some((k) => k.trim().toLowerCase().startsWith("filter."));
   return git(
     repo,
@@ -439,8 +450,9 @@ const KNOWN: Readonly<Record<string, Known>> = {
 const PROGRAM_DIRS = ["/bin", "/usr/bin", "/opt/homebrew/bin", "/usr/local/bin"];
 
 /**
- * The only Bash tool input fields a known-local call may carry (owner chose B, 2026-12-21: background calls
- * are judged like foreground); `dangerouslyDisableSandbox` and any other field always mark.
+ * The only Bash tool input fields a known-local call may carry (owner chose B, 2026-12-21 + X1: background
+ * calls stay clean only if every command in them is known-local and reads no file contents);
+ * `dangerouslyDisableSandbox` and any other field always mark.
  */
 const BASH_LOCAL_KEYS = new Set(["command", "description", "timeout", "run_in_background"]);
 
@@ -456,8 +468,10 @@ const SET_OPTION = /^[-+][a-zA-Z]+$|^(pipefail|errexit|nounset|xtrace)$/;
 /**
  * Whether a Bash call keeps the session clean: every command in it known-local, every path it reads trusted,
  * and no input field other than `command`, `description`, `timeout` and `run_in_background` (owner chose B,
- * 2026-12-21: background calls are judged like foreground; `dangerouslyDisableSandbox` and any unknown field
- * always mark). A call with no command string, or one the parser can't resolve, is outside content.
+ * 2026-12-21: background calls are judged like foreground, except that a background call reads after launch
+ * and stays clean only when every command in it reads no file contents — X1; `dangerouslyDisableSandbox`
+ * and any unknown field always mark). A call with no command string, or one the parser can't resolve, is
+ * outside content.
  */
 export async function bashTrust(input: unknown, places: TrustedPlaces): Promise<ReadTrust> {
   if (typeof input !== "object" || input === null || Array.isArray(input))
@@ -479,6 +493,7 @@ export async function bashTrust(input: unknown, places: TrustedPlaces): Promise<
     if (k === "run_in_background" && typeof v !== "boolean")
       return untrusted("a Bash call with invalid field 'run_in_background'");
   }
+  const background = rec.run_in_background === true;
   const vars: Record<string, string> = {
     HOME: places.home,
     ...(places.tmpdir ? { TMPDIR: places.tmpdir } : {}),
@@ -487,7 +502,7 @@ export async function bashTrust(input: unknown, places: TrustedPlaces): Promise<
   if (parsed.substitutions.length > 0) return untrusted("a command FUSHI can't resolve (a substitution)");
   let cwd = places.cwd;
   for (const cmd of parsed.commands) {
-    const r = await commandTrust(cmd, { ...places, cwd });
+    const r = await commandTrust(cmd, { ...places, cwd }, background);
     if (!r.ok) return r.trust;
     cwd = r.cwd;
   }
@@ -498,7 +513,11 @@ type CommandTrust = { ok: true; cwd: string } | { ok: false; trust: ReadTrust };
 
 const no = (why: string): CommandTrust => ({ ok: false, trust: untrusted(why) });
 
-async function commandTrust(cmd: SimpleCommand, places: TrustedPlaces): Promise<CommandTrust> {
+async function commandTrust(
+  cmd: SimpleCommand,
+  places: TrustedPlaces,
+  background = false,
+): Promise<CommandTrust> {
   const words = cmd.words;
   let i = 0;
   while (i < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]?.text ?? "")) {
@@ -512,6 +531,8 @@ async function commandTrust(cmd: SimpleCommand, places: TrustedPlaces): Promise<
   for (const r of cmd.redirects) {
     if (r.target.unresolved) return no("a command FUSHI can't resolve (a variable)");
     if (r.op === "<" || r.op === "<>") {
+      // X1: background calls read files after fushid's launch judgement, so any file-reading redirect marks.
+      if (background) return no("a background Bash call reading a file");
       const t = await pathTrust(r.target.text, "file", places);
       if (!t.trusted) return { ok: false, trust: t };
     }
@@ -536,8 +557,14 @@ async function commandTrust(cmd: SimpleCommand, places: TrustedPlaces): Promise<
   if (k.reads === "names") {
     // Nothing of a file's contents: only the options that run something or read a list from a file count.
     for (const a of args) if (k.refuse?.test(a.text)) return no(`output of ${prog} ${a.text.slice(0, 20)}`);
+    // X1: `wc` opens and reads file bytes (unlike pure metadata/name commands such as `ls` or `stat`), so
+    // running it in the background marks.
+    if (background && prog === "wc") return no("a background Bash call reading file contents (wc)");
     return { ok: true, cwd: places.cwd };
   }
+  // X1: any content-reading command (`cat`, `head`, `tail`, `grep`, `rg`, `diff`, `cp`, …) run in the
+  // background reads after fushid's judgement and always marks; foreground judgement is unchanged.
+  if (background) return no(`a background Bash call reading file contents (${prog})`);
   const operands: Array<{ word: Word; path: true }> = [];
   let patternTaken = false;
   let ends = false;

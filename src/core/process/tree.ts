@@ -316,54 +316,6 @@ export function memberTable(log?: (message: string) => void): MemberRow[] | unde
   return undefined;
 }
 
-/**
- * Parses `ps -A -o pid=,uid=,stat=` into live non-zombie PIDs owned by `uid`.
- * On macOS/XNU, root-owned `<defunct>` zombie processes (`stat` starting with `Z`) can still answer
- * `kill(pid, 0) == 0` from inside a Seatbelt sandbox, so filtering to `uid` and non-`Z` is required (W1).
- */
-export function parseLiveOwnPids(text: string, uid: number): number[] {
-  const pids: number[] = [];
-  for (const line of text.split("\n")) {
-    const parts = line.trim().split(/\s+/);
-    if (parts.length < 3) continue;
-    const pid = Number(parts[0]);
-    const rowUid = Number(parts[1]);
-    const stat = parts[2] ?? "";
-    if (Number.isInteger(pid) && pid > 1 && rowUid === uid && stat !== "" && !stat.startsWith("Z")) {
-      pids.push(pid);
-    }
-  }
-  return pids;
-}
-
-/**
- * Non-blocking list of live non-zombie PIDs owned by the current user (`ps -A -o pid=,uid=,stat=`),
- * used by the `run_checks` in-sandbox supervisor verification loop (W1). Returns `undefined` on failure so
- * callers fail closed.
- */
-export async function liveOwnPidsAsync(
-  timeoutMs: number = PS_TIMEOUT_MS,
-  uid: number = process.getuid?.() ?? -1,
-): Promise<number[] | undefined> {
-  if (uid < 0) return undefined;
-  const chunks: Buffer[] = [];
-  let total = 0;
-  const maxBytes = 16 * 1024 * 1024;
-  const ok = await streamPs(
-    ["-A", "-o", "pid=,uid=,stat="],
-    (c) => {
-      if (total < maxBytes) {
-        const take = c.subarray(0, maxBytes - total);
-        chunks.push(take);
-        total += take.length;
-      }
-    },
-    timeoutMs,
-  );
-  if (!ok) return undefined;
-  return parseLiveOwnPids(Buffer.concat(chunks).toString("utf8"), uid);
-}
-
 /** This machine's last boot (ms), or undefined: a record from before it is no process's now. */
 export function bootTimeMs(): number | undefined {
   try {

@@ -700,6 +700,12 @@ export function fushiToolsFor(
                 }> = [];
                 for (const [real, stamp] of after.files) {
                   const prev = before.files.get(real);
+                  const changed =
+                    prev === undefined || prev.size !== stamp.size || prev.mtimeMs !== stamp.mtimeMs;
+                  if (changed) {
+                    l.sessionWrites ??= new Set();
+                    l.sessionWrites.add(real);
+                  }
                   // V4: only vouch for files newly dirtied by the check (`prev === undefined`) or already
                   // written cleanly by this session (`l.cleanWrites?.has(real)`). A formatter check rewriting
                   // a pre-existing dirty file (e.g. from setup) never launders it into a clean write.
@@ -769,6 +775,24 @@ export function fushiToolsFor(
             const signal = l.turn?.tools.signal ?? new AbortController().signal;
             const wt = worktreeOfSession(o.db, row.sessionId);
             const baseRef = wt?.baseCommit ?? wt?.base;
+            // Y3: always restage files written by this session (or modified by its checks) so a forged
+            // `.git/index` stat cache can never make `commit` silently drop the session's own edits.
+            const extraCandidates: string[] = [];
+            try {
+              const realTree = realpathSync(coding.worktree);
+              const seen = new Set<string>();
+              const addExtra = (abs: string) => {
+                const rel = relative(realTree, abs).split(sep).join("/");
+                if (rel !== "" && !rel.startsWith("..") && rel !== ".git" && !rel.startsWith(".git/")) {
+                  if (!seen.has(rel)) {
+                    seen.add(rel);
+                    extraCandidates.push(rel);
+                  }
+                }
+              };
+              if (l.cleanWrites) for (const abs of l.cleanWrites.keys()) addExtra(abs);
+              if (l.sessionWrites) for (const abs of l.sessionWrites) addExtra(abs);
+            } catch {}
             let markedUntrusted = false;
             const res = await commitWorktree({
               tree: coding.worktree,
@@ -779,6 +803,7 @@ export function fushiToolsFor(
               ...(baseRef !== undefined ? { baseRef } : {}),
               message: a.message,
               ...(a.paths !== undefined ? { paths: a.paths } : {}),
+              ...(extraCandidates.length > 0 ? { extraCandidates } : {}),
               ...(repo?.commitAs ? { commitAs: repo.commitAs } : {}),
               secrets: o.secrets(),
               ...(o.baseEnv ? { baseEnv: o.baseEnv } : {}),

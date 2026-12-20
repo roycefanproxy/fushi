@@ -40,7 +40,7 @@ import { RepoRegistry } from "../src/core/config/schema.ts";
 import { SANDBOX_EXEC } from "../src/core/manifests/sandbox.ts";
 import { HostProxy } from "../src/core/network/proxy.ts";
 import { spawnProcess, spawnStreaming } from "../src/core/process/spawn.ts";
-import { parseLiveOwnPids } from "../src/core/process/tree.ts";
+import { SUPERVISOR_SCRIPT, spawnSupervisedCheck } from "../src/core/process/supervised.ts";
 import {
   cleanCommitsOfWorktree,
   getSession,
@@ -945,8 +945,26 @@ describe("Bash trust: git marks and extra Bash fields mark", { concurrency: true
       "Read of an unrecorded file in cliTmp must mark",
     );
 
-    // 2. Untrusted background command, sandbox-off (true or false), and any unknown field STILL mark end-to-end.
+    // 2. X1 background content readers, untrusted background commands, sandbox-off (true or false),
+    //    and any unknown field STILL mark end-to-end (while foreground content reader stays clean).
+    const wFg = await world({ checkRunner: directRunner });
+    await approve(wFg, brief({ paths: ["pay/**"] }));
+    const sFg = await session(wFg);
+    sFg.q.emit(init("sdk-fg-cat"));
+    const dFg = await sFg.q.pre("Bash", { command: "cat pay/retry.go" }, "b-fg-cat");
+    assert.equal(dFg.permissionDecision, "allow");
+    await postTool(sFg.q, "Bash", dFg.updatedInput as Record<string, unknown>, "b-fg-cat");
+    assert.equal(getSession(wFg.db, sFg.sid)?.outsideContent, false, "foreground cat must stay clean");
+
     for (const [label, input] of [
+      [
+        "X1 background sleep + cat nonexistent",
+        { command: "sleep 60; cat notes.txt", run_in_background: true },
+      ],
+      ["X1 background cat tracked", { command: "cat pay/retry.go", run_in_background: true }],
+      ["X1 background wc tracked", { command: "wc -l pay/retry.go", run_in_background: true }],
+      ["X1 background grep tracked", { command: "grep retry pay/retry.go", run_in_background: true }],
+      ["X1 background redirect", { command: "tr a b < pay/retry.go", run_in_background: true }],
       ["untrusted background git", { command: "git status", run_in_background: true }],
       ["dangerouslyDisableSandbox true", { command: "ls", dangerouslyDisableSandbox: true }],
       ["dangerouslyDisableSandbox false", { command: "ls", dangerouslyDisableSandbox: false }],
@@ -2329,22 +2347,70 @@ describe("Verification fixes (V1–V4): private temp dirs & stdin commits, fail-
     );
   });
 
-  it("W1 unit: parseLiveOwnPids filters by uid and excludes zombies", () => {
-    const sample = [
-      "    1     0 Ss",
-      "  100   501 S",
-      "  101   501 Z",
-      "  102   501 Z+",
-      "  103     0 Z",
-      "  104   502 S",
-      "  105   501 R+",
-      "  106   501 SN",
-      "  bad   501 S",
-    ].join("\n");
-    assert.deepEqual(parseLiveOwnPids(sample, 501), [100, 105, 106]);
+  it("Y1 unit: supervisor confirms ESRCH before printing CLEAR and fails closed if killed by SIGKILL after CLEAR", async () => {
+    // 1. Structural check: supervisor uses caller-excluding XNU kill(-1, sig, 0) until ESRCH, then prints
+    //    CLEAR last and exits 0 (no `ps` / `SCAN` round-trip).
+    assert.match(SUPERVISOR_SCRIPT, /syscall\(37,\s*-1,\s*9,\s*0\)/);
+    assert.match(SUPERVISOR_SCRIPT, /syscall\(37,\s*-1,\s*0,\s*0\)/);
+    assert.match(SUPERVISOR_SCRIPT, /ESRCH/);
+    assert.doesNotMatch(SUPERVISOR_SCRIPT, /\bSCAN\b/);
+    const esrchIdx = SUPERVISOR_SCRIPT.indexOf("== ESRCH");
+    const clearIdx = SUPERVISOR_SCRIPT.indexOf("CLEAR $nonce");
+    assert.ok(esrchIdx > 0 && clearIdx > esrchIdx, "ESRCH check must precede printing CLEAR");
+
+    // 2. Protocol check: simulate the pre-Y1 race where a process SIGKILLs the supervisor right after
+    //    `CLEAR <nonce>` is printed. Under Y1 (which requires clean exit 0 after ESRCH), this MUST fail
+    //    closed (`leftoversAlive: true`).
+    const dir = mkdtempSync(join(tmpdir(), "fushi-y1-proto-"));
+    try {
+      const mockPath = join(dir, "mock.cjs");
+      writeFileSync(
+        mockPath,
+        [
+          "const fs = require('node:fs');",
+          "fs.writeSync(4, 'EXITED 0 0\\n');",
+          "const buf = Buffer.alloc(256);",
+          "let text = '';",
+          "while (!text.includes('\\n')) {",
+          "  const n = fs.readSync(3, buf, 0, buf.length, null);",
+          "  if (n <= 0) process.exit(1);",
+          "  text += buf.subarray(0, n).toString('utf8');",
+          "}",
+          "const m = /^REAP ([0-9a-f]{32}) \\d+/.exec(text);",
+          "if (!m) process.exit(2);",
+          "fs.writeSync(4, 'CLEAR ' + m[1] + '\\n');",
+          "process.kill(process.pid, 'SIGKILL');",
+          "",
+        ].join("\n"),
+      );
+      const fakeExec = join(dir, "fake-sandbox.sh");
+      writeFileSync(
+        fakeExec,
+        `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(mockPath)}\n`,
+      );
+      chmodSync(fakeExec, 0o755);
+
+      const res = await spawnSupervisedCheck({
+        sandboxExec: fakeExec,
+        profile: "(version 1)",
+        argv: ["/usr/bin/true"],
+        env: { kind: "allowlist" },
+        secrets: new Map(),
+        cwd: dir,
+        timeoutMs: 5_000,
+      });
+      assert.equal(
+        res.leftoversAlive,
+        true,
+        "Y1: supervisor killed by SIGKILL after CLEAR must fail closed (leftoversAlive: true)",
+      );
+      assert.match(res.reapReason ?? "", /did not exit cleanly/i);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
-  it("[mac] W1: in-sandbox supervisor reaps instant-exit detached env-cleared sh helpers (15/15) without harming bystanders, and fails closed if supervisor dies or verification fails", async (t) => {
+  it("[mac] W1/Y1: in-sandbox supervisor reaps instant-exit detached env-cleared sh helpers (15/15) and fork relays without ps or harming bystanders, and fails closed on supervisor death or exhausted passes", async (t) => {
     if (NO_REAL_SANDBOX) {
       t.skip("requires macOS sandbox-exec");
       return;
@@ -2499,20 +2565,7 @@ describe("Verification fixes (V1–V4): private temp dirs & stdin commits, fail-
         JSON.stringify(rowAfter?.outsideSources),
       );
 
-      // 4. Fail-closed when `ps` / `verifyProbe` fails (`liveOwnPids` returns `undefined`).
-      const rErr = await executeRepoCheck({
-        runner: macCheckRunner({ verifyProbe: { liveOwnPids: async () => undefined } }),
-        name: "w1-probe-err",
-        spec: [process.execPath, "-e", "console.log('ok')"],
-        tree: baseTree,
-        sandbox: baseSandbox,
-        env: baseEnv,
-        signal: new AbortController().signal,
-      });
-      assert.equal(rErr.ok, false, "must fail closed when liveOwnPids returns undefined");
-      assert.equal(rErr.result?.leftoversAlive, true);
-
-      // 5. Fail-closed when scan rounds exhaust before confirming zero survivors (`maxScanRounds: 1`).
+      // 4. Fail-closed when reap rounds exhaust before `kill(-1, *, posix=0)` reaches ESRCH (`maxReapRounds: 1`).
       const lingerScript = [
         "const { spawn } = require('node:child_process');",
         `const c = spawn(${JSON.stringify(process.execPath)}, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 10000);"], { detached: true, env: {}, stdio: 'ignore' });`,
@@ -2520,17 +2573,64 @@ describe("Verification fixes (V1–V4): private temp dirs & stdin commits, fail-
         "setTimeout(() => process.exit(0), 150);",
       ].join(" ");
       const rExhaust = await executeRepoCheck({
-        runner: macCheckRunner({ maxScanRounds: 1 }),
-        name: "w1-exhaust",
+        runner: macCheckRunner({ maxReapRounds: 1 }),
+        name: "y1-exhaust",
         spec: [process.execPath, "-e", lingerScript],
         tree: baseTree,
         sandbox: baseSandbox,
         env: baseEnv,
         signal: new AbortController().signal,
       });
-      assert.equal(rExhaust.ok, false, "must fail closed when maxScanRounds exhausted on survivor");
+      assert.equal(rExhaust.ok, false, "must fail closed when maxReapRounds exhausted on survivor");
       assert.equal(rExhaust.result?.leftoversAlive, true);
       assert.match(rExhaust.text, /background process/i);
+
+      // 5. Detached, env-cleared, SIGTERM-ignoring fork relay is reaped cleanly or fails closed (never false clean).
+      const hbFile = join(baseTree, "relay-heartbeat.txt");
+      const relayPerl = [
+        "use POSIX qw(setsid);",
+        "my $p = fork();",
+        "if ($p == 0) {",
+        "  setsid();",
+        "  my $g = fork();",
+        "  if ($g == 0) {",
+        "    %ENV = ();",
+        "    $SIG{TERM} = 'IGNORE';",
+        "    my $end = time() + 6;",
+        `    my $f = ${JSON.stringify(hbFile)};`,
+        "    while (time() < $end) {",
+        "      if (open my $fh, '>', $f) { print $fh $$; close $fh; }",
+        "      my $c = fork();",
+        "      if (defined $c && $c == 0) { select(undef, undef, undef, 0.005); next; }",
+        "      exit(0) if defined $c;",
+        "    }",
+        "    exit(0);",
+        "  }",
+        "  exit(0);",
+        "}",
+        "waitpid($p, 0);",
+        "exit(0);",
+      ].join(" ");
+      const rRelay = await executeRepoCheck({
+        runner: macCheckRunner(),
+        name: "y1-relay",
+        spec: ["/usr/bin/perl", "-e", relayPerl],
+        tree: baseTree,
+        sandbox: baseSandbox,
+        env: baseEnv,
+        signal: new AbortController().signal,
+      });
+      assert.equal(rRelay.ok, true, `fork relay should be reaped cleanly: ${rRelay.text}`);
+      assert.notEqual(rRelay.result?.leftoversAlive, true);
+      if (existsSync(hbFile)) {
+        const lastPid = Number(readFileSync(hbFile, "utf8").trim());
+        await new Promise((r) => setTimeout(r, 100));
+        const afterPid = Number(readFileSync(hbFile, "utf8").trim());
+        assert.equal(afterPid, lastPid, "fork relay must stop advancing once supervisor returns CLEAR");
+        if (Number.isInteger(afterPid) && afterPid > 1) {
+          assert.equal(isAlive(afterPid), false, "last fork-relay PID must be dead");
+        }
+      }
     } finally {
       outsideBystander.kill("SIGKILL");
       siblingBystander.kill("SIGKILL");
@@ -2875,5 +2975,100 @@ describe("Verification fixes (V1–V4): private temp dirs & stdin commits, fail-
       assert.equal(badCfgStatus.isError, true, "forbidden key in .git/config.worktree must be refused");
       assert.match(badCfgStatus.text, /config\.worktree|fsmonitor/i);
     }
+  });
+
+  it("Y3: commit always restages session-written files even when .git/index has a forged stat cache", async () => {
+    const w = await world({ checkRunner: directRunner });
+    await approve(w, brief({ paths: ["pay/**"] }));
+    const s = await session(w);
+    s.q.emit(init("sdk-y3-stat"));
+
+    const retryPath = join(s.row.path, "pay", "retry.go");
+    const orig = readFileSync(retryPath, "utf8");
+    // Refresh `.git/index` stat cache so it records exact (ino, size, mtime) for `pay/retry.go`,
+    // and ensure a gitignored scratch file written by the session does not break `commit`.
+    write(s.row.path, ".gitignore", "pay/*.ignored\n");
+    await git(["-C", s.row.path, "add", ".gitignore"]);
+    await git(["-C", s.row.path, "commit", "-qm", "add gitignore"]);
+    await git(["-C", s.row.path, "update-index", "-q", "--refresh"]);
+
+    // Session writes a gitignored scratch file (recorded in cleanWrites/sessionWrites) — must not break commit.
+    const ignoredPath = join(s.row.path, "pay", "scratch.ignored");
+    await s.q.pre("Write", { file_path: ignoredPath, content: "ignored\n" }, "w-ign");
+    writeFileSync(ignoredPath, "ignored\n");
+    await postTool(s.q, "Write", { file_path: ignoredPath, content: "ignored\n" }, "w-ign");
+
+    // Construct edited bytes with the EXACT same byte length as `orig`, write via session Write,
+    // backdate mtime by 5s (non-racy-git), refresh `.git/index` stat cache for `edited`, then forge the
+    // 20-byte OID in `.git/index` back to `HEAD`'s blob OID while keeping the exact on-disk stat cache
+    // (ctime, mtime, ino, size). Now BOTH `git diff-files` and `git diff-index --cached HEAD` are empty!
+    const headOid = (await git(["-C", s.row.path, "rev-parse", "HEAD:pay/retry.go"])).trim();
+    assert.ok(orig.length >= 12);
+    const edited = orig.endsWith("\n")
+      ? `${orig.slice(0, orig.length - 5)}Y3!!\n`
+      : `${orig.slice(0, orig.length - 4)}Y3!!`;
+    assert.equal(Buffer.byteLength(edited), Buffer.byteLength(orig), "same byte length");
+    assert.notEqual(edited, orig, "distinct content");
+
+    await s.q.pre("Write", { file_path: retryPath, content: edited }, "w-y3");
+    writeFileSync(retryPath, edited);
+    const past = new Date(Date.now() - 5000);
+    utimesSync(retryPath, past, past);
+    await postTool(s.q, "Write", { file_path: retryPath, content: edited }, "w-y3");
+
+    await git(["-C", s.row.path, "add", "pay/retry.go"]);
+    const editedOid = (await git(["-C", s.row.path, "hash-object", "pay/retry.go"])).trim();
+    forgeIndexBlobInPlace(join(s.row.path, ".git", "index"), editedOid, headOid);
+
+    // Prove the stat-cache forgery really fools BOTH `git diff-files` AND `git diff-index --cached HEAD`!
+    assert.equal(
+      (await git(["-C", s.row.path, "diff-files", "--name-only"])).trim(),
+      "",
+      "forged stat cache must hide pay/retry.go from git diff-files",
+    );
+    assert.equal(
+      (await git(["-C", s.row.path, "diff-index", "--cached", "--name-only", "HEAD"])).trim(),
+      "",
+      "forged index OID must hide pay/retry.go from git diff-index --cached HEAD",
+    );
+
+    // Explicit `paths` commit for another file must NOT accidentally pull in `pay/retry.go`.
+    const otherPath = join(s.row.path, "pay", "other.go");
+    await s.q.pre("Write", { file_path: otherPath, content: "package pay\n// other\n" }, "w-other");
+    writeFileSync(otherPath, "package pay\n// other\n");
+    await postTool(s.q, "Write", { file_path: otherPath, content: "package pay\n// other\n" }, "w-other");
+    const cScoped = await s.q.tool("commit", { message: "only other", paths: ["pay/other.go"] });
+    assert.equal(cScoped.isError, false, cScoped.text);
+    assert.equal(
+      (await git(["-C", s.row.path, "show", "HEAD:pay/retry.go"])).trim(),
+      orig.trim(),
+      "scoped commit for other.go must not include pay/retry.go",
+    );
+
+    // Re-confirm `git diff-files` AND `git diff-index --cached HEAD` are still blind after the scoped commit,
+    // then run full `commit`: Y3 must restage `pay/retry.go` and commit the session's `edited` bytes!
+    assert.equal(
+      (await git(["-C", s.row.path, "diff-files", "--name-only"])).trim(),
+      "",
+      "git diff-files still blind to forged stat cache on pay/retry.go",
+    );
+    assert.equal(
+      (await git(["-C", s.row.path, "diff-index", "--cached", "--name-only", "HEAD"])).trim(),
+      "",
+      "git diff-index --cached HEAD still blind to forged index OID on pay/retry.go",
+    );
+    const cAll = await s.q.tool("commit", { message: "Y3 restages session writes" });
+    assert.equal(cAll.isError, false, `Y3 commit must not drop session write: ${cAll.text}`);
+    assert.equal(
+      (await git(["-C", s.row.path, "show", "HEAD:pay/retry.go"])).trim(),
+      edited.trim(),
+      "Y3: committed HEAD:pay/retry.go must hold the session's edited bytes",
+    );
+    // And the gitignored scratch file must NOT have been staged.
+    const committedFiles = (await git(["-C", s.row.path, "ls-tree", "-r", "--name-only", "HEAD"])).split(
+      "\n",
+    );
+    assert.ok(!committedFiles.includes("pay/scratch.ignored"), "gitignored scratch must stay untracked");
+    assert.equal(getSession(w.db, s.sid)?.outsideContent, false, "clean session must remain clean");
   });
 });
