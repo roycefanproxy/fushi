@@ -14,6 +14,8 @@ export type Connector = (host: string, port: number) => Socket;
 export interface HostProxyOptions {
   /** The tool's declared host patterns. */
   allowed: readonly string[];
+  /** Host patterns denied even if matched by `allowed` (e.g. multi-tenant subdomains under an allowed domain). */
+  denied?: readonly string[];
   connect?: Connector;
 }
 
@@ -21,6 +23,7 @@ export const REFUSED_HEADER = "x-fushi-refused";
 
 export class HostProxy {
   readonly #allowed: readonly string[];
+  readonly #denied: readonly string[];
   readonly #connect: Connector;
   readonly #server: Server;
   readonly #sockets = new Set<Duplex>();
@@ -31,6 +34,7 @@ export class HostProxy {
 
   constructor(options: HostProxyOptions) {
     this.#allowed = options.allowed;
+    this.#denied = options.denied ?? [];
     this.#connect = options.connect ?? ((host, port) => netConnect({ host, port }));
     this.#server = createServer((req, res) => this.#request(req, res));
     this.#server.on("connect", (req: IncomingMessage, socket: Duplex, head: Buffer) =>
@@ -64,7 +68,7 @@ export class HostProxy {
 
   #permit(host: string): boolean {
     const h = normaliseHost(host);
-    if (h !== "" && matchesAny(h, this.#allowed)) {
+    if (h !== "" && matchesAny(h, this.#allowed) && !matchesAny(h, this.#denied)) {
       if (!this.reached.includes(h)) this.reached.push(h);
       return true;
     }
