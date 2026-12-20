@@ -363,14 +363,15 @@ export const taskStarted = (
 export const taskNotification = (
   taskId: string,
   status: "completed" | "failed" | "stopped" = "completed",
+  o: { toolUseId?: string; outputFile?: string } = {},
 ): SDKMessage =>
   ({
     type: "system",
     subtype: "task_notification",
     task_id: taskId,
-    tool_use_id: `tu-${taskId}`,
+    tool_use_id: o.toolUseId ?? `tu-${taskId}`,
     status,
-    output_file: `/tmp/${taskId}.out`,
+    output_file: o.outputFile ?? `/tmp/${taskId}.out`,
     summary: `${taskId} ${status}`,
     session_id: "sdk-1",
     uuid: uuid(),

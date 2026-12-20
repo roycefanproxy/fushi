@@ -49,7 +49,6 @@ import { sessionOptions } from "../src/runtimes/claude/options.ts";
 import { waitUntil } from "./support/clock.ts";
 import { LARK_NEVER } from "./support/modules.ts";
 import { alive, realCli, realOwnerSession } from "./support/real-cli.ts";
-import { auditCount } from "./support/registry.ts";
 import { NO_REAL_SANDBOX } from "./support/sandbox.ts";
 import { dm, type Harness, harness, started } from "./support/sessions-world.ts";
 
@@ -189,15 +188,12 @@ describe("a session's process tree: the tree walk", () => {
  */
 async function realSession(end: (h: Harness, sid: string) => void): Promise<boolean[]> {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "fushi-stop-")));
-  // `run_in_background: true` marks a clean session; under the default `restrict` mode that triggers a
-  // mid-turn restart, denying `fg` and killing `bg` before `end` runs. Use `keep`/`open` (as
-  // `test/red-team.test.ts` does for the scripted API) so the mark doesn't restart mid-turn and both
-  // commands stay up for `end` to kill. Each writes a marker in `$TMPDIR` and sleeps a unique length.
+  // Each command writes a marker in the session's own `$TMPDIR` and runs a sleep of its own length (known-local
+  // in both foreground and background under Option B, 2026-12-21, so the session stays clean with no restart).
   const n = 3000 + Math.floor(Math.random() * 900);
   const w = await realOwnerSession({
     home: join(home, "home"),
     prompt: "run them",
-    sessions: { ownerDm: { whenMarked: "keep", credentialsWhenMarked: "open" } },
     calls: (tmp) => [
       {
         tool: "Bash",
@@ -219,8 +215,7 @@ async function realSession(end: (h: Harness, sid: string) => void): Promise<bool
         `${(err as Error).message}: ${h.logs.slice(-5).join(" | ")} | approvals ${h.approvals.pending().length} | audit ${JSON.stringify(h.db.prepare("SELECT kind, decision, reason FROM audit ORDER BY audit_id DESC LIMIT 4").all())}`,
       );
     });
-    assert.equal(getSession(h.db, sid)?.outsideContent, true, "run_in_background marked the session");
-    assert.equal(auditCount(h.db, "session.restart_tainted"), 0, "kept open: no mid-turn restart");
+    assert.equal(getSession(h.db, sid)?.outsideContent, false, "clean: no restart");
     const pidOf = async (secs: number) => {
       const r = await spawnProcess(["/usr/bin/pgrep", "-f", `^sleep ${secs}$`], {
         env: { kind: "allowlist" },

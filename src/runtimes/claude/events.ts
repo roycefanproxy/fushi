@@ -92,6 +92,8 @@ function system(m: Extract<SDKMessage, { type: "system" }>): RuntimeEvent {
         description: m.description,
         background: m.is_backgrounded === true,
         ambient: m.ambient === true || m.skip_transcript === true,
+        ...(typeof m.tool_use_id === "string" && m.tool_use_id !== "" ? { toolUseId: m.tool_use_id } : {}),
+        ...(typeof m.task_type === "string" && m.task_type !== "" ? { taskType: m.task_type } : {}),
       };
     case "task_updated": {
       const p = m.patch;
@@ -106,7 +108,14 @@ function system(m: Extract<SDKMessage, { type: "system" }>): RuntimeEvent {
       };
     }
     case "task_notification":
-      return { kind: "task_ended", taskId: m.task_id, status: m.status, ambient: m.ambient === true };
+      return {
+        kind: "task_ended",
+        taskId: m.task_id,
+        status: m.status,
+        ambient: m.ambient === true,
+        ...(typeof m.tool_use_id === "string" && m.tool_use_id !== "" ? { toolUseId: m.tool_use_id } : {}),
+        ...(typeof m.output_file === "string" && m.output_file !== "" ? { outputFile: m.output_file } : {}),
+      };
     case "background_tasks_changed":
       return {
         kind: "background_tasks",

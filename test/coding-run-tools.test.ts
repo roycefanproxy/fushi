@@ -9,8 +9,8 @@
 //   - `commit` and `repo_status` worktree git integrity checks (nested `.git`, foreign alternates,
 //     unallowlisted `.git/config`, `GIT_REDIRECTS`, hooks never run, message via `-F`, explicit paths,
 //     `--no-ext-diff --no-textconv`, never `--no-index`);
-//   - Bash marking (`git status` marks; `run_in_background`, `dangerouslyDisableSandbox`, `timeout`, or any
-//     extra Bash field marks; plain known-local Bash stays clean);
+//   - Bash marking (`git status` marks; background known-local Bash and its output stay clean under Option B;
+//     untrusted background Bash, `dangerouslyDisableSandbox`, or any unknown field marks);
 //   - `[mac]` real Seatbelt `macCheckRunner` confinement + `HostProxy` denied hosts.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -32,7 +32,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { parse as parseYaml } from "yaml";
 import { ConfigRequests } from "../src/core/config/requests.ts";
@@ -70,7 +70,7 @@ import {
   repoStatusWorktree,
   validateWorktreePath,
 } from "../src/core/workspace/index.ts";
-import { waitUntil } from "./support/clock.ts";
+import { settle, waitUntil } from "./support/clock.ts";
 import {
   approve,
   brief,
@@ -80,7 +80,7 @@ import {
   testGitToolRunner,
   world,
 } from "./support/coding-world.ts";
-import { init, success } from "./support/fake-sdk.ts";
+import { init, success, taskNotification, taskStarted } from "./support/fake-sdk.ts";
 import { published } from "./support/publish.ts";
 import { NO_LOOPBACK, NO_REAL_SANDBOX } from "./support/sandbox.ts";
 
@@ -877,23 +877,83 @@ describe("Bash trust: git marks and extra Bash fields mark", { concurrency: true
     assert.ok(p.approval, "marked session needs owner card to push");
   });
 
-  it("background, sandbox-off, timeout or any extra Bash field marks; plain known-local stays clean", async () => {
-    // 1. Plain known-local Bash (even though Guard.#capBash injects `timeout`) stays clean!
+  it("background known-local Bash & its output stay clean; untrusted background, sandbox-off and extra fields mark", async () => {
+    // 1. Known-local Bash with plain args, timeout, and run_in_background (true/false) ALL stay clean,
+    //    and reading the clean background task's output_file via Read also stays clean (owner chose B, 2026-12-21).
     const wClean = await world({ checkRunner: directRunner });
     await approve(wClean, brief({ paths: ["pay/**"] }));
     const sClean = await session(wClean);
     sClean.q.emit(init("sdk-plain-bash"));
-    const dPlain = await sClean.q.pre("Bash", { command: "ls", description: "list" }, "b-plain");
-    assert.equal(dPlain.permissionDecision, "allow");
-    assert.ok(typeof (dPlain.updatedInput as { timeout?: unknown }).timeout === "number");
-    await postTool(sClean.q, "Bash", dPlain.updatedInput as Record<string, unknown>, "b-plain");
-    assert.equal(getSession(wClean.db, sClean.sid)?.outsideContent, false);
+    for (const [id, input] of [
+      ["b-plain", { command: "ls", description: "list" }],
+      ["b-timeout", { command: "ls", timeout: 5000 }],
+      ["b-bg-false", { command: "ls", run_in_background: false }],
+      ["b-bg-true", { command: "ls", description: "bg list", timeout: 5000, run_in_background: true }],
+    ] as const) {
+      const d = await sClean.q.pre("Bash", input, id);
+      assert.equal(d.permissionDecision, "allow", id);
+      assert.ok(typeof (d.updatedInput as { timeout?: unknown }).timeout === "number");
+      await postTool(sClean.q, "Bash", d.updatedInput as Record<string, unknown>, id);
+      assert.equal(getSession(wClean.db, sClean.sid)?.outsideContent, false, `${id} must stay clean`);
+    }
+    // Emit task_started + task_notification for the clean background Bash call, then read its output_file with Read.
+    // Claude Code writes background Bash output under the session's CLAUDE_CODE_TMPDIR (allowRead, outside the repo).
+    const cliTmp = sClean.q.options.env?.CLAUDE_CODE_TMPDIR ?? sClean.q.options.env?.TMPDIR;
+    assert.ok(cliTmp, "coding session has CLAUDE_CODE_TMPDIR");
+    const bgOut = join(cliTmp, "tasks", "bg-ls-1.output");
+    mkdirSync(dirname(bgOut), { recursive: true });
+    writeFileSync(bgOut, "pay\n");
+    sClean.q.emit(
+      taskStarted("bg-ls-1", { type: "local_bash", toolUseId: "b-bg-true" }),
+      taskNotification("bg-ls-1", "completed", { toolUseId: "b-bg-true", outputFile: bgOut }),
+    );
+    await settle(5);
+    const dReadOut = await sClean.q.pre("Read", { file_path: bgOut }, "r-bg-out");
+    assert.equal(dReadOut.permissionDecision, "allow", "Read of clean background Bash output_file allowed");
+    await postTool(sClean.q, "Read", { file_path: bgOut }, "r-bg-out");
+    assert.equal(
+      getSession(wClean.db, sClean.sid)?.outsideContent,
+      false,
+      "Read of clean background Bash output_file must stay clean",
+    );
+    // Also exercise the PostToolUse structured tool_response path ({ backgroundTaskId, output_file }).
+    const bgOut2 = join(cliTmp, "tasks", "bg-ls-2.output");
+    writeFileSync(bgOut2, "pay\n");
+    const dBg2 = await sClean.q.pre("Bash", { command: "ls", run_in_background: true }, "b-bg-resp");
+    assert.equal(dBg2.permissionDecision, "allow");
+    await postTool(sClean.q, "Bash", dBg2.updatedInput as Record<string, unknown>, "b-bg-resp", {
+      backgroundTaskId: "bg-ls-2",
+      output_file: bgOut2,
+    });
+    const dReadOut2 = await sClean.q.pre("Read", { file_path: bgOut2 }, "r-bg-out-2");
+    assert.equal(dReadOut2.permissionDecision, "allow");
+    await postTool(sClean.q, "Read", { file_path: bgOut2 }, "r-bg-out-2");
+    assert.equal(
+      getSession(wClean.db, sClean.sid)?.outsideContent,
+      false,
+      "Read of background output_file recorded via PostToolUse tool_response must stay clean",
+    );
+    // Reading an unrecorded file in cliTmp still fails closed and marks.
+    const bgUnknown = join(cliTmp, "tasks", "bg-unknown.output");
+    writeFileSync(bgUnknown, "untrusted\n");
+    const dReadUnk = await sClean.q.pre("Read", { file_path: bgUnknown }, "r-bg-unk");
+    assert.equal(dReadUnk.permissionDecision, "allow");
+    await postTool(sClean.q, "Read", { file_path: bgUnknown }, "r-bg-unk");
+    assert.equal(
+      getSession(wClean.db, sClean.sid)?.outsideContent,
+      true,
+      "Read of an unrecorded file in cliTmp must mark",
+    );
 
-    // 2. Each disallowed Bash input field marks the session end-to-end through Guard.
+    // 2. Untrusted background command, sandbox-off (true or false), and any unknown field STILL mark end-to-end.
     for (const [label, input] of [
-      ["run_in_background", { command: "ls", run_in_background: true }],
-      ["dangerouslyDisableSandbox", { command: "ls", dangerouslyDisableSandbox: true }],
-      ["model-supplied timeout", { command: "ls", timeout: 5000 }],
+      ["untrusted background git", { command: "git status", run_in_background: true }],
+      ["dangerouslyDisableSandbox true", { command: "ls", dangerouslyDisableSandbox: true }],
+      ["dangerouslyDisableSandbox false", { command: "ls", dangerouslyDisableSandbox: false }],
+      [
+        "background + dangerouslyDisableSandbox",
+        { command: "ls", run_in_background: true, dangerouslyDisableSandbox: true },
+      ],
       ["arbitrary extra field", { command: "ls", unknown_opt: "x" }],
     ] as const) {
       const w = await world({ checkRunner: directRunner });
@@ -908,11 +968,21 @@ describe("Bash trust: git marks and extra Bash fields mark", { concurrency: true
 
     // 3. Direct unit check on bashTrust.
     const places = { home: "/nonexistent-home", cwd: "/tmp", folders: [], repos: [] };
-    assert.equal((await bashTrust({ command: "ls", run_in_background: true }, places)).trusted, false);
+    assert.equal((await bashTrust({ command: "ls", run_in_background: true }, places)).trusted, true);
+    assert.equal((await bashTrust({ command: "ls", timeout: 5000 }, places)).trusted, true);
+    assert.equal(
+      (await bashTrust({ command: "git status", run_in_background: true }, places)).trusted,
+      false,
+    );
     assert.equal(
       (await bashTrust({ command: "ls", dangerouslyDisableSandbox: true }, places)).trusted,
       false,
     );
+    assert.equal(
+      (await bashTrust({ command: "ls", dangerouslyDisableSandbox: false }, places)).trusted,
+      false,
+    );
+    assert.equal((await bashTrust({ command: "ls", unknown_opt: "x" }, places)).trusted, false);
     assert.equal((await bashTrust({ command: "ls", description: "ok" }, places)).trusted, true);
   });
 });

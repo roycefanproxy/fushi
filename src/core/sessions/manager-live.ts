@@ -1570,7 +1570,14 @@ export function guardFor(
       await toolMark(
         o,
         live(),
-        { tool, input, phase, ...(m?.failed !== undefined ? { failed: m.failed } : {}) },
+        {
+          tool,
+          input,
+          phase,
+          ...(m?.failed !== undefined ? { failed: m.failed } : {}),
+          ...(m?.toolUseId !== undefined ? { toolUseId: m.toolUseId } : {}),
+          ...(m?.response !== undefined ? { response: m.response } : {}),
+        },
         { manifestTools: server.manifestTools, fushiTools },
         () => trustedPlaces(build, live(), row, coding, m?.cwd),
       );

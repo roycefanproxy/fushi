@@ -438,8 +438,11 @@ const KNOWN: Readonly<Record<string, Known>> = {
 /** Folders a known-local program may be named by: the system's and Homebrew's. */
 const PROGRAM_DIRS = ["/bin", "/usr/bin", "/opt/homebrew/bin", "/usr/local/bin"];
 
-/** The only Bash tool input fields a known-local call may carry; any other field marks. */
-const BASH_LOCAL_KEYS = new Set(["command", "description"]);
+/**
+ * The only Bash tool input fields a known-local call may carry (owner chose B, 2026-12-21: background calls
+ * are judged like foreground); `dangerouslyDisableSandbox` and any other field always mark.
+ */
+const BASH_LOCAL_KEYS = new Set(["command", "description", "timeout", "run_in_background"]);
 
 /**
  * The assignment prefixes a known-local command may take: locale, time zone, terminal and colour settings,
@@ -452,9 +455,9 @@ const SET_OPTION = /^[-+][a-zA-Z]+$|^(pipefail|errexit|nounset|xtrace)$/;
 
 /**
  * Whether a Bash call keeps the session clean: every command in it known-local, every path it reads trusted,
- * and no input field other than `command` and `description` (`run_in_background`,
- * `dangerouslyDisableSandbox`, `timeout`, or any unknown field marks the session). A call with no command
- * string, or one the parser can't resolve, is outside content.
+ * and no input field other than `command`, `description`, `timeout` and `run_in_background` (owner chose B,
+ * 2026-12-21: background calls are judged like foreground; `dangerouslyDisableSandbox` and any unknown field
+ * always mark). A call with no command string, or one the parser can't resolve, is outside content.
  */
 export async function bashTrust(input: unknown, places: TrustedPlaces): Promise<ReadTrust> {
   if (typeof input !== "object" || input === null || Array.isArray(input))
@@ -465,11 +468,16 @@ export async function bashTrust(input: unknown, places: TrustedPlaces): Promise<
   for (const [k, v] of Object.entries(rec)) {
     if (v === undefined) continue;
     if (!BASH_LOCAL_KEYS.has(k)) {
-      if (k === "run_in_background" && v === true) return untrusted("a Bash call run in the background");
       if (k === "dangerouslyDisableSandbox" && v === true)
         return untrusted("a Bash call outside the sandbox");
       return untrusted(`a Bash call with extra field '${k}'`);
     }
+    if (k === "description" && typeof v !== "string")
+      return untrusted("a Bash call with invalid field 'description'");
+    if (k === "timeout" && (typeof v !== "number" || !Number.isFinite(v)))
+      return untrusted("a Bash call with invalid field 'timeout'");
+    if (k === "run_in_background" && typeof v !== "boolean")
+      return untrusted("a Bash call with invalid field 'run_in_background'");
   }
   const vars: Record<string, string> = {
     HOME: places.home,

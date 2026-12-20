@@ -39,7 +39,7 @@ import type { ChatPort } from "../replychecks/port.ts";
 import type { ResearchCardAsk, ResearchCardResult } from "../research/card.ts";
 import type { ResearchAnswer, ResearchAsk } from "../research/researcher.ts";
 import type { OwnerUpload, RanTool, SessionIntegrity } from "../risk/outside.ts";
-import type { FileStamp } from "../risk/trust.ts";
+import type { FileStamp, ReadTrust } from "../risk/trust.ts";
 import type { AgentRuntime, RuntimeSession, TurnContent, TurnInput } from "../runtime/port.ts";
 import type { Secrets } from "../secrets/file.ts";
 import type { StickerUpdates } from "../stickers/update.ts";
@@ -703,6 +703,23 @@ export interface LiveTask {
   background: boolean;
 }
 
+/**
+ * Trust record for a Bash call in this process (owner chose B, 2026-12-21): background output read later
+ * through `BashOutput`/`TaskOutput` or `Read` on the task's `output_file` is judged identically to
+ * foreground output of that command. Reset when a new CLI process starts.
+ */
+export interface BgBashRecord {
+  readonly input: unknown;
+  readonly cwd: string;
+  trust: ReadTrust;
+}
+
+export interface BgBashState {
+  readonly byCall: Map<string, BgBashRecord>;
+  readonly byTask: Map<string, BgBashRecord>;
+  readonly byFile: Map<string, BgBashRecord>;
+}
+
 export interface Live {
   sessionId: string;
   profile: SessionProfile;
@@ -849,6 +866,11 @@ export interface Live {
    * signal `background_tasks_changed`); ambient ones are left out. Reset when a process starts.
    */
   tasks: Map<string, LiveTask>;
+  /**
+   * Background Bash calls' trust state in this process (owner chose B, 2026-12-21), keyed by `tool_use_id`,
+   * `task_id` and `output_file`. Reset whenever a new CLI process starts.
+   */
+  bgBash?: BgBashState;
   /** The CLI's last `session_state_changed` in this process, when it sends them (its `idle` ends a turn). */
   state?: "idle" | "running" | "requires_action";
   /**

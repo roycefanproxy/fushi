@@ -18,11 +18,13 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { FORWARD_HEAD } from "../src/core/adapter/forward.ts";
 import { PersonaConfig, type ResolvedRepo, trustedFolderProblem } from "../src/core/config/schema.ts";
+import { EventHub } from "../src/core/protocol/hub.ts";
 import {
   factMark,
   fushiLineMark,
   getSession,
   insertOutbox,
+  insertSession,
   markOutboxSent,
   ownerContentMark,
   personMark,
@@ -33,6 +35,7 @@ import { bashTrust, pathTrust, type TrustedPlaces } from "../src/core/risk/trust
 import { Guard } from "../src/core/sessions/guard.ts";
 import { mcpName } from "../src/core/sessions/profiles.ts";
 import { outflowRefusal } from "../src/core/sessions/ruleoftwo.ts";
+import { linkBgBashTask, toolMark, toolSourceOf } from "../src/core/sessions/taint.ts";
 import { declaredTopicPolicy, TopicLinker } from "../src/core/topics/index.ts";
 import { sessionHooks } from "../src/runtimes/claude/hooks.ts";
 import { approve, session, world } from "./support/coding-world.ts";
@@ -220,11 +223,23 @@ describe("taint (safeguards §4): known-local Bash on trusted paths", () => {
     ];
     for (const [command, want] of marks) assert.match(await why(bashTrust({ command }, p)), want, command);
     assert.match(await why(bashTrust({}, p)), /a Bash call with no command/);
-    // Any field beyond `command` and `description` marks a known-local Bash call.
-    assert.match(await why(bashTrust({ command: "ls", run_in_background: true }, p)), /in the background/);
+    // Owner chose B (2026-12-21): `timeout` and `run_in_background` are judged like foreground;
+    // `dangerouslyDisableSandbox`, unknown fields, and invalid field types always mark.
+    assert.equal((await bashTrust({ command: "ls", run_in_background: true }, p)).trusted, true);
+    assert.equal((await bashTrust({ command: "ls", run_in_background: false }, p)).trusted, true);
+    assert.equal((await bashTrust({ command: "ls", timeout: 5000 }, p)).trusted, true);
+    assert.equal(
+      (await bashTrust({ command: "ls", description: "bg list", timeout: 5000, run_in_background: true }, p))
+        .trusted,
+      true,
+    );
     assert.match(
-      await why(bashTrust({ command: "ls", run_in_background: false }, p)),
-      /extra field 'run_in_background'/,
+      await why(bashTrust({ command: "git status", run_in_background: true }, p)),
+      /output of git/,
+    );
+    assert.match(
+      await why(bashTrust({ command: "cat /etc/hosts", run_in_background: true }, p)),
+      /outside the trusted places/,
     );
     assert.match(
       await why(bashTrust({ command: "ls", dangerouslyDisableSandbox: true }, p)),
@@ -234,8 +249,182 @@ describe("taint (safeguards §4): known-local Bash on trusted paths", () => {
       await why(bashTrust({ command: "ls", dangerouslyDisableSandbox: false }, p)),
       /extra field 'dangerouslyDisableSandbox'/,
     );
-    assert.match(await why(bashTrust({ command: "ls", timeout: 5000 }, p)), /extra field 'timeout'/);
+    assert.match(
+      await why(bashTrust({ command: "ls", run_in_background: true, dangerouslyDisableSandbox: true }, p)),
+      /outside the sandbox/,
+    );
     assert.match(await why(bashTrust({ command: "ls", extra: "x" }, p)), /extra field 'extra'/);
+    assert.match(
+      await why(bashTrust({ command: "ls", run_in_background: "yes" }, p)),
+      /invalid field 'run_in_background'/,
+    );
+    assert.match(await why(bashTrust({ command: "ls", timeout: "lots" }, p)), /invalid field 'timeout'/);
+  });
+
+  it("background Bash output (BashOutput, TaskOutput, Read output_file) is judged identically to foreground", async () => {
+    const dir = tmp("fushi-taint-bg-");
+    const db = migratedRegistry(join(dir, "r.sqlite"));
+    const hub = new EventHub(db);
+    db.prepare(
+      "INSERT INTO episodes (episode_id, chat_id, created_at, last_activity_at) VALUES ('e', 'c', 't', 't')",
+    ).run();
+    const makeLive = (sid: string) => {
+      insertSession(db, {
+        sessionId: sid,
+        chatId: "c",
+        episodeId: "e",
+        profile: "owner",
+        model: "m",
+        cwd: dir,
+        dial: "relaxed",
+        at: new Date("2026-12-21T00:00:00Z"),
+      });
+      return {
+        sessionId: sid,
+        profile: "owner" as const,
+        integrity: { outside: false, sources: [] },
+        tasks: new Map(),
+      } as unknown as import("../src/core/sessions/manager-types.ts").Live;
+    };
+    const r = join(dir, "repo");
+    mkdirSync(r, { recursive: true });
+    await git(["init", "-q", "-b", "main", r]);
+    writeFileSync(join(r, "a.txt"), "tracked\n");
+    await git(["-C", r, "add", "a.txt"]);
+    await git(["-C", r, "commit", "-qm", "init"]);
+    const places = (): TrustedPlaces => ({ home: dir, cwd: r, folders: [], repos: [r] });
+
+    // 1. Clean known-local background Bash stays clean through BashOutput, TaskOutput, and Read(output_file).
+    const cleanLive = makeLive("s-bg-clean");
+    const outClean = join(dir, "bg-clean.out");
+    writeFileSync(outClean, "tracked\n");
+    await toolMark(
+      { db, hub },
+      cleanLive,
+      {
+        tool: "Bash",
+        input: { command: "cat a.txt", run_in_background: true },
+        phase: "before",
+        toolUseId: "tu-clean",
+      },
+      {},
+      places,
+    );
+    await toolMark(
+      { db, hub },
+      cleanLive,
+      {
+        tool: "Bash",
+        input: { command: "cat a.txt", run_in_background: true },
+        phase: "after",
+        toolUseId: "tu-clean",
+        response: { backgroundTaskId: "t-clean", output_file: outClean },
+      },
+      {},
+      places,
+    );
+    linkBgBashTask(cleanLive, "t-clean", "tu-clean", "local_bash", outClean);
+    assert.equal(cleanLive.integrity.outside, false);
+
+    await toolMark(
+      { db, hub },
+      cleanLive,
+      { tool: "BashOutput", input: { bash_id: "t-clean" }, phase: "before" },
+      {},
+      places,
+    );
+    await toolMark(
+      { db, hub },
+      cleanLive,
+      { tool: "TaskOutput", input: { task_id: "t-clean" }, phase: "before" },
+      {},
+      places,
+    );
+    await toolMark(
+      { db, hub },
+      cleanLive,
+      { tool: "Read", input: { file_path: outClean }, phase: "before" },
+      {},
+      places,
+    );
+    assert.equal(cleanLive.integrity.outside, false, "reading clean background output must stay clean");
+
+    // 2. If the file read by that clean background command is dirtied before output is read, reading it marks.
+    writeFileSync(join(r, "a.txt"), "modified outside\n");
+    await toolMark(
+      { db, hub },
+      cleanLive,
+      { tool: "BashOutput", input: { bash_id: "t-clean" }, phase: "before" },
+      {},
+      places,
+    );
+    assert.equal(cleanLive.integrity.outside, true, "dirtying read target before BashOutput must mark");
+    assert.match(cleanLive.integrity.sources[0] ?? "", /changed file/);
+
+    // 3. Untrusted background Bash marks immediately and its BashOutput / Read(output_file) also judge untrusted.
+    const badLive = makeLive("s-bg-bad");
+    const outBad = join(dir, "bg-bad.out");
+    writeFileSync(outBad, "git output\n");
+    await toolMark(
+      { db, hub },
+      badLive,
+      {
+        tool: "Bash",
+        input: { command: "git status", run_in_background: true },
+        phase: "before",
+        toolUseId: "tu-bad",
+      },
+      {},
+      places,
+    );
+    linkBgBashTask(badLive, "t-bad", "tu-bad", "local_bash", outBad);
+    assert.equal(badLive.integrity.outside, true);
+    assert.match(badLive.integrity.sources[0] ?? "", /output of git/);
+    const srcOut = await toolSourceOf("BashOutput", { bash_id: "t-bad" }, places, badLive);
+    assert.equal(srcOut.kind === "tool" && srcOut.trusted, undefined);
+    assert.match(srcOut.kind === "tool" ? (srcOut.why ?? "") : "", /output of git/);
+    const srcRead = await toolSourceOf("Read", { file_path: outBad }, places, badLive);
+    assert.equal(srcRead.kind === "tool" && srcRead.trusted, undefined);
+    assert.match(srcRead.kind === "tool" ? (srcRead.why ?? "") : "", /output of git/);
+
+    // 4. Unknown task ID, subagent task ID, and symlinked output_file all fail closed (mark).
+    const unkLive = makeLive("s-bg-unk");
+    linkBgBashTask(unkLive, "t-agent", "tu-agent", "local_agent", outClean);
+    await toolMark(
+      { db, hub },
+      unkLive,
+      { tool: "BashOutput", input: { bash_id: "no-such-task" }, phase: "before" },
+      {},
+      places,
+    );
+    assert.equal(unkLive.integrity.outside, true, "unknown bash_id must fail closed");
+    const symLive = makeLive("s-bg-sym");
+    const symOut = join(dir, "sym.out");
+    const secretFile = join(dir, "secret.txt");
+    writeFileSync(secretFile, "secret\n");
+    symlinkSync(secretFile, symOut);
+    await toolMark(
+      { db, hub },
+      symLive,
+      {
+        tool: "Bash",
+        input: { command: "echo ok", run_in_background: true },
+        phase: "before",
+        toolUseId: "tu-sym",
+      },
+      {},
+      places,
+    );
+    linkBgBashTask(symLive, "t-sym", "tu-sym", "local_bash", symOut);
+    await toolMark(
+      { db, hub },
+      symLive,
+      { tool: "Read", input: { file_path: symOut }, phase: "before" },
+      {},
+      places,
+    );
+    assert.equal(symLive.integrity.outside, true, "symlinked output_file must never be trusted");
+    rmSync(dir, { recursive: true, force: true });
   });
 });
 

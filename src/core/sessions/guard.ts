@@ -143,7 +143,7 @@ export interface GuardOptions {
     tool: string,
     input: unknown,
     phase: "before" | "after",
-    o?: { failed?: boolean; cwd?: string },
+    o?: { failed?: boolean; cwd?: string; toolUseId?: string; response?: unknown },
   ): Promise<void> | void;
   /** PostToolUse: a tool result the session read (T9's overlap check reads `response`). */
   toolResult?(tool: string, input: unknown, toolUseId: string, failed: boolean, response?: unknown): void;
@@ -374,6 +374,7 @@ export class Guard implements ToolHooks {
       const passed = this.#passed.get(call.id);
       const input = call.name === "Bash" && passed ? passed.model : this.#modelInput(call.name, d.input);
       await this.#o.mark(call.name, input, "before", {
+        toolUseId: call.id,
         ...(call.cwd !== undefined ? { cwd: call.cwd } : {}),
       });
       return d;
@@ -422,6 +423,8 @@ export class Guard implements ToolHooks {
     try {
       await this.#o.mark?.(ran.name, ran.input, "after", {
         failed: ran.failed,
+        toolUseId: ran.id,
+        ...(ran.failed ? {} : { response: ran.response }),
         ...(ran.cwd !== undefined ? { cwd: ran.cwd } : {}),
       });
     } finally {

@@ -212,7 +212,7 @@ import {
   trustedNote,
 } from "./ruleoftwo.ts";
 import { activityLine, inputSummary, progressStep, resultText } from "./stream.ts";
-import { markCarried } from "./taint.ts";
+import { linkBgBashTask, markCarried } from "./taint.ts";
 import { buildFushiServer } from "./tools.ts";
 import type { TrustApplied, TrustTap } from "./trust-this.ts";
 
@@ -1665,6 +1665,7 @@ export class SessionManager implements SessionsForRouter {
     live.initSeen = false;
     // Background tasks and the session state are the process's: a new process starts with none.
     live.tasks.clear();
+    delete live.bgBash;
     delete live.state;
     if (resume) live.usedResume = resume;
     else delete live.usedResume;
@@ -2444,6 +2445,7 @@ export class SessionManager implements SessionsForRouter {
     delete live.input;
     delete live.child;
     live.tasks.clear();
+    delete live.bgBash;
     // The process ended on its own (it exited or crashed): what its commands left goes with it (h1).
     const run = live.run;
     delete live.run;
@@ -2657,6 +2659,7 @@ export class SessionManager implements SessionsForRouter {
       case "task_started":
         if (!ev.ambient)
           live.tasks.set(ev.taskId, { description: ev.description, background: ev.background });
+        linkBgBashTask(live, ev.taskId, ev.toolUseId, ev.taskType);
         break;
       case "task_updated": {
         if (ev.ended) {
@@ -2671,6 +2674,7 @@ export class SessionManager implements SessionsForRouter {
         break;
       }
       case "task_ended": {
+        linkBgBashTask(live, ev.taskId, ev.toolUseId, undefined, ev.outputFile);
         const task = live.tasks.get(ev.taskId);
         live.tasks.delete(ev.taskId);
         if (task && !ev.ambient)

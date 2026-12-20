@@ -10,12 +10,13 @@
 //   - The inheritance reads are ../registry/carried.ts: what a marked session wrote carries its mark (topic
 //     entries, people notes, memory facts and repo memory, briefs, jobs, FUSHI's own chat lines, an
 //     episode's earlier sessions), and a session that reads it, or starts from it, takes the mark.
-import { readdirSync, realpathSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { AuditLog } from "../audit/index.ts";
 import type { EventHub } from "../protocol/hub.ts";
 import { type Db, getSession, trustedInEpisode, updateSession } from "../registry/index.ts";
 import {
+  BASH_OUTPUT_TOOLS,
   type ContentSource,
   FILE_READ_TOOLS,
   markOutside,
@@ -24,9 +25,16 @@ import {
   privateSource,
   trustedByConfig,
 } from "../risk/outside.ts";
-import { bashTrust, type FileStamp, gitBlobOid, pathTrust, type TrustedPlaces } from "../risk/trust.ts";
+import {
+  bashTrust,
+  type FileStamp,
+  gitBlobOid,
+  pathTrust,
+  type ReadTrust,
+  type TrustedPlaces,
+} from "../risk/trust.ts";
 import { summaryOf } from "./manager-helpers.ts";
-import type { Live } from "./manager-types.ts";
+import type { BgBashRecord, BgBashState, Live } from "./manager-types.ts";
 
 /** What marking reads of the manager. */
 export interface MarkOptions {
@@ -123,14 +131,146 @@ const READ_TARGET: Readonly<Record<string, { field: string; kind: "file" | "tree
   Grep: { field: "path", kind: "tree" },
 };
 
-/** What a tool call reads, as a content source: with `trusted` or `why` for a Bash call or a file tool. */
+/** Max background Bash records kept per live CLI process. */
+const BG_BASH_MAX = 200;
+
+function bgBashOf(live: Live): BgBashState {
+  live.bgBash ??= { byCall: new Map(), byTask: new Map(), byFile: new Map() };
+  return live.bgBash;
+}
+
+function setBounded<V>(map: Map<string, V>, key: string, value: V): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > BG_BASH_MAX) map.delete(map.keys().next().value as string);
+}
+
+function resolveTarget(target: string, cwd: string, home: string): string {
+  if (target === "~") return home;
+  if (target.startsWith("~/")) return join(home, target.slice(2));
+  return isAbsolute(target) ? resolve(target) : resolve(cwd, target);
+}
+
+function recordBgBashCall(
+  live: Live,
+  toolUseId: string,
+  input: unknown,
+  cwd: string,
+  trust: ReadTrust,
+): BgBashRecord {
+  const state = bgBashOf(live);
+  const existing = state.byCall.get(toolUseId);
+  if (existing !== undefined) {
+    if (!trust.trusted) existing.trust = trust;
+    return existing;
+  }
+  const rec: BgBashRecord = { input, cwd, trust };
+  setBounded(state.byCall, toolUseId, rec);
+  return rec;
+}
+
+function linkBgBashFile(state: BgBashState, rawPath: string, rec: BgBashRecord): void {
+  if (!isAbsolute(rawPath)) return;
+  const abs = resolve(rawPath);
+  try {
+    const st = lstatSync(abs);
+    if (st.isSymbolicLink() || !st.isFile()) return;
+  } catch {
+    // Output file may not be flushed yet when a runtime event arrives; symlink/file check runs again on Read.
+  }
+  setBounded(state.byFile, abs, rec);
+  try {
+    setBounded(state.byFile, realpathSync(abs), rec);
+  } catch {
+    try {
+      setBounded(state.byFile, join(realpathSync(dirname(abs)), basename(abs)), rec);
+    } catch {}
+  }
+}
+
+function recordBgBashResponse(live: Live, toolUseId: string, response: unknown): void {
+  const state = live.bgBash;
+  const rec = state?.byCall.get(toolUseId);
+  if (!state || !rec || typeof response !== "object" || response === null || Array.isArray(response)) return;
+  const r = response as Record<string, unknown>;
+  const taskId = [r.backgroundTaskId, r.task_id, r.bash_id].find(
+    (x): x is string => typeof x === "string" && x !== "",
+  );
+  if (taskId !== undefined) setBounded(state.byTask, taskId, rec);
+  const outFile = [r.output_file, r.outputFile].find((x): x is string => typeof x === "string" && x !== "");
+  if (outFile !== undefined) linkBgBashFile(state, outFile, rec);
+}
+
+/**
+ * Links a CLI background-task lifecycle event (`task_started` or `task_notification`) back to the
+ * originating Bash call's trust record (owner chose B, 2026-12-21), so reading its output later through
+ * `BashOutput`/`TaskOutput` or `Read(output_file)` is judged the same as foreground output of that command.
+ */
+export function linkBgBashTask(
+  live: Live,
+  taskId: string,
+  toolUseId?: string,
+  taskType?: string,
+  outputFile?: string,
+): void {
+  if (taskType !== undefined && taskType !== "local_bash") return;
+  const state = live.bgBash;
+  if (!state) return;
+  const rec = state.byTask.get(taskId) ?? (toolUseId !== undefined ? state.byCall.get(toolUseId) : undefined);
+  if (!rec) return;
+  setBounded(state.byTask, taskId, rec);
+  if (outputFile !== undefined && outputFile !== "") linkBgBashFile(state, outputFile, rec);
+}
+
+function lookupBgBashFile(
+  state: BgBashState,
+  target: string,
+  places: TrustedPlaces,
+): BgBashRecord | undefined {
+  const abs = resolveTarget(target, places.cwd, places.home);
+  try {
+    const st = lstatSync(abs);
+    if (st.isSymbolicLink() || !st.isFile()) return undefined;
+  } catch {
+    return undefined;
+  }
+  try {
+    const real = realpathSync(abs);
+    const byReal = state.byFile.get(real);
+    if (byReal !== undefined) return byReal;
+  } catch {}
+  return state.byFile.get(abs);
+}
+
+async function judgeBgBashOutput(rec: BgBashRecord, places: TrustedPlaces): Promise<ReadTrust> {
+  if (!rec.trust.trusted) return rec.trust;
+  const next = await bashTrust(rec.input, { ...places, cwd: rec.cwd });
+  if (!next.trusted) rec.trust = next;
+  return next;
+}
+
+/** What a tool call reads, as a content source: with `trusted` or `why` for a Bash call, output tool, or file tool. */
 export async function toolSourceOf(
   tool: string,
   input: unknown,
   places: () => TrustedPlaces,
+  live?: Live,
 ): Promise<ContentSource> {
   if (tool === "Bash") {
     const t = await bashTrust(input, places());
+    return t.trusted
+      ? { kind: "tool", tool, input, trusted: true }
+      : { kind: "tool", tool, input, why: t.why };
+  }
+  if (BASH_OUTPUT_TOOLS.has(tool)) {
+    const rec = (typeof input === "object" && input !== null ? input : {}) as Record<string, unknown>;
+    const id = [rec.bash_id, rec.task_id, rec.shell_id].find(
+      (x): x is string => typeof x === "string" && x !== "",
+    );
+    const entry = id !== undefined ? live?.bgBash?.byTask.get(id) : undefined;
+    if (entry === undefined)
+      return { kind: "tool", tool, input, why: `output of an unknown background task (${tool})` };
+    const t = await judgeBgBashOutput(entry, places());
     return t.trusted
       ? { kind: "tool", tool, input, trusted: true }
       : { kind: "tool", tool, input, why: t.why };
@@ -141,7 +281,17 @@ export async function toolSourceOf(
     const p = spec ? rec[spec.field] : undefined;
     const target = typeof p === "string" && p !== "" ? p : spec?.kind === "tree" ? "." : undefined;
     if (target === undefined || !spec) return { kind: "tool", tool, input, why: `a ${tool} with no path` };
-    const t = await pathTrust(target, spec.kind, places());
+    const pl = places();
+    if (tool === "Read" && live?.bgBash && live.bgBash.byFile.size > 0) {
+      const entry = lookupBgBashFile(live.bgBash, target, pl);
+      if (entry !== undefined) {
+        const t = await judgeBgBashOutput(entry, pl);
+        return t.trusted
+          ? { kind: "tool", tool, input, trusted: true }
+          : { kind: "tool", tool, input, why: t.why };
+      }
+    }
+    const t = await pathTrust(target, spec.kind, pl);
     if (!t.trusted) return { kind: "tool", tool, input, why: t.why };
     return { kind: "tool", tool, input, trusted: true };
   }
@@ -156,11 +306,32 @@ export async function toolSourceOf(
 export async function toolMark(
   o: MarkOptions,
   live: Live,
-  call: { tool: string; input: unknown; phase: "before" | "after"; failed?: boolean },
+  call: {
+    tool: string;
+    input: unknown;
+    phase: "before" | "after";
+    failed?: boolean;
+    toolUseId?: string;
+    response?: unknown;
+  },
   rules: OutsideRules,
   places: () => TrustedPlaces,
 ): Promise<void> {
-  const source = await toolSourceOf(call.tool, call.input, places);
+  let source: ContentSource;
+  if (call.tool === "Bash") {
+    const pl = places();
+    const t = await bashTrust(call.input, pl);
+    if (call.toolUseId !== undefined) {
+      recordBgBashCall(live, call.toolUseId, call.input, pl.cwd, t);
+      if (call.phase === "after" && !call.failed && call.response !== undefined)
+        recordBgBashResponse(live, call.toolUseId, call.response);
+    }
+    source = t.trusted
+      ? { kind: "tool", tool: call.tool, input: call.input, trusted: true }
+      : { kind: "tool", tool: call.tool, input: call.input, why: t.why };
+  } else {
+    source = await toolSourceOf(call.tool, call.input, places, live);
+  }
   // Safeguards §5: before it runs too, so a question written while it does is carded (fail closed). The
   // result is read after it ran: its override's audit row then.
   markRead(o, live, source, rules, call.phase === "after");

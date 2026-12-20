@@ -159,9 +159,24 @@ export type RuntimeEvent =
       consumed?: string[];
     }
   /** Background work (subagents, commands) the runtime runs for the session; `ambient` tasks aren't shown. */
-  | { kind: "task_started"; taskId: string; description: string; background: boolean; ambient: boolean }
+  | {
+      kind: "task_started";
+      taskId: string;
+      description: string;
+      background: boolean;
+      ambient: boolean;
+      toolUseId?: string;
+      taskType?: string;
+    }
   | { kind: "task_updated"; taskId: string; ended: boolean; background?: true; description?: string }
-  | { kind: "task_ended"; taskId: string; status: string; ambient: boolean }
+  | {
+      kind: "task_ended";
+      taskId: string;
+      status: string;
+      ambient: boolean;
+      toolUseId?: string;
+      outputFile?: string;
+    }
   /** The level signal: the background tasks now. */
   | { kind: "background_tasks"; tasks: Array<{ taskId: string; description: string }> }
   | { kind: "state"; state: "idle" | "running" | "requires_action" }
