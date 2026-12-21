@@ -658,8 +658,38 @@ describe("the passthrough write scope", () => {
       assert.equal(r.outcome, "refused", w);
       assert.match(r.reason ?? "", re, w);
     }
-    const okCli = await run("~/Library/preferences/acme-nodejs");
+    // V6: exact `~/Library/Preferences/acme-nodejs` is allowed; wrong-cased allow exception is refused.
+    const badCaseCli = await run("~/Library/preferences/acme-nodejs");
+    assert.equal(badCaseCli.outcome, "refused");
+    assert.match(badCaseCli.reason ?? "", /apps' preferences/);
+    const okCli = await run("~/Library/Preferences/acme-nodejs");
     assert.notEqual(okCli.outcome, "refused", okCli.reason ?? "");
+
+    // V2: non-ASCII Unicode-folding aliases (`.ſsh`, `launchagentſ`) are refused at BOTH schema parse and runtime.
+    for (const bad of ["~/.ſsh", "~/Library/launchagentſ", "~/Library/Preferenceſ"]) {
+      assert.throws(
+        () => ToolSpec.parse(tool({ writable: [bad] })),
+        /printable ASCII/,
+        `schema writable ${bad}`,
+      );
+      assert.throws(
+        () => ToolSpec.parse(tool({ credentials: [bad] })),
+        /printable ASCII/,
+        `schema credentials ${bad}`,
+      );
+      const rawSpec = { ...ToolSpec.parse(tool({ writable: ["~/.cache/ok"] })), writable: [bad] };
+      const r = await runTool(
+        rawSpec,
+        { argv: ["logs", "search"] },
+        runOptions(db, dir, {
+          sandbox: scoped,
+          spawn: okSpawn,
+          ownerPath: join(home, "obin"),
+        }),
+      );
+      assert.equal(r.outcome, "refused", `runtime writable ${bad}`);
+      assert.match(r.reason ?? "", /non-ASCII|SSH|LaunchAgent|preferences/i, `runtime reason ${bad}`);
+    }
   });
 });
 

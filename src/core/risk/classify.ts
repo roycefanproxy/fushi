@@ -40,7 +40,7 @@ import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { isLoopbackHost, matchesAny } from "../network/hosts.ts";
 import { urlKey } from "../sessions/ruleoftwo.ts";
 import { outsideRunWhy } from "../sessions/writescope.ts";
-import { insideFs, sameFsPath } from "../util/paths.ts";
+import { inside, insideFs, sameFsPath } from "../util/paths.ts";
 import { parseShell, type SimpleCommand, type Word } from "./shell.ts";
 
 /** The URL is one the owner typed in this conversation (`RiskContext.typedUrls`). */
@@ -278,12 +278,12 @@ class Paths {
 
   inWorkspace(p: string): boolean {
     const { worktree, scratch, tmpdir, grants } = this.#ctx;
-    const ci = this.#caseInsensitive();
+    // Allow-list: exact match only so case-sensitive volumes are never over-allowed (V6).
     return (
-      insideFs(p, scratch, ci) ||
-      (tmpdir !== undefined && insideFs(p, tmpdir, ci)) ||
-      (worktree !== undefined && insideFs(p, worktree, ci)) ||
-      (grants ?? []).some((g) => insideFs(p, g, ci))
+      inside(p, scratch) ||
+      (tmpdir !== undefined && inside(p, tmpdir)) ||
+      (worktree !== undefined && inside(p, worktree)) ||
+      (grants ?? []).some((g) => inside(p, g))
     );
   }
 
@@ -302,8 +302,8 @@ class Paths {
     if (insideFs(p, `${fushiHome}/secrets`, ci)) return "FUSHI's secrets";
     if (insideFs(p, `${home}/.ssh`, ci)) {
       const name = basename(p);
-      const folded = ci ? name.toLowerCase() : name;
-      if (!sameFsPath(p, `${home}/.ssh`, ci) && (SSH_PUBLIC.has(folded) || folded.endsWith(".pub")))
+      // Allow-exception for public keys: exact filename match (fail-closed, V6).
+      if (!sameFsPath(p, `${home}/.ssh`, ci) && (SSH_PUBLIC.has(name) || name.endsWith(".pub")))
         return undefined;
       return "SSH keys";
     }
@@ -811,10 +811,7 @@ class BashClassifier {
     );
     const pos = operands(rest, GIT_VALUE_OPTIONS).map((a) => a.text);
     const wt = this.#ctx.worktree;
-    const inWorktree =
-      wt !== undefined &&
-      dir !== undefined &&
-      insideFs(dir, wt, (this.#ctx.platform ?? process.platform) === "darwin");
+    const inWorktree = wt !== undefined && dir !== undefined && inside(dir, wt);
     const ours = (ref: string) => ref.replace(/^refs\/heads\//, "").startsWith(prefix);
     const where = inWorktree ? "" : " (not in the session's worktree, so the current branch isn't FUSHI's)";
 

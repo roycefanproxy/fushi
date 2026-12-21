@@ -217,10 +217,21 @@ function folderExists(p: string): boolean {
   }
 }
 
+const NON_ASCII = /[^\x20-\x7e]/;
+
+/**
+ * Whether `abs` has any non-ASCII character outside the owner's `home` prefix itself (V2: APFS Unicode case
+ * folding treats names like `.ſsh` or `LaunchAgentſ` as `.ssh` / `LaunchAgents`).
+ */
+function hasNonAsciiRelative(abs: string, home: string): boolean {
+  if (!NON_ASCII.test(abs)) return false;
+  return inside(abs, home) ? NON_ASCII.test(abs.slice(home.length)) : true;
+}
+
 /**
  * Why FUSHI won't offer a grant on `folder`, or undefined: it must be inside the home folder and not the
- * home folder itself, not FUSHI's own runtime home, and neither inside nor around a never-writable place.
- * A `.git` folder inside it is fine (the sandbox denies it); one around it is not.
+ * home folder itself, pure ASCII below the home (V2), not FUSHI's own runtime home, and neither inside nor
+ * around a never-writable place. A `.git` folder inside it is fine (the sandbox denies it); one around it is not.
  */
 export function grantRefusal(
   folder: string,
@@ -231,8 +242,11 @@ export function grantRefusal(
   const f = resolve(folder);
   const h = resolve(home);
   const fh = resolve(fushiHome);
-  if (!insideFs(f, h, caseInsensitive)) return "it is outside your home folder";
+  // Allow boundary: require exact prefix match against `home` so a case-sensitive volume isn't over-allowed (V6).
+  if (!inside(f, h)) return "it is outside your home folder";
   if (sameFsPath(f, h, caseInsensitive)) return "it is your whole home folder";
+  if (hasNonAsciiRelative(f, h))
+    return "it contains non-ASCII characters (filesystem Unicode folding could alias a protected folder)";
   if (insideFs(f, fh, caseInsensitive) || insideFs(fh, f, caseInsensitive))
     return "it holds FUSHI's own files";
   const why = neverWritableWhy(f, h, true, caseInsensitive);
@@ -258,8 +272,11 @@ export function toolFolderRefusal(
   const f = resolve(folder);
   const h = resolve(home);
   const fh = resolve(fushiHome);
-  if (!insideFs(f, h, caseInsensitive)) return "it is outside your home folder";
+  // Allow boundary: require exact prefix match against `home` (V6).
+  if (!inside(f, h)) return "it is outside your home folder";
   if (sameFsPath(f, h, caseInsensitive)) return "it is your whole home folder";
+  if (hasNonAsciiRelative(f, h))
+    return "it contains non-ASCII characters (filesystem Unicode folding could alias a protected folder)";
   if (insideFs(f, fh, caseInsensitive) || insideFs(fh, f, caseInsensitive))
     return "it holds FUSHI's own files";
   const prefs = join(h, PREFERENCES);
@@ -267,9 +284,8 @@ export function toolFolderRefusal(
   const prefsWhy = places.find((n) => n.path === prefs)?.why ?? "apps' preferences";
   const list = places.filter((n) => n.path !== prefs);
   if (insideFs(f, prefs, caseInsensitive)) {
-    const pf = foldPath(prefs, caseInsensitive);
-    const ff = foldPath(f, caseInsensitive);
-    const rest = ff === pf ? "" : ff.slice(pf.length + (pf.endsWith(sep) ? 0 : 1));
+    // Fold for the refusal check, but require exact `Library/Preferences` casing for the `-nodejs` allow exception (V6).
+    const rest = inside(f, prefs) && f !== prefs ? f.slice(prefs.length + (prefs.endsWith(sep) ? 0 : 1)) : "";
     const cli = rest !== "" && !rest.includes(sep) && /-nodejs$/i.test(rest) && !isFile(f);
     if (!cli) return `it is ${prefsWhy}; only a CLI's own \`<name>-nodejs\` folder there may be declared`;
   }
@@ -323,14 +339,14 @@ export function gitDirsUnder(folder: string, caseInsensitive = CASE_INSENSITIVE_
   return [...new Set(out)];
 }
 
-/** `realpathSync` on `p`, walking up to the nearest existing ancestor when `p` doesn't exist yet. */
+/** `realpathSync.native` on `p` (returns canonical on-disk spelling on APFS), walking up to the nearest existing ancestor. */
 export function realishPath(p: string): string {
   const abs = resolve(p);
   const tail: string[] = [];
   let cur = abs;
   for (;;) {
     try {
-      return join(realpathSync(cur), ...tail);
+      return join(realpathSync.native(cur), ...tail);
     } catch {
       const parent = dirname(cur);
       if (parent === cur) return abs;

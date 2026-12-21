@@ -11,7 +11,8 @@ export type RealPath = (path: string) => string | undefined;
 
 export const fsRealPath: RealPath = (path) => {
   try {
-    return realpathSync(path);
+    // Use native realpath so macOS returns the canonical on-disk spelling (catching APFS case/Unicode aliases like `.ſsh` -> `.ssh`, V2).
+    return realpathSync.native(path);
   } catch {
     return undefined;
   }
@@ -82,7 +83,8 @@ export function fileToolRules(
   const rules = (tool: string, paths: readonly string[]) =>
     paths.flatMap((p) => [`${tool}(/${p})`, `${tool}(/${p === "/" ? "" : p}/**)`]);
   const reopened = (d: string) =>
-    (fs.allowRead ?? []).some((a) => insideFs(a, d)) || guardOnly.some((g) => insideFs(d, g));
+    // Allow exceptions: exact match only so case-sensitive volumes are never over-allowed (V6).
+    (fs.allowRead ?? []).some((a) => inside(a, d)) || guardOnly.some((g) => inside(d, g));
   return [
     ...new Set([
       ...rules("Edit", fs.denyWrite),
@@ -97,15 +99,19 @@ export function fileToolRules(
 /**
  * Whether reading `path` (as given and as its real path) is denied by the lists: the most specific entry
  * that holds it decides, `denyRead` or `allowRead`, as the sandbox does (a tie goes to `allowRead`).
+ * `denyRead` folds case on macOS (fail-closed); `allowRead` matches exact paths (V6).
  */
 export function readDenied(
   fs: Pick<SandboxFilesystem, "denyRead" | "allowRead">,
   forms: readonly string[],
 ): boolean {
-  const longest = (list: readonly string[]) =>
-    Math.max(-1, ...list.filter((d) => forms.some((p) => insideFs(p, d))).map((d) => d.length));
-  const deny = longest(fs.denyRead);
-  return deny >= 0 && deny > longest(fs.allowRead ?? []);
+  const longest = (list: readonly string[], fold: boolean) =>
+    Math.max(
+      -1,
+      ...list.filter((d) => forms.some((p) => (fold ? insideFs(p, d) : inside(p, d)))).map((d) => d.length),
+    );
+  const deny = longest(fs.denyRead, true);
+  return deny >= 0 && deny > longest(fs.allowRead ?? [], false);
 }
 
 /** Which file tools write, and the input field naming their target. */
@@ -153,7 +159,8 @@ export function fileScopeViolation(
   if (writeKey === undefined)
     return readDenied(scope, [abs, real]) ? "This path can't be read in this session." : undefined;
   if (hits(scope.denyWrite)) return "This path is read-only in this session.";
-  if (!scope.allowWrite.some((d) => insideFs(real, d)))
+  // Allow-list: exact match only (native realpath already canonicalizes existing paths on APFS, V6).
+  if (!scope.allowWrite.some((d) => inside(real, d)))
     return "This path is outside the folders this session may write (the same ones its Bash commands may).";
   return undefined;
 }

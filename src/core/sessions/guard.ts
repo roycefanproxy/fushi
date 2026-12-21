@@ -72,7 +72,7 @@ import {
   webFetchHost,
 } from "../risk/classify.ts";
 import type { ToolAllow, ToolCall, ToolDeny, ToolHooks, ToolRan, ToolWait } from "../runtime/port.ts";
-import { insideFs, sameFsPath } from "../util/paths.ts";
+import { inside, insideFs } from "../util/paths.ts";
 import { describeToolCall } from "./activity.ts";
 import { type FileScope, fileScopeViolation, realPathOf } from "./fspaths.ts";
 import { profileDef } from "./profile-registry.ts";
@@ -266,7 +266,7 @@ export type GrantOutcome =
  * can't follow: a write through it lands wherever it points).
  */
 function linkBelow(path: string, dir: string): boolean {
-  for (let p = path; !sameFsPath(p, dir) && insideFs(p, dir); p = dirname(p)) {
+  for (let p = path; p !== dir && inside(p, dir); p = dirname(p)) {
     try {
       if (lstatSync(p).isSymbolicLink()) return true;
     } catch {
@@ -780,7 +780,8 @@ export class Guard implements ToolHooks {
     const abs = resolve(scope.cwd, p);
     const real = realPathOf(abs, scope.realpath);
     if (scope.denyWrite.some((d) => insideFs(abs, d) || insideFs(real, d))) return true;
-    return scope.allowWrite.some((d) => insideFs(real, d));
+    // Allow-list: exact match only so case-sensitive volumes are never over-allowed (V6).
+    return scope.allowWrite.some((d) => inside(real, d));
   }
 
   /**
@@ -958,7 +959,7 @@ export class Guard implements ToolHooks {
     const p = input.file_path;
     if (typeof p !== "string" || !p.startsWith("/")) return undefined;
     const abs = resolve(p);
-    return insideFs(abs, resolve(dir)) && !sameFsPath(abs, resolve(dir)) ? abs : undefined;
+    return inside(abs, resolve(dir)) && abs !== resolve(dir) ? abs : undefined;
   }
 
   /**
@@ -982,7 +983,7 @@ export class Guard implements ToolHooks {
       this.#audit("guard.memory", "deny", "a link in the repo memory folder", { tool, ...who });
       return deny(`${target} goes through a link: write your memory notes as plain files in the folder.`);
     }
-    if (!insideFs(real, dir) || sameFsPath(real, dir)) {
+    if (!inside(real, dir) || real === dir) {
       this.#audit("guard.memory", "deny", "resolves outside the repo memory folder", { tool, ...who });
       return deny(`${target} resolves outside your repo memory folder: write your memory notes there only.`);
     }

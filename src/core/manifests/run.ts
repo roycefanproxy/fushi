@@ -37,7 +37,7 @@ import { childEnvDrops, type Secrets } from "../secrets/file.ts";
 import { pathForms } from "../sessions/fspaths.ts";
 import { secretReadDenies } from "../sessions/profiles.ts";
 import { pathFolderRefusal as sharedPathFolderRefusal, toolFolderRefusal } from "../sessions/writescope.ts";
-import { foldPath, inside, insideFs, sameFsPath } from "../util/paths.ts";
+import { inside } from "../util/paths.ts";
 import { type ArgAliases, hasAliases } from "./aliases.ts";
 import { aliasNote, type BuiltCall, buildCall, capOutput, type RepoSet, selectLines } from "./build.ts";
 import { type CallLinks, callLinks } from "./links.ts";
@@ -944,20 +944,17 @@ function writeScope(
   const dirs: string[] = [];
   for (const d of declaredDirs) {
     const lexical = d.startsWith("~/") ? join(homes.home, d.slice(2)) : resolve(d);
-    const top = [homes.home, home].find((h) => insideFs(lexical, h));
-    const path =
-      top === undefined
-        ? lexical
-        : sameFsPath(lexical, top)
-          ? home
-          : inside(lexical, top) || foldPath(lexical.slice(0, top.length)) === foldPath(top)
-            ? `${home}${lexical.slice(top.length)}`
-            : lexical;
+    // Exact home-prefix rewrite only (never fold allow boundaries across case-sensitive volumes, V6).
+    const top = [homes.home, home].find((h) => inside(lexical, h));
+    const path = top === undefined ? lexical : lexical === top ? home : `${home}${lexical.slice(top.length)}`;
+    const real = realish(path);
     const why =
       toolFolderRefusal(lexical, homes.home, homes.fushiHome) ??
       toolFolderRefusal(path, home, realish(homes.fushiHome)) ??
       linkRefusal(path, home) ??
-      pathFolderRefusal(path, options);
+      toolFolderRefusal(real, home, realish(homes.fushiHome)) ??
+      pathFolderRefusal(path, options) ??
+      pathFolderRefusal(real, options);
     if (why !== undefined) {
       const refused = `the tool's writable folder ${d} is refused: ${why}`;
       options.log?.(`runner: ${refused}`);
@@ -965,7 +962,7 @@ function writeScope(
     }
     dirs.push(path);
   }
-  const tmp = realpathSync(mkdtempSync(join(options.tmpRoot ?? tmpdir(), "fushi-call-")));
+  const tmp = realpathSync.native(mkdtempSync(join(options.tmpRoot ?? tmpdir(), "fushi-call-")));
   return { tmp, dirs };
 }
 
@@ -1148,10 +1145,10 @@ function cloneReads(repos: RepoSet | undefined, homes: readonly string[], reposD
   return [...out].sort();
 }
 
-/** The real path of `p`, or of its nearest existing parent with the rest appended (a folder not made yet). */
+/** The canonical real path of `p`, or of its nearest existing parent with the rest appended (uses native realpath for APFS canonical casing, V2). */
 function realish(p: string): string {
   try {
-    return realpathSync(p);
+    return realpathSync.native(p);
   } catch {
     const parent = dirname(p);
     return parent === p ? p : join(realish(parent), basename(p));

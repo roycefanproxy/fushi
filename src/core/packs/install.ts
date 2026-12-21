@@ -3369,7 +3369,7 @@ function findObservedAdditions(
       preferOrigin(matching.filter((o) => o.tool === tool)) ??
       matching.find((o) => sameFsPath(o.value, abs)) ??
       preferOrigin(matching);
-    return pick ? { obs: pick, exact: sameFsPath(pick.value, abs) } : undefined;
+    return pick ? { obs: pick, exact: pick.value === abs } : undefined;
   };
 
   const checkTool = (n: string, prevHosts: readonly string[], prevWritable: readonly string[]) => {
