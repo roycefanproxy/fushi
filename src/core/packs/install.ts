@@ -3535,16 +3535,17 @@ function observedGuardProblem(
     const what = a.kind === "host" ? "host" : "writable folder";
     const plural = a.kind === "host" ? "hosts" : "writable folders";
     const shownObs = a.kind === "write" ? tildeOf(a.obs.value, home) : a.obs.value;
+    const provenance = `${obsOriginPhrase(a.obs)}, ${formatObservedAt(a.obs.at)}`;
     // F4: an observation only authorises the exact observed host or folder, never a covering wildcard,
     // parent domain or parent folder (even if the owner typed the narrower observed value).
     if (!a.exact)
-      return `observed ${what} \`${shownObs}\` doesn't allow wider pattern \`${a.added}\`: add only the exact observed ${what} \`${shownObs}\`, or call \`give_up\` asking the owner to type \`${a.added}\` in their own words`;
+      return `observed ${what} \`${shownObs}\` (${provenance}) doesn't allow wider pattern \`${a.added}\`: add only the exact observed ${what} \`${shownObs}\`, or call \`give_up\` asking the owner to type \`${a.added}\` in their own words`;
     if (a.obs.tool !== a.tool)
-      return `observed ${what} \`${shownObs}\` was recorded for \`${a.obs.tool}\`, not \`${a.tool}\`: don't copy one tool's observation onto another`;
+      return `observed ${what} \`${shownObs}\` (${provenance}) was recorded for \`${a.obs.tool}\`, not \`${a.tool}\`: don't copy one tool's observation onto another`;
     if (!ownerMentionsTool(owner, a.tool))
-      return `the owner's words didn't name \`${a.tool}\` (or \`${shownObs}\`): don't add observed ${what} \`${a.added}\` to \`${a.tool}\`. Call \`give_up\` quoting \`${shownObs}\` and asking the owner to confirm adding it to \`${a.tool}\` in their own words`;
+      return `the owner's words didn't name \`${a.tool}\` (or \`${shownObs}\`): don't add observed ${what} \`${a.added}\` (${provenance}) to \`${a.tool}\`. Call \`give_up\` quoting \`${shownObs}\` and its origin and asking the owner to confirm adding it to \`${a.tool}\` in their own words`;
     if (!ownerAskedForObserved(a.kind, owner, a.tool))
-      return `the owner's words didn't ask to change ${plural} on \`${a.tool}\`: don't add observed ${what} \`${a.added}\`. Call \`give_up\` quoting \`${shownObs}\` and asking the owner to confirm adding it to \`${a.tool}\` in their own words`;
+      return `the owner's words didn't ask to change ${plural} on \`${a.tool}\`: don't add observed ${what} \`${a.added}\` (${provenance}). Call \`give_up\` quoting \`${shownObs}\` and its origin and asking the owner to confirm adding it to \`${a.tool}\` in their own words`;
     // F5: when multiple distinct observations exist for this (tool, kind) and the owner didn't name the
     // exact host/folder, refuse so the owner sees every candidate with its origin and picks the right one.
     if (a.othersForTool.length > 0) {

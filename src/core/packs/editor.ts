@@ -36,8 +36,10 @@ import {
   type BlockedObservation,
   dedupeObservations,
   filterObservations,
+  formatObservedAt,
   formatPackObservations,
   isCleanOwnerOrigin,
+  originWords,
   type PackObservations,
   type ToolHealth,
 } from "./health.ts";
@@ -298,18 +300,19 @@ export class PackEditor {
     lastProblem: string | undefined,
   ): Promise<PackEditOutcome> {
     const nothing = "Nothing was asked or changed";
+    const obsNote = observedNoticeNote(mark.observations ?? [], mark.home ?? this.#o.homes?.home ?? homedir());
     switch (o.why) {
       case "stopped":
         return { ok: false, reason: `Stopped. ${nothing}` };
       case "gave_up":
-        await this.#tell(r, mark, `The editor's reason:\n${o.detail ?? ""}`);
+        await this.#tell(r, mark, `The editor's reason:\n${o.detail ?? ""}${obsNote}`);
         return { ok: false, reason: EDITOR_GAVE_UP };
       case "attempts": {
         const told = lastProblem
           ? await this.#tell(
               r,
               mark,
-              `The editor's drafts kept failing FUSHI's checks (${o.checks} tries). The last check said:\n${lastProblem}`,
+              `The editor's drafts kept failing FUSHI's checks (${o.checks} tries). The last check said:\n${lastProblem}${obsNote}`,
             )
           : false;
         return {
@@ -370,6 +373,25 @@ export class PackEditor {
       this.#o.log?.(`packs: the pack editor's audit row couldn't be written: ${(err as Error).message}`);
     }
   }
+}
+
+/**
+ * FUSHI's own provenance summary appended to a give-up / failed-checks owner notice when blocked-call
+ * observations were present (V4): never relies solely on the editor's own wording to tell the owner where an
+ * observed host or folder came from before they decide whether to retype it.
+ */
+function observedNoticeNote(obs: readonly BlockedObservation[], home: string): string {
+  if (obs.length === 0) return "";
+  const lines = obs.map((o) => {
+    const what = o.kind === "host" ? "host" : "writable folder";
+    const val = o.kind === "write" ? tildeOf(o.value, home) : o.value;
+    const origin = o.origin ? `a call from ${originWords(o.origin)}` : "an earlier call (origin unknown)";
+    const warn = !isCleanOwnerOrigin(o.origin)
+      ? " (a conversation that read outside content can aim a call at anything)"
+      : "";
+    return `- \`${o.tool}\`: blocked ${what} \`${val}\` (seen ${formatObservedAt(o.at)}, from ${origin})${warn}`;
+  });
+  return `\n\nFUSHI's recent blocked-call observations for this pack:\n${lines.join("\n")}`;
 }
 
 /** What the editor is told of its target: the pack, its version, its files and its possible `like` tools. */

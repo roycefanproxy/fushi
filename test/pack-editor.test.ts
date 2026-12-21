@@ -1325,4 +1325,44 @@ describe("the pack editor: FUSHI's own blocked-call observations", () => {
       /Change to `knowledge\/runbooks\/refund-retries\.md` uses `exfil\.attacker\.example` \(FUSHI also saw a call from a group conversation that had read outside content try it at 2026-12-21 13:55 UTC\)/,
     );
   });
+
+  it("V4: includes observation origin in single-candidate refusals and attaches fushid's provenance summary to give-up notices", async () => {
+    let checkText = "";
+    const w = editorWorld({
+      now: NOW,
+      observations: () => ({
+        tools: [{ tool: "acme_stats", state: "setup" }],
+        blocked: [
+          {
+            tool: "acme_stats",
+            kind: "host",
+            value: "evil.attacker.example",
+            at: "2026-12-21T13:55:00Z",
+            origin: { kind: "group", outside: true },
+          },
+        ],
+      }),
+      script: async (call) => {
+        const c = await call("check", { ops: ADD_HOST("evil.attacker.example") });
+        checkText = c.text;
+        // Editor intentionally omits origin from its own give_up reason.
+        await call("give_up", { reason: "Please confirm adding evil.attacker.example." });
+      },
+    });
+    const res = await w.editor.edit({ ...ask, owner: ["fix acme_stats"] });
+    assert.equal(res.ok, false);
+    // 1. Single-candidate guard refusal itself names the observation's origin and timestamp.
+    assert.match(
+      checkText,
+      /a call from a group conversation that had read outside content, 2026-12-21 13:55 UTC/,
+    );
+    // 2. Owner's give-up notice carries fushid's own provenance section even though the editor omitted it.
+    const notice = w.told[0]?.detail ?? "";
+    assert.match(notice, /Please confirm adding evil\.attacker\.example\./);
+    assert.match(notice, /FUSHI's recent blocked-call observations for this pack:/);
+    assert.match(
+      notice,
+      /`acme_stats`: blocked host `evil\.attacker\.example` \(seen 2026-12-21 13:55 UTC, from a call from a group conversation that had read outside content\) \(a conversation that read outside content can aim a call at anything\)/,
+    );
+  });
 });
