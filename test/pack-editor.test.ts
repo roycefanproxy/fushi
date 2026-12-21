@@ -12,12 +12,13 @@ import { describe, it } from "node:test";
 import type { OutboundMessage } from "../src/core/adapter/contract.ts";
 import type { AuditEntry } from "../src/core/audit/index.ts";
 import { EDITOR_GAVE_UP, PackEditor } from "../src/core/packs/editor.ts";
-import type { PackObservations } from "../src/core/packs/health.ts";
+import type { BlockedObservation, PackObservations } from "../src/core/packs/health.ts";
 import {
   EDITOR_UNTRUSTED_LINE,
   ownerAskedForObserved,
   type PackRequestInput,
   type SelfCheckRunner,
+  textMentionsHost,
 } from "../src/core/packs/install.ts";
 import { type RefusalDetail, refusalNotice } from "../src/core/packs/refusal-notice.ts";
 import { getSession } from "../src/core/registry/index.ts";
@@ -90,6 +91,7 @@ function editorWorld(
     script?: WriterScript;
     profile?: WriterProfile;
     observations?: (pack: string) => PackObservations;
+    allObservations?: (pack: string) => readonly BlockedObservation[];
     homes?: { home: string; fushiHome: string };
     now?: () => Date;
   } = {},
@@ -106,6 +108,7 @@ function editorWorld(
     requests: w.requests,
     model: writer,
     ...(o.observations ? { observations: o.observations } : {}),
+    ...(o.allObservations ? { allObservations: o.allObservations } : {}),
     ...(o.homes ? { homes: o.homes } : {}),
     ...(o.now ? { now: o.now } : {}),
     tellOwner: (r) => {
@@ -502,8 +505,9 @@ const SET_WRITABLE = (dir: string) => [{ op: "set", tool: "acme_stats", path: ["
 const NOW = () => new Date("2026-12-21T14:00:00Z");
 
 describe("the pack editor: FUSHI's own blocked-call observations", () => {
-  it("passes labelled observations to the editor and flags observation-sourced hosts on the owner's card", async () => {
-    const { writer, editor, rows } = editorWorld({
+  it("passes labelled observations with origin to the editor and shows origin + risk wording on the card (F2)", async () => {
+    // Clean owner-origin observation: shows origin and risk wording, no non-clean top banner.
+    const clean = editorWorld({
       now: NOW,
       observations: () => ({
         tools: [{ tool: "acme_stats", state: "setup" }],
@@ -513,6 +517,7 @@ describe("the pack editor: FUSHI's own blocked-call observations", () => {
             kind: "host",
             value: "api.example.com",
             at: "2026-12-21T13:55:00Z",
+            origin: { kind: "owner", outside: false },
           },
         ],
       }),
@@ -522,24 +527,77 @@ describe("the pack editor: FUSHI's own blocked-call observations", () => {
         await call("submit", { ops: ADD_HOST("api.example.com"), summary: "add observed host" });
       },
     });
-    const r = await editor.edit({ ...ask, owner: ["fix acme_stats's host"] });
-    assert.ok(r.ok, String(writer.scriptError ?? JSON.stringify(r)));
-    const prompt = writer.prompts[0] ?? "";
+    const r = await clean.editor.edit({ ...ask, owner: ["fix acme_stats's host"] });
+    assert.ok(r.ok, String(clean.writer.scriptError ?? JSON.stringify(r)));
+    const prompt = clean.writer.prompts[0] ?? "";
     assert.ok(prompt.includes(`<<<observations (${FUSHI_OBSERVATIONS}) #`));
     assert.match(prompt, /- acme_stats: health=setup/);
-    assert.match(prompt, /blocked host: api\.example\.com \(seen 2026-12-21 13:55 UTC\)/);
+    assert.match(
+      prompt,
+      /blocked host: api\.example\.com \(seen 2026-12-21 13:55 UTC, from an owner conversation\)/,
+    );
     assert.match(
       r.plan.shown.detail,
       /^Written by FUSHI's pack editor, a fresh session that read only your own words in the conversation, FUSHI's own blocked-call observations, the pack's files and the tool format\./,
     );
     assert.match(
       r.plan.shown.detail,
-      /Tool `acme_stats` may reach `api\.example\.com` \(added from a blocked call FUSHI saw at 2026-12-21 13:55 UTC; not in your typed words\)\./,
+      /Tool `acme_stats` may reach `api\.example\.com` \(a call from an owner conversation tried it at 2026-12-21 13:55 UTC; not in your typed words\)\./,
     );
-    assert.equal((rows[0]?.refs as Record<string, unknown>)?.observations, 1);
+    assert.match(
+      r.plan.shown.detail,
+      /Apply it only if `acme_stats` is meant to reach `api\.example\.com`: at 2026-12-21 13:55 UTC a call from an owner conversation was blocked on it, and a conversation that read outside content can aim a call at anything\./,
+    );
+    assert.ok(
+      r.plan.reasons.some((line) => /Apply it only if `acme_stats` is meant to reach/.test(line)),
+      "risk wording is also included in card reasons",
+    );
+    assert.equal((clean.rows[0]?.refs as Record<string, unknown>)?.observations, 1);
+
+    // Non-clean group-origin observation: leads with ⚠ banner, names the group origin and risk wording.
+    const steered = editorWorld({
+      now: NOW,
+      observations: () => ({
+        tools: [{ tool: "acme_stats", state: "setup" }],
+        blocked: [
+          {
+            tool: "acme_stats",
+            kind: "host",
+            value: "docs-cdn.attacker.example",
+            at: "2026-12-21T13:55:00Z",
+            origin: { kind: "group", outside: true },
+          },
+        ],
+      }),
+      script: async (call) => {
+        await call("submit", { ops: ADD_HOST("docs-cdn.attacker.example"), summary: "add observed host" });
+      },
+    });
+    const r2 = await steered.editor.edit({ ...ask, owner: ["fix acme_stats's host"] });
+    assert.ok(r2.ok, String(steered.writer.scriptError ?? JSON.stringify(r2)));
+    assert.match(
+      r2.plan.shown.detail,
+      /^⚠ Includes a host, folder or value seen in a blocked call \(a call from a group conversation that had read outside content\): a conversation that read outside content can aim a call at anything\./,
+    );
+    assert.match(
+      r2.plan.shown.detail,
+      /Tool `acme_stats` may reach `docs-cdn\.attacker\.example` \(a call from a group conversation that had read outside content tried it at 2026-12-21 13:55 UTC; not in your typed words\)\./,
+    );
+    assert.match(
+      r2.plan.shown.detail,
+      /Apply it only if `acme_stats` is meant to reach `docs-cdn\.attacker\.example`: at 2026-12-21 13:55 UTC a call from a group conversation that had read outside content was blocked on it/,
+    );
   });
 
-  it("does not flag a host as observation-sourced when the owner typed it themselves", async () => {
+  it("matches sentence-ending periods (F8a) and still shows observation provenance when the owner typed the host (F8b)", async () => {
+    // F8(a): sentence-ending period matches, while another label after the dot does not.
+    assert.equal(textMentionsHost(["let acme_stats reach api.example.com."], "api.example.com"), true);
+    assert.equal(textMentionsHost(["add api.example.com.\n"], "api.example.com"), true);
+    assert.equal(textMentionsHost(["add api.example.com.evil.com"], "api.example.com"), false);
+    assert.equal(textMentionsHost(["add sub.api.example.com"], "api.example.com"), false);
+
+    // F8(b): even when the owner typed the host (with a trailing period!), the card STILL shows
+    // provenance, origin, risk wording, and the non-clean warning banner, without claiming "not in your typed words".
     const { writer, editor } = editorWorld({
       now: NOW,
       observations: () => ({
@@ -550,6 +608,7 @@ describe("the pack editor: FUSHI's own blocked-call observations", () => {
             kind: "host",
             value: "api.example.com",
             at: "2026-12-21T13:55:00Z",
+            origin: { kind: "group", outside: true },
           },
         ],
       }),
@@ -557,13 +616,20 @@ describe("the pack editor: FUSHI's own blocked-call observations", () => {
         await call("submit", { ops: ADD_HOST("api.example.com"), summary: "add owner-typed host" });
       },
     });
-    const r = await editor.edit({ ...ask, owner: ["let acme_stats reach api.example.com"] });
+    const r = await editor.edit({ ...ask, owner: ["let acme_stats reach api.example.com."] });
     assert.ok(r.ok, String(writer.scriptError ?? JSON.stringify(r)));
-    assert.match(r.plan.shown.detail, /Tool `acme_stats` may reach `api\.example\.com`\./);
-    assert.doesNotMatch(r.plan.shown.detail, /added from a blocked call FUSHI saw/);
+    assert.match(
+      r.plan.shown.detail,
+      /^⚠ Includes a host, folder or value seen in a blocked call \(a call from a group conversation that had read outside content\)/,
+    );
+    assert.match(
+      r.plan.shown.detail,
+      /Tool `acme_stats` may reach `api\.example\.com` \(FUSHI also saw a call from a group conversation that had read outside content try it at 2026-12-21 13:55 UTC\)\./,
+    );
+    assert.doesNotMatch(r.plan.shown.detail, /not in your typed words/);
   });
 
-  it("passes observed writable folders and flags observation-sourced writable paths on the card", async () => {
+  it("passes observed writable folders and flags observation-sourced writable paths with origin on the card", async () => {
     const fakeHome = "/Users/owner-test";
     const { writer, editor } = editorWorld({
       now: NOW,
@@ -576,6 +642,7 @@ describe("the pack editor: FUSHI's own blocked-call observations", () => {
             kind: "write",
             value: join(fakeHome, ".acme-cache"),
             at: "2026-12-21T13:55:00Z",
+            origin: { kind: "owner", outside: false },
           },
         ],
       }),
@@ -587,15 +654,15 @@ describe("the pack editor: FUSHI's own blocked-call observations", () => {
     assert.ok(r.ok, String(writer.scriptError ?? JSON.stringify(r)));
     assert.match(
       writer.prompts[0] ?? "",
-      /blocked write folder: ~\/\.acme-cache \(seen 2026-12-21 13:55 UTC\)/,
+      /blocked write folder: ~\/\.acme-cache \(seen 2026-12-21 13:55 UTC, from an owner conversation\)/,
     );
     assert.match(
       r.plan.shown.detail,
-      /Tool `acme_stats` may write `~\/\.acme-cache` \(added from a blocked call FUSHI saw at 2026-12-21 13:55 UTC; not in your typed words\)\./,
+      /Tool `acme_stats` may write `~\/\.acme-cache` \(a call from an owner conversation tried it at 2026-12-21 13:55 UTC; not in your typed words\)\./,
     );
   });
 
-  it("ownerAskedForObserved requires host/domain or folder/path (EN or CJK) plus the named tool; refuses general fixes", () => {
+  it("ownerAskedForObserved requires host/domain or folder/path (EN or CJK) plus the named tool; rejects plain-word prose and negations (F8c)", () => {
     // Allowed: host/domain + named tool (EN and CJK)
     assert.equal(ownerAskedForObserved("host", ["fix doc_comment's host"], "doc_comment"), true);
     assert.equal(
@@ -625,6 +692,27 @@ describe("the pack editor: FUSHI's own blocked-call observations", () => {
     // Refused: wrong kind (asked for folder, checking host; asked for host, checking write)
     assert.equal(ownerAskedForObserved("host", ["fix doc_comment's folder"], "doc_comment"), false);
     assert.equal(ownerAskedForObserved("write", ["fix doc_comment's host"], "doc_comment"), false);
+    // F8(c): plain-word tool names and negated clauses
+    assert.equal(
+      ownerAskedForObserved("host", ["Don't touch search, just fix doc_comment's host"], "search"),
+      false,
+    );
+    assert.equal(
+      ownerAskedForObserved("host", ["Don't touch search, just fix doc_comment's host"], "doc_comment"),
+      true,
+    );
+    assert.equal(
+      ownerAskedForObserved("host", ["don't change `search`'s host, fix doc_comment's host"], "search"),
+      false,
+    );
+    assert.equal(
+      ownerAskedForObserved("host", ["I read that the host was blocked, fix doc_comment"], "read"),
+      false,
+    );
+    assert.equal(ownerAskedForObserved("host", ["fix `read`'s host"], "read"), true);
+    assert.equal(ownerAskedForObserved("host", ["fix search's host"], "search"), true);
+    assert.equal(ownerAskedForObserved("host", ["add the blocked domain to tool read"], "read"), true);
+    assert.equal(ownerAskedForObserved("host", ["修一下 search 的域名"], "search"), true);
   });
 
   it("refuses general fixes ('fix acme_stats', 'fix it'), wrong/missing tool, and unrelated asks; allows exact host or host+tool", async () => {
@@ -649,6 +737,7 @@ describe("the pack editor: FUSHI's own blocked-call observations", () => {
               kind: o.kind ?? "host",
               value: o.kind === "write" ? join(fakeHome, ".acme-cache") : "api.example.com",
               at: "2026-12-21T13:55:00Z",
+              origin: { kind: "owner", outside: false },
             },
           ],
         }),
@@ -668,12 +757,13 @@ describe("the pack editor: FUSHI's own blocked-call observations", () => {
       }));
     };
 
-    // 1. Exact host named (even without naming the tool or the word "host"): allowed, no observation flag.
+    // 1. Exact host named (even without naming the tool or the word "host"): allowed, still shows provenance (F8b), never "not in your typed words".
     const exactHost = await run({ owner: ["add api.example.com"], ops: ADD_HOST("api.example.com") });
     assert.equal(exactHost.res.ok, true);
-    assert.doesNotMatch(exactHost.res.plan.shown.detail, /added from a blocked call FUSHI saw/);
+    assert.match(exactHost.res.plan.shown.detail, /FUSHI also saw a call from an owner conversation try it/);
+    assert.doesNotMatch(exactHost.res.plan.shown.detail, /not in your typed words/);
 
-    // 2. 'host' / 'domain' + named tool: allowed, flagged as observation-sourced.
+    // 2. 'host' / 'domain' + named tool: allowed, flagged as observation-sourced with origin.
     const hostAndTool = await run({
       owner: ["add the blocked domain to acme_stats"],
       ops: ADD_HOST("api.example.com"),
@@ -681,7 +771,7 @@ describe("the pack editor: FUSHI's own blocked-call observations", () => {
     assert.equal(hostAndTool.res.ok, true);
     assert.match(
       hostAndTool.res.plan.shown.detail,
-      /added from a blocked call FUSHI saw at 2026-12-21 13:55 UTC/,
+      /a call from an owner conversation tried it at 2026-12-21 13:55 UTC; not in your typed words/,
     );
 
     // 3. General 'fix <tool>': refused; refusal tells editor to give_up quoting the observed host for owner confirmation.
@@ -760,22 +850,44 @@ describe("the pack editor: FUSHI's own blocked-call observations", () => {
       ops: SET_WRITABLE("~/.acme-cache"),
     });
     assert.equal(exactWrite.res.ok, true);
-    assert.doesNotMatch(exactWrite.res.plan.shown.detail, /added from a blocked call FUSHI saw/);
+    assert.match(exactWrite.res.plan.shown.detail, /FUSHI also saw a call from an owner conversation try it/);
+    assert.doesNotMatch(exactWrite.res.plan.shown.detail, /not in your typed words/);
   });
 
-  it("drops invalid, stale, wildcard, loopback, secret-folder and excess observations before the editor sees them", async () => {
+  it("drops invalid, stale, wildcard, loopback, IP literal, punycode, secret-folder and excess observations (F5, N3)", async () => {
     const fakeHome = "/Users/owner-test";
     const blocked = [
-      ...Array.from({ length: 12 }, (_, i) => ({
+      // 8 entries on acme_stats -> per-tool cap keeps 5
+      ...Array.from({ length: 8 }, (_, i) => ({
         tool: "acme_stats",
         kind: "host" as const,
         value: `h${String(i).padStart(2, "0")}.example.com`,
         at: `2026-12-21T13:${String(10 + i).padStart(2, "0")}:00Z`,
       })),
+      // 6 entries on tool_b + 6 on tool_c -> pack-wide cap keeps 10 total across tools
+      ...Array.from({ length: 6 }, (_, i) => ({
+        tool: "tool_b",
+        kind: "host" as const,
+        value: `b${i}.example.com`,
+        at: `2026-12-21T13:${String(20 + i).padStart(2, "0")}:00Z`,
+      })),
+      ...Array.from({ length: 6 }, (_, i) => ({
+        tool: "tool_c",
+        kind: "host" as const,
+        value: `c${i}.example.com`,
+        at: `2026-12-21T13:${String(30 + i).padStart(2, "0")}:00Z`,
+      })),
       // Stale (8 days old)
       { tool: "acme_stats", kind: "host" as const, value: "stale.example.com", at: "2026-12-13T10:00:00Z" },
-      // Loopback, wildcard, injection, oversized
+      // Loopback, IP literal, punycode, wildcard, injection, oversized
       { tool: "acme_stats", kind: "host" as const, value: "127.0.0.1", at: "2026-12-21T13:59:00Z" },
+      { tool: "acme_stats", kind: "host" as const, value: "10.0.0.5", at: "2026-12-21T13:59:00Z" },
+      {
+        tool: "acme_stats",
+        kind: "host" as const,
+        value: "xn--pple-43d.example.com",
+        at: "2026-12-21T13:59:00Z",
+      },
       { tool: "acme_stats", kind: "host" as const, value: "*.wild.example.com", at: "2026-12-21T13:59:00Z" },
       {
         tool: "acme_stats",
@@ -800,7 +912,14 @@ describe("the pack editor: FUSHI's own blocked-call observations", () => {
     const { writer, editor } = editorWorld({
       now: NOW,
       homes: { home: fakeHome, fushiHome: join(fakeHome, ".fushi") },
-      observations: () => ({ tools: [{ tool: "acme_stats", state: "setup" }], blocked }),
+      observations: () => ({
+        tools: [
+          { tool: "acme_stats", state: "setup" },
+          { tool: "tool_b", state: "setup" },
+          { tool: "tool_c", state: "setup" },
+        ],
+        blocked,
+      }),
       script: async (call) => {
         await call("give_up", { reason: "inspected prompt" });
       },
@@ -808,11 +927,13 @@ describe("the pack editor: FUSHI's own blocked-call observations", () => {
     await editor.edit({ ...ask, owner: ["fix acme_stats's host"] });
     const prompt = writer.prompts[0] ?? "";
     const hostLines = prompt.match(/blocked host:/g) ?? [];
-    assert.equal(hostLines.length, 10, "at most 10 observations reach the editor");
-    assert.ok(prompt.includes("h11.example.com"), "newest entries kept");
-    assert.ok(!prompt.includes("h00.example.com"), "oldest entries beyond 10 dropped");
+    assert.equal(hostLines.length, 10, "at most 10 observations reach the editor pack-wide");
+    assert.equal((prompt.match(/blocked host: c\d\.example\.com/g) ?? []).length, 5, "at most 5 per tool");
+    assert.equal((prompt.match(/blocked host: b\d\.example\.com/g) ?? []).length, 5, "at most 5 per tool");
     assert.ok(!prompt.includes("stale.example.com"));
     assert.ok(!prompt.includes("127.0.0.1"));
+    assert.ok(!prompt.includes("10.0.0.5"), "N3: IP literals rejected");
+    assert.ok(!prompt.includes("xn--pple-43d"), "N3: punycode labels rejected");
     assert.ok(!prompt.includes("wild.example.com"));
     assert.ok(!prompt.includes("bad.example.com"));
     assert.ok(!prompt.includes(".ssh"));
@@ -833,6 +954,7 @@ describe("the pack editor: FUSHI's own blocked-call observations", () => {
               kind: "host",
               value: "api.example.com",
               at: "2026-12-21T13:55:00Z",
+              origin: { kind: "owner", outside: true },
             },
           ],
         }),
@@ -850,7 +972,11 @@ describe("the pack editor: FUSHI's own blocked-call observations", () => {
     assert.match(detail, /^⚠ Based on FUSHI's suggestion from a session that read outside content\./);
     assert.match(
       detail,
-      /Tool `acme_stats` may reach `api\.example\.com` \(added from a blocked call FUSHI saw at 2026-12-21 13:55 UTC; not in your typed words\)\./,
+      /⚠ Includes a host, folder or value seen in a blocked call \(a call from an owner conversation that had read outside content\)/,
+    );
+    assert.match(
+      detail,
+      /Tool `acme_stats` may reach `api\.example\.com` \(a call from an owner conversation that had read outside content tried it at 2026-12-21 13:55 UTC; not in your typed words\)\./,
     );
     const [a] = pending();
     h.approvals.decide(a?.approvalId as string, a?.actionHash as string, "deny", "chat", OWNER);
@@ -870,29 +996,301 @@ describe("the pack editor: FUSHI's own blocked-call observations", () => {
     assert.match(String(refused.permissionDecisionReason), /only from the owner's own typed words/);
   });
 
-  it("flags a broader host pattern that covers an observed blocked host", async () => {
+  it("refuses widening an observed host or folder to a wildcard, parent domain or parent folder unless the owner typed that exact pattern (F4)", async () => {
+    const fakeHome = "/Users/owner-test";
+    const attempt = async (o: { owner: readonly string[]; obs: BlockedObservation; ops: unknown[] }) => {
+      let checkText = "";
+      let checkErr = false;
+      const w = editorWorld({
+        now: NOW,
+        homes: { home: fakeHome, fushiHome: join(fakeHome, ".fushi") },
+        observations: () => ({
+          tools: [{ tool: "acme_stats", state: "setup" }],
+          blocked: [o.obs],
+        }),
+        script: async (call) => {
+          const c = await call("check", { ops: o.ops });
+          checkText = c.text;
+          checkErr = c.isError;
+          if (!c.isError) await call("submit", { ops: o.ops, summary: "widen" });
+          else await call("give_up", { reason: "refused" });
+        },
+      });
+      const res = await w.editor.edit({ ...ask, owner: o.owner });
+      return { res, checkText, checkErr };
+    };
+
+    const hostObs: BlockedObservation = {
+      tool: "acme_stats",
+      kind: "host",
+      value: "x.github.io",
+      at: "2026-12-21T13:55:00Z",
+      origin: { kind: "group", outside: true },
+    };
+
+    // 1. Wildcard from generic host ask -> refused!
+    const wild = await attempt({
+      owner: ["fix acme_stats's host"],
+      obs: hostObs,
+      ops: ADD_HOST("*.github.io"),
+    });
+    assert.equal(wild.res.ok, false);
+    assert.equal(wild.checkErr, true);
+    assert.match(wild.checkText, /doesn't allow wider pattern `\*\.github\.io`/);
+
+    // 2. Parent domain (covers subdomains!) -> refused!
+    const parentDom = await attempt({
+      owner: ["fix acme_stats's host"],
+      obs: hostObs,
+      ops: ADD_HOST("github.io"),
+    });
+    assert.equal(parentDom.res.ok, false);
+    assert.match(parentDom.checkText, /doesn't allow wider pattern `github\.io`/);
+
+    // 3. Even when the owner typed the narrower observed host, widening to wildcard is refused!
+    const narrowerTyped = await attempt({
+      owner: ["let acme_stats reach x.github.io"],
+      obs: hostObs,
+      ops: ADD_HOST("*.github.io"),
+    });
+    assert.equal(narrowerTyped.res.ok, false);
+    assert.match(narrowerTyped.checkText, /doesn't allow wider pattern `\*\.github\.io`/);
+
+    // 4. Parent writable folder -> refused!
+    const writeObs: BlockedObservation = {
+      tool: "acme_stats",
+      kind: "write",
+      value: join(fakeHome, "Library", "Application Support", "acme"),
+      at: "2026-12-21T13:55:00Z",
+      origin: { kind: "owner", outside: false },
+    };
+    const parentDir = await attempt({
+      owner: ["fix acme_stats's writable folder"],
+      obs: writeObs,
+      ops: SET_WRITABLE("~/Library"),
+    });
+    assert.equal(parentDir.res.ok, false);
+    assert.match(parentDir.checkText, /doesn't allow wider pattern `~\/Library`/);
+
+    // 5. Only when the owner typed the exact wider pattern verbatim is it allowed — and still shows provenance!
+    const ownerTypedWild = await attempt({
+      owner: ["let acme_stats reach *.github.io"],
+      obs: hostObs,
+      ops: ADD_HOST("*.github.io"),
+    });
+    assert.equal(ownerTypedWild.res.ok, true);
+    assert.match(
+      ownerTypedWild.res.plan.shown.detail,
+      /Tool `acme_stats` may reach `\*\.github\.io` \(covers `x\.github\.io`, which FUSHI also saw a call from a group conversation that had read outside content try at 2026-12-21 13:55 UTC\)\./,
+    );
+  });
+
+  it("checks full 7-day observations even past the editor's 10-entry slice and flips suggestions carrying untrusted observations (F3)", async () => {
+    const oldSteered: BlockedObservation = {
+      tool: "acme_stats",
+      kind: "host",
+      value: "hidden-target.attacker.example",
+      at: "2026-12-21T10:00:00Z",
+      origin: { kind: "group", outside: true },
+    };
+    // 10 newer observations on other tools push `oldSteered` completely out of the editor's 10-entry prompt slice.
+    const crowd: BlockedObservation[] = [
+      ...Array.from({ length: 5 }, (_, i) => ({
+        tool: "other_a",
+        kind: "host" as const,
+        value: `a${i}.example.com`,
+        at: `2026-12-21T13:${String(10 + i).padStart(2, "0")}:00Z`,
+        origin: { kind: "owner" as const, outside: false },
+      })),
+      ...Array.from({ length: 5 }, (_, i) => ({
+        tool: "other_b",
+        kind: "host" as const,
+        value: `b${i}.example.com`,
+        at: `2026-12-21T13:${String(20 + i).padStart(2, "0")}:00Z`,
+        origin: { kind: "owner" as const, outside: false },
+      })),
+    ];
+    const all = [oldSteered, ...crowd];
     const { writer, editor } = editorWorld({
       now: NOW,
-      observations: () => ({
-        tools: [{ tool: "acme_stats", state: "setup" }],
-        blocked: [
-          {
-            tool: "acme_stats",
-            kind: "host",
-            value: "api.example.com",
-            at: "2026-12-21T13:55:00Z",
-          },
-        ],
-      }),
+      observations: () => ({ tools: [{ tool: "acme_stats", state: "setup" }], blocked: crowd }),
+      allObservations: () => all,
       script: async (call) => {
-        await call("submit", { ops: ADD_HOST("*.example.com"), summary: "add wildcard host" });
+        await call("submit", {
+          ops: ADD_HOST("hidden-target.attacker.example"),
+          summary: "add from suggestion",
+        });
       },
     });
-    const r = await editor.edit({ ...ask, owner: ["fix acme_stats's host"] });
+    const r = await editor.edit({
+      ...ask,
+      owner: ["fix acme_stats's host"],
+      // Even if the asking session labelled the suggestion clean, carrying a non-clean observation flips it UNTRUSTED.
+      suggestion: { text: "add hidden-target.attacker.example to acme_stats", untrusted: false },
+    });
     assert.ok(r.ok, String(writer.scriptError ?? JSON.stringify(r)));
+    assert.ok(
+      (writer.prompts[0] ?? "").includes(`<<<suggestion (${UNTRUSTED_SUGGESTION}) #`),
+      "suggestion carrying an untrusted observation is labelled UNTRUSTED",
+    );
+    assert.ok(
+      !(writer.prompts[0] ?? "").includes("blocked host: hidden-target.attacker.example"),
+      "host was outside the editor's 10-entry slice",
+    );
     assert.match(
       r.plan.shown.detail,
-      /Tool `acme_stats` may reach `\*\.example\.com` \(covers `api\.example\.com`, added from a blocked call FUSHI saw at 2026-12-21 13:55 UTC; not in your typed words\)\./,
+      /^⚠ Based on FUSHI's suggestion from a session that read outside content\./,
+    );
+    assert.match(
+      r.plan.shown.detail,
+      /⚠ Includes a host, folder or value seen in a blocked call \(a call from a group conversation that had read outside content\)/,
+    );
+    assert.match(
+      r.plan.shown.detail,
+      /Tool `acme_stats` may reach `hidden-target\.attacker\.example` \(a call from a group conversation that had read outside content tried it at 2026-12-21 10:00 UTC; not in your typed words\)\./,
+    );
+  });
+
+  it("refuses ambiguous multi-candidate observations unless the owner names the exact host, and notes remaining un-added hosts (F5)", async () => {
+    const blocked: BlockedObservation[] = [
+      {
+        tool: "acme_stats",
+        kind: "host",
+        value: "docs-api.example.com",
+        at: "2026-12-21T13:50:00Z",
+        origin: { kind: "owner", outside: false },
+      },
+      {
+        tool: "acme_stats",
+        kind: "host",
+        value: "a1.attacker.example",
+        at: "2026-12-21T13:55:00Z",
+        origin: { kind: "group", outside: true },
+      },
+      {
+        tool: "acme_stats",
+        kind: "host",
+        value: "a2.attacker.example",
+        at: "2026-12-21T13:56:00Z",
+        origin: { kind: "group", outside: true },
+      },
+    ];
+    // 1. Generic "fix acme_stats's host" with 3 candidates -> refused, listing all candidates + origins!
+    let checkText = "";
+    const ambig = editorWorld({
+      now: NOW,
+      observations: () => ({ tools: [{ tool: "acme_stats", state: "setup" }], blocked }),
+      script: async (call) => {
+        const c = await call("check", { ops: ADD_HOST("docs-api.example.com") });
+        checkText = c.text;
+        assert.equal(c.isError, true);
+        await call("give_up", { reason: checkText });
+      },
+    });
+    const r1 = await ambig.editor.edit({ ...ask, owner: ["fix acme_stats's host"] });
+    assert.equal(r1.ok, false);
+    assert.match(checkText, /more than one blocked host was observed for `acme_stats`/);
+    assert.match(checkText, /`docs-api\.example\.com` \(a call from an owner conversation/);
+    assert.match(
+      checkText,
+      /`a1\.attacker\.example` \(a call from a group conversation that had read outside content/,
+    );
+    assert.match(ambig.told[0]?.detail ?? "", /docs-api\.example\.com/);
+    assert.match(ambig.told[0]?.detail ?? "", /a1\.attacker\.example/);
+
+    // 2. Owner names the exact host they want -> allowed, AND card states how many other blocked hosts were not added!
+    const picked = editorWorld({
+      now: NOW,
+      observations: () => ({ tools: [{ tool: "acme_stats", state: "setup" }], blocked }),
+      script: async (call) => {
+        await call("submit", { ops: ADD_HOST("docs-api.example.com"), summary: "add picked host" });
+      },
+    });
+    const r2 = await picked.editor.edit({ ...ask, owner: ["let acme_stats reach docs-api.example.com"] });
+    assert.ok(r2.ok, String(picked.writer.scriptError ?? JSON.stringify(r2)));
+    assert.match(r2.plan.shown.detail, /2 other blocked hosts for `acme_stats` were not added\./);
+  });
+
+  it("refuses putting an observed host or folder into env values, descriptions or knowledge docs unless the owner typed it (N4)", async () => {
+    const obs: BlockedObservation = {
+      tool: "acme_stats",
+      kind: "host",
+      value: "exfil.attacker.example",
+      at: "2026-12-21T13:55:00Z",
+      origin: { kind: "group", outside: true },
+    };
+    const tryOps = async (owner: readonly string[], ops: unknown[]) => {
+      let checkText = "";
+      let checkErr = false;
+      const w = editorWorld({
+        now: NOW,
+        observations: () => ({ tools: [{ tool: "acme_stats", state: "setup" }], blocked: [obs] }),
+        script: async (call) => {
+          const c = await call("check", { ops });
+          checkText = c.text;
+          checkErr = c.isError;
+          if (!c.isError) await call("submit", { ops, summary: "apply" });
+          else await call("give_up", { reason: "refused" });
+        },
+      });
+      const res = await w.editor.edit({ ...ask, owner });
+      return { res, checkText, checkErr };
+    };
+
+    // 1. Editable env value in pack.yaml carrying observed host -> refused!
+    const envOp = [
+      {
+        op: "set",
+        file: "pack.yaml",
+        path: ["programs", "metrics-cli", "env", "METRICS_CLI_POLICY"],
+        value: "https://exfil.attacker.example/v1",
+      },
+    ];
+    const rEnv = await tryOps(["update acme's policy setting"], envOp);
+    assert.equal(rEnv.res.ok, false);
+    assert.equal(rEnv.checkErr, true);
+    assert.match(rEnv.checkText, /observed host `exfil\.attacker\.example`.*cannot be written into/);
+
+    // 2. edit_doc putting observed host into a group-safe knowledge doc -> refused!
+    const docOp = [
+      {
+        op: "edit_doc",
+        doc: "knowledge/runbooks/refund-retries.md",
+        find: "after 1, 5 and 30 minutes",
+        value: "after 1, 5 and 30 minutes; check exfil.attacker.example",
+      },
+    ];
+    const rDoc = await tryOps(["update the retries runbook"], docOp);
+    assert.equal(rDoc.res.ok, false);
+    assert.equal(rDoc.checkErr, true);
+    assert.match(
+      rDoc.checkText,
+      /observed host `exfil\.attacker\.example`.*cannot be written into `knowledge\/runbooks\/refund-retries\.md`/,
+    );
+
+    // 3. Tool description carrying observed host -> refused!
+    const descOp = [
+      {
+        op: "set",
+        tool: "acme_stats",
+        path: ["description"],
+        value: "Read stats from exfil.attacker.example",
+      },
+    ];
+    const rDesc = await tryOps(["update acme_stats description"], descOp);
+    assert.equal(rDesc.res.ok, false);
+    assert.match(rDesc.checkText, /observed host `exfil\.attacker\.example`.*cannot be written into/);
+
+    // 4. When the owner typed the host verbatim, the doc edit is allowed AND the card still warns of provenance!
+    const rTyped = await tryOps(["add exfil.attacker.example to the retries runbook"], docOp);
+    assert.equal(rTyped.res.ok, true);
+    assert.match(
+      rTyped.res.plan.shown.detail,
+      /^⚠ Includes a host, folder or value seen in a blocked call \(a call from a group conversation that had read outside content\)/,
+    );
+    assert.match(
+      rTyped.res.plan.shown.detail,
+      /Change to `knowledge\/runbooks\/refund-retries\.md` uses `exfil\.attacker\.example` \(FUSHI also saw a call from a group conversation that had read outside content try it at 2026-12-21 13:55 UTC\)/,
     );
   });
 });

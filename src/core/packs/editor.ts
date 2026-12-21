@@ -26,18 +26,29 @@ import { z } from "zod";
 import type { AuditEntry } from "../audit/index.ts";
 import { MAX_OPS } from "../config/requests.ts";
 import type { ToolDef } from "../runtime/port.ts";
+import { tilde as tildeOf } from "../util/paths.ts";
 import { ownerTypedWords, SUGGESTION_MAX_CHARS } from "../writers/inputs.ts";
 import type { WriterModel, WriterProfile } from "../writers/model.ts";
 import { WRITER_PROFILES } from "../writers/profiles.ts";
 import { runWriter, type WriterOutcome } from "../writers/runner.ts";
 import { packOpsPaths, readPackOps } from "./change.ts";
 import {
+  type BlockedObservation,
+  dedupeObservations,
   filterObservations,
   formatPackObservations,
+  isCleanOwnerOrigin,
   type PackObservations,
   type ToolHealth,
 } from "./health.ts";
-import type { EditorFile, EditorMark, PackPlan, PackRequests } from "./install.ts";
+import {
+  type EditorFile,
+  type EditorMark,
+  type PackPlan,
+  type PackRequests,
+  textMentionsHost,
+  textMentionsPath,
+} from "./install.ts";
 import type { RefusalDetail } from "./refusal-notice.ts";
 import { toolFormatText } from "./tool-format.ts";
 
@@ -66,8 +77,13 @@ export interface PackEditorOptions {
    * validated and bounded again before the editor sees them.
    */
   observations?: (pack: string) => PackObservations;
+  /**
+   * Full untruncated 7-day blocked-call observations for the pack (used by the card and guard so entries
+   * beyond the editor's prompt slice are still caught, F3). Defaults to `observations(pack).blocked`.
+   */
+  allObservations?: (pack: string) => readonly BlockedObservation[];
   /** Optional ToolHealth handle (alternative to passing `observations` directly). */
-  health?: Pick<ToolHealth, "observationsForPack">;
+  health?: Pick<ToolHealth, "observationsForPack"> & Partial<Pick<ToolHealth, "allObservationsForPack">>;
   /** Home folders used to validate and tilde-shorten observed writable paths (defaults to user home). */
   homes?: { home: string; fushiHome: string };
   /** The owner's notice (src/core/packs/refusal-notice.ts): the editor's reason, or its last check's problems. */
@@ -159,18 +175,43 @@ export class PackEditor {
     if (!src.ok) return { ok: false, reason: src.reason };
     const homes = this.#o.homes ?? { home: homedir(), fushiHome: join(homedir(), ".fushi") };
     const rawObs = this.#o.observations?.(r.pack) ?? this.#o.health?.observationsForPack(r.pack);
+    const rawAllObs =
+      this.#o.allObservations?.(r.pack) ??
+      this.#o.health?.allObservationsForPack?.(r.pack) ??
+      rawObs?.blocked;
     const blocked = rawObs ? filterObservations(rawObs.blocked, this.#now(), homes) : [];
+    const allBlocked = rawAllObs ? dedupeObservations(rawAllObs, this.#now(), homes) : [];
     const observations = rawObs
       ? formatPackObservations({ tools: rawObs.tools, blocked }, homes.home)
       : undefined;
+    // F3: a suggestion carrying a non-clean observation the owner didn't type counts as untrusted even if the
+    // asking session wasn't marked.
+    const suggestionHasUntrustedObs =
+      r.suggestion !== undefined &&
+      !r.suggestion.untrusted &&
+      allBlocked.some((o) => {
+        if (isCleanOwnerOrigin(o.origin)) return false;
+        const text = r.suggestion?.text ?? "";
+        if (o.kind === "host")
+          return textMentionsHost([text], o.value) && !textMentionsHost(r.owner, o.value);
+        const tilde = tildeOf(o.value, homes.home);
+        return (
+          textMentionsPath([text], tilde, o.value, homes.home) &&
+          !textMentionsPath(r.owner, tilde, o.value, homes.home)
+        );
+      });
+    const effectiveSuggestion = r.suggestion
+      ? { ...r.suggestion, untrusted: r.suggestion.untrusted || suggestionHasUntrustedObs }
+      : undefined;
     const mark: EditorMark = {
-      suggested: r.suggestion !== undefined,
-      untrusted: r.suggestion?.untrusted === true,
+      suggested: effectiveSuggestion !== undefined,
+      untrusted: effectiveSuggestion?.untrusted === true,
       hidden: src.hidden,
       // The card shows what the editor worked from (independent review 2026-12-19).
       owner: r.owner,
-      ...(r.suggestion ? { suggestion: r.suggestion.text } : {}),
+      ...(effectiveSuggestion ? { suggestion: effectiveSuggestion.text } : {}),
       ...(blocked.length > 0 ? { observations: blocked, home: homes.home } : {}),
+      ...(allBlocked.length > 0 ? { allObservations: allBlocked, home: homes.home } : {}),
     };
     const profile = this.profile;
     let lastProblem: string | undefined;
@@ -203,7 +244,7 @@ export class PackEditor {
         profile,
         inputs: {
           owner: r.owner,
-          ...(r.suggestion ? { suggestion: r.suggestion } : {}),
+          ...(effectiveSuggestion ? { suggestion: effectiveSuggestion } : {}),
           ...(observations !== undefined ? { observations } : {}),
           target: targetText(r.pack, src.version, src.files, src.likes),
           docs: [{ title: "The tool format", text: toolFormatText({ editor: true }) }],
