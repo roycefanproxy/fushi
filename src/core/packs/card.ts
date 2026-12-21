@@ -276,7 +276,10 @@ export function editScript(a: readonly string[], b: readonly string[]): Op[] {
   const m = bm.length;
   let i = 0;
   let j = 0;
-  const search = n * m > EDIT_TABLE_MAX ? shortestEdit(am, bm, EDIT_SEARCH_MAX) : undefined;
+  const found = n * m > EDIT_TABLE_MAX ? shortestEdit(am, bm, EDIT_SEARCH_MAX) : undefined;
+  // A card must never show a changed line as kept: the script is used only when it walks both middles
+  // exactly and every line it keeps is the same in both; otherwise the middle is shown whole below.
+  const search = found !== undefined && keepsOnlyEqual(found, am, bm) ? found : undefined;
   if (search)
     for (const op of search) {
       if (op === "-") out.push({ op, text: am[i] as string, at: pre + ++i });
@@ -313,6 +316,30 @@ export function editScript(a: readonly string[], b: readonly string[]): Op[] {
   for (; j < m; j++) out.push({ op: "+", text: bm[j] as string, at: pre + j + 1 });
   for (let k = suf; k > 0; k--) out.push({ op: " ", text: a[a.length - k] as string, at: b.length - k + 1 });
   return out;
+}
+
+/** Whether `ops` walks all of `a` and `b`, in order, and keeps only lines that are the same in both. */
+export function keepsOnlyEqual(
+  ops: ReadonlyArray<Op["op"]>,
+  a: readonly string[],
+  b: readonly string[],
+): boolean {
+  let i = 0;
+  let j = 0;
+  for (const op of ops) {
+    if (op === " ") {
+      if (i >= a.length || j >= b.length || a[i] !== b[j]) return false;
+      i++;
+      j++;
+    } else if (op === "-") {
+      if (i >= a.length) return false;
+      i++;
+    } else {
+      if (j >= b.length) return false;
+      j++;
+    }
+  }
+  return i === a.length && j === b.length;
 }
 
 /**

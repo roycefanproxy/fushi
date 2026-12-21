@@ -14,7 +14,7 @@ import fc from "fast-check";
 import { parse } from "yaml";
 import type { OutboundMessage } from "../src/core/adapter/contract.ts";
 import { changeRecordFile, readChangeRecord, rollbackAtStart } from "../src/core/config/trial.ts";
-import { EDIT_TABLE_MAX, editScript, shortestEdit } from "../src/core/packs/card.ts";
+import { EDIT_TABLE_MAX, editScript, keepsOnlyEqual, shortestEdit } from "../src/core/packs/card.ts";
 import { bumpPatch, editPack, keepLayout, readPackOps } from "../src/core/packs/change.ts";
 import { EDITOR_GAVE_UP, PackEditor } from "../src/core/packs/editor.ts";
 import { asPackRequest, DETAIL_TO_OWNER, packRequestKey } from "../src/core/packs/install.ts";
@@ -418,6 +418,12 @@ describe("pack change: a large hand-formatted tools.yaml", () => {
     );
     // Past `most` changes, no script: the caller shows the middle whole.
     assert.equal(shortestEdit(["a"], ["b"], 1), undefined);
+    // The guard editScript applies before trusting a script: a kept line must be the same in both, and the
+    // script must walk both sides exactly.
+    assert.equal(keepsOnlyEqual([" "], ["a"], ["b"]), false);
+    assert.equal(keepsOnlyEqual(["-"], ["a"], ["a"]), false);
+    assert.equal(keepsOnlyEqual(["-", "+"], ["a"], ["b"]), true);
+    assert.equal(keepsOnlyEqual([" ", "+"], ["a"], ["a", "b"]), true);
     assert.deepEqual(shortestEdit(["a"], ["b"], 2), ["-", "+"]);
   });
 });
