@@ -10,9 +10,12 @@ import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, writeFil
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import fc from "fast-check";
+import { parse } from "yaml";
 import type { OutboundMessage } from "../src/core/adapter/contract.ts";
 import { changeRecordFile, readChangeRecord, rollbackAtStart } from "../src/core/config/trial.ts";
-import { bumpPatch, keepLayout } from "../src/core/packs/change.ts";
+import { EDIT_TABLE_MAX, editScript, keepsOnlyEqual, shortestEdit } from "../src/core/packs/card.ts";
+import { bumpPatch, editPack, keepLayout, readPackOps } from "../src/core/packs/change.ts";
 import { EDITOR_GAVE_UP, PackEditor } from "../src/core/packs/editor.ts";
 import { asPackRequest, DETAIL_TO_OWNER, packRequestKey } from "../src/core/packs/install.ts";
 import { packDirHash } from "../src/core/packs/load.ts";
@@ -264,6 +267,164 @@ describe("pack change: the card, the tap, the reload", () => {
     const r1 = "a: {x: 1}\nb: [1, 2, 3]\n# note\nc: 3\n";
     assert.equal(keepLayout(orig, r0, r1), "a: { x: 1 }\nb: [1, 2, 3]\n# note\nc: 3");
     assert.equal(keepLayout(orig, r0, r0), orig);
+  });
+});
+
+/**
+ * A large tools.yaml written by hand, about 2,600 lines: each tool under a long comment, its description
+ * folded over three lines (the YAML writer joins them onto one), a long command line in mixed quoting, a
+ * padded flow map with a comment after it. The writer's text of it differs from it in every tool, the first
+ * and the last included, so lining the two up takes more than the LCS table's cells. Each tool's time limit is
+ * its own: `timeoutMs: 11000` is acme_q100's.
+ */
+function bigTools(n = 200): string {
+  const lines = [
+    "# acme's query tools, written by hand: comments, folds and quoting as their authors left them.",
+    "tools:",
+  ];
+  for (let i = 0; i < n; i++) {
+    const id = String(i).padStart(3, "0");
+    lines.push(
+      `  # q${id}: one service's error rate and latency over a window, by region and method. A long note, past any line width, with \`code\`, "double" and 'single' quotes.`,
+      `  - name: acme_q${id}`,
+      "    description: Error rate and latency for one service over a window, by region and by",
+      "      method, with the top callers and the slowest downstream calls, folded by hand",
+      `      over three lines (query ${id}).`,
+      `    command: [metrics-cli, query, "--metric=q${id}", '--service={service}', --window=1h, --format=json, --limit=50]`,
+      "    args:",
+      "      service: { type: pattern, regex: '[a-z0-9-]+', maxLen: 60 }   # the service's name",
+      `    timeoutMs: ${10_000 + i * 10}`,
+      "    cap: { bytes: 65536, lines: 300 }",
+      "    dataClass: aggregate",
+      "    profiles: [owner]",
+      "",
+    );
+  }
+  return lines.join("\n");
+}
+
+/** acme with `bigTools` as its metrics skill's tools.yaml; every program fingerprinted. */
+function bigWorld(tools: string) {
+  return packRequestsWorld({
+    prefix: "fushi-pc-big-",
+    source: { ...acmeFiles(), [STATS]: tools },
+    options: { programPath: (p) => `/opt/example/bin/${p}` },
+  });
+}
+
+/** The card's diff of one file: its heading (`path` and counts) and the lines in its fence. */
+function cardDiff(detail: string, path: string): { head: string; lines: string[] } {
+  const at = detail.indexOf(`\`${path}\` (`);
+  assert.ok(at >= 0, detail.slice(0, 600));
+  const [head, fence, ...rest] = detail.slice(at).split("\n");
+  assert.equal(fence, "```");
+  return { head: head as string, lines: rest.slice(0, rest.indexOf("```")) };
+}
+
+/** The new tool `acme_new`, like acme_q100. */
+const ADD_NEW = {
+  op: "add_tool",
+  tool: "acme_new",
+  like: "acme_q100",
+  copy: [],
+  value: { description: "One service's saturation.", argv: ["saturation"] },
+};
+
+describe("pack change: a large hand-formatted tools.yaml", () => {
+  const tools = bigTools();
+  const lines = tools.split("\n");
+  // What the fix is for: a file this long, changed by the writer at both ends, is past the LCS table.
+  assert.ok(lines.length * (lines.length - 2 * 200) > EDIT_TABLE_MAX);
+
+  it("one value changed: the card's diff is that one line", async () => {
+    const w = bigWorld(tools);
+    const p = await w.requests.plan(
+      change([{ op: "set", tool: "acme_q100", path: ["timeoutMs"], value: 20000 }]),
+    );
+    assert.ok(p.ok, !p.ok ? p.reason : "");
+    const d = cardDiff(p.plan.shown.detail, STATS);
+    assert.equal(d.head, `\`${STATS}\` (+1 −1):`);
+    assert.deepEqual(d.lines, [
+      `@@ line ${lines.indexOf("    timeoutMs: 11000") + 1}`,
+      "-    timeoutMs: 11000",
+      "+    timeoutMs: 20000",
+    ]);
+  });
+
+  it("a tool added: the card's diff is the new tool's entry only, in one run after its like", async () => {
+    const w = bigWorld(tools);
+    const p = await w.requests.plan(change([ADD_NEW]));
+    assert.ok(p.ok, !p.ok ? p.reason : "");
+    const d = cardDiff(p.plan.shown.detail, STATS);
+    const [at, ...added] = d.lines;
+    assert.match(d.head, new RegExp(`^\`${STATS}\` \\(\\+${added.length} −0\\):$`));
+    assert.ok(
+      added.every((l) => l.startsWith("+")),
+      d.lines.join("\n"),
+    );
+    // After acme_q100's entry and the blank line after it: where acme_q101's comment was.
+    assert.equal(at, `@@ line ${lines.findIndex((l) => l.startsWith("  # q101:")) + 1}`);
+    const entry = parse(added.map((l) => l.slice(1)).join("\n")) as Array<Record<string, unknown>>;
+    assert.deepEqual(
+      entry.map((t) => t.name),
+      ["acme_new"],
+    );
+  });
+
+  it("every byte the change didn't reach is kept: comments, folds, quoting, long lines", () => {
+    const edited = (ops: unknown[]): string => {
+      const read = readPackOps(ops);
+      assert.ok(Array.isArray(read), JSON.stringify(read));
+      const files = new Map(
+        Object.entries({ ...acmeFiles(), [STATS]: tools }).map(([k, v]) => [k, Buffer.from(v)]),
+      );
+      const e = editPack(files, read);
+      assert.ok(e.ok, !e.ok ? e.reason : "");
+      return (e.files.get(STATS) as Buffer).toString("utf8");
+    };
+    assert.equal(
+      edited([{ op: "set", tool: "acme_q100", path: ["timeoutMs"], value: 20000 }]),
+      tools.replace("    timeoutMs: 11000\n", "    timeoutMs: 20000\n"),
+    );
+    // The added tool's lines are one run; without them, the file is the source byte for byte.
+    const after = edited([ADD_NEW]).split("\n");
+    const k = after.findIndex((l, i) => l !== lines[i]);
+    const n = after.length - lines.length;
+    assert.ok(after.slice(k, k + n).includes("  - name: acme_new"));
+    assert.equal([...after.slice(0, k), ...after.slice(k + n)].join("\n"), tools);
+  });
+
+  it("past the LCS table, Myers' script keeps as many lines as the table's, and turns one text into the other", () => {
+    const line = fc.constantFrom("a", "b", "c", "d", "");
+    fc.assert(
+      fc.property(fc.array(line, { maxLength: 40 }), fc.array(line, { maxLength: 40 }), (a, b) => {
+        const kept = (ops: ReadonlyArray<{ op: string }>) => ops.filter((o) => o.op === " ").length;
+        const ops = shortestEdit(a, b, a.length + b.length);
+        assert.ok(ops);
+        assert.equal(kept(ops.map((op) => ({ op }))), kept(editScript(a, b)));
+        // Applied to `a`, it makes `b`; each run of changes removes before it adds.
+        const out: string[] = [];
+        let i = 0;
+        let j = 0;
+        for (const [x, op] of ops.entries()) {
+          if (op === " ") assert.equal(a[i++], b[j]);
+          if (op === "-") i++;
+          else out.push(b[j++] as string);
+          if (op === "-") assert.notEqual(ops[x - 1], "+");
+        }
+        assert.equal(i, a.length);
+        assert.deepEqual(out, b);
+      }),
+    );
+    // Past `most` changes, no script: the caller shows the middle whole.
+    assert.equal(shortestEdit(["a"], ["b"], 1), undefined);
+    // The guard editScript applies before trusting a script: a kept line must be the same in both, and the
+    // script must walk both sides exactly.
+    assert.equal(keepsOnlyEqual([" "], ["a"], ["b"]), false);
+    assert.equal(keepsOnlyEqual(["-"], ["a"], ["a"]), false);
+    assert.equal(keepsOnlyEqual(["-", "+"], ["a"], ["b"]), true);
+    assert.equal(keepsOnlyEqual([" ", "+"], ["a"], ["a", "b"]), true);
+    assert.deepEqual(shortestEdit(["a"], ["b"], 2), ["-", "+"]);
   });
 });
 

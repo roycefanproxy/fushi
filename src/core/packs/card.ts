@@ -246,10 +246,21 @@ export function argLoosening(a: unknown, b: unknown): string[] {
   return out;
 }
 
+/** The most cells (the two middles' line counts multiplied) `editScript`'s LCS table takes. */
+export const EDIT_TABLE_MAX = 4_000_000;
+
 /**
- * The edit script from `a` to `b`: common lines kept, the rest removed or added (an LCS over the lines
- * between the common head and tail; past 4M cells, the middle is all removed, then all added). `at` is the
- * 1-based line in `b` (in `a`, for a removed line).
+ * The most removed and added lines, together, `editScript` looks for past the table's size (`shortestEdit`):
+ * its trace grows with the square of the number it finds, to about 32 MB at this one.
+ */
+export const EDIT_SEARCH_MAX = 4_000;
+
+/**
+ * The edit script from `a` to `b`: common lines kept, the rest removed or added. Between the common head and
+ * tail, an LCS table's; past `EDIT_TABLE_MAX` cells (a file of a few thousand lines changed at both ends,
+ * such as a YAML file the writer re-folds), Myers' shortest edit script, which keeps as many lines; past
+ * `EDIT_SEARCH_MAX` changed lines too, the middle is all removed, then all added. `at` is the 1-based line in
+ * `b` (in `a`, for a removed line).
  */
 export function editScript(a: readonly string[], b: readonly string[]): Op[] {
   let pre = 0;
@@ -265,7 +276,20 @@ export function editScript(a: readonly string[], b: readonly string[]): Op[] {
   const m = bm.length;
   let i = 0;
   let j = 0;
-  if (n * m <= 4_000_000) {
+  const found = n * m > EDIT_TABLE_MAX ? shortestEdit(am, bm, EDIT_SEARCH_MAX) : undefined;
+  // A card must never show a changed line as kept: the script is used only when it walks both middles
+  // exactly and every line it keeps is the same in both; otherwise the middle is shown whole below.
+  const search = found !== undefined && keepsOnlyEqual(found, am, bm) ? found : undefined;
+  if (search)
+    for (const op of search) {
+      if (op === "-") out.push({ op, text: am[i] as string, at: pre + ++i });
+      else {
+        // A kept line is the same in both.
+        out.push({ op, text: bm[j] as string, at: pre + ++j });
+        if (op === " ") i++;
+      }
+    }
+  else if (n * m <= EDIT_TABLE_MAX) {
     const w = m + 1;
     const dp = new Uint32Array((n + 1) * w);
     for (let x = n - 1; x >= 0; x--)
@@ -292,6 +316,113 @@ export function editScript(a: readonly string[], b: readonly string[]): Op[] {
   for (; j < m; j++) out.push({ op: "+", text: bm[j] as string, at: pre + j + 1 });
   for (let k = suf; k > 0; k--) out.push({ op: " ", text: a[a.length - k] as string, at: b.length - k + 1 });
   return out;
+}
+
+/** Whether `ops` walks all of `a` and `b`, in order, and keeps only lines that are the same in both. */
+export function keepsOnlyEqual(
+  ops: ReadonlyArray<Op["op"]>,
+  a: readonly string[],
+  b: readonly string[],
+): boolean {
+  let i = 0;
+  let j = 0;
+  for (const op of ops) {
+    if (op === " ") {
+      if (i >= a.length || j >= b.length || a[i] !== b[j]) return false;
+      i++;
+      j++;
+    } else if (op === "-") {
+      if (i >= a.length) return false;
+      i++;
+    } else {
+      if (j >= b.length) return false;
+      j++;
+    }
+  }
+  return i === a.length && j === b.length;
+}
+
+/**
+ * Myers' shortest edit script from `a` to `b` (Myers 1986, "An O(ND) difference algorithm"): each line's op
+ * in order, as many lines kept as an LCS keeps, each run of changes its removed lines first. Undefined past
+ * `most` removed and added lines: the search takes time and memory with their number, not the files' sizes.
+ */
+export function shortestEdit(
+  a: readonly string[],
+  b: readonly string[],
+  most: number,
+): Array<Op["op"]> | undefined {
+  const n = a.length;
+  const m = b.length;
+  // Every script removes or adds at least the difference in length.
+  if (Math.abs(n - m) > most) return undefined;
+  // Round d's furthest x on each diagonal k = x − y (k = −d, −d+2, …, d, at index (k + d) / 2); −1: none.
+  const trace: Int32Array[] = [];
+  let found = -1;
+  for (let d = 0; d <= Math.min(most, n + m) && found < 0; d++) {
+    const v = new Int32Array(d + 1).fill(-1);
+    for (let k = -d; k <= d; k += 2) {
+      let x = d === 0 ? 0 : (stepOf(trace[d - 1] as Int32Array, d, k, n, m)?.x ?? -1);
+      if (x < 0) continue;
+      let y = x - k;
+      while (x < n && y < m && a[x] === b[y]) {
+        x++;
+        y++;
+      }
+      v[(k + d) >> 1] = x;
+      if (x === n && y === m) found = d;
+    }
+    trace.push(v);
+  }
+  if (found < 0) return undefined;
+  // Back from the end: each round's change, after the lines its diagonal keeps.
+  const back: Array<Op["op"]> = [];
+  let x = n;
+  let y = m;
+  for (let d = found; d > 0; d--) {
+    const k = x - y;
+    const s = stepOf(trace[d - 1] as Int32Array, d, k, n, m) as { from: number; x: number };
+    for (; x > s.x; x--, y--) back.push(" ");
+    back.push(s.from === k - 1 ? "-" : "+");
+    x = (trace[d - 1] as Int32Array)[(s.from + d - 1) >> 1] as number;
+    y = x - s.from;
+  }
+  for (; x > 0; x--) back.push(" ");
+  const ops = back.reverse();
+  // Each run of changes: its removed lines, then its added ones.
+  for (let s = 0; s < ops.length; ) {
+    if (ops[s] === " ") {
+      s++;
+      continue;
+    }
+    let e = s;
+    while (e < ops.length && ops[e] !== " ") e++;
+    const minus = ops.slice(s, e).filter((o) => o === "-").length;
+    ops.fill("-", s, s + minus).fill("+", s + minus, e);
+    s = e;
+  }
+  return ops;
+}
+
+/**
+ * Where round d of `shortestEdit` starts on diagonal k, from round d−1's furthest points `prev`: down from
+ * diagonal k+1 (a line added) or right from k−1 (a line removed), whichever reaches further inside the
+ * `n` by `m` grid; undefined when neither does. `x` is the start's x, before the lines it keeps.
+ */
+function stepOf(
+  prev: Int32Array,
+  d: number,
+  k: number,
+  n: number,
+  m: number,
+): { from: number; x: number } | undefined {
+  const at = (kk: number) => (kk >= 1 - d && kk <= d - 1 ? (prev[(kk + d - 1) >> 1] as number) : -1);
+  const down = at(k + 1);
+  const right = at(k - 1);
+  const dx = down >= 0 && down - k <= m ? down : -1;
+  const rx = right >= 0 && right + 1 <= n ? right + 1 : -1;
+  if (dx < 0 && rx < 0) return undefined;
+  return rx > dx ? { from: k - 1, x: rx } : { from: k + 1, x: dx };
 }
 
 /**
