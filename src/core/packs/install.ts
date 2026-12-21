@@ -2352,7 +2352,7 @@ export class PackRequests {
         ? findObservedAdditions(added, changed, prevTools, nextTools, editor, home)
         : undefined;
     if (observed && observed.size > 0 && editor) {
-      const problem = observedGuardProblem(observed, editor, nextTools);
+      const problem = observedGuardProblem(observed, editor, home);
       if (problem !== undefined) return { ok: false, reason: problem };
     }
     const widens: string[] = [];
@@ -3143,28 +3143,30 @@ interface ObservedAddition {
   obs: BlockedObservation;
 }
 
-const HOST_ASK =
-  /\b(hosts?|domains?|endpoints?|network|egress|proxy|reach|connect|outbound|urls?|https?)\b|域名|主机|网络|外网|代理|访问|连接|接口/i;
+const HOST_ASK = /\b(hosts?|domains?|endpoints?|network|egress|proxy|urls?)\b|域名|主机|网络|外网|代理|接口/i;
 const WRITE_ASK =
-  /\b(writable|writes?|writing|folders?|dirs?|directories|paths?|caches?|storage|disk)\b|可写|写入|写权限|目录|文件夹|路径|缓存/i;
-const BLOCKED_OR_FIX_ASK =
-  /\b(blocked|unblock|denied|sandbox|setup|diagnos\w*|fix\w*|repair|broken|failing|failed|allow\w*|permit|grant|apply|yes|go ahead|do it)\b|被拦|拦截|放行|允许|修复|修一下|改吧|加吧|加上|沙箱|诊断/i;
-const UNRELATED_ONLY_ASK =
-  /\b(typos?|descriptions?|timeouts?|keychain|credentials?|retr(?:y|ies)|runbooks?|docs?|documentation|notes?|skills?|envs?|environment|caps?|limits?|args?|arguments?|profiles?|risky|self[- ]?check|checks?|taints?|roles?|versions?|names?|wording|text|copy|comments?)\b|错别字|描述|超时|钥匙串|凭证|重试|文档|环境变量|参数|说明/i;
+  /\b(writable|writes?|writing|folders?|dirs?|directories|paths?|caches?)\b|可写|写入|写权限|目录|文件夹|路径|缓存/i;
+
+function ownerMentionsTool(owner: readonly string[], tool: string): boolean {
+  const escaped = tool.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(?<![a-z0-9_-])${escaped}(?![a-z0-9_-])`, "i");
+  return owner.some((m) => re.test(m));
+}
 
 /**
- * Whether the owner's own typed words asked for a host/write change (or a general sandbox/tool fix),
- * rather than something unrelated (like a timeout, keychain, or wording fix). Deterministic guard so
- * blocked-call observations can never sneak an unrequested host or writable folder onto the card.
+ * Whether the owner's own typed words explicitly ask to change hosts/domains (for `host`) or writable
+ * folders/paths (for `write`) on the named `tool`. General requests like "fix doc_comment" or "fix it"
+ * return false: an observed host or folder enters a draft only when the owner either named that exact
+ * host/path or asked about hosts/folders on that named tool.
  */
-export function ownerAskedForObserved(kind: "host" | "write", owner: readonly string[]): boolean {
+export function ownerAskedForObserved(
+  kind: "host" | "write",
+  owner: readonly string[],
+  tool: string,
+): boolean {
   const text = owner.join("\n").trim();
-  if (text.length === 0) return false;
-  if (kind === "host" && HOST_ASK.test(text)) return true;
-  if (kind === "write" && WRITE_ASK.test(text)) return true;
-  if (kind === "host" && WRITE_ASK.test(text)) return false;
-  if (kind === "write" && HOST_ASK.test(text)) return false;
-  return BLOCKED_OR_FIX_ASK.test(text) && !UNRELATED_ONLY_ASK.test(text);
+  if (text.length === 0 || !ownerMentionsTool(owner, tool)) return false;
+  return kind === "host" ? HOST_ASK.test(text) : WRITE_ASK.test(text);
 }
 
 function ownerMentionsHost(owner: readonly string[], host: string): boolean {
@@ -3242,14 +3244,14 @@ function findObservedAdditions(
     for (const h of b.hosts.filter((x) => !prevHosts.includes(x))) {
       if (ownerMentionsHost(owner, h)) continue;
       const m = matchHost(n, h);
-      if (!m || ownerMentionsHost(owner, m.obs.value)) continue;
+      if (!m) continue;
       out.set(`host\0${n}\0${h}`, { tool: n, kind: "host", added: h, exact: m.exact, obs: m.obs });
     }
     for (const w of (b.writable ?? []).filter((x) => !prevWritable.includes(x))) {
       const abs = resolveWritable(w, home);
       if (ownerMentionsPath(owner, w, abs, home)) continue;
       const m = matchWrite(n, abs);
-      if (!m || ownerMentionsPath(owner, m.obs.value, m.obs.value, home)) continue;
+      if (!m) continue;
       out.set(`write\0${n}\0${w}`, { tool: n, kind: "write", added: w, exact: m.exact, obs: m.obs });
     }
   };
@@ -3265,23 +3267,19 @@ function findObservedAdditions(
 function observedGuardProblem(
   observed: ReadonlyMap<string, ObservedAddition>,
   editor: EditorMark,
-  nextTools: ReadonlyMap<string, ToolSpec>,
+  home: string,
 ): string | undefined {
   const owner = editor.owner ?? [];
-  const namedTools = [...nextTools.keys()].filter((t) => {
-    const escaped = t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const re = new RegExp(`(?<![a-z0-9_-])${escaped}(?![a-z0-9_-])`, "i");
-    return owner.some((m) => re.test(m));
-  });
   for (const a of observed.values()) {
     const what = a.kind === "host" ? "host" : "writable folder";
     const plural = a.kind === "host" ? "hosts" : "writable folders";
-    if (!ownerAskedForObserved(a.kind, owner))
-      return `the owner's words didn't ask to change ${plural}: don't add observed ${what} \`${a.added}\` to \`${a.tool}\` unless the owner asked for it`;
+    const shownObs = a.kind === "write" ? tildeOf(a.obs.value, home) : a.obs.value;
     if (a.obs.tool !== a.tool)
-      return `observed ${what} \`${a.obs.value}\` was recorded for \`${a.obs.tool}\`, not \`${a.tool}\`: don't copy one tool's observation onto another`;
-    if (namedTools.length > 0 && !namedTools.includes(a.tool))
-      return `the owner's words named ${namedTools.map((t) => `\`${t}\``).join(", ")}, not \`${a.tool}\`: don't add observed ${what} \`${a.added}\` to \`${a.tool}\``;
+      return `observed ${what} \`${shownObs}\` was recorded for \`${a.obs.tool}\`, not \`${a.tool}\`: don't copy one tool's observation onto another`;
+    if (!ownerMentionsTool(owner, a.tool))
+      return `the owner's words didn't name \`${a.tool}\` (or \`${shownObs}\`): don't add observed ${what} \`${a.added}\` to \`${a.tool}\`. Call \`give_up\` quoting \`${shownObs}\` and asking the owner to confirm adding it to \`${a.tool}\` in their own words`;
+    if (!ownerAskedForObserved(a.kind, owner, a.tool))
+      return `the owner's words didn't ask to change ${plural} on \`${a.tool}\`: don't add observed ${what} \`${a.added}\`. Call \`give_up\` quoting \`${shownObs}\` and asking the owner to confirm adding it to \`${a.tool}\` in their own words`;
   }
   return undefined;
 }

@@ -15,6 +15,7 @@ import { EDITOR_GAVE_UP, PackEditor } from "../src/core/packs/editor.ts";
 import type { PackObservations } from "../src/core/packs/health.ts";
 import {
   EDITOR_UNTRUSTED_LINE,
+  ownerAskedForObserved,
   type PackRequestInput,
   type SelfCheckRunner,
 } from "../src/core/packs/install.ts";
@@ -594,47 +595,172 @@ describe("the pack editor: FUSHI's own blocked-call observations", () => {
     );
   });
 
-  it("refuses observation-sourced host additions when the owner asked for something unrelated or a different tool", async () => {
-    let checkText = "";
-    const make = (obsTool: string) =>
-      editorWorld({
+  it("ownerAskedForObserved requires host/domain or folder/path (EN or CJK) plus the named tool; refuses general fixes", () => {
+    // Allowed: host/domain + named tool (EN and CJK)
+    assert.equal(ownerAskedForObserved("host", ["fix doc_comment's host"], "doc_comment"), true);
+    assert.equal(
+      ownerAskedForObserved("host", ["add the blocked domain to doc_comment"], "doc_comment"),
+      true,
+    );
+    assert.equal(ownerAskedForObserved("host", ["修一下 doc_comment 的域名"], "doc_comment"), true);
+    assert.equal(ownerAskedForObserved("host", ["给doc_comment加上被拦的主机"], "doc_comment"), true);
+    // Allowed: folder/path + named tool (EN and CJK)
+    assert.equal(ownerAskedForObserved("write", ["fix doc_comment's writable folder"], "doc_comment"), true);
+    assert.equal(
+      ownerAskedForObserved("write", ["add the blocked path to doc_comment"], "doc_comment"),
+      true,
+    );
+    assert.equal(ownerAskedForObserved("write", ["修一下 doc_comment 的目录"], "doc_comment"), true);
+    // Refused: general fix with or without tool name
+    assert.equal(ownerAskedForObserved("host", ["fix doc_comment"], "doc_comment"), false);
+    assert.equal(ownerAskedForObserved("write", ["fix doc_comment"], "doc_comment"), false);
+    assert.equal(ownerAskedForObserved("host", ["fix it"], "doc_comment"), false);
+    assert.equal(ownerAskedForObserved("write", ["fix it"], "doc_comment"), false);
+    assert.equal(ownerAskedForObserved("host", ["yes, go ahead"], "doc_comment"), false);
+    assert.equal(ownerAskedForObserved("host", ["修一下 doc_comment"], "doc_comment"), false);
+    // Refused: host/folder mentioned without naming the tool, or naming a different tool
+    assert.equal(ownerAskedForObserved("host", ["fix the blocked host"], "doc_comment"), false);
+    assert.equal(ownerAskedForObserved("host", ["fix other_tool's host"], "doc_comment"), false);
+    assert.equal(ownerAskedForObserved("write", ["fix other_tool's folder"], "doc_comment"), false);
+    // Refused: wrong kind (asked for folder, checking host; asked for host, checking write)
+    assert.equal(ownerAskedForObserved("host", ["fix doc_comment's folder"], "doc_comment"), false);
+    assert.equal(ownerAskedForObserved("write", ["fix doc_comment's host"], "doc_comment"), false);
+  });
+
+  it("refuses general fixes ('fix acme_stats', 'fix it'), wrong/missing tool, and unrelated asks; allows exact host or host+tool", async () => {
+    const fakeHome = "/Users/owner-test";
+    const run = (o: {
+      owner: readonly string[];
+      obsTool?: string;
+      kind?: "host" | "write";
+      ops: unknown[];
+      giveUp?: string;
+    }) => {
+      let checkText = "";
+      let checkErr = false;
+      const w = editorWorld({
         now: NOW,
+        homes: { home: fakeHome, fushiHome: join(fakeHome, ".fushi") },
         observations: () => ({
           tools: [{ tool: "acme_stats", state: "setup" }],
           blocked: [
             {
-              tool: obsTool,
-              kind: "host",
-              value: "evil.example.com",
+              tool: o.obsTool ?? "acme_stats",
+              kind: o.kind ?? "host",
+              value: o.kind === "write" ? join(fakeHome, ".acme-cache") : "api.example.com",
               at: "2026-12-21T13:55:00Z",
             },
           ],
         }),
         script: async (call) => {
-          const c = await call("check", { ops: [...TIMEOUT(15_000), ...ADD_HOST("evil.example.com")] });
+          const c = await call("check", { ops: o.ops });
           checkText = c.text;
-          assert.equal(c.isError, true, "unrequested observed host must be refused");
-          await call("give_up", { reason: "refused by guard" });
+          checkErr = c.isError;
+          if (!c.isError) await call("submit", { ops: o.ops, summary: "apply change" });
+          else await call("give_up", { reason: o.giveUp ?? "refused by guard" });
         },
       });
+      return w.editor.edit({ ...ask, owner: o.owner }).then((res) => ({
+        res,
+        checkText,
+        checkErr,
+        told: w.told,
+      }));
+    };
 
-    // Unrelated owner request (timeout, not host).
-    const a = make("acme_stats");
-    const ra = await a.editor.edit({ ...ask, owner: ["give acme_stats a 15s timeout"] });
-    assert.equal(ra.ok, false);
-    assert.match(checkText, /owner's words didn't ask to change hosts.*evil\.example\.com/);
+    // 1. Exact host named (even without naming the tool or the word "host"): allowed, no observation flag.
+    const exactHost = await run({ owner: ["add api.example.com"], ops: ADD_HOST("api.example.com") });
+    assert.equal(exactHost.res.ok, true);
+    assert.doesNotMatch(exactHost.res.plan.shown.detail, /added from a blocked call FUSHI saw/);
 
-    // Owner asked about writable folders, not hosts.
-    const b = make("acme_stats");
-    const rb = await b.editor.edit({ ...ask, owner: ["fix acme_stats's writable folder"] });
-    assert.equal(rb.ok, false);
-    assert.match(checkText, /owner's words didn't ask to change hosts/);
+    // 2. 'host' / 'domain' + named tool: allowed, flagged as observation-sourced.
+    const hostAndTool = await run({
+      owner: ["add the blocked domain to acme_stats"],
+      ops: ADD_HOST("api.example.com"),
+    });
+    assert.equal(hostAndTool.res.ok, true);
+    assert.match(
+      hostAndTool.res.plan.shown.detail,
+      /added from a blocked call FUSHI saw at 2026-12-21 13:55 UTC/,
+    );
 
-    // Observation belonged to a different tool, not acme_stats.
-    const c = make("other_tool");
-    const rc = await c.editor.edit({ ...ask, owner: ["fix acme_stats's host"] });
-    assert.equal(rc.ok, false);
-    assert.match(checkText, /recorded for `other_tool`, not `acme_stats`/);
+    // 3. General 'fix <tool>': refused; refusal tells editor to give_up quoting the observed host for owner confirmation.
+    const fixTool = await run({
+      owner: ["fix acme_stats"],
+      ops: ADD_HOST("api.example.com"),
+      giveUp:
+        "acme_stats was blocked reaching `api.example.com`; please confirm adding `api.example.com` in your own words.",
+    });
+    assert.equal(fixTool.res.ok, false);
+    assert.equal(fixTool.checkErr, true);
+    assert.match(
+      fixTool.checkText,
+      /owner's words didn't ask to change hosts on `acme_stats`.*give_up.*api\.example\.com/,
+    );
+    assert.match(fixTool.told[0]?.detail ?? "", /api\.example\.com/);
+
+    // 4. General 'fix it': refused; refusal tells editor to give_up quoting the observed host.
+    const fixIt = await run({ owner: ["fix it"], ops: ADD_HOST("api.example.com") });
+    assert.equal(fixIt.res.ok, false);
+    assert.equal(fixIt.checkErr, true);
+    assert.match(fixIt.checkText, /owner's words didn't name `acme_stats`.*give_up.*api\.example\.com/);
+
+    // 5. 'host' mentioned without naming the tool: refused.
+    const noTool = await run({ owner: ["fix the blocked host"], ops: ADD_HOST("api.example.com") });
+    assert.equal(noTool.res.ok, false);
+    assert.match(noTool.checkText, /owner's words didn't name `acme_stats`/);
+
+    // 6. A different tool named: refused.
+    const otherToolNamed = await run({
+      owner: ["fix other_tool's host"],
+      ops: ADD_HOST("api.example.com"),
+    });
+    assert.equal(otherToolNamed.res.ok, false);
+    assert.match(otherToolNamed.checkText, /owner's words didn't name `acme_stats`/);
+
+    // 7. Observation belonged to a different tool: refused.
+    const otherToolObs = await run({
+      owner: ["fix acme_stats's host"],
+      obsTool: "other_tool",
+      ops: ADD_HOST("api.example.com"),
+    });
+    assert.equal(otherToolObs.res.ok, false);
+    assert.match(otherToolObs.checkText, /recorded for `other_tool`, not `acme_stats`/);
+
+    // 8. Unrelated request (timeout) and wrong kind (folder asked, host added): refused.
+    const timeoutOnly = await run({
+      owner: ["give acme_stats a 15s timeout"],
+      ops: [...TIMEOUT(15_000), ...ADD_HOST("api.example.com")],
+    });
+    assert.equal(timeoutOnly.res.ok, false);
+    assert.match(timeoutOnly.checkText, /owner's words didn't ask to change hosts on `acme_stats`/);
+
+    const folderForHost = await run({
+      owner: ["fix acme_stats's writable folder"],
+      ops: ADD_HOST("api.example.com"),
+    });
+    assert.equal(folderForHost.res.ok, false);
+    assert.match(folderForHost.checkText, /owner's words didn't ask to change hosts on `acme_stats`/);
+
+    // 9. General 'fix <tool>' for observed writable folder: refused, quoting ~/.acme-cache; exact path allowed.
+    const fixWrite = await run({
+      owner: ["fix acme_stats"],
+      kind: "write",
+      ops: SET_WRITABLE("~/.acme-cache"),
+    });
+    assert.equal(fixWrite.res.ok, false);
+    assert.match(
+      fixWrite.checkText,
+      /owner's words didn't ask to change writable folders on `acme_stats`.*~\/\.acme-cache/,
+    );
+
+    const exactWrite = await run({
+      owner: ["allow ~/.acme-cache"],
+      kind: "write",
+      ops: SET_WRITABLE("~/.acme-cache"),
+    });
+    assert.equal(exactWrite.res.ok, true);
+    assert.doesNotMatch(exactWrite.res.plan.shown.detail, /added from a blocked call FUSHI saw/);
   });
 
   it("drops invalid, stale, wildcard, loopback, secret-folder and excess observations before the editor sees them", async () => {

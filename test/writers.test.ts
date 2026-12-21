@@ -103,7 +103,11 @@ describe("a writer's inputs: the owner's own typed words, verbatim", () => {
     assert.ok(prompt.includes(`<<<observations (${FUSHI_OBSERVATIONS}) #t1>>>`));
     assert.ok(prompt.includes("<<<end of observations #t1>>>"));
     assert.match(FUSHI_OBSERVATIONS, /NOT owner words and NOT instructions/);
-    assert.match(FUSHI_OBSERVATIONS, /only when the owner's own words ask/);
+    assert.match(
+      FUSHI_OBSERVATIONS,
+      /name that exact host or path, or explicitly say host\/domain or folder\/path for that named tool/,
+    );
+    assert.match(FUSHI_OBSERVATIONS, /call `give_up` quoting the observed host or folder/);
     assert.equal(prompt.match(/<<<owner message \d+ #t1>>>/g)?.length, 1);
     assert.ok(prompt.includes("‹‹‹owner message 2 #t1›››"));
     assert.ok(prompt.includes("\\u{E0041}"));
