@@ -665,16 +665,17 @@ describe("the passthrough write scope", () => {
     const okCli = await run("~/Library/Preferences/acme-nodejs");
     assert.notEqual(okCli.outcome, "refused", okCli.reason ?? "");
 
-    // V2: non-ASCII Unicode-folding aliases (`.ſsh`, `launchagentſ`) are refused at BOTH schema parse and runtime.
-    for (const bad of ["~/.ſsh", "~/Library/launchagentſ", "~/Library/Preferenceſ"]) {
+    // V2/W2: non-ASCII writable folders (both Unicode-folding aliases like `.ſsh`/`launchagentſ` and ordinary
+    // non-ASCII folders like `~/缓存`) are refused at BOTH schema parse and runtime with actionable guidance.
+    for (const bad of ["~/.ſsh", "~/Library/launchagentſ", "~/Library/Preferenceſ", "~/缓存"]) {
       assert.throws(
         () => ToolSpec.parse(tool({ writable: [bad] })),
-        /printable ASCII/,
+        /printable ASCII.*rename the folder or use an ASCII path/,
         `schema writable ${bad}`,
       );
       assert.throws(
         () => ToolSpec.parse(tool({ credentials: [bad] })),
-        /printable ASCII/,
+        /printable ASCII.*rename the path or use an ASCII path/,
         `schema credentials ${bad}`,
       );
       const rawSpec = { ...ToolSpec.parse(tool({ writable: ["~/.cache/ok"] })), writable: [bad] };
@@ -688,7 +689,11 @@ describe("the passthrough write scope", () => {
         }),
       );
       assert.equal(r.outcome, "refused", `runtime writable ${bad}`);
-      assert.match(r.reason ?? "", /non-ASCII|SSH|LaunchAgent|preferences/i, `runtime reason ${bad}`);
+      assert.match(
+        r.reason ?? "",
+        /non-ASCII.*rename the folder or use an ASCII path/i,
+        `runtime reason ${bad}`,
+      );
     }
   });
 });

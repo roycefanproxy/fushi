@@ -448,6 +448,7 @@ describe("write grants: an owner session writes its own places; elsewhere it ask
 
   it("W1: folds Unicode compatibility chars (NFKC: ligatures like .conﬁg, Makeﬁle, AGENTſ.md, ſetup.py) in foldPath and outsideRunWhy", () => {
     const home = "/Users/Owner";
+    const fushiHome = join(home, ".fushi");
     const work = join(home, "work");
     // Ligatures under home: `.conﬁg` (U+FB01) folds to `.config`.
     assert.match(
@@ -489,6 +490,15 @@ describe("write grants: an owner session writes its own places; elsewhere it ask
         `classify must report outside-run for ${file}`,
       );
     }
+
+    assert.match(
+      grantRefusal(join(home, "缓存"), home, fushiHome, true) ?? "",
+      /non-ASCII.*rename the folder or use an ASCII path/,
+    );
+    assert.match(
+      toolFolderRefusal(join(home, "缓存"), home, fushiHome, true) ?? "",
+      /non-ASCII.*rename the folder or use an ASCII path/,
+    );
 
     if (process.platform === "darwin") {
       const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "fushi-w1-apfs-")));

@@ -246,7 +246,7 @@ export function grantRefusal(
   if (!inside(f, h)) return "it is outside your home folder";
   if (sameFsPath(f, h, caseInsensitive)) return "it is your whole home folder";
   if (hasNonAsciiRelative(f, h))
-    return "it contains non-ASCII characters (filesystem Unicode folding could alias a protected folder)";
+    return "it contains non-ASCII characters (filesystem Unicode folding could alias a protected folder; rename the folder or use an ASCII path)";
   if (insideFs(f, fh, caseInsensitive) || insideFs(fh, f, caseInsensitive))
     return "it holds FUSHI's own files";
   const why = neverWritableWhy(f, h, true, caseInsensitive);
@@ -276,7 +276,7 @@ export function toolFolderRefusal(
   if (!inside(f, h)) return "it is outside your home folder";
   if (sameFsPath(f, h, caseInsensitive)) return "it is your whole home folder";
   if (hasNonAsciiRelative(f, h))
-    return "it contains non-ASCII characters (filesystem Unicode folding could alias a protected folder)";
+    return "it contains non-ASCII characters (filesystem Unicode folding could alias a protected folder; rename the folder or use an ASCII path)";
   if (insideFs(f, fh, caseInsensitive) || insideFs(fh, f, caseInsensitive))
     return "it holds FUSHI's own files";
   const prefs = join(h, PREFERENCES);
