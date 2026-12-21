@@ -484,7 +484,11 @@ describe("pack requests: the plan, before any card", () => {
     const huge = world({ installed: null, source: many(60, true) });
     const h = await huge.requests.plan(install);
     assert.ok(!h.ok);
-    assert.match(h.reason, /too long to show whole even as a summary .*split the pack into smaller ones/);
+    assert.match(
+      h.reason,
+      /too long to show whole even as a summary .*split the pack into smaller ones, or copy it into ~\/\.fushi\/packs\/ by hand/,
+    );
+    assert.doesNotMatch(h.reason, /install .* (from|at) the terminal/i);
   });
 });
 
@@ -760,7 +764,7 @@ describe("pack requests: what a version changes is never invisible", () => {
     assert.ok(!gs.ok);
     assert.equal(
       gs.reason,
-      `the changes to 1 skill file and 1 group-safe knowledge doc are too big for one card, and a skill's files and group-safe docs are shown whole: install it from the terminal or split the change. ${DETAIL_TO_OWNER}`,
+      `the changes to 1 skill file and 1 group-safe knowledge doc are too big for one card, and a skill's files and group-safe docs are shown whole: split the change, or copy the pack into ~/.fushi/packs/ by hand. ${DETAIL_TO_OWNER}`,
     );
     assert.match(
       gs.detail ?? "",
@@ -823,7 +827,11 @@ describe("pack requests: what a version changes is never invisible", () => {
       }),
     }).requests.plan(install);
     assert.ok(!bin.ok);
-    assert.match(bin.reason, /^a skill's file isn't text, so the card can't show it/);
+    assert.match(
+      bin.reason,
+      /^a skill's file isn't text, so the card can't show it.*replace it with text, or copy the pack into ~\/\.fushi\/packs\/ by hand/,
+    );
+    assert.doesNotMatch(bin.reason, /install .* (from|at) the terminal/i);
     assert.match(bin.detail ?? "", /skills\/metrics\/run\.bin isn't text, so the card can't show it/);
   });
 

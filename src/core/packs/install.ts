@@ -2462,7 +2462,7 @@ export class PackRequests {
     if (blob)
       return {
         ok: false,
-        reason: `${shownKind(blob.path)} isn't text, so the card can't show it, and a skill's files and group-safe docs are shown whole: install it from the terminal`,
+        reason: `${shownKind(blob.path)} isn't text, so the card can't show it, and a skill's files and group-safe docs are shown whole: replace it with text, or copy the pack into ~/.fushi/packs/ by hand`,
         detail: `${visibleName(blob.path)} isn't text, so the card can't show it`,
       };
     const rank = (r: FileRow) =>
@@ -2688,13 +2688,13 @@ export class PackRequests {
           .map((r) => `${visibleName(r.path)} (+${r.diff?.plus} −${r.diff?.minus} lines)`);
         return {
           ok: false,
-          reason: `the changes to ${counted} are too big for one card, and a skill's files and group-safe docs are shown whole: install it from the terminal or split the change`,
+          reason: `the changes to ${counted} are too big for one card, and a skill's files and group-safe docs are shown whole: split the change, or copy the pack into ~/.fushi/packs/ by hand`,
           detail: `the changes to ${listed.join(", ")}${big.length > listed.length ? `, and ${big.length - listed.length} more` : ""} are too big for one card`,
         };
       }
       return {
         ok: false,
-        reason: `the card would be too long to show whole even as a summary (${card.warnings} warnings, ${card.text.length} characters; at most ${PACK_WIDEN_MAX_LINES} and ${PACK_DETAIL_MAX_CHARS}): split the pack into smaller ones, or install it from the terminal`,
+        reason: `the card would be too long to show whole even as a summary (${card.warnings} warnings, ${card.text.length} characters; at most ${PACK_WIDEN_MAX_LINES} and ${PACK_DETAIL_MAX_CHARS}): split the pack into smaller ones, or copy it into ~/.fushi/packs/ by hand`,
       };
     }
     // The other text diffs, each whole, while the card still fits.
