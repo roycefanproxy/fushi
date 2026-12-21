@@ -178,7 +178,7 @@ export function outsideRunWhy(
   const joined = rel.join("/");
   if (/(^|\/)\.vscode\/tasks\.json$/.test(joined)) return "the editor's tasks";
   if (/(^|\/)\.github\/workflows(\/|$)/.test(joined)) return "CI workflows";
-  const base = basename(abs);
+  const base = foldPath(basename(abs), caseInsensitive);
   for (const [re, what] of OUTSIDE_RUN_FILES) {
     const m = caseInsensitive && !re.flags.includes("i") ? new RegExp(re.source, `${re.flags}i`) : re;
     if (m.test(base)) return what;

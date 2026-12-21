@@ -446,6 +446,57 @@ describe("write grants: an owner session writes its own places; elsewhere it ask
     }
   });
 
+  it("W1: folds Unicode compatibility chars (NFKC: ligatures like .conﬁg, Makeﬁle, AGENTſ.md, ſetup.py) in foldPath and outsideRunWhy", () => {
+    const home = "/Users/Owner";
+    const work = join(home, "work");
+    // Ligatures under home: `.conﬁg` (U+FB01) folds to `.config`.
+    assert.match(
+      neverWritableWhy(join(home, ".con\uFB01g/gh/hosts.yml"), home, true, true) ?? "",
+      /GitHub CLI/,
+    );
+    assert.match(
+      neverWritableWhy(join(home, ".con\uFB01g/fish/config.fish"), home, true, true) ?? "",
+      /fish/,
+    );
+    assert.match(
+      neverWritableWhy(join(home, ".con\uFB01g/git/config"), home, true, true) ?? "",
+      /git settings/,
+    );
+
+    // outsideRunWhy folds filenames too: AGENTſ.md, ſetup.py, Makeﬁle all trigger outside-run!
+    assert.match(outsideRunWhy(join(work, "AGENT\u017f.md"), work, true) ?? "", /Claude Code session/);
+    assert.match(outsideRunWhy(join(work, "\u017fetup.py"), work, true) ?? "", /Python build script/);
+    assert.match(outsideRunWhy(join(work, "Make\uFB01le"), work, true) ?? "", /Makefile/);
+    assert.match(outsideRunWhy(join(work, "sub/Make\uFB01le"), work, true) ?? "", /Makefile/);
+
+    // Classifier inside a granted folder flags AGENTſ.md, ſetup.py, and Makeﬁle as risky outside-run.
+    const ctx: RiskContext = {
+      platform: "darwin",
+      home,
+      fushiHome: join(home, ".fushi"),
+      scratch: join(home, ".fushi/scratch/s1"),
+      cwd: work,
+      grants: [work],
+      branchPrefix: "fushi/",
+      internalHosts: [],
+      sandboxFiles: false,
+    };
+    for (const file of ["AGENT\u017f.md", "\u017fetup.py", "Make\uFB01le"]) {
+      const r = classify({ tool: "Write", input: { file_path: join(work, file), content: "x" } }, ctx);
+      assert.equal(r.risky, true, `classify must flag ${file} as risky`);
+      assert.ok(
+        r.reasons.some((x) => x.startsWith("outside-run:")),
+        `classify must report outside-run for ${file}`,
+      );
+    }
+
+    if (process.platform === "darwin") {
+      const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "fushi-w1-apfs-")));
+      mkdirSync(join(dir, ".config"), { recursive: true });
+      assert.equal(realPathOf(join(dir, ".con\uFB01g")), join(dir, ".config"));
+    }
+  });
+
   it("V6: folds case only for deny/refusal checks; allow-lists stay case-exact so case-sensitive volumes never over-allow", () => {
     const home = "/Users/Owner";
     const fushiHome = join(home, ".fushi");

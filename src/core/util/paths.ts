@@ -17,17 +17,15 @@ export const CASE_INSENSITIVE_FS = process.platform === "darwin";
 const APFS_IGNORABLE = /[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
 
 /**
- * Case- and APFS-Unicode-fold a path for DENY / REFUSAL checks on macOS (fail-closed, V2, V6).
+ * Case- and Unicode-compatibility-fold a path (`NFKC` + lowercase, plus stripping APFS-ignorable format chars)
+ * for DENY / REFUSAL checks on macOS (fail-closed, V2, V6, W1). Covers `ſ`→`s`, `K`→`k`, ligatures like
+ * `ﬁ`→`fi` (`.conﬁg`→`.config`, `Makeﬁle`→`makefile`), and full-width letters.
  * NEVER use for allow-lists: folding an allow-list over-allows on case-sensitive volumes; use exact `inside`
  * paired with `realpathSync.native` instead.
  */
 export function foldPath(path: string, caseInsensitive = CASE_INSENSITIVE_FS): string {
   if (!caseInsensitive) return path;
-  return path
-    .replace(APFS_IGNORABLE, "")
-    .replace(/\u017f/g, "s")
-    .replace(/\u212a/g, "k")
-    .toLowerCase();
+  return path.replace(APFS_IGNORABLE, "").normalize("NFKC").toLowerCase();
 }
 
 /** `path` is `dir` or inside it (both as given: nothing is resolved). */

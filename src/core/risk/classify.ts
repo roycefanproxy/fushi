@@ -40,7 +40,7 @@ import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { isLoopbackHost, matchesAny } from "../network/hosts.ts";
 import { urlKey } from "../sessions/ruleoftwo.ts";
 import { outsideRunWhy } from "../sessions/writescope.ts";
-import { inside, insideFs, sameFsPath } from "../util/paths.ts";
+import { foldPath, inside, insideFs, sameFsPath } from "../util/paths.ts";
 import { parseShell, type SimpleCommand, type Word } from "./shell.ts";
 
 /** The URL is one the owner typed in this conversation (`RiskContext.typedUrls`). */
@@ -293,7 +293,7 @@ class Paths {
     const ci = this.#caseInsensitive();
     if (insideFs(p, fushiHome, ci) && !this.inWorkspace(p)) return true;
     if (sameFsPath(p, `${home}/.local/bin/fushi`, ci)) return true;
-    return insideFs(p, `${home}/Library/LaunchAgents`, ci) && /fushi/i.test(basename(p));
+    return insideFs(p, `${home}/Library/LaunchAgents`, ci) && /fushi/i.test(foldPath(basename(p), ci));
   }
 
   secretKind(p: string): string | undefined {
@@ -301,13 +301,13 @@ class Paths {
     const ci = this.#caseInsensitive();
     if (insideFs(p, `${fushiHome}/secrets`, ci)) return "FUSHI's secrets";
     if (insideFs(p, `${home}/.ssh`, ci)) {
-      const name = basename(p);
+      const rawName = basename(p);
       // Allow-exception for public keys: exact filename match (fail-closed, V6).
-      if (!sameFsPath(p, `${home}/.ssh`, ci) && (SSH_PUBLIC.has(name) || name.endsWith(".pub")))
+      if (!sameFsPath(p, `${home}/.ssh`, ci) && (SSH_PUBLIC.has(rawName) || rawName.endsWith(".pub")))
         return undefined;
       return "SSH keys";
     }
-    const name = basename(p);
+    const name = foldPath(basename(p), ci);
     if (/^krb5cc/.test(name)) return "a Kerberos ticket cache";
     if (name.endsWith(".keytab") || sameFsPath(p, "/etc/krb5.keytab", ci)) return "a Kerberos keytab";
     if (insideFs(p, `${home}/Library/Keychains`, ci) || insideFs(p, "/Library/Keychains", ci))
