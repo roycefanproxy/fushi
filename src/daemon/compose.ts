@@ -651,7 +651,7 @@ export function compose(o: ComposeOptions): Fushid {
       return last ? programCheck(last) : undefined;
     },
     // Tool health: each loaded tool's verdict, FUSHI's words (`fushi doctor` warns on a tool out of service).
-    toolHealth: () => s.packs.health.report().map((r) => ({ ...r })),
+    toolHealth: () => s.packs.health.report({ all: true }).map((r) => ({ ...r })),
     toolCapture: () => s.packs.health.captureReport(),
     hub,
     lifecycle,

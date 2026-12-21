@@ -169,7 +169,7 @@ import {
 } from "./commit.ts";
 import { fenceFor, HIDDEN, hidesArg, hideText, toolDefinition } from "./definition.ts";
 import { draftProblems, draftRefusal } from "./draft.ts";
-import { type BlockedObservation, formatObservedAt, type ToolHealth } from "./health.ts";
+import { type BlockedObservation, formatObservedAt, type SessionViewer, type ToolHealth } from "./health.ts";
 import {
   BUNDLED_PACKS,
   filesHash,
@@ -849,7 +849,7 @@ export class PackRequests {
    * `show` (see the header): the installed packs, the registered sources and what each holds now, and the
    * exact change that registers a missing source. Reads only.
    */
-  show(): { ok: boolean; text: string } {
+  show(viewer?: SessionViewer): { ok: boolean; text: string } {
     const c = this.#o.config();
     const live = this.#o.live();
     const home = this.#o.homeDir;
@@ -972,7 +972,7 @@ export class PackRequests {
       "",
       "fushid checks a source itself when a `config_request` proposes it: the folder must be one only the owner writes, be there, and hold a pack.yaml at its top naming the pack. A refusal says what's wrong (and names a subfolder that holds the pack, if one does), and the owner's card shows the version it holds. So never look into a pack's folder or its repo yourself (Bash, git, file reads): what that reads can count as outside content, and a conversation that read outside content can't change config.yaml or install a pack.",
     );
-    const health = this.#o.health?.lines() ?? [];
+    const health = this.#o.health?.lines(viewer) ?? [];
     if (health.length > 0)
       out.push(
         "",
@@ -1199,9 +1199,10 @@ export class PackRequests {
     tool: string,
     signal: AbortSignal,
     sessionId?: string,
+    viewer?: SessionViewer,
   ): Promise<{ ok: boolean; text: string }> {
     if (!this.#o.health) return { ok: false, text: "tool health isn't kept here" };
-    return this.#o.health.diagnose(tool, signal, sessionId);
+    return this.#o.health.diagnose(tool, signal, sessionId, viewer);
   }
 
   /**

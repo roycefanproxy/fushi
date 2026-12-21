@@ -19,7 +19,14 @@
 import type { PersonaConfig } from "../config/schema.ts";
 import { TOOL_NAME } from "../manifests/schema.ts";
 import { packOpsPaths } from "../packs/change.ts";
-import type { CallOrigin, FixFinding, FixItem, FixRefusal, Sighting, ToolHealth } from "../packs/health.ts";
+import {
+  type FixFinding,
+  type FixItem,
+  type FixRefusal,
+  originWords,
+  type Sighting,
+  type ToolHealth,
+} from "../packs/health.ts";
 import { asPackRequest, type PackPlan, type PackRequestInput, type PackRequests } from "../packs/install.ts";
 
 export interface FixOptions {
@@ -61,19 +68,6 @@ export type FixPrepared =
 /** "2026-12-11 10:42 UTC". */
 export function cardTime(iso: string): string {
   return `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC`;
-}
-
-/** Where a call came from, in words. */
-function originWords(o: CallOrigin): string {
-  const kind =
-    o.kind === "owner"
-      ? "an owner conversation"
-      : o.kind === "group"
-        ? "a group conversation"
-        : o.kind === "coding"
-          ? "a coding session"
-          : "a job run";
-  return o.outside ? `${kind} that had read outside content` : kind;
 }
 
 /** Which run FUSHI saw the block on, in words. */
