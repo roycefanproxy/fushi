@@ -300,7 +300,10 @@ export class PackEditor {
     lastProblem: string | undefined,
   ): Promise<PackEditOutcome> {
     const nothing = "Nothing was asked or changed";
-    const obsNote = observedNoticeNote(mark.observations ?? [], mark.home ?? this.#o.homes?.home ?? homedir());
+    const obsNote = observedNoticeNote(
+      mark.observations ?? [],
+      mark.home ?? this.#o.homes?.home ?? homedir(),
+    );
     switch (o.why) {
       case "stopped":
         return { ok: false, reason: `Stopped. ${nothing}` };

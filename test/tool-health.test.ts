@@ -2424,7 +2424,13 @@ describe("tool health: validated observations and owner-session diagnosis (2026-
 
     // 4. Call-time refs.origin in audit overrides a clean sessions row (e.g. direct runTool call).
     const ran = await runTool(
-      spec({ name: "doc_comment", command: ["/usr/bin/false"], args: {}, writable: undefined, check: undefined }),
+      spec({
+        name: "doc_comment",
+        command: ["/usr/bin/false"],
+        args: {},
+        writable: undefined,
+        check: undefined,
+      }),
       {},
       {
         repos: { repos: [] },
