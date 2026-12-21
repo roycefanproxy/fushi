@@ -41,7 +41,7 @@ import {
 } from "../registry/index.ts";
 import { realPathOf } from "../sessions/fspaths.ts";
 import { grantRefusal } from "../sessions/writescope.ts";
-import { tilde } from "../util/paths.ts";
+import { insideFs, tilde } from "../util/paths.ts";
 import { Serial } from "../util/serial.ts";
 
 export const GRANT_CHOICES = ["session", "always", "trusted", "deny"] as const;
@@ -154,12 +154,11 @@ export class WriteGrants {
   /** Why FUSHI won't offer a grant on `folder` (as given, or by its real path), or undefined. */
   #refusal(folder: string): string | undefined {
     const { home, fushiHome } = this.#o;
-    const inside = (p: string, d: string) => p === d || p.startsWith(d.endsWith("/") ? d : `${d}/`);
     const f = resolve(folder);
     const real = realPathOf(folder);
     for (const t of this.#o.trusted?.() ?? []) {
       const rt = realPathOf(t);
-      if (inside(f, resolve(t)) || inside(real, rt))
+      if (insideFs(f, resolve(t)) || insideFs(real, rt))
         return "it is one of your trusted folders (sessions.trustedFolders), which no session writes";
     }
     return (

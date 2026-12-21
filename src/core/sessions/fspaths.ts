@@ -4,7 +4,7 @@
 // path, and the guard compares a file tool's target by both forms against the same lists.
 import { realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { inside } from "../util/paths.ts";
+import { inside, insideFs } from "../util/paths.ts";
 
 /** A path's real path, or `undefined` when it does not exist. */
 export type RealPath = (path: string) => string | undefined;
@@ -82,7 +82,7 @@ export function fileToolRules(
   const rules = (tool: string, paths: readonly string[]) =>
     paths.flatMap((p) => [`${tool}(/${p})`, `${tool}(/${p === "/" ? "" : p}/**)`]);
   const reopened = (d: string) =>
-    (fs.allowRead ?? []).some((a) => inside(a, d)) || guardOnly.some((g) => inside(d, g));
+    (fs.allowRead ?? []).some((a) => insideFs(a, d)) || guardOnly.some((g) => insideFs(d, g));
   return [
     ...new Set([
       ...rules("Edit", fs.denyWrite),
@@ -103,7 +103,7 @@ export function readDenied(
   forms: readonly string[],
 ): boolean {
   const longest = (list: readonly string[]) =>
-    Math.max(-1, ...list.filter((d) => forms.some((p) => inside(p, d))).map((d) => d.length));
+    Math.max(-1, ...list.filter((d) => forms.some((p) => insideFs(p, d))).map((d) => d.length));
   const deny = longest(fs.denyRead);
   return deny >= 0 && deny > longest(fs.allowRead ?? []);
 }
@@ -140,7 +140,7 @@ export function fileScopeViolation(
     const real = realPathOf(abs, scope.realpath);
     const blocked =
       readDenied(scope, [abs, real]) ||
-      scope.denyRead.some((d) => (inside(d, abs) || inside(d, real)) && readDenied(scope, [d]));
+      scope.denyRead.some((d) => (insideFs(d, abs) || insideFs(d, real)) && readDenied(scope, [d]));
     return blocked ? "This path can't be read in this session." : undefined;
   }
   const key = writeKey ?? (tool === "Read" ? "file_path" : undefined);
@@ -149,11 +149,11 @@ export function fileScopeViolation(
   if (typeof p !== "string" || p === "") return undefined;
   const abs = resolve(scope.cwd, p);
   const real = realPathOf(abs, scope.realpath);
-  const hits = (list: readonly string[]) => list.some((d) => inside(abs, d) || inside(real, d));
+  const hits = (list: readonly string[]) => list.some((d) => insideFs(abs, d) || insideFs(real, d));
   if (writeKey === undefined)
     return readDenied(scope, [abs, real]) ? "This path can't be read in this session." : undefined;
   if (hits(scope.denyWrite)) return "This path is read-only in this session.";
-  if (!scope.allowWrite.some((d) => inside(real, d)))
+  if (!scope.allowWrite.some((d) => insideFs(real, d)))
     return "This path is outside the folders this session may write (the same ones its Bash commands may).";
   return undefined;
 }

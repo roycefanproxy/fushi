@@ -37,6 +37,7 @@ import { childEnvDrops, type Secrets } from "../secrets/file.ts";
 import { pathForms } from "../sessions/fspaths.ts";
 import { secretReadDenies } from "../sessions/profiles.ts";
 import { toolFolderRefusal } from "../sessions/writescope.ts";
+import { foldPath, inside, insideFs, sameFsPath } from "../util/paths.ts";
 import { type ArgAliases, hasAliases } from "./aliases.ts";
 import { aliasNote, type BuiltCall, buildCall, capOutput, type RepoSet, selectLines } from "./build.ts";
 import { type CallLinks, callLinks } from "./links.ts";
@@ -940,8 +941,15 @@ function writeScope(
   const dirs: string[] = [];
   for (const d of declaredDirs) {
     const lexical = d.startsWith("~/") ? join(homes.home, d.slice(2)) : resolve(d);
-    const top = [homes.home, home].find((h) => lexical === h || lexical.startsWith(`${h}/`));
-    const path = top === undefined ? lexical : `${home}${lexical.slice(top.length)}`;
+    const top = [homes.home, home].find((h) => insideFs(lexical, h));
+    const path =
+      top === undefined
+        ? lexical
+        : sameFsPath(lexical, top)
+          ? home
+          : inside(lexical, top) || foldPath(lexical.slice(0, top.length)) === foldPath(top)
+            ? `${home}${lexical.slice(top.length)}`
+            : lexical;
     const why =
       toolFolderRefusal(lexical, homes.home, homes.fushiHome) ??
       toolFolderRefusal(path, home, realish(homes.fushiHome)) ??
@@ -984,10 +992,9 @@ function pathFolderRefusal(path: string, o: Homes): string | undefined {
   for (const entry of raw.split(":")) {
     if (!entry.startsWith("/")) continue;
     for (const f of new Set([resolve(entry), realish(resolve(entry))])) {
-      if (f === "/" || tops.some((t) => t === f || t.startsWith(`${f}/`))) continue;
-      if (path === f || path.startsWith(`${f}/`))
-        return "it is a folder on a PATH (a program there runs when its name is typed)";
-      if (f.startsWith(`${path}/`)) return `it holds ${f}, a folder on a PATH`;
+      if (f === "/" || tops.some((t) => insideFs(t, f))) continue;
+      if (insideFs(path, f)) return "it is a folder on a PATH (a program there runs when its name is typed)";
+      if (insideFs(f, path)) return `it holds ${f}, a folder on a PATH`;
     }
   }
   return undefined;

@@ -26,7 +26,13 @@ import { classify, type RiskContext } from "../src/core/risk/classify.ts";
 import { expandPaths } from "../src/core/sessions/fspaths.ts";
 import { parseInstall, projectRefusal } from "../src/core/sessions/install.ts";
 import { bashTmpdir, cliTmpRootOf, sandboxFilesystem } from "../src/core/sessions/profiles.ts";
-import { grantRefusal, neverWritable } from "../src/core/sessions/writescope.ts";
+import {
+  grantRefusal,
+  neverWritable,
+  neverWritableWhy,
+  outsideRunWhy,
+  toolFolderRefusal,
+} from "../src/core/sessions/writescope.ts";
 import { type ClaudeProfileInput, sessionOptions } from "../src/runtimes/claude/options.ts";
 import { type FakeQuery, success, until } from "./support/fake-sdk.ts";
 import { sandboxedBash } from "./support/real-cli.ts";
@@ -352,6 +358,46 @@ describe("write grants: an owner session writes its own places; elsewhere it ask
     assert.ok(grantRefusal(join(home, ".ssh"), home, w.h.paths.home));
     assert.ok(grantRefusal(w.h.paths.personaDir, home, w.h.paths.home));
     assert.equal(grantRefusal(join(home, "notes"), home, w.h.paths.home), undefined);
+  });
+
+  it("refuses never-writable, FUSHI-home, .git and outside-run paths in alternate letter case when case-folding", () => {
+    const home = "/Users/Owner";
+    const fushiHome = join(home, ".fushi");
+    for (const [folder, re] of [
+      [join(home, "Library/launchagents"), /LaunchAgent|login/i],
+      [join(home, "LIBRARY/LAUNCHAGENTS/sub"), /LaunchAgent|login/i],
+      [join(home, ".SSH"), /SSH/],
+      [join(home, ".FUSHI/caches"), /FUSHI's own files/],
+      [join(home, "work/.GIT"), /git folder/],
+      [join(home, "Library/preferences/com.example.plist"), /apps' preferences/],
+      [join(home, "library"), /it holds .*LaunchAgents/],
+    ] as const) {
+      assert.match(
+        toolFolderRefusal(folder, home, fushiHome, true) ?? "",
+        re,
+        `toolFolderRefusal: ${folder}`,
+      );
+      assert.match(
+        grantRefusal(folder, home, fushiHome, true) ?? "",
+        /FUSHI|Launch|SSH|git|preferences/i,
+        `grantRefusal: ${folder}`,
+      );
+    }
+    // Allowed direct child *-nodejs under Library/preferences in alternate case.
+    assert.equal(
+      toolFolderRefusal(join(home, "Library/preferences/acme-nodejs"), home, fushiHome, true),
+      undefined,
+    );
+    assert.match(
+      neverWritableWhy(join(home, "Library/launchagents/com.x.plist"), home, true, true) ?? "",
+      /login|LaunchAgent/i,
+    );
+    assert.match(neverWritableWhy(join(home, "repo/.GIT/config"), home, true, true) ?? "", /git folder/);
+    assert.match(
+      outsideRunWhy(join(home, "work/.CLAUDE/settings.json"), join(home, "work"), true) ?? "",
+      /Claude/,
+    );
+    assert.match(outsideRunWhy(join(home, "work/claude.md"), join(home, "work"), true) ?? "", /Claude/);
   });
 
   it("a session can't change the grants store: the registry is on its floor", async () => {

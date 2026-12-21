@@ -624,6 +624,43 @@ describe("the passthrough write scope", () => {
     assert.equal(later.outcome, "refused");
     assert.match(later.reason ?? "", /it is a link/);
   });
+
+  it("[mac] refuses declared writable folders matching a denied place or PATH folder in another letter case", {
+    skip: process.platform !== "darwin" && "macOS matches folder names case-insensitively",
+  }, async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "fushi-pt-case-")));
+    const home = join(dir, "home");
+    for (const d of [".ssh", "obin", "Library/LaunchAgents", "Library/Preferences/acme-nodejs"])
+      mkdirSync(join(home, d), { recursive: true });
+    const db = migratedRegistry(join(dir, "r.sqlite"));
+    const scoped = passSandbox({ writeScopes: true });
+    const okSpawn = fakeSpawn(() => ({ exitCode: 0 }));
+    const run = (w: string) =>
+      runTool(
+        ToolSpec.parse(tool({ writable: [w] })),
+        { argv: ["logs", "search"] },
+        runOptions(db, dir, {
+          sandbox: scoped,
+          spawn: okSpawn,
+          ownerPath: join(home, "obin"),
+        }),
+      );
+    for (const [w, re] of [
+      ["~/Library/launchagents", /login|LaunchAgent/i],
+      ["~/LIBRARY/LAUNCHAGENTS", /login|LaunchAgent/i],
+      ["~/.SSH", /SSH keys/],
+      ["~/.FUSHI/caches", /FUSHI's own files/],
+      ["~/OBIN", /a folder on a PATH/],
+      ["~/Library/preferences/com.x.plist", /apps' preferences/],
+      ["~/work/.GIT", /git folder/],
+    ] as const) {
+      const r = await run(w);
+      assert.equal(r.outcome, "refused", w);
+      assert.match(r.reason ?? "", re, w);
+    }
+    const okCli = await run("~/Library/preferences/acme-nodejs");
+    assert.notEqual(okCli.outcome, "refused", okCli.reason ?? "");
+  });
 });
 
 describe("FUSHI's runtime home: no manifest call writes there", () => {

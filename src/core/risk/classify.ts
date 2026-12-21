@@ -40,7 +40,7 @@ import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { isLoopbackHost, matchesAny } from "../network/hosts.ts";
 import { urlKey } from "../sessions/ruleoftwo.ts";
 import { outsideRunWhy } from "../sessions/writescope.ts";
-import { inside } from "../util/paths.ts";
+import { insideFs, sameFsPath } from "../util/paths.ts";
 import { parseShell, type SimpleCommand, type Word } from "./shell.ts";
 
 /** The URL is one the owner typed in this conversation (`RiskContext.typedUrls`). */
@@ -272,37 +272,47 @@ class Paths {
     return isAbsolute(expanded) ? resolve(expanded) : resolve(cwd, expanded);
   }
 
+  #caseInsensitive(): boolean {
+    return (this.#ctx.platform ?? process.platform) === "darwin";
+  }
+
   inWorkspace(p: string): boolean {
     const { worktree, scratch, tmpdir, grants } = this.#ctx;
+    const ci = this.#caseInsensitive();
     return (
-      inside(p, scratch) ||
-      (tmpdir !== undefined && inside(p, tmpdir)) ||
-      (worktree !== undefined && inside(p, worktree)) ||
-      (grants ?? []).some((g) => inside(p, g))
+      insideFs(p, scratch, ci) ||
+      (tmpdir !== undefined && insideFs(p, tmpdir, ci)) ||
+      (worktree !== undefined && insideFs(p, worktree, ci)) ||
+      (grants ?? []).some((g) => insideFs(p, g, ci))
     );
   }
 
   /** Part of FUSHI itself: its runtime home (minus this session's scratch folder), its LaunchAgent, its shim. */
   isFushi(p: string): boolean {
     const { fushiHome, home } = this.#ctx;
-    if (inside(p, fushiHome) && !this.inWorkspace(p)) return true;
-    if (p === `${home}/.local/bin/fushi`) return true;
-    return inside(p, `${home}/Library/LaunchAgents`) && /fushi/i.test(basename(p));
+    const ci = this.#caseInsensitive();
+    if (insideFs(p, fushiHome, ci) && !this.inWorkspace(p)) return true;
+    if (sameFsPath(p, `${home}/.local/bin/fushi`, ci)) return true;
+    return insideFs(p, `${home}/Library/LaunchAgents`, ci) && /fushi/i.test(basename(p));
   }
 
   secretKind(p: string): string | undefined {
     const { home, fushiHome } = this.#ctx;
-    if (inside(p, `${fushiHome}/secrets`)) return "FUSHI's secrets";
-    if (inside(p, `${home}/.ssh`)) {
+    const ci = this.#caseInsensitive();
+    if (insideFs(p, `${fushiHome}/secrets`, ci)) return "FUSHI's secrets";
+    if (insideFs(p, `${home}/.ssh`, ci)) {
       const name = basename(p);
-      if (p !== `${home}/.ssh` && (SSH_PUBLIC.has(name) || name.endsWith(".pub"))) return undefined;
+      const folded = ci ? name.toLowerCase() : name;
+      if (!sameFsPath(p, `${home}/.ssh`, ci) && (SSH_PUBLIC.has(folded) || folded.endsWith(".pub")))
+        return undefined;
       return "SSH keys";
     }
     const name = basename(p);
     if (/^krb5cc/.test(name)) return "a Kerberos ticket cache";
-    if (name.endsWith(".keytab") || p === "/etc/krb5.keytab") return "a Kerberos keytab";
-    if (inside(p, `${home}/Library/Keychains`) || inside(p, "/Library/Keychains")) return "the Keychain";
-    for (const f of TOKEN_FILES) if (inside(p, `${home}/${f}`)) return "a token file";
+    if (name.endsWith(".keytab") || sameFsPath(p, "/etc/krb5.keytab", ci)) return "a Kerberos keytab";
+    if (insideFs(p, `${home}/Library/Keychains`, ci) || insideFs(p, "/Library/Keychains", ci))
+      return "the Keychain";
+    for (const f of TOKEN_FILES) if (insideFs(p, `${home}/${f}`, ci)) return "a token file";
     if (this.inWorkspace(p)) return undefined;
     if (/(^|[._-])(tokens?|credentials?|secrets?)([._-]|$)/i.test(name)) return "a token file";
     if (/\.(pem|key|p12|pfx)$/i.test(name)) return "a private key file";
@@ -311,14 +321,17 @@ class Paths {
 
   systemKind(p: string): string | undefined {
     const { home } = this.#ctx;
-    for (const f of SHELL_PROFILES) if (p === `${home}/${f}`) return "a shell profile";
-    if (inside(p, `${home}/.config/fish`)) return "a shell profile";
-    if (p === `${home}/.ssh/config` || inside(p, `${home}/.ssh/config.d`)) return "SSH config";
-    if (p === `${home}/.ssh/authorized_keys`) return "SSH authorized keys";
-    if (p === `${home}/.gitconfig` || p === `${home}/.config/git/config`) return "global git config";
-    if (inside(p, `${home}/Library/LaunchAgents`)) return "a LaunchAgent";
-    if (inside(p, `${home}/Library/Preferences`)) return "system preferences";
-    for (const d of SYSTEM_DIRS) if (inside(p, d)) return "a system folder";
+    const ci = this.#caseInsensitive();
+    for (const f of SHELL_PROFILES) if (sameFsPath(p, `${home}/${f}`, ci)) return "a shell profile";
+    if (insideFs(p, `${home}/.config/fish`, ci)) return "a shell profile";
+    if (sameFsPath(p, `${home}/.ssh/config`, ci) || insideFs(p, `${home}/.ssh/config.d`, ci))
+      return "SSH config";
+    if (sameFsPath(p, `${home}/.ssh/authorized_keys`, ci)) return "SSH authorized keys";
+    if (sameFsPath(p, `${home}/.gitconfig`, ci) || sameFsPath(p, `${home}/.config/git/config`, ci))
+      return "global git config";
+    if (insideFs(p, `${home}/Library/LaunchAgents`, ci)) return "a LaunchAgent";
+    if (insideFs(p, `${home}/Library/Preferences`, ci)) return "system preferences";
+    for (const d of SYSTEM_DIRS) if (insideFs(p, d, ci)) return "a system folder";
     return undefined;
   }
 
@@ -335,8 +348,9 @@ class Paths {
     }
     // Safeguards §3: in a granted folder, a file that runs later outside the sandbox (a Makefile, `.envrc`,
     // `.claude/`, …) is `outside-run`: held for the owner's card with the exact command or content.
-    const grant = (this.#ctx.grants ?? []).find((g) => inside(p, g));
-    const runs = grant === undefined ? undefined : outsideRunWhy(p, grant);
+    const ci = this.#caseInsensitive();
+    const grant = (this.#ctx.grants ?? []).find((g) => insideFs(p, g, ci));
+    const runs = grant === undefined ? undefined : outsideRunWhy(p, grant, ci);
     if (runs) v.risky(`outside-run: ${verb} ${p}, ${runs}: it runs outside the sandbox later`);
     if (this.#ctx.sandboxFiles) return;
     const system = this.systemKind(p);
@@ -797,7 +811,10 @@ class BashClassifier {
     );
     const pos = operands(rest, GIT_VALUE_OPTIONS).map((a) => a.text);
     const wt = this.#ctx.worktree;
-    const inWorktree = wt !== undefined && dir !== undefined && inside(dir, wt);
+    const inWorktree =
+      wt !== undefined &&
+      dir !== undefined &&
+      insideFs(dir, wt, (this.#ctx.platform ?? process.platform) === "darwin");
     const ours = (ref: string) => ref.replace(/^refs\/heads\//, "").startsWith(prefix);
     const where = inWorktree ? "" : " (not in the session's worktree, so the current branch isn't FUSHI's)";
 
