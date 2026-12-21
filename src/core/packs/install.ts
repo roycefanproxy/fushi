@@ -3234,32 +3234,56 @@ const HOST_ASK = /\b(hosts?|domains?|endpoints?|network|egress|proxy|urls?)\b|�
 const WRITE_ASK =
   /\b(writable|writes?|writing|folders?|dirs?|directories|paths?|caches?)\b|可写|写入|写权限|目录|文件夹|路径|缓存/i;
 /** Affirmative change verbs required in the same clause as the tool and host/folder word (V3). */
-const CHANGE_VERB =
-  /\b(?:add|adding|allow|allowing|permit|permitting|grant|granting|enable|enabling|unblock|unblocking|fix|fixing|open|opening|whitelist|whitelisting|allowlist|allowlisting|authorize|authorizing|authorise|authorising|include|including|update|updating|change|changing|set|setting|let|give|giving|configure|configuring|declare|declaring)\b|添加|加上|加一下|增加|加|允许|放行|开放|开通|授权|修复|修一下|修好|修|修改|改一下|改|更新|设置|配置|给|让|帮|解封|解除/i;
+const CHANGE_VERB_EN =
+  "add|adding|allow|allowing|permit|permitting|grant|granting|enable|enabling|unblock|unblocking|fix|fixing|open|opening|whitelist|whitelisting|allowlist|allowlisting|authorize|authorizing|authorise|authorising|include|including|update|updating|change|changing|set|setting|let|give|giving|configure|configuring|declare|declaring";
+const CHANGE_VERB_CJK =
+  "添加|加上|加一下|增加|加|允许|放行|开放|开通|授权|修复|修一下|修好|修|修改|改一下|改|更新|设置|配置|给|让|帮|解封|解除";
+const CHANGE_VERB = new RegExp(`\\b(?:${CHANGE_VERB_EN})\\b|${CHANGE_VERB_CJK}`, "i");
 const CLAUSE_SPLIT = /[.!?;,\n。！？；，—–:]+|\b(?:but|instead|however)\b/i;
 const CLAUSE_NEGATION =
-  /\b(?:\w+n['’]t|no|not|never|cannot|can not|keep|leave|unchanged|as is|as they are|is fine|are fine|looks fine|skip|ignore|stop|block|deny|forbid|refuse|prevent|without|except|hold off)\b|不要|别|勿|不用|不能|不可|不行|不想|不希望|不必|不需要|不加|不改|不许|不让|禁止|拒绝|保持|不变|没问题|无需|不用加|不用改|除了|跳过/i;
+  /\b(?:\w+n['’]t|no|not|never|cannot|can not|keep|leave|unchanged|as is|as they are|is fine|are fine|looks fine|skip|ignore|stop|block|deny|forbid|refuse|prevent|without|except|hold off)\b|不要|别|勿|不用|(?<!能)不能|不可|不行|不想|不希望|不必|不需要|不加|不改|不许|不让|禁止|拒绝|保持|不变|没问题|无需|不用加|不用改|除了|跳过/i;
+const WH_QUESTION =
+  /\b(?:why|what|which|who|where|when|how|whether)\b|为什么|为何|怎么会|怎么|什么|哪个|哪些|是否/i;
 const CLAUSE_QUESTION =
   /[?？]|^\s*(?:why|what|which|who|where|when|how|whether|does|do|did|is|are|was|were|can|could|would|should|will|may|might)\b|\b(?:why|what|which|whether)\b|为什么|为何|怎么会|什么|哪个|哪些|是否|吗$|呢$/i;
+/**
+ * Polite requests phrased as questions or softened with "please" (W3): e.g. "can you add …?",
+ * "could you fix …?", "would you allow …?", "please allow …" (and CJK equivalents). Requires the
+ * polite lead-in to be followed by a change verb so information-seeking questions like
+ * "can you tell me what host …?" or "can you check if we should allow …?" stay refused.
+ */
+const POLITE_REQUEST = new RegExp(
+  `^(?:(?:please\\s+)?(?:can|could|would)\\s+you(?:\\s+(?:please|just|also|kindly|go\\s+ahead\\s+and|help(?:\\s+me)?(?:\\s+to)?))*\\s+(?:${CHANGE_VERB_EN})\\b|please\\s+(?:(?:just|also|kindly|go\\s+ahead\\s+and)\\s+)*(?:${CHANGE_VERB_EN})\\b)|^(?:请|麻烦|能不能|能否|可以)\\s*(?:(?:帮我|帮忙|顺便|直接|先|也)\\s*)*(?:(?:${CHANGE_VERB_CJK})|把[^，。？！?]{1,40}(?:${CHANGE_VERB_CJK}))`,
+  "i",
+);
+
+function isPoliteRequest(clause: string): boolean {
+  return !WH_QUESTION.test(clause) && POLITE_REQUEST.test(clause);
+}
+
+function isRefusedQuestion(clause: string, questionSentence: boolean): boolean {
+  if (!questionSentence && !CLAUSE_QUESTION.test(clause)) return false;
+  return !isPoliteRequest(clause);
+}
 
 function obsOriginPhrase(obs: BlockedObservation): string {
   return obs.origin ? `a call from ${originWords(obs.origin)}` : "an earlier call (origin unknown)";
 }
 
 /**
- * Splits owner messages into non-question clauses (V3): any sentence ending in `?` or `？` is dropped
- * whole before splitting on commas/conjunctions so questions never count as affirmative requests.
+ * Splits owner messages into clauses while remembering whether the enclosing sentence ended in `?`/`？`
+ * (V3, W3) so real questions stay refused even across commas while polite question-form requests count.
  */
-function ownerClauses(owner: readonly string[]): string[] {
-  const out: string[] = [];
+function ownerClauses(owner: readonly string[]): Array<{ text: string; question: boolean }> {
+  const out: Array<{ text: string; question: boolean }> = [];
   for (const msg of owner) {
     for (const sent of msg.split(/(?<=[.!?\n。！？])/)) {
       const trimmed = sent.trim();
       if (trimmed.length === 0) continue;
-      if (/[?？]$/.test(trimmed)) continue;
+      const question = /[?？]$/.test(trimmed);
       for (const clause of trimmed.split(CLAUSE_SPLIT)) {
         const c = clause.trim();
-        if (c.length > 0) out.push(c);
+        if (c.length > 0) out.push({ text: c, question });
       }
     }
   }
@@ -3292,15 +3316,16 @@ function toolMentionedInClause(clause: string, tool: string): boolean {
 
 function ownerMentionsTool(owner: readonly string[], tool: string): boolean {
   return ownerClauses(owner).some(
-    (c) => !CLAUSE_NEGATION.test(c) && !CLAUSE_QUESTION.test(c) && toolMentionedInClause(c, tool),
+    ({ text, question }) =>
+      !CLAUSE_NEGATION.test(text) && !isRefusedQuestion(text, question) && toolMentionedInClause(text, tool),
   );
 }
 
 /**
  * Whether the owner's own typed words affirmatively ask to change hosts/domains (for `host`) or writable
- * folders/paths (for `write`) on the named `tool` in the same non-negated, non-question clause with an
- * explicit action verb (F8(c), V3). General requests, refusals, keep-unchanged statements, and questions
- * return false.
+ * folders/paths (for `write`) on the named `tool` in the same non-negated clause with an explicit action
+ * verb (F8(c), V3, W3). Polite requests phrased as questions (`can/could/would you` or `please` + action
+ * verb) count; general requests, refusals, keep-unchanged statements, and real questions return false.
  */
 export function ownerAskedForObserved(
   kind: "host" | "write",
@@ -3309,12 +3334,12 @@ export function ownerAskedForObserved(
 ): boolean {
   const ask = kind === "host" ? HOST_ASK : WRITE_ASK;
   return ownerClauses(owner).some(
-    (c) =>
-      !CLAUSE_NEGATION.test(c) &&
-      !CLAUSE_QUESTION.test(c) &&
-      CHANGE_VERB.test(c) &&
-      toolMentionedInClause(c, tool) &&
-      ask.test(c),
+    ({ text, question }) =>
+      !CLAUSE_NEGATION.test(text) &&
+      !isRefusedQuestion(text, question) &&
+      CHANGE_VERB.test(text) &&
+      toolMentionedInClause(text, tool) &&
+      ask.test(text),
   );
 }
 

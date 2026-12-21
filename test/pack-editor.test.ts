@@ -714,7 +714,7 @@ describe("the pack editor: FUSHI's own blocked-call observations", () => {
     assert.equal(ownerAskedForObserved("host", ["add the blocked domain to tool read"], "read"), true);
     assert.equal(ownerAskedForObserved("host", ["修一下 search 的域名"], "search"), true);
 
-    // V3: refusals, keep-unchanged statements, descriptive prose, and questions MUST be rejected (EN & CJK).
+    // V3/W3: refusals, keep-unchanged statements, descriptive prose, and real questions MUST be rejected (EN & CJK).
     for (const refused of [
       "no new hosts for doc_comment",
       "doc_comment shouldn't get any new host",
@@ -722,29 +722,53 @@ describe("the pack editor: FUSHI's own blocked-call observations", () => {
       "doc_comment's host is fine, fix the timeout",
       "why can't doc_comment reach its host?",
       "what host does doc_comment use?",
-      "can you add the blocked host to doc_comment?",
       "should we allow a new host for doc_comment?",
       "why did doc_comment try that host",
+      "can doc_comment reach its host?",
+      "can you tell me what host doc_comment uses?",
+      "can you check if we should allow the blocked host for doc_comment?",
+      "can you not add a host to doc_comment?",
+      "please don't allow a new host for doc_comment",
+      "could you keep doc_comment's hosts as they are?",
+      "if we fix doc_comment's host, will it break?",
       "doc_comment tried to reach a blocked host",
       "doc_comment 的域名不用改",
       "保持 doc_comment 的域名不变",
       "不要给 doc_comment 加域名",
       "doc_comment 为什么访问不了这个域名？",
       "doc_comment 用的是什么域名？",
+      "可以查一下 doc_comment 要不要加域名吗？",
+      "能不能不要给 doc_comment 加域名？",
     ]) {
       assert.equal(ownerAskedForObserved("host", [refused], "doc_comment"), false, `must refuse: ${refused}`);
     }
-    // Affirmative EN & CJK action-verb requests still allowed, including after a leading question sentence.
+    // Affirmative EN & CJK action-verb requests and polite question-form requests (W3) are allowed.
     for (const allowed of [
       "allow doc_comment's blocked host",
       "permit the blocked domain for doc_comment",
       "unblock doc_comment's host",
       "what happened? fix doc_comment's host.",
+      "can you add the blocked host to doc_comment?",
+      "can you fix doc_comment's host?",
+      "could you fix doc_comment's host?",
+      "could you add the blocked host to doc_comment",
+      "would you allow the blocked domain for doc_comment?",
+      "please allow the blocked domain for doc_comment",
+      "please allow the blocked domain for doc_comment?",
+      "can you please unblock doc_comment's host?",
+      "Hey, could you fix doc_comment's host?",
       "放行 doc_comment 被拦的域名",
       "允许 doc_comment 访问被拦的主机",
+      "能不能给 doc_comment 加上被拦的域名？",
+      "可以帮 doc_comment 修一下域名吗？",
+      "请允许 doc_comment 访问被拦的域名",
     ]) {
       assert.equal(ownerAskedForObserved("host", [allowed], "doc_comment"), true, `must allow: ${allowed}`);
     }
+    assert.equal(
+      ownerAskedForObserved("write", ["could you fix doc_comment's writable folder?"], "doc_comment"),
+      true,
+    );
   });
 
   it("refuses general fixes ('fix acme_stats', 'fix it'), wrong/missing tool, and unrelated asks; allows exact host or host+tool", async () => {
@@ -805,6 +829,22 @@ describe("the pack editor: FUSHI's own blocked-call observations", () => {
       hostAndTool.res.plan.shown.detail,
       /a call from an owner conversation tried it at 2026-12-21 13:55 UTC; not in your typed words/,
     );
+
+    // 2b. W3: polite requests phrased as questions or softened with "please" pass both ownerMentionsTool and ownerAskedForObserved.
+    for (const polite of [
+      "can you add api.example.com to acme_stats?",
+      "could you fix acme_stats's host?",
+      "please allow the blocked domain for acme_stats",
+    ]) {
+      const r = await run({ owner: [polite], ops: ADD_HOST("api.example.com") });
+      assert.equal(r.res.ok, true, `polite request must pass: ${polite}`);
+    }
+    const realQuestion = await run({
+      owner: ["why can't acme_stats reach its host?"],
+      ops: ADD_HOST("api.example.com"),
+    });
+    assert.equal(realQuestion.res.ok, false);
+    assert.equal(realQuestion.checkErr, true);
 
     // 3. General 'fix <tool>': refused; refusal tells editor to give_up quoting the observed host for owner confirmation.
     const fixTool = await run({
