@@ -1875,6 +1875,7 @@ describe("tool health: validated observations and owner-session diagnosis (2026-
       "localhost",
       "sub.localhost",
       "127.0.0.1",
+      "169.254.169.254",
       "0.0.0.0",
       "::1",
       "[::1]",

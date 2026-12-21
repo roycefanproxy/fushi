@@ -835,6 +835,31 @@ describe("pack requests: what a version changes is never invisible", () => {
     assert.match(bin.detail ?? "", /skills\/metrics\/run\.bin isn't text, so the card can't show it/);
   });
 
+  it("no source file tells the user to install a pack from/at the terminal (no such CLI command exists)", () => {
+    const srcRoot = join(import.meta.dirname, "..", "src");
+    const hits: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (entry.name.endsWith(".ts")) {
+          const text = readFileSync(full, "utf8");
+          for (const [i, line] of text.split("\n").entries()) {
+            if (
+              /\binstall\s+(?:(?:it|this|the\s+pack|a\s+pack|packs?)\s+)?(?:from|at)\s+the\s+terminal\b/i.test(
+                line,
+              )
+            ) {
+              hits.push(`${full}:${i + 1}: ${line.trim()}`);
+            }
+          }
+        }
+      }
+    };
+    walk(srcRoot);
+    assert.deepEqual(hits, [], `misleading install-from-terminal advice found:\n${hits.join("\n")}`);
+  });
+
   it("invisible characters: refused in a skill, a doc or policy.yaml; written out and warned elsewhere", async () => {
     const tag = (text: string) =>
       [...text].map((c) => String.fromCodePoint(0xe0000 + (c.codePointAt(0) as number))).join("");

@@ -246,7 +246,7 @@ export function validObservedHost(raw: string): string | undefined {
   if (h === "" || h.length > OBSERVATION_HOST_MAX_LEN || !h.includes(".")) return undefined;
   const c = checkHostPattern(h);
   if (!c.ok || c.kind === "wildcard") return undefined;
-  if (isLoopbackHost(h)) return undefined;
+  if (isLoopbackHost(h) || h.startsWith("169.254.")) return undefined;
   return h;
 }
 
