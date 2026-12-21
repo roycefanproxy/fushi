@@ -713,6 +713,38 @@ describe("the pack editor: FUSHI's own blocked-call observations", () => {
     assert.equal(ownerAskedForObserved("host", ["fix search's host"], "search"), true);
     assert.equal(ownerAskedForObserved("host", ["add the blocked domain to tool read"], "read"), true);
     assert.equal(ownerAskedForObserved("host", ["修一下 search 的域名"], "search"), true);
+
+    // V3: refusals, keep-unchanged statements, descriptive prose, and questions MUST be rejected (EN & CJK).
+    for (const refused of [
+      "no new hosts for doc_comment",
+      "doc_comment shouldn't get any new host",
+      "keep doc_comment's hosts as they are",
+      "doc_comment's host is fine, fix the timeout",
+      "why can't doc_comment reach its host?",
+      "what host does doc_comment use?",
+      "can you add the blocked host to doc_comment?",
+      "should we allow a new host for doc_comment?",
+      "why did doc_comment try that host",
+      "doc_comment tried to reach a blocked host",
+      "doc_comment 的域名不用改",
+      "保持 doc_comment 的域名不变",
+      "不要给 doc_comment 加域名",
+      "doc_comment 为什么访问不了这个域名？",
+      "doc_comment 用的是什么域名？",
+    ]) {
+      assert.equal(ownerAskedForObserved("host", [refused], "doc_comment"), false, `must refuse: ${refused}`);
+    }
+    // Affirmative EN & CJK action-verb requests still allowed, including after a leading question sentence.
+    for (const allowed of [
+      "allow doc_comment's blocked host",
+      "permit the blocked domain for doc_comment",
+      "unblock doc_comment's host",
+      "what happened? fix doc_comment's host.",
+      "放行 doc_comment 被拦的域名",
+      "允许 doc_comment 访问被拦的主机",
+    ]) {
+      assert.equal(ownerAskedForObserved("host", [allowed], "doc_comment"), true, `must allow: ${allowed}`);
+    }
   });
 
   it("refuses general fixes ('fix acme_stats', 'fix it'), wrong/missing tool, and unrelated asks; allows exact host or host+tool", async () => {

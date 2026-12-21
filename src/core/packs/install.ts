@@ -3233,19 +3233,37 @@ interface ObservedOpMatch {
 const HOST_ASK = /\b(hosts?|domains?|endpoints?|network|egress|proxy|urls?)\b|域名|主机|网络|外网|代理|接口/i;
 const WRITE_ASK =
   /\b(writable|writes?|writing|folders?|dirs?|directories|paths?|caches?)\b|可写|写入|写权限|目录|文件夹|路径|缓存/i;
+/** Affirmative change verbs required in the same clause as the tool and host/folder word (V3). */
+const CHANGE_VERB =
+  /\b(?:add|adding|allow|allowing|permit|permitting|grant|granting|enable|enabling|unblock|unblocking|fix|fixing|open|opening|whitelist|whitelisting|allowlist|allowlisting|authorize|authorizing|authorise|authorising|include|including|update|updating|change|changing|set|setting|let|give|giving|configure|configuring|declare|declaring)\b|添加|加上|加一下|增加|加|允许|放行|开放|开通|授权|修复|修一下|修好|修|修改|改一下|改|更新|设置|配置|给|让|帮|解封|解除/i;
 const CLAUSE_SPLIT = /[.!?;,\n。！？；，—–:]+|\b(?:but|instead|however)\b/i;
 const CLAUSE_NEGATION =
-  /\b(?:don'?t|do not|doesn'?t|never|not|skip|ignore|leave|without|except)\b|不要|别|勿|不用|除了|跳过/i;
+  /\b(?:\w+n['’]t|no|not|never|cannot|can not|keep|leave|unchanged|as is|as they are|is fine|are fine|looks fine|skip|ignore|stop|block|deny|forbid|refuse|prevent|without|except|hold off)\b|不要|别|勿|不用|不能|不可|不行|不想|不希望|不必|不需要|不加|不改|不许|不让|禁止|拒绝|保持|不变|没问题|无需|不用加|不用改|除了|跳过/i;
+const CLAUSE_QUESTION =
+  /[?？]|^\s*(?:why|what|which|who|where|when|how|whether|does|do|did|is|are|was|were|can|could|would|should|will|may|might)\b|\b(?:why|what|which|whether)\b|为什么|为何|怎么会|什么|哪个|哪些|是否|吗$|呢$/i;
 
 function obsOriginPhrase(obs: BlockedObservation): string {
   return obs.origin ? `a call from ${originWords(obs.origin)}` : "an earlier call (origin unknown)";
 }
 
+/**
+ * Splits owner messages into non-question clauses (V3): any sentence ending in `?` or `？` is dropped
+ * whole before splitting on commas/conjunctions so questions never count as affirmative requests.
+ */
 function ownerClauses(owner: readonly string[]): string[] {
-  return owner
-    .flatMap((m) => m.split(CLAUSE_SPLIT))
-    .map((c) => c.trim())
-    .filter((c) => c.length > 0);
+  const out: string[] = [];
+  for (const msg of owner) {
+    for (const sent of msg.split(/(?<=[.!?\n。！？])/)) {
+      const trimmed = sent.trim();
+      if (trimmed.length === 0) continue;
+      if (/[?？]$/.test(trimmed)) continue;
+      for (const clause of trimmed.split(CLAUSE_SPLIT)) {
+        const c = clause.trim();
+        if (c.length > 0) out.push(c);
+      }
+    }
+  }
+  return out;
 }
 
 /**
@@ -3273,13 +3291,16 @@ function toolMentionedInClause(clause: string, tool: string): boolean {
 }
 
 function ownerMentionsTool(owner: readonly string[], tool: string): boolean {
-  return ownerClauses(owner).some((c) => !CLAUSE_NEGATION.test(c) && toolMentionedInClause(c, tool));
+  return ownerClauses(owner).some(
+    (c) => !CLAUSE_NEGATION.test(c) && !CLAUSE_QUESTION.test(c) && toolMentionedInClause(c, tool),
+  );
 }
 
 /**
- * Whether the owner's own typed words explicitly ask to change hosts/domains (for `host`) or writable
- * folders/paths (for `write`) on the named `tool` in the same non-negated clause (F8(c)). General requests
- * like "fix doc_comment" or "fix it" return false.
+ * Whether the owner's own typed words affirmatively ask to change hosts/domains (for `host`) or writable
+ * folders/paths (for `write`) on the named `tool` in the same non-negated, non-question clause with an
+ * explicit action verb (F8(c), V3). General requests, refusals, keep-unchanged statements, and questions
+ * return false.
  */
 export function ownerAskedForObserved(
   kind: "host" | "write",
@@ -3288,7 +3309,12 @@ export function ownerAskedForObserved(
 ): boolean {
   const ask = kind === "host" ? HOST_ASK : WRITE_ASK;
   return ownerClauses(owner).some(
-    (c) => !CLAUSE_NEGATION.test(c) && toolMentionedInClause(c, tool) && ask.test(c),
+    (c) =>
+      !CLAUSE_NEGATION.test(c) &&
+      !CLAUSE_QUESTION.test(c) &&
+      CHANGE_VERB.test(c) &&
+      toolMentionedInClause(c, tool) &&
+      ask.test(c),
   );
 }
 
