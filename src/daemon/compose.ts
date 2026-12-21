@@ -1440,8 +1440,8 @@ export interface RequestsParts {
     snapshot: (id: string) => SnapshotInfo | undefined;
     /** The packs' live reload, held from an install's swap until the restart. */
     hold: { pause: () => void; resume: () => void };
-    /** Tool health: `show`'s lines and `diagnose` (src/core/packs/health.ts). */
-    health?: Pick<ToolHealth, "lines" | "diagnose">;
+    /** Tool health: `show`'s lines, `diagnose`, and blocked-call observations for the pack editor (src/core/packs/health.ts). */
+    health?: Pick<ToolHealth, "lines" | "diagnose"> & Partial<Pick<ToolHealth, "observationsForPack">>;
   };
   /** Folders sessions may write besides the loaded tools': the write grants, repos' trees and writable ones. */
   writable: () => string[];
@@ -1572,9 +1572,16 @@ export function packAndConfigRequests(p: RequestsParts): {
   });
   // FUSHI's pack editor (owner decision 2026-12-19): a session's pack change, written by a fresh writer session
   // from the owner's own words; its reason, when it writes none, to the owner as the planner's notices go.
+  const observations = p.packs.health?.observationsForPack;
   const packEditor = new PackEditor({
     requests: packRequests,
     model: p.writerModel,
+    ...(observations
+      ? {
+          observations: (pack: string) => observations.call(p.packs.health, pack),
+          homes: { home: homedir(), fushiHome: p.paths.home },
+        }
+      : {}),
     tellOwner: (r) => refusals.tell(r),
     ...(p.audit ? { audit: p.audit } : {}),
     ...(p.log ? { log: p.log } : {}),

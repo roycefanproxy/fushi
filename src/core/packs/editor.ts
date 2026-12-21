@@ -20,6 +20,8 @@
 // with fixed words. The editor's own words (a give-up's reason, the last check's problems) go to the owner as
 // a notice in their DM, never to the chat session: they may quote the pack's files. One job at a time, at most
 // `EDITOR_PER_HOUR` an hour; each is a `pack.editor` audit row with its outcome and counts, never its words.
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { z } from "zod";
 import type { AuditEntry } from "../audit/index.ts";
 import { MAX_OPS } from "../config/requests.ts";
@@ -29,6 +31,12 @@ import type { WriterModel, WriterProfile } from "../writers/model.ts";
 import { WRITER_PROFILES } from "../writers/profiles.ts";
 import { runWriter, type WriterOutcome } from "../writers/runner.ts";
 import { packOpsPaths, readPackOps } from "./change.ts";
+import {
+  filterObservations,
+  formatPackObservations,
+  type PackObservations,
+  type ToolHealth,
+} from "./health.ts";
 import type { EditorFile, EditorMark, PackPlan, PackRequests } from "./install.ts";
 import type { RefusalDetail } from "./refusal-notice.ts";
 import { toolFormatText } from "./tool-format.ts";
@@ -53,6 +61,15 @@ export interface PackEditorOptions {
   requests: Pick<PackRequests, "editorSource" | "tryChange">;
   /** The writer's model (the runtime module's); undefined: no pack editor here. */
   model: WriterModel | undefined;
+  /**
+   * FUSHI's own recent blocked-call observations for the pack being edited (owner decision 2026-12-21):
+   * validated and bounded again before the editor sees them.
+   */
+  observations?: (pack: string) => PackObservations;
+  /** Optional ToolHealth handle (alternative to passing `observations` directly). */
+  health?: Pick<ToolHealth, "observationsForPack">;
+  /** Home folders used to validate and tilde-shorten observed writable paths (defaults to user home). */
+  homes?: { home: string; fushiHome: string };
   /** The owner's notice (src/core/packs/refusal-notice.ts): the editor's reason, or its last check's problems. */
   tellOwner?: (r: RefusalDetail) => Promise<boolean> | boolean;
   audit?: { write: (e: AuditEntry) => unknown };
@@ -140,6 +157,12 @@ export class PackEditor {
   async #edit(model: WriterModel, r: PackEditRequest): Promise<PackEditOutcome> {
     const src = await this.#o.requests.editorSource(r.pack);
     if (!src.ok) return { ok: false, reason: src.reason };
+    const homes = this.#o.homes ?? { home: homedir(), fushiHome: join(homedir(), ".fushi") };
+    const rawObs = this.#o.observations?.(r.pack) ?? this.#o.health?.observationsForPack(r.pack);
+    const blocked = rawObs ? filterObservations(rawObs.blocked, this.#now(), homes) : [];
+    const observations = rawObs
+      ? formatPackObservations({ tools: rawObs.tools, blocked }, homes.home)
+      : undefined;
     const mark: EditorMark = {
       suggested: r.suggestion !== undefined,
       untrusted: r.suggestion?.untrusted === true,
@@ -147,6 +170,7 @@ export class PackEditor {
       // The card shows what the editor worked from (independent review 2026-12-19).
       owner: r.owner,
       ...(r.suggestion ? { suggestion: r.suggestion.text } : {}),
+      ...(blocked.length > 0 ? { observations: blocked, home: homes.home } : {}),
     };
     const profile = this.profile;
     let lastProblem: string | undefined;
@@ -180,6 +204,7 @@ export class PackEditor {
         inputs: {
           owner: r.owner,
           ...(r.suggestion ? { suggestion: r.suggestion } : {}),
+          ...(observations !== undefined ? { observations } : {}),
           target: targetText(r.pack, src.version, src.files, src.likes),
           docs: [{ title: "The tool format", text: toolFormatText({ editor: true }) }],
         },
@@ -289,6 +314,9 @@ export class PackEditor {
           ownerMessages: r.owner.length,
           suggested: mark.suggested,
           untrusted: mark.untrusted,
+          ...(mark.observations && mark.observations.length > 0
+            ? { observations: mark.observations.length }
+            : {}),
           ...(o.ok && o.result.input.action === "change" ? { paths: packOpsPaths(o.result.input.ops) } : {}),
           ...(o.costUsd !== undefined ? { costUsd: o.costUsd } : {}),
         },

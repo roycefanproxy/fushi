@@ -291,7 +291,8 @@ export function filterObservations(
     if (value === undefined) continue;
     const key = `${e.tool}\0${e.kind}\0${value}`;
     const prev = best.get(key);
-    if (!prev || ms > prev.ms) best.set(key, { obs: { tool: e.tool, kind: e.kind, value, at: e.at }, ms });
+    const iso = new Date(ms).toISOString();
+    if (!prev || ms > prev.ms) best.set(key, { obs: { tool: e.tool, kind: e.kind, value, at: iso }, ms });
   }
   return [...best.values()]
     .sort(
@@ -301,9 +302,19 @@ export function filterObservations(
     .map((x) => x.obs);
 }
 
+const VALID_HEALTH_STATES = new Set<HealthState>(["unknown", "working", "setup", "failing"]);
+
+/** Formats an observation's UTC timestamp for the editor prompt and the owner's card (`YYYY-MM-DD HH:MM UTC`). */
+export function formatObservedAt(at: string): string {
+  const ms = Date.parse(at);
+  const iso = Number.isFinite(ms) ? new Date(ms).toISOString() : at;
+  return `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC`;
+}
+
 /** Formats validated observations for the pack editor's labelled `observations` block; undefined when empty. */
 export function formatPackObservations(obs: PackObservations, home: string): string | undefined {
-  if (obs.blocked.length === 0 && obs.tools.every((t) => t.state === "unknown")) return undefined;
+  const tools = obs.tools.filter((t) => TOOL_NAME.test(t.tool) && VALID_HEALTH_STATES.has(t.state));
+  if (obs.blocked.length === 0 && tools.every((t) => t.state === "unknown")) return undefined;
   const byTool = new Map<string, BlockedObservation[]>();
   for (const b of obs.blocked) {
     const l = byTool.get(b.tool) ?? [];
@@ -311,13 +322,13 @@ export function formatPackObservations(obs: PackObservations, home: string): str
     byTool.set(b.tool, l);
   }
   const formatItem = (b: BlockedObservation) => {
-    const when = `${b.at.slice(0, 10)} ${b.at.slice(11, 16)} UTC`;
+    const when = formatObservedAt(b.at);
     const shown = b.kind === "write" ? tilde(b.value, home) : b.value;
     return `  - blocked ${b.kind === "host" ? "host" : "write folder"}: ${shown} (seen ${when})`;
   };
   const seen = new Set<string>();
   const lines: string[] = [];
-  for (const t of obs.tools) {
+  for (const t of tools) {
     seen.add(t.tool);
     lines.push(`- ${t.tool}: health=${t.state}`);
     for (const b of byTool.get(t.tool) ?? []) lines.push(formatItem(b));
