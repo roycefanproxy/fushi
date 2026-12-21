@@ -2329,4 +2329,21 @@ describe("tool health: validated observations and owner-session diagnosis (2026-
     await w.health.afterCall(comment, {}, ok(), sig({ tool: "doc_comment", outcome: "ok" }), owner);
     assert.deepEqual(w.health.observationsForPack("acme").blocked, []);
   });
+
+  it("N2: validObservedPath rejects custom PATH folders, folders holding PATH entries, and macOS case variants", () => {
+    const home = "/Users/owner-test";
+    const fushiHome = `${home}/.fushi`;
+    const ownerPath = `${home}/.npm-global/bin:${home}/.bun/bin:${home}/.local/share/pnpm`;
+    const homes = { home, fushiHome, ownerPath, pathEnv: "/usr/bin:/bin" };
+    assert.equal(validObservedPath(`${home}/.npm-global/bin`, homes), undefined);
+    assert.equal(validObservedPath(`${home}/.npm-global`, homes), undefined, "parent holding a PATH folder");
+    assert.equal(validObservedPath(`${home}/.bun/bin`, homes), undefined);
+    assert.equal(validObservedPath(`${home}/.local/share/pnpm`, homes), undefined);
+    assert.equal(validObservedPath(`${home}/.acme-cache`, homes), `${home}/.acme-cache`);
+    if (process.platform === "darwin") {
+      assert.equal(validObservedPath(`${home}/.NPM-GLOBAL/bin`, homes), undefined);
+      assert.equal(validObservedPath(`${home}/.SSH`, homes), undefined);
+      assert.equal(validObservedPath(`${home}/Library/launchagents`, homes), undefined);
+    }
+  });
 });

@@ -86,6 +86,8 @@ export interface PackEditorOptions {
   health?: Pick<ToolHealth, "observationsForPack"> & Partial<Pick<ToolHealth, "allObservationsForPack">>;
   /** Home folders used to validate and tilde-shorten observed writable paths (defaults to user home). */
   homes?: { home: string; fushiHome: string };
+  /** Owner's shell PATH (optional): refuses observed writable folders on PATH, matching `writeScope` (N2). */
+  ownerPath?: () => string | undefined;
   /** The owner's notice (src/core/packs/refusal-notice.ts): the editor's reason, or its last check's problems. */
   tellOwner?: (r: RefusalDetail) => Promise<boolean> | boolean;
   audit?: { write: (e: AuditEntry) => unknown };
@@ -173,7 +175,9 @@ export class PackEditor {
   async #edit(model: WriterModel, r: PackEditRequest): Promise<PackEditOutcome> {
     const src = await this.#o.requests.editorSource(r.pack);
     if (!src.ok) return { ok: false, reason: src.reason };
-    const homes = this.#o.homes ?? { home: homedir(), fushiHome: join(homedir(), ".fushi") };
+    const baseHomes = this.#o.homes ?? { home: homedir(), fushiHome: join(homedir(), ".fushi") };
+    const ownerPath = this.#o.ownerPath?.();
+    const homes = ownerPath !== undefined ? { ...baseHomes, ownerPath } : baseHomes;
     const rawObs = this.#o.observations?.(r.pack) ?? this.#o.health?.observationsForPack(r.pack);
     const rawAllObs =
       this.#o.allObservations?.(r.pack) ??

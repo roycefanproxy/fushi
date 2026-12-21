@@ -1448,6 +1448,8 @@ export interface RequestsParts {
   writable: () => string[];
   /** The registry's own secret key (`fingerprintKey`): install records are signed with a key from it. */
   registryKey: () => Buffer;
+  /** Owner's shell PATH (optional): passed to pack editor observation path validation (N2). */
+  ownerPath?: () => string | undefined;
   /**
    * Where a program the loaded tools run resolves, as fushid's fingerprint of it records (src/core/packs/
    * fingerprints.ts); undefined when it has none. A session-written tool runs only such a program.
@@ -1585,6 +1587,7 @@ export function packAndConfigRequests(p: RequestsParts): {
             ? { allObservations: (pack: string) => allObservations.call(p.packs.health, pack) }
             : {}),
           homes: { home: homedir(), fushiHome: p.paths.home },
+          ...(p.ownerPath ? { ownerPath: p.ownerPath } : {}),
         }
       : {}),
     tellOwner: (r) => refusals.tell(r),
@@ -1774,6 +1777,7 @@ function sessionsAndRouting(
       ...repos.current().flatMap((r) => [r.worktreeDir, ...(r.writable ?? [])]),
     ],
     registryKey: () => fingerprintKey(db),
+    ownerPath: () => ownerPathOf(b.shell),
     // A session-written tool's program (owner decision 2026-12-11): one fushid has fingerprinted.
     programPath: (program) => fingerprint(db, program)?.path,
     // A program's help for a session proposing a tool (owner decision 2026-12-14): a probe's sandbox, the
@@ -3018,6 +3022,7 @@ function installedPacks(
     notices: b.onceNotices,
     version: b.version,
     homes: { home: homedir(), fushiHome: b.paths.home },
+    ownerPath: () => ownerPathOf(b.shell),
     packOf: (tool) => {
       const name = packOf(tool);
       if (name === undefined) return undefined;

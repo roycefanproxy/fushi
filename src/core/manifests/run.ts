@@ -36,7 +36,7 @@ import { type CapturedStream, type SpawnOptions, type SpawnResult, spawnProcess 
 import { childEnvDrops, type Secrets } from "../secrets/file.ts";
 import { pathForms } from "../sessions/fspaths.ts";
 import { secretReadDenies } from "../sessions/profiles.ts";
-import { toolFolderRefusal } from "../sessions/writescope.ts";
+import { pathFolderRefusal as sharedPathFolderRefusal, toolFolderRefusal } from "../sessions/writescope.ts";
 import { foldPath, inside, insideFs, sameFsPath } from "../util/paths.ts";
 import { type ArgAliases, hasAliases } from "./aliases.ts";
 import { aliasNote, type BuiltCall, buildCall, capOutput, type RepoSet, selectLines } from "./build.ts";
@@ -980,24 +980,10 @@ function linkRefusal(path: string, home: string): string | undefined {
 
 /**
  * Why `path` is a folder programs run from by name: one on the PATH the command gets (fushid's own) or on the
- * owner's shell PATH (`ownerPath`), by name or real path, or one holding such a folder. `/`, the home and the
- * folders above it on a PATH are passed over (they'd hold every folder).
+ * owner's shell PATH (`ownerPath`), by name or real path, or one holding such a folder.
  */
 function pathFolderRefusal(path: string, o: Homes): string | undefined {
-  const home = homesOf(o).home;
-  const tops = [home, realish(home)];
-  const raw = [(o.baseEnv ?? process.env).PATH, o.ownerPath]
-    .filter((p): p is string => p !== undefined)
-    .join(":");
-  for (const entry of raw.split(":")) {
-    if (!entry.startsWith("/")) continue;
-    for (const f of new Set([resolve(entry), realish(resolve(entry))])) {
-      if (f === "/" || tops.some((t) => insideFs(t, f))) continue;
-      if (insideFs(path, f)) return "it is a folder on a PATH (a program there runs when its name is typed)";
-      if (insideFs(f, path)) return `it holds ${f}, a folder on a PATH`;
-    }
-  }
-  return undefined;
+  return sharedPathFolderRefusal(path, homesOf(o).home, [(o.baseEnv ?? process.env).PATH, o.ownerPath]);
 }
 
 /** The owner's home and FUSHI's runtime home (`RunOptions.homes`). */

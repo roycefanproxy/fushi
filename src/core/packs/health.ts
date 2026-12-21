@@ -35,8 +35,8 @@
 // (`fixFor`): the declarations from its blocks, and FUSHI's last sight of each (`Sighting`: the exact host,
 // folder or file, when, on which kind of call), which fushid keeps in memory only, as it does the notice.
 import { createHmac, hkdfSync, randomBytes } from "node:crypto";
-import { lstatSync, realpathSync, statSync } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { lstatSync, statSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import type { AuditLog } from "../audit/index.ts";
 import type { OnceNotices } from "../audit/once.ts";
 import type { BuiltCall, RepoSet } from "../manifests/build.ts";
@@ -55,7 +55,7 @@ import { TOOL_NAME, type ToolSpec } from "../manifests/schema.ts";
 import { checkHostPattern, isIpv4, isLoopbackHost, matchesAny, normaliseHost } from "../network/hosts.ts";
 import { type Db, putToolHealth, type ToolHealthRow, toolHealthRow } from "../registry/index.ts";
 import { secretReadDenies } from "../sessions/profiles.ts";
-import { toolFolderRefusal } from "../sessions/writescope.ts";
+import { pathFolderRefusal, realishPath, toolFolderRefusal } from "../sessions/writescope.ts";
 import { insideFs, sameFsPath, tilde } from "../util/paths.ts";
 import { BUNDLED_PACKS } from "./load.ts";
 
@@ -335,20 +335,13 @@ export function validObservedHost(raw: string): string | undefined {
   return h;
 }
 
-function realishPath(p: string): string {
-  const rest: string[] = [];
-  let cur = resolve(p);
-  for (;;) {
-    try {
-      const r = realpathSync(cur);
-      return rest.length === 0 ? r : join(r, ...rest.reverse());
-    } catch {
-      const parent = dirname(cur);
-      if (parent === cur) return resolve(p);
-      rest.push(cur.slice(parent.length + (parent.endsWith(sep) ? 0 : 1)));
-      cur = parent;
-    }
-  }
+export interface ObservationHomes {
+  home: string;
+  fushiHome: string;
+  /** Owner's shell PATH (optional): folders on PATH or holding one are refused just as `writeScope` does (N2). */
+  ownerPath?: string;
+  /** Process PATH override for tests (defaults to `process.env.PATH`). */
+  pathEnv?: string;
 }
 
 function hasSymlinkUnderHome(path: string, home: string): boolean {
@@ -364,10 +357,11 @@ function hasSymlinkUnderHome(path: string, home: string): boolean {
 /**
  * Validates an observed blocked writable folder from FUSHI's sandbox (owner decision 2026-12-21): strictly
  * absolute, normalised (no `.`/`..`/trailing slash), plain segments (`ownerPath`, at most
- * `OBSERVATION_PATH_MAX_LEN` chars), not a symlink or under a symlink, and inside allowed roots
- * (`toolFolderRefusal` on both lexical and resolved real paths).
+ * `OBSERVATION_PATH_MAX_LEN` chars), not a symlink or under a symlink, inside allowed roots
+ * (`toolFolderRefusal` on both lexical and resolved real paths), and not on or holding any PATH folder
+ * (`pathFolderRefusal`, matching `writeScope` in N2).
  */
-export function validObservedPath(raw: string, o: { home: string; fushiHome: string }): string | undefined {
+export function validObservedPath(raw: string, o: ObservationHomes): string | undefined {
   if (typeof raw !== "string" || raw.length === 0 || raw.length > OBSERVATION_PATH_MAX_LEN) return undefined;
   if (!raw.startsWith("/")) return undefined;
   const norm = resolve(raw);
@@ -380,6 +374,9 @@ export function validObservedPath(raw: string, o: { home: string; fushiHome: str
   const realFushi = realishPath(o.fushiHome);
   const realPlain = realishPath(plain);
   if (toolFolderRefusal(realPlain, realHome, realFushi) !== undefined) return undefined;
+  const pathDirs = [o.pathEnv ?? process.env.PATH, o.ownerPath];
+  if (pathFolderRefusal(plain, o.home, pathDirs) !== undefined) return undefined;
+  if (pathFolderRefusal(realPlain, realHome, pathDirs) !== undefined) return undefined;
   return plain;
 }
 
@@ -390,7 +387,7 @@ export function validObservedPath(raw: string, o: { home: string; fushiHome: str
 export function dedupeObservations(
   entries: readonly BlockedObservation[],
   now: Date,
-  homes: { home: string; fushiHome: string },
+  homes: ObservationHomes,
 ): BlockedObservation[] {
   const nowMs = now.getTime();
   const cutoff = nowMs - OBSERVATION_MAX_AGE_MS;
@@ -443,7 +440,7 @@ export function dedupeObservations(
 export function filterObservations(
   entries: readonly BlockedObservation[],
   now: Date,
-  homes: { home: string; fushiHome: string },
+  homes: ObservationHomes,
 ): BlockedObservation[] {
   const ranked = dedupeObservations(entries, now, homes);
   const perTool = new Map<string, number>();
@@ -514,7 +511,7 @@ function isFolder(path: string, home: string): boolean {
  * own lists only (the Keychain, a `secretReadDenies` entry, `NEVER_RUN`); a path the tool chose reaches only
  * the owner's notice, and only when plain (`ownerPath`).
  */
-export function blockOf(d: Denial, o: { home: string; fushiHome: string }): Block {
+export function blockOf(d: Denial, o: ObservationHomes): Block {
   const home = resolve(o.home);
   const fushiHome = resolve(o.fushiHome);
   const keychainBlock: Block = KEYCHAIN_BLOCK;
@@ -592,8 +589,10 @@ export function blockOf(d: Denial, o: { home: string; fushiHome: string }): Bloc
         what: "writing outside its declared folders",
       };
       if (!folder || !named) return base;
-      const why = toolFolderRefusal(folder, home, fushiHome);
-      const valid = why === undefined ? validObservedPath(folder, { home, fushiHome }) : undefined;
+      const why =
+        toolFolderRefusal(folder, home, fushiHome) ??
+        pathFolderRefusal(folder, home, [o.pathEnv ?? process.env.PATH, o.ownerPath]);
+      const valid = why === undefined ? validObservedPath(folder, o) : undefined;
       return {
         ...base,
         owner:
@@ -761,6 +760,8 @@ export interface ToolHealthOptions {
   /** This fushid's version, for regressions across upgrades. */
   version: string | undefined;
   homes: { home: string; fushiHome: string };
+  /** Owner's shell PATH (optional): refuses observed writable folders on PATH, matching `writeScope` (N2). */
+  ownerPath?: () => string | undefined;
   /** The tool's pack and its hash. */
   packOf: (tool: string) => { name: string; hash?: string } | undefined;
   /** The loaded tools now. */
@@ -1059,6 +1060,11 @@ export class ToolHealth {
     }
   }
 
+  #homes(): ObservationHomes {
+    const ownerPath = this.#o.ownerPath?.();
+    return ownerPath !== undefined ? { ...this.#o.homes, ownerPath } : this.#o.homes;
+  }
+
   /**
    * Records one validated blocked host or write-folder observation in memory, bounded per tool.
    * Keyed by `(kind, value, sessionId)` so another chat cannot overwrite a clean owner call's observation,
@@ -1074,7 +1080,7 @@ export class ToolHealth {
     sessionId?: string,
     order?: number,
   ): void {
-    const value = kind === "host" ? validObservedHost(rawValue) : validObservedPath(rawValue, this.#o.homes);
+    const value = kind === "host" ? validObservedHost(rawValue) : validObservedPath(rawValue, this.#homes());
     if (value === undefined) return;
     let map = this.#observations.get(tool);
     if (!map) {
@@ -1401,7 +1407,7 @@ export class ToolHealth {
         changed = true;
         return { ...b, what: `the host ${h}`, meant: `reach ${h}`, fix: `hosts: [${h}]` };
       }
-      const abs = validObservedPath(obs.value, this.#o.homes);
+      const abs = validObservedPath(obs.value, this.#homes());
       if (abs === undefined) return b;
       const named = tilde(abs, this.#o.homes.home);
       changed = true;
@@ -1456,7 +1462,7 @@ export class ToolHealth {
         if (keep(e)) raw.push(e);
       }
     }
-    return dedupeObservations(raw, now, this.#o.homes);
+    return dedupeObservations(raw, now, this.#homes());
   }
 
   /**
@@ -1477,7 +1483,7 @@ export class ToolHealth {
       state: this.#row(spec.name).state,
     }));
     const all = this.allObservationsForPack(pack);
-    return { tools: snapshots, blocked: filterObservations(all, now, this.#o.homes) };
+    return { tools: snapshots, blocked: filterObservations(all, now, this.#homes()) };
   }
 
   /**
@@ -1510,7 +1516,7 @@ export class ToolHealth {
   ): Promise<ToolResult> {
     if (signals?.stopped || result.outcome === "refused") return result;
     // The call's own sandbox lines, when it was watched (`watchCall`): FUSHI's blocks, never the targets' text.
-    const watched = (captured ?? []).map((l) => blockOf(l, this.#o.homes));
+    const watched = (captured ?? []).map((l) => blockOf(l, this.#homes()));
     if (result.outcome === "ok") {
       // What a working call met in passing is no cause later.
       this.#worked(spec, "call", merge(signalBlocks(signals), watched));
@@ -1882,7 +1888,7 @@ export class ToolHealth {
         }
         await (this.#o.sleep ?? pause)(LINES_GRACE_MS);
         const lines = stream ? (s?.nonces ?? []).flatMap((n) => stream.take(n)) : [];
-        const sandboxBlocks = lines.map((l) => blockOf(l, this.#o.homes));
+        const sandboxBlocks = lines.map((l) => blockOf(l, this.#homes()));
         const freeBlocks = signalBlocks(s);
         const blocks = merge(sandboxBlocks, freeBlocks);
         d.outcome = r.outcome;

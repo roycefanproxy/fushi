@@ -7,7 +7,7 @@
 // folder grant (src/core/grants). The places below are where something written now runs later as the owner
 // (a LaunchAgent, a shell start-up file, an SSH or git setting, a git hook, Claude Code's own settings and
 // hooks, a program on the owner's PATH): never writable from a session, for any profile, and never granted.
-import { type Dirent, lstatSync, readdirSync } from "node:fs";
+import { type Dirent, lstatSync, readdirSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { CASE_INSENSITIVE_FS, foldPath, inside, insideFs, sameFsPath } from "../util/paths.ts";
 
@@ -321,4 +321,47 @@ export function gitDirsUnder(folder: string, caseInsensitive = CASE_INSENSITIVE_
   out.push(join(folder, ".git"));
   walk(folder, 0);
   return [...new Set(out)];
+}
+
+/** `realpathSync` on `p`, walking up to the nearest existing ancestor when `p` doesn't exist yet. */
+export function realishPath(p: string): string {
+  const abs = resolve(p);
+  const tail: string[] = [];
+  let cur = abs;
+  for (;;) {
+    try {
+      return join(realpathSync(cur), ...tail);
+    } catch {
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      tail.unshift(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+/**
+ * Why `path` is a folder programs run from by name: one on the PATH the command gets or on the owner's
+ * shell PATH, by name or real path, or one holding such a folder. `/`, the home and the folders above it on
+ * a PATH are passed over (they'd hold every folder). Shared between the manifest runner (`writeScope`) and
+ * observed-path validation (`validObservedPath`) so they never disagree (N2).
+ */
+export function pathFolderRefusal(
+  path: string,
+  home: string,
+  pathDirs: readonly (string | undefined)[],
+  caseInsensitive = CASE_INSENSITIVE_FS,
+): string | undefined {
+  const tops = [home, realishPath(home)];
+  const raw = pathDirs.filter((p): p is string => p !== undefined).join(":");
+  for (const entry of raw.split(":")) {
+    if (!entry.startsWith("/")) continue;
+    for (const f of new Set([resolve(entry), realishPath(resolve(entry))])) {
+      if (f === "/" || tops.some((t) => insideFs(t, f, caseInsensitive))) continue;
+      if (insideFs(path, f, caseInsensitive))
+        return "it is a folder on a PATH (a program there runs when its name is typed)";
+      if (insideFs(f, path, caseInsensitive)) return `it holds ${f}, a folder on a PATH`;
+    }
+  }
+  return undefined;
 }
