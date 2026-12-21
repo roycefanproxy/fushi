@@ -94,6 +94,8 @@ export interface RunOptions {
   audit: Pick<AuditLog, "write">;
   /** Who asked: the session ID. */
   actor: string;
+  /** Call-time provenance (which conversation kind, and whether it had read outside content) for audit attribution. */
+  origin?: { kind: "owner" | "group" | "coding" | "job"; outside: boolean };
   now?: () => Date;
   /** The environment the allowlist picks from; defaults to `process.env`. */
   baseEnv?: NodeJS.ProcessEnv;
@@ -529,6 +531,7 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
       ...(call.keychain ? { keychain: true } : {}),
       ...(call.credentials ? { credentials: call.credentials } : {}),
       ...(denied.length > 0 ? { deniedHosts: denied } : {}),
+      ...(options.origin ? { origin: options.origin } : {}),
       ...(scope && call.writes ? { writable: scope.dirs } : {}),
       ...(run ? { outputBytes: run.stdout.totalBytes, durationMs: run.durationMs } : {}),
       ...(run?.signal ? { signal: run.signal } : {}),

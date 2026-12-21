@@ -108,6 +108,7 @@ const OBSERVATIONS_PER_TOOL_CAP = 32;
 /** Maximum audit rows scanned when seeding or advancing the bounded audit observation cache. */
 const AUDIT_SEED_LIMIT = 1_000;
 const AUDIT_INCREMENTAL_LIMIT = 500;
+const AUDIT_INCREMENTAL_MAX_PAGES = 20;
 /** Maximum cached session-origin lookups (bounded in memory). */
 const SESSION_ORIGIN_CACHE_CAP = 256;
 
@@ -288,22 +289,40 @@ function originTier(o: CallOrigin | undefined): number {
 }
 
 /**
- * Whether `viewer` may read an observed host or folder name produced by `obs` (F1):
+ * Whether `viewer` may read an observed host or folder name given ALL fresh copies recorded for that value
+ * across `#seen`, `#observations`, and `#auditCache` (F1, V1):
  * - Local owner terminal (`viewer.all`, e.g. `fushi doctor`): always.
- * - Same chat session (`viewer.sessionId === obs.sessionId`): the chat already made that call.
- * - Clean owner chat reading a clean owner call (`viewer.cleanOwner && isCleanOwnerOrigin(obs.origin)`).
+ * - Same chat session (`viewer.sessionId === m.sessionId` for any copy): that chat already made the call.
+ * - Another clean owner chat (`viewer.cleanOwner`): ONLY when EVERY copy is confirmed clean owner (the
+ *   least-trusted copy wins on disagreement so a steered or unverified call never masquerades as clean).
  * Everything else is withheld so attacker-steered host/folder names never reach a clean session and
  * private hosts never leak across sessions into a marked one.
  */
-function observationVisibleTo(
-  obs: { origin?: CallOrigin; sessionId?: string },
+function observationsVisibleTo(
+  matches: ReadonlyArray<{ origin?: CallOrigin; sessionId?: string }>,
   viewer: SessionViewer | undefined,
 ): boolean {
-  if (!viewer) return false;
+  if (!viewer || matches.length === 0) return false;
   if (viewer.all) return true;
-  if (viewer.sessionId !== undefined && obs.sessionId !== undefined && viewer.sessionId === obs.sessionId)
+  if (
+    viewer.sessionId !== undefined &&
+    matches.some((m) => m.sessionId !== undefined && m.sessionId === viewer.sessionId)
+  ) {
     return true;
-  return viewer.cleanOwner === true && isCleanOwnerOrigin(obs.origin);
+  }
+  return viewer.cleanOwner === true && matches.every((m) => isCleanOwnerOrigin(m.origin));
+}
+
+function parseAuditOrigin(raw: unknown): CallOrigin | undefined {
+  if (raw === null || typeof raw !== "object") return undefined;
+  const o = raw as { kind?: unknown; outside?: unknown };
+  if (
+    (o.kind === "owner" || o.kind === "group" || o.kind === "coding" || o.kind === "job") &&
+    typeof o.outside === "boolean"
+  ) {
+    return { kind: o.kind, outside: o.outside };
+  }
+  return undefined;
 }
 
 /**
@@ -381,8 +400,10 @@ export function validObservedPath(raw: string, o: ObservationHomes): string | un
 }
 
 /**
- * Validates, age-filters (last 7 days), deduplicates (keeping best trust tier, then newest timestamp, then
- * earliest call attempt order) and ranks blocked observations without the 10-entry editor truncation.
+ * Validates, age-filters (last 7 days), deduplicates (keeping the LEAST-trusted origin when sources disagree
+ * on the same `(tool, kind, value)` so a steered call never masquerades as clean, V1; then defined origin at
+ * equal tier, newest timestamp, earliest call attempt order) and ranks blocked observations (clean owner
+ * values first, F5) without the 10-entry editor truncation.
  */
 export function dedupeObservations(
   entries: readonly BlockedObservation[],
@@ -421,10 +442,13 @@ export function dedupeObservations(
       ...(e.sessionId !== undefined ? { sessionId: e.sessionId } : {}),
       ...(e.order !== undefined ? { order: e.order } : {}),
     };
-    const better =
-      !prev ||
-      tier < prev.tier ||
-      (tier === prev.tier && (ms > prev.ms || (ms === prev.ms && order < prev.order)));
+    const sameTierBetter =
+      prev !== undefined &&
+      tier === prev.tier &&
+      ((prev.obs.origin === undefined && obs.origin !== undefined) ||
+        ((prev.obs.origin !== undefined) === (obs.origin !== undefined) &&
+          (ms > prev.ms || (ms === prev.ms && order < prev.order))));
+    const better = !prev || tier > prev.tier || sameTierBetter;
     if (better) best.set(key, { obs, tier, ms, order, seq: seq++ });
   }
   return [...best.values()]
@@ -948,8 +972,11 @@ export class ToolHealth {
   /** Per-tool clear marks (N1): observations from before a tool worked or changed pack are dropped. */
   readonly #clearedAt = new Map<string, number>();
   readonly #clearedAuditId = new Map<string, number>();
-  /** Bounded cache of `session_id -> CallOrigin | null` lookups from the `sessions` table. */
-  readonly #sessionOrigins = new Map<string, CallOrigin | null>();
+  /**
+   * Bounded cache of confirmed NON-clean `session_id -> CallOrigin` lookups from `sessions` (V1).
+   * Clean owner answers are NEVER cached because `outside_content` can flip 0 -> 1 under `whenMarked: keep`.
+   */
+  readonly #sessionOrigins = new Map<string, CallOrigin>();
 
   constructor(o: ToolHealthOptions) {
     this.#o = o;
@@ -1088,13 +1115,15 @@ export class ToolHealth {
       this.#observations.set(tool, map);
     }
     const key = `${kind}\0${value}\0${sessionId ?? ""}`;
+    const prev = map.get(key);
+    const mergedOrigin = prev && originTier(prev.origin) > originTier(origin) ? prev.origin : origin;
     map.delete(key);
     map.set(key, {
       tool,
       kind,
       value,
       at,
-      ...(origin ? { origin } : {}),
+      ...(mergedOrigin ? { origin: mergedOrigin } : {}),
       ...(sessionId !== undefined ? { sessionId } : {}),
       ...(order !== undefined ? { order } : {}),
     });
@@ -1156,11 +1185,16 @@ export class ToolHealth {
     }
   }
 
-  /** Looks up `actor` in `sessions` (cached, bounded) to attribute audit rows' CallOrigin conservatively. */
+  /**
+   * Looks up `actor` in `sessions` for legacy `tool.call` rows lacking call-time `refs.origin`.
+   * NEVER caches a clean owner answer (`outside_content` can flip 0 -> 1 under `whenMarked: keep`, V1) or
+   * a missing row; caches only monotonic non-clean answers (group/coding/job or `outside: true`).
+   */
   #lookupSessionOrigin(actor: string): CallOrigin | undefined {
     if (!actor || actor === "fushid" || actor === "tool.check" || actor === "tool.rerun") return undefined;
-    if (this.#sessionOrigins.has(actor)) return this.#sessionOrigins.get(actor) ?? undefined;
-    let origin: CallOrigin | null = null;
+    const cached = this.#sessionOrigins.get(actor);
+    if (cached !== undefined) return cached;
+    let origin: CallOrigin | undefined;
     try {
       const r = this.#o.db
         .prepare("SELECT profile, job_id, outside_content FROM sessions WHERE session_id = ?")
@@ -1174,12 +1208,14 @@ export class ToolHealth {
         };
       }
     } catch {}
-    if (this.#sessionOrigins.size >= SESSION_ORIGIN_CACHE_CAP) {
-      const oldest = this.#sessionOrigins.keys().next().value;
-      if (oldest !== undefined) this.#sessionOrigins.delete(oldest);
+    if (origin !== undefined && !isCleanOwnerOrigin(origin)) {
+      if (this.#sessionOrigins.size >= SESSION_ORIGIN_CACHE_CAP) {
+        const oldest = this.#sessionOrigins.keys().next().value;
+        if (oldest !== undefined) this.#sessionOrigins.delete(oldest);
+      }
+      this.#sessionOrigins.set(actor, origin);
     }
-    this.#sessionOrigins.set(actor, origin);
-    return origin ?? undefined;
+    return origin;
   }
 
   #ingestAuditRows(
@@ -1190,9 +1226,9 @@ export class ToolHealth {
     for (const r of sorted) {
       if (r.audit_id > this.#auditMaxId) this.#auditMaxId = r.audit_id;
       if (!r.refs) continue;
-      let parsed: { tool?: unknown; deniedHosts?: unknown };
+      let parsed: { tool?: unknown; deniedHosts?: unknown; origin?: unknown };
       try {
-        parsed = JSON.parse(r.refs) as { tool?: unknown; deniedHosts?: unknown };
+        parsed = JSON.parse(r.refs) as { tool?: unknown; deniedHosts?: unknown; origin?: unknown };
       } catch {
         continue;
       }
@@ -1205,7 +1241,10 @@ export class ToolHealth {
         r.actor && r.actor !== "fushid" && r.actor !== "tool.check" && r.actor !== "tool.rerun"
           ? r.actor
           : undefined;
-      const origin = sessionId ? this.#lookupSessionOrigin(sessionId) : undefined;
+      // Prefer the call-time origin recorded in `refs.origin` (V1); fall back to live `sessions` lookup only
+      // for pre-upgrade rows that didn't stamp `origin`.
+      const origin =
+        parseAuditOrigin(parsed.origin) ?? (sessionId ? this.#lookupSessionOrigin(sessionId) : undefined);
       let list = this.#auditCache.get(tool);
       if (!list) {
         list = [];
@@ -1238,9 +1277,10 @@ export class ToolHealth {
   }
 
   /**
-   * Keeps `#auditCache` up to date with ONE bounded query across all tools (never per tool or per block, F7).
+   * Keeps `#auditCache` up to date across all tools (never per tool or per block, F7).
    * Initial seed reads at most `AUDIT_SEED_LIMIT` recent `tool.call` entries using the `(kind, at)` index;
-   * subsequent reads check only rows with `audit_id > #auditMaxId` via the primary key index.
+   * subsequent reads page through `audit_id > #auditMaxId` in `AUDIT_INCREMENTAL_LIMIT`-row batches until
+   * caught up (V5), advancing `#auditMaxId` to `MAX(audit_id)` only once no unread matching rows remain.
    */
   #syncAuditCache(cutoffIso: string): void {
     try {
@@ -1272,26 +1312,30 @@ export class ToolHealth {
         if (top > this.#auditMaxId) this.#auditMaxId = top;
         return;
       }
-      const rows = this.#o.db
-        .prepare(
-          `SELECT audit_id, at, actor, refs
-           FROM audit
-           WHERE audit_id > ? AND kind = 'tool.call' AND decision IN ('failed', 'timedOut') AND at >= ?
-           ORDER BY audit_id ASC
-           LIMIT ?`,
-        )
-        .all(this.#auditMaxId, cutoffIso, AUDIT_INCREMENTAL_LIMIT) as Array<{
-        audit_id: number;
-        at: string;
-        actor: string;
-        refs: string | null;
-      }>;
-      if (rows.length > 0) this.#ingestAuditRows(rows);
-      const maxRow = this.#o.db.prepare("SELECT COALESCE(MAX(audit_id), 0) AS m FROM audit").get() as
-        | { m?: number }
-        | undefined;
-      const top = Number(maxRow?.m ?? 0);
-      if (top > this.#auditMaxId) this.#auditMaxId = top;
+      const stmt = this.#o.db.prepare(
+        `SELECT audit_id, at, actor, refs
+         FROM audit
+         WHERE audit_id > ? AND kind = 'tool.call' AND decision IN ('failed', 'timedOut') AND at >= ?
+         ORDER BY audit_id ASC
+         LIMIT ?`,
+      );
+      for (let page = 0; page < AUDIT_INCREMENTAL_MAX_PAGES; page++) {
+        const rows = stmt.all(this.#auditMaxId, cutoffIso, AUDIT_INCREMENTAL_LIMIT) as Array<{
+          audit_id: number;
+          at: string;
+          actor: string;
+          refs: string | null;
+        }>;
+        if (rows.length > 0) this.#ingestAuditRows(rows);
+        if (rows.length < AUDIT_INCREMENTAL_LIMIT) {
+          const maxRow = this.#o.db.prepare("SELECT COALESCE(MAX(audit_id), 0) AS m FROM audit").get() as
+            | { m?: number }
+            | undefined;
+          const top = Number(maxRow?.m ?? 0);
+          if (top > this.#auditMaxId) this.#auditMaxId = top;
+          break;
+        }
+      }
     } catch {
       // Corrupt or unavailable audit row: skip without failing.
     }
@@ -1321,51 +1365,66 @@ export class ToolHealth {
     return out;
   }
 
-  #matchObservedHost(
+  /**
+   * Resolves a stored hashed `host`/`write` block to a validated observed value visible to `viewer`, gathering
+   * ALL fresh copies across `#seen`, `#observations` and `#auditCache` so visibility follows the LEAST-trusted
+   * copy whenever two sources disagree (V1).
+   */
+  #matchObservedBlock(
     tool: string,
+    kind: "host" | "write",
     hashedKey: string,
-    viewer: SessionViewer | undefined,
-  ): { kind: "host"; value: string } | undefined {
+    viewer: SessionViewer,
+    seen: Sighting | undefined,
+    syncAudit: boolean,
+  ): { kind: "host" | "write"; value: string } | undefined {
     const nowMs = this.#now().getTime();
     const cutoff = nowMs - OBSERVATION_MAX_AGE_MS;
     const clearedAt = this.#clearedAt.get(tool) ?? -Infinity;
+    const matches: Array<{ value: string; origin?: CallOrigin; sessionId?: string }> = [];
+
+    if (seen?.block.observed && seen.block.observed.kind === kind) {
+      const seenMs = Date.parse(seen.at);
+      if (Number.isFinite(seenMs) && seenMs >= cutoff && seenMs >= clearedAt) {
+        matches.push({
+          value: seen.block.observed.value,
+          ...(seen.origin ? { origin: seen.origin } : {}),
+          ...(seen.sessionId !== undefined ? { sessionId: seen.sessionId } : {}),
+        });
+      }
+    }
+
     const mem = this.#observations.get(tool);
     if (mem) {
       for (const e of [...mem.values()].reverse()) {
-        if (e.kind !== "host") continue;
+        if (e.kind !== kind) continue;
         const ms = Date.parse(e.at);
         if (!Number.isFinite(ms) || ms < cutoff || ms < clearedAt) continue;
-        if (!observationVisibleTo(e, viewer)) continue;
-        if (this.#hk(`host:${e.value}`) === hashedKey) return { kind: "host", value: e.value };
+        const keyStr = kind === "host" ? `host:${e.value}` : `write:${tilde(e.value, this.#o.homes.home)}`;
+        if (this.#hk(keyStr) !== hashedKey) continue;
+        matches.push({
+          value: e.value,
+          ...(e.origin ? { origin: e.origin } : {}),
+          ...(e.sessionId !== undefined ? { sessionId: e.sessionId } : {}),
+        });
       }
     }
-    const benign = this.#benign(tool);
-    for (const e of this.#auditHostObservations(tool, benign, cutoff)) {
-      if (!observationVisibleTo(e, viewer)) continue;
-      if (this.#hk(`host:${e.value}`) === hashedKey) return { kind: "host", value: e.value };
-    }
-    return undefined;
-  }
 
-  #matchObservedWrite(
-    tool: string,
-    hashedKey: string,
-    viewer: SessionViewer | undefined,
-  ): { kind: "write"; value: string } | undefined {
-    const nowMs = this.#now().getTime();
-    const cutoff = nowMs - OBSERVATION_MAX_AGE_MS;
-    const clearedAt = this.#clearedAt.get(tool) ?? -Infinity;
-    const mem = this.#observations.get(tool);
-    if (!mem) return undefined;
-    for (const e of [...mem.values()].reverse()) {
-      if (e.kind !== "write") continue;
-      const ms = Date.parse(e.at);
-      if (!Number.isFinite(ms) || ms < cutoff || ms < clearedAt) continue;
-      if (!observationVisibleTo(e, viewer)) continue;
-      const named = tilde(e.value, this.#o.homes.home);
-      if (this.#hk(`write:${named}`) === hashedKey) return { kind: "write", value: e.value };
+    if (kind === "host") {
+      const benign = this.#benign(tool);
+      for (const e of this.#auditHostObservations(tool, benign, cutoff, syncAudit)) {
+        if (this.#hk(`host:${e.value}`) !== hashedKey) continue;
+        matches.push({
+          value: e.value,
+          ...(e.origin ? { origin: e.origin } : {}),
+          ...(e.sessionId !== undefined ? { sessionId: e.sessionId } : {}),
+        });
+      }
     }
-    return undefined;
+
+    const first = matches[0];
+    if (!first || !observationsVisibleTo(matches, viewer)) return undefined;
+    return { kind, value: first.value };
   }
 
   /**
@@ -1374,32 +1433,17 @@ export class ToolHealth {
    * (unless both caller and producer are clean owner chats, or `viewer.all` for terminal `doctor`) are
    * withheld so FUSHI keeps its fixed words (F1). Never mutates `tool_health` or the audit log.
    */
-  #sessionRow(tool: string, row: ToolHealthRow, viewer?: SessionViewer): ToolHealthRow {
+  #sessionRow(tool: string, row: ToolHealthRow, viewer?: SessionViewer, syncAudit = true): ToolHealthRow {
     if (row.state !== "setup" || !viewer) return row;
     const r = row.reason as HealthReason | undefined;
     if (!r || r.blocks.length === 0) return row;
-    const nowMs = this.#now().getTime();
-    const cutoff = nowMs - OBSERVATION_MAX_AGE_MS;
-    const clearedAt = this.#clearedAt.get(tool) ?? -Infinity;
     const sights = this.#seen.get(tool);
     let changed = false;
+    let needsSync = syncAudit;
     const blocks = r.blocks.map((b) => {
       if (b.kind !== "host" && b.kind !== "write") return b;
-      const seen = sights?.get(b.key);
-      const seenMs = seen ? Date.parse(seen.at) : NaN;
-      const seenFresh =
-        seen?.block.observed &&
-        Number.isFinite(seenMs) &&
-        seenMs >= cutoff &&
-        seenMs >= clearedAt &&
-        observationVisibleTo(seen, viewer)
-          ? seen.block.observed
-          : undefined;
-      const obs =
-        seenFresh ??
-        (b.kind === "host"
-          ? this.#matchObservedHost(tool, b.key, viewer)
-          : this.#matchObservedWrite(tool, b.key, viewer));
+      const obs = this.#matchObservedBlock(tool, b.kind, b.key, viewer, sights?.get(b.key), needsSync);
+      if (b.kind === "host") needsSync = false;
       if (!obs) return b;
       if (obs.kind === "host") {
         const h = validObservedHost(obs.value);
@@ -2463,7 +2507,8 @@ export class ToolHealth {
    * when visible to `viewer` (F1).
    */
   lines(viewer?: SessionViewer): string[] {
-    return this.report(viewer).map((r) => `- ${r.tool}: ${r.words}${this.#changeLine(r, viewer)}`);
+    const reports = this.report(viewer);
+    return reports.map((r) => `- ${r.tool}: ${r.words}${this.#changeLine(r, viewer, false)}`);
   }
 
   /**
@@ -2472,10 +2517,10 @@ export class ToolHealth {
    * blocked hosts and writable folders observed by FUSHI are included only when visible to `viewer` (F1);
    * credential file paths under a folder stay owner-command only.
    */
-  #changeLine(r: ToolHealthReport, viewer?: SessionViewer): string {
+  #changeLine(r: ToolHealthReport, viewer?: SessionViewer, syncAudit = true): string {
     if (r.state !== "setup" || !r.pack || BUNDLED_PACKS.has(r.pack)) return "";
     const row = toolHealthRow(this.#o.db, r.tool);
-    const reason = (row ? this.#sessionRow(r.tool, row, viewer) : undefined)?.reason as
+    const reason = (row ? this.#sessionRow(r.tool, row, viewer, syncAudit) : undefined)?.reason as
       | HealthReason
       | undefined;
     const ops = fixOps(r.tool, reason?.blocks ?? []);
@@ -2488,6 +2533,10 @@ export class ToolHealth {
 
   /** Each loaded tool's health, for `daemon.status`, doctor (`viewer: { all: true }`) and `show`. */
   report(viewer?: SessionViewer): ToolHealthReport[] {
+    if (viewer) {
+      const cutoff = new Date(this.#now().getTime() - OBSERVATION_MAX_AGE_MS).toISOString();
+      this.#syncAuditCache(cutoff);
+    }
     const tools = this.#o.tools();
     const watched = this.#watching();
     const rows = new Map(tools.map((t) => [t.name, toolHealthRow(this.#o.db, t.name)]));
@@ -2499,7 +2548,7 @@ export class ToolHealth {
       const calls = this.#calls.get(t.name);
       const unwatched = watched && calls?.failed?.watched === false;
       const diagnosable = own || (watched && !unwatched);
-      let w = row ? words(t.name, this.#sessionRow(t.name, row, viewer)) : "not checked yet";
+      let w = row ? words(t.name, this.#sessionRow(t.name, row, viewer, false)) : "not checked yet";
       if (!row || row.state === "unknown") {
         const sib = this.#siblingOf(t, tools, (n) => rows.get(n));
         if (sib) w += `; may be the same as ${sib.name} (same program, no keychain)`;
