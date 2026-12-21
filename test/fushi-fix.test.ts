@@ -893,13 +893,13 @@ describe("/fushi fix: the list, and the mentions", () => {
       show.find((l) => l.startsWith("- doc_read")) ?? "",
       /applies it on one card \(`pack_request` `change` with pack acme, this fix as `suggestion`\): \[.*\], or the owner sends `\/fushi fix doc_read`$/,
     );
-    // A host's fix: the session never sees the host, so no `change` here, only the owner's command.
+    // A host's fix: validated observed hosts are now named in `show` with both the editor suggestion and `/fushi fix`.
     const web = show.find((l) => l.startsWith("- web_fetch")) ?? "";
+    assert.match(web, /the host api\.example\.com/);
     assert.match(
       web,
-      /; the owner sees the exact fix and can apply it on one card with `\/fushi fix web_fetch`$/,
+      /applies it on one card \(`pack_request` `change` with pack acme, this fix as `suggestion`\): \[\{"op":"add","tool":"web_fetch","path":\["hosts"\],"value":"api\.example\.com"\}\], or the owner sends `\/fushi fix web_fetch`$/,
     );
-    assert.doesNotMatch(web, /api\.example\.com/);
     assert.doesNotMatch(show.find((l) => l.startsWith("- svc_restart")) ?? "", /\/fushi fix/);
     const notice = (tool: string) => w.told.find((t) => t.includes(`: ${tool} (pack acme) failed`)) ?? "";
     assert.match(

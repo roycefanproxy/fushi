@@ -48,9 +48,11 @@ import {
   LINES_GRACE_MS,
   type OpenDenialStream,
 } from "../manifests/denials.ts";
+import { hasControlChar } from "../manifests/passthrough.ts";
 import type { RunSignals, ToolResult } from "../manifests/run.ts";
 import { KEYCHAIN_PROGRAM, NEVER_RUN, nameableFolder } from "../manifests/sandbox.ts";
-import type { ToolSpec } from "../manifests/schema.ts";
+import { TOOL_NAME, type ToolSpec } from "../manifests/schema.ts";
+import { checkHostPattern, isLoopbackHost, matchesAny, normaliseHost } from "../network/hosts.ts";
 import { type Db, putToolHealth, type ToolHealthRow, toolHealthRow } from "../registry/index.ts";
 import { secretReadDenies } from "../sessions/profiles.ts";
 import { toolFolderRefusal } from "../sessions/writescope.ts";
@@ -71,16 +73,58 @@ export interface Block {
   /** The declaration that would allow it, when one can: `keychain: true`, `hosts: [api.example.com]`. */
   fix?: string;
   /**
-   * The owner's words, when they need a path the tool chose (a write's folder, a file under a credential
-   * folder): only for the owner's notice, never a session's text, `show` or doctor. Named only when every
-   * part of the path has a plain shape (`ownerPath`).
+   * The owner's words, when they need a path or host the tool chose (a write's folder, a file under a
+   * credential folder, a refused host): for the owner's notice and `/fushi fix`, never stored in
+   * `tool_health` or the audit log.
    */
   owner?: { what: string; meant?: string; fix?: string };
+  /**
+   * Validated FUSHI observation (owner decision 2026-12-21): a blocked host (lowercase hostname or exact
+   * non-loopback IPv4) or an absolute normalised writable folder inside allowed roots. Stripped before
+   * persisting to `tool_health` or writing to the audit log.
+   */
+  observed?: { kind: "host" | "write"; value: string };
   /**
    * Certain from one run: the program never started (the wrapper's exit 71), so nothing else can have stopped
    * it. Every other block is evidence until a second failing run meets it.
    */
   sure?: boolean;
+}
+
+/** At most this many blocked host/write observations passed to the pack editor. */
+export const OBSERVATION_MAX_ENTRIES = 10;
+/** Recent failure observations older than 7 days are dropped. */
+export const OBSERVATION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+/** Maximum length of an observed hostname (DNS max). */
+export const OBSERVATION_HOST_MAX_LEN = 253;
+/** Maximum length of an observed writable folder path (matches `ownerPath`). */
+export const OBSERVATION_PATH_MAX_LEN = 160;
+/** In-memory per-tool observation cap so a spamming tool cannot grow memory unboundedly. */
+const OBSERVATIONS_PER_TOOL_CAP = 32;
+
+/** One validated host or writable folder FUSHI's proxy or sandbox blocked on a recent failing call. */
+export interface BlockedObservation {
+  tool: string;
+  kind: "host" | "write";
+  /**
+   * For `host`: validated lowercase hostname (or exact non-loopback IPv4, per pack host rules).
+   * For `write`: validated absolute, normalised folder path inside allowed roots.
+   */
+  value: string;
+  /** ISO timestamp when FUSHI saw the blocked call. */
+  at: string;
+}
+
+/** A tool's current health state, as passed to the pack editor alongside blocked observations. */
+export interface ToolHealthSnapshot {
+  tool: string;
+  state: HealthState;
+}
+
+/** FUSHI's own observations for a pack's tools, passed to the pack editor (owner decision 2026-12-21). */
+export interface PackObservations {
+  tools: readonly ToolHealthSnapshot[];
+  blocked: readonly BlockedObservation[];
 }
 
 /** Kinds that make a setup verdict; `network` (a direct connection) and `other` are kept for doctor only. */
@@ -185,9 +229,105 @@ const PLAIN_PART = /^[A-Za-z0-9._@+-]+(?: [A-Za-z0-9._@+-]+)?$/;
  * most 40 characters (no sentence fits). Otherwise undefined, and the owner's notice names no path.
  */
 export function ownerPath(p: string): string | undefined {
-  if (!p.startsWith("/") || p.length > 160 || !nameableFolder(p)) return undefined;
+  if (!p.startsWith("/") || p.length > OBSERVATION_PATH_MAX_LEN || !nameableFolder(p)) return undefined;
   const parts = p.split("/").slice(1);
   return parts.every((x) => x.length <= 40 && PLAIN_PART.test(x)) ? p : undefined;
+}
+
+/**
+ * Validates an observed blocked host from FUSHI's proxy (owner decision 2026-12-21): lowercase hostname syntax
+ * (at least two labels) or exact non-loopback IPv4 (matching pack `HostPattern` rules), no wildcards, no IPv6,
+ * no ports, no paths/URLs, no whitespace/control chars, at most `OBSERVATION_HOST_MAX_LEN` chars.
+ */
+export function validObservedHost(raw: string): string | undefined {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > OBSERVATION_HOST_MAX_LEN) return undefined;
+  if (hasControlChar(raw) || /[\s[\]:/*]/.test(raw)) return undefined;
+  const h = normaliseHost(raw);
+  if (h === "" || h.length > OBSERVATION_HOST_MAX_LEN || !h.includes(".")) return undefined;
+  const c = checkHostPattern(h);
+  if (!c.ok || c.kind === "wildcard") return undefined;
+  if (isLoopbackHost(h)) return undefined;
+  return h;
+}
+
+/**
+ * Validates an observed blocked writable folder from FUSHI's sandbox (owner decision 2026-12-21): strictly
+ * absolute, normalised (no `.`/`..`/trailing slash), plain segments (`ownerPath`, at most
+ * `OBSERVATION_PATH_MAX_LEN` chars), and inside allowed roots (`toolFolderRefusal`).
+ */
+export function validObservedPath(raw: string, o: { home: string; fushiHome: string }): string | undefined {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > OBSERVATION_PATH_MAX_LEN) return undefined;
+  if (!raw.startsWith("/")) return undefined;
+  const norm = resolve(raw);
+  if (norm !== raw) return undefined;
+  const plain = ownerPath(norm);
+  if (plain === undefined) return undefined;
+  if (toolFolderRefusal(plain, o.home, o.fushiHome) !== undefined) return undefined;
+  return plain;
+}
+
+/**
+ * Validates, deduplicates (keeping newest timestamp), age-filters (last 7 days) and caps (`OBSERVATION_MAX_ENTRIES`)
+ * blocked observations. Pure: safe to run at both collection and pack-editor boundaries.
+ */
+export function filterObservations(
+  entries: readonly BlockedObservation[],
+  now: Date,
+  homes: { home: string; fushiHome: string },
+): BlockedObservation[] {
+  const nowMs = now.getTime();
+  const cutoff = nowMs - OBSERVATION_MAX_AGE_MS;
+  const best = new Map<string, { obs: BlockedObservation; ms: number }>();
+  for (const e of entries) {
+    if (typeof e.tool !== "string" || !TOOL_NAME.test(e.tool)) continue;
+    const ms = Date.parse(e.at);
+    if (!Number.isFinite(ms) || ms < cutoff || ms > nowMs + 5 * 60_000) continue;
+    const value =
+      e.kind === "host"
+        ? validObservedHost(e.value)
+        : e.kind === "write"
+          ? validObservedPath(e.value, homes)
+          : undefined;
+    if (value === undefined) continue;
+    const key = `${e.tool}\0${e.kind}\0${value}`;
+    const prev = best.get(key);
+    if (!prev || ms > prev.ms) best.set(key, { obs: { tool: e.tool, kind: e.kind, value, at: e.at }, ms });
+  }
+  return [...best.values()]
+    .sort(
+      (a, b) => b.ms - a.ms || a.obs.tool.localeCompare(b.obs.tool) || a.obs.value.localeCompare(b.obs.value),
+    )
+    .slice(0, OBSERVATION_MAX_ENTRIES)
+    .map((x) => x.obs);
+}
+
+/** Formats validated observations for the pack editor's labelled `observations` block; undefined when empty. */
+export function formatPackObservations(obs: PackObservations, home: string): string | undefined {
+  if (obs.blocked.length === 0 && obs.tools.every((t) => t.state === "unknown")) return undefined;
+  const byTool = new Map<string, BlockedObservation[]>();
+  for (const b of obs.blocked) {
+    const l = byTool.get(b.tool) ?? [];
+    l.push(b);
+    byTool.set(b.tool, l);
+  }
+  const formatItem = (b: BlockedObservation) => {
+    const when = `${b.at.slice(0, 10)} ${b.at.slice(11, 16)} UTC`;
+    const shown = b.kind === "write" ? tilde(b.value, home) : b.value;
+    return `  - blocked ${b.kind === "host" ? "host" : "write folder"}: ${shown} (seen ${when})`;
+  };
+  const seen = new Set<string>();
+  const lines: string[] = [];
+  for (const t of obs.tools) {
+    seen.add(t.tool);
+    lines.push(`- ${t.tool}: health=${t.state}`);
+    for (const b of byTool.get(t.tool) ?? []) lines.push(formatItem(b));
+  }
+  for (const [tool, items] of byTool) {
+    if (seen.has(tool)) continue;
+    lines.push(`- ${tool}: health=unknown`);
+    for (const b of items) lines.push(formatItem(b));
+  }
+  return lines.length > 0 ? lines.join("\n") : undefined;
 }
 
 const inside = (p: string, dir: string) => p === dir || p.startsWith(`${dir}${sep}`);
@@ -287,12 +427,14 @@ export function blockOf(d: Denial, o: { home: string; fushiHome: string }): Bloc
       };
       if (!folder || !named) return base;
       const why = toolFolderRefusal(folder, home, fushiHome);
+      const valid = why === undefined ? validObservedPath(folder, { home, fushiHome }) : undefined;
       return {
         ...base,
         owner:
           why === undefined
             ? { what: `writing in \`${named}\``, meant: `write in ${named}`, fix: `writable: [${named}]` }
             : { what: `writing in \`${named}\` (no declaration allows it: ${why})` },
+        ...(valid !== undefined ? { observed: { kind: "write" as const, value: valid } } : {}),
       };
     }
     case "home-write":
@@ -330,15 +472,21 @@ export function signalBlocks(s: RunSignals | undefined): Block[] {
         sure: true,
       });
   }
-  // A refused host is named only in the owner's notice: the session hears FUSHI's words (another chat's call
-  // may have tried it).
-  for (const h of s.deniedHosts.slice(0, 4))
+  // Proxy-refused hosts: validated before reaching the owner's notice, session diagnosis or pack editor.
+  for (const raw of s.deniedHosts.slice(0, 4)) {
+    const h = validObservedHost(raw);
     out.push({
       kind: "host",
-      key: `host:${h}`,
+      key: `host:${h ?? raw}`,
       what: "a host its pack doesn't declare",
-      owner: { what: `the host ${h}`, meant: `reach ${h}`, fix: `hosts: [${h}]` },
+      ...(h !== undefined
+        ? {
+            owner: { what: `the host ${h}`, meant: `reach ${h}`, fix: `hosts: [${h}]` },
+            observed: { kind: "host" as const, value: h },
+          }
+        : {}),
     });
+  }
   return out;
 }
 
@@ -614,6 +762,12 @@ export class ToolHealth {
    * detail and the call, for `/fushi fix`'s card. Memory only (see `Sighting`).
    */
   readonly #seen = new Map<string, Map<string, Sighting>>();
+  /**
+   * Recent validated blocked host and write-folder observations per tool (owner decision 2026-12-21): bounded
+   * in memory to `OBSERVATIONS_PER_TOOL_CAP` per tool and returned filtered to the last 7 days and at most
+   * `OBSERVATION_MAX_ENTRIES` for the pack editor.
+   */
+  readonly #observations = new Map<string, Map<string, BlockedObservation>>();
 
   constructor(o: ToolHealthOptions) {
     this.#o = o;
@@ -705,8 +859,198 @@ export class ToolHealth {
   #stored(reason: HealthReason): HealthReason {
     return {
       ...reason,
-      blocks: reason.blocks.map(({ owner: _o, ...b }) => ({ ...b, key: this.#hk(b.key) })),
+      blocks: reason.blocks.map(({ owner: _o, observed: _ob, ...b }) => ({ ...b, key: this.#hk(b.key) })),
     };
+  }
+
+  /** Records one validated blocked host or write-folder observation in memory, bounded per tool. */
+  #recordObservation(tool: string, kind: "host" | "write", rawValue: string, at: string): void {
+    const value = kind === "host" ? validObservedHost(rawValue) : validObservedPath(rawValue, this.#o.homes);
+    if (value === undefined) return;
+    let map = this.#observations.get(tool);
+    if (!map) {
+      map = new Map();
+      this.#observations.set(tool, map);
+    }
+    const key = `${kind}\0${value}`;
+    map.delete(key);
+    map.set(key, { tool, kind, value, at });
+    while (map.size > OBSERVATIONS_PER_TOOL_CAP) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+
+  /** Records validated, non-benign denied hosts from a failing call's signals (up to `OBSERVATION_MAX_ENTRIES`). */
+  #recordRawHosts(tool: string, signals: RunSignals | undefined, benign: ReadonlySet<string>): void {
+    const denied = signals?.deniedHosts;
+    if (!denied || denied.length === 0) return;
+    const at = this.#now().toISOString();
+    let count = 0;
+    for (const raw of denied) {
+      if (count >= OBSERVATION_MAX_ENTRIES) break;
+      const h = validObservedHost(raw);
+      if (h === undefined) continue;
+      if (benign.has(this.#hk(`host:${h}`))) continue;
+      this.#recordObservation(tool, "host", h, at);
+      count++;
+    }
+  }
+
+  /** Records validated observations carried by `blocks`. */
+  #recordBlockObservations(tool: string, blocks: readonly Block[], at = this.#now().toISOString()): void {
+    for (const b of blocks) {
+      if (b.observed) this.#recordObservation(tool, b.observed.kind, b.observed.value, at);
+    }
+  }
+
+  /**
+   * Recent failed `tool.call` audit rows' proxy-refused hosts (last 7 days), validated and filtered against
+   * benign keys: lets blocked-host observations survive a restart without ever writing raw hosts into
+   * `tool_health` or `tool.health` audit rows.
+   */
+  #auditHostObservations(tool: string, benign: ReadonlySet<string>, cutoffIso: string): BlockedObservation[] {
+    const out: BlockedObservation[] = [];
+    try {
+      const rows = this.#o.db
+        .prepare(
+          "SELECT at, refs FROM audit WHERE kind = 'tool.call' AND decision IN ('failed', 'timedOut') AND at >= ? AND json_extract(refs, '$.tool') = ? AND json_extract(refs, '$.deniedHosts') IS NOT NULL ORDER BY audit_id DESC LIMIT 50",
+        )
+        .all(cutoffIso, tool) as Array<{ at: string; refs: string | null }>;
+      for (const r of rows) {
+        if (!r.refs) continue;
+        const parsed = JSON.parse(r.refs) as { deniedHosts?: unknown };
+        if (!Array.isArray(parsed.deniedHosts)) continue;
+        for (const raw of parsed.deniedHosts) {
+          if (typeof raw !== "string") continue;
+          const h = validObservedHost(raw);
+          if (h === undefined) continue;
+          if (benign.has(this.#hk(`host:${h}`))) continue;
+          out.push({ tool, kind: "host", value: h, at: r.at });
+        }
+      }
+    } catch {
+      // Corrupt or unavailable audit row: skip without failing.
+    }
+    return out;
+  }
+
+  #matchObservedHost(tool: string, hashedKey: string): { kind: "host"; value: string } | undefined {
+    const nowMs = this.#now().getTime();
+    const cutoff = nowMs - OBSERVATION_MAX_AGE_MS;
+    const mem = this.#observations.get(tool);
+    if (mem) {
+      for (const e of [...mem.values()].reverse()) {
+        if (e.kind !== "host") continue;
+        const ms = Date.parse(e.at);
+        if (!Number.isFinite(ms) || ms < cutoff) continue;
+        if (this.#hk(`host:${e.value}`) === hashedKey) return { kind: "host", value: e.value };
+      }
+    }
+    const cutoffIso = new Date(cutoff).toISOString();
+    const benign = this.#benign(tool);
+    for (const e of this.#auditHostObservations(tool, benign, cutoffIso)) {
+      if (this.#hk(`host:${e.value}`) === hashedKey) return { kind: "host", value: e.value };
+    }
+    return undefined;
+  }
+
+  #matchObservedWrite(tool: string, hashedKey: string): { kind: "write"; value: string } | undefined {
+    const nowMs = this.#now().getTime();
+    const cutoff = nowMs - OBSERVATION_MAX_AGE_MS;
+    const mem = this.#observations.get(tool);
+    if (!mem) return undefined;
+    for (const e of [...mem.values()].reverse()) {
+      if (e.kind !== "write") continue;
+      const ms = Date.parse(e.at);
+      if (!Number.isFinite(ms) || ms < cutoff) continue;
+      const named = tilde(e.value, this.#o.homes.home);
+      if (this.#hk(`write:${named}`) === hashedKey) return { kind: "write", value: e.value };
+    }
+    return undefined;
+  }
+
+  /**
+   * Enriches a stored `setup` row with FUSHI's validated observed host names and writable folders for
+   * owner-session diagnosis and status (`diagnose`, `lines`, `sessionText`). Never mutates `tool_health` or
+   * the audit log; leaves credential file paths, unvalidated paths and invalid hosts hidden.
+   */
+  #sessionRow(tool: string, row: ToolHealthRow): ToolHealthRow {
+    if (row.state !== "setup") return row;
+    const r = row.reason as HealthReason | undefined;
+    if (!r || r.blocks.length === 0) return row;
+    const sights = this.#seen.get(tool);
+    let changed = false;
+    const blocks = r.blocks.map((b) => {
+      if (b.kind !== "host" && b.kind !== "write") return b;
+      const seen = sights?.get(b.key);
+      const obs =
+        seen?.block.observed ??
+        (b.kind === "host" ? this.#matchObservedHost(tool, b.key) : this.#matchObservedWrite(tool, b.key));
+      if (!obs) return b;
+      if (obs.kind === "host") {
+        const h = validObservedHost(obs.value);
+        if (h === undefined) return b;
+        changed = true;
+        return { ...b, what: `the host ${h}`, meant: `reach ${h}`, fix: `hosts: [${h}]` };
+      }
+      const abs = validObservedPath(obs.value, this.#o.homes);
+      if (abs === undefined) return b;
+      const named = tilde(abs, this.#o.homes.home);
+      changed = true;
+      return {
+        ...b,
+        what: `writing in \`${named}\``,
+        meant: `write in ${named}`,
+        fix: `writable: [${named}]`,
+      };
+    });
+    return changed ? { ...row, reason: { ...r, blocks } } : row;
+  }
+
+  /**
+   * FUSHI's own recent observations for `pack`'s loaded tools, for the pack editor (owner decision
+   * 2026-12-21): each tool's health state, plus at most `OBSERVATION_MAX_ENTRIES` validated blocked hosts and
+   * writable folders recorded in failing runs in the last 7 days (newest first, excluding benign entries and
+   * entries already declared by the loaded tool). No tool output, no call arguments.
+   */
+  observationsForPack(pack: string): PackObservations {
+    const tools = this.#o
+      .tools()
+      .filter((t) => this.#o.packOf(t.name)?.name === pack)
+      .slice(0, 200);
+    const now = this.#now();
+    const cutoffIso = new Date(now.getTime() - OBSERVATION_MAX_AGE_MS).toISOString();
+    const snapshots: ToolHealthSnapshot[] = [];
+    const raw: BlockedObservation[] = [];
+    const home = this.#o.homes.home;
+    for (const spec of tools) {
+      const row = this.#row(spec.name);
+      snapshots.push({ tool: spec.name, state: row.state });
+      const benign = this.#benign(spec.name);
+      const declaredWritable = new Set(
+        (spec.writable ?? []).map((w) => (w.startsWith("~/") ? resolve(home, w.slice(2)) : resolve(w))),
+      );
+      const keep = (e: BlockedObservation): boolean => {
+        if (e.kind === "host") {
+          if (benign.has(this.#hk(`host:${e.value}`))) return false;
+          if (matchesAny(e.value, spec.hosts)) return false;
+          return true;
+        }
+        const named = tilde(e.value, home);
+        if (benign.has(this.#hk(`write:${named}`))) return false;
+        if (declaredWritable.has(e.value)) return false;
+        return true;
+      };
+      for (const e of this.#observations.get(spec.name)?.values() ?? []) {
+        if (keep(e)) raw.push(e);
+      }
+      for (const e of this.#auditHostObservations(spec.name, benign, cutoffIso)) {
+        if (keep(e)) raw.push(e);
+      }
+    }
+    return { tools: snapshots, blocked: filterObservations(raw, now, this.#o.homes) };
   }
 
   /**
@@ -764,6 +1108,7 @@ export class ToolHealth {
     // Already out of service: FUSHI's words again, from what it recorded. A recorded block this call met
     // again (a refused host is seen on every call) is the newest sight of it, for `/fushi fix`.
     if (row.state === "setup" || row.state === "failing") {
+      if (this.#current(spec)) this.#recordRawHosts(spec.name, signals, benign);
       this.#seeAgain(spec.name, evidence, ctx.origin);
       return this.#served(spec, result, row, ctx);
     }
@@ -773,7 +1118,10 @@ export class ToolHealth {
     if (running) {
       await running;
       const after = this.#row(spec.name);
-      if (after.state === "setup" || after.state === "failing") return this.#served(spec, result, after, ctx);
+      if (after.state === "setup" || after.state === "failing") {
+        if (this.#current(spec)) this.#recordRawHosts(spec.name, signals, benign);
+        return this.#served(spec, result, after, ctx);
+      }
     }
     let d: Diagnosis | undefined;
     if (!running && this.#mayDiagnose(spec, "auto"))
@@ -782,6 +1130,7 @@ export class ToolHealth {
     if (!this.#current(spec)) return result;
     const verdict = this.#verdict(spec, evidence, d);
     if (verdict === "worked") return result;
+    this.#recordRawHosts(spec.name, signals, benign);
     if (verdict === undefined) return result;
     // A block only this call's own signals showed (a refused host) was seen on the call, not on the
     // diagnosis's run: `/fushi fix`'s card must not pin a host the call chose on the tool's fixed check.
@@ -814,6 +1163,8 @@ export class ToolHealth {
     const pointsToSandbox = stderrPointsToSandbox(runStderr(result, signals));
     const sandbox = watched.filter((b) => VERDICT_KINDS.has(b.kind) && !this.#isBenign(benign, b));
     const free = signalBlocks(signals).filter((b) => VERDICT_KINDS.has(b.kind) && !this.#isBenign(benign, b));
+    this.#recordRawHosts(spec.name, signals, benign);
+    if (pointsToSandbox) this.#recordBlockObservations(spec.name, sandbox);
     const blocks = pointsToSandbox ? merge(sandbox, free) : free;
     const row = this.#row(spec.name);
     const out = row.state === "setup" || row.state === "failing";
@@ -1248,6 +1599,7 @@ export class ToolHealth {
         ...(origin ? { origin } : {}),
       });
     this.#seen.set(spec.name, sights);
+    this.#recordBlockObservations(spec.name, reason.blocks, now);
     this.#o.audit.write({
       actor: "fushid",
       kind: "tool.health",
@@ -1297,6 +1649,8 @@ export class ToolHealth {
    * the owner's detail (a refused host comes with every call, so a restart's loss mends itself).
    */
   #seeAgain(tool: string, blocks: readonly Block[], origin: CallOrigin | undefined): void {
+    const now = this.#now().toISOString();
+    this.#recordBlockObservations(tool, blocks, now);
     const recorded = new Set(this.#recorded(tool).map((b) => b.key));
     let sights = this.#seen.get(tool);
     for (const b of blocks) {
@@ -1305,7 +1659,7 @@ export class ToolHealth {
       sights ??= new Map();
       sights.set(k, {
         block: b,
-        at: this.#now().toISOString(),
+        at: now,
         via: "call",
         ...(origin ? { origin } : {}),
       });
@@ -1480,7 +1834,8 @@ export class ToolHealth {
   /** The result the session gets for an out-of-service tool: FUSHI's words, never the tool's. */
   #served(spec: ToolSpec, result: ToolResult, row: ToolHealthRow, ctx: CallContext): ToolResult {
     const { hint: _hint, note: _note, ...rest } = result;
-    return { ...rest, outcome: "failed", text: "", reason: sessionText(spec.name, row, ctx.owner) };
+    const shown = ctx.owner ? this.#sessionRow(spec.name, row) : row;
+    return { ...rest, outcome: "failed", text: "", reason: sessionText(spec.name, shown, ctx.owner) };
   }
 
   /**
@@ -1502,8 +1857,12 @@ export class ToolHealth {
     const args = fresh?.built;
     if (!spec.check) {
       if (!rerunnable(spec)) {
+        const shown = this.#sessionRow(tool, this.#row(tool));
         // Never run again on its own, but its calls are watched: what they showed is FUSHI's answer.
-        if (this.#watching()) return fromCalls(tool, this.#row(tool), this.#calls.get(tool));
+        if (this.#watching()) return fromCalls(tool, shown, this.#calls.get(tool));
+        // Even with captureCalls off, a lossless signal (proxy-refused host, exit-71 start refusal) already
+        // recorded a setup problem: answer with FUSHI's recorded verdict naming the blocked host/path.
+        if (shown.state === "setup") return { ok: true, text: `${tool}: ${words(tool, shown)}` };
         return {
           ok: false,
           text: `needs the owner's OK: ${tool} declares no check, and FUSHI doesn't run it again on its own (it may change something: it isn't marked idempotent, and it reaches hosts, writes folders or the Keychain). A \`check\` in its pack, or \`toolHealth.captureCalls\` on, lets FUSHI diagnose it.`,
@@ -1552,7 +1911,7 @@ export class ToolHealth {
               text: `${tool}: the re-run failed, but FUSHI couldn't read its sandbox's lines (its log reader didn't start), so it can't say what stopped it; \`fushi doctor\` shows the log reader's state.`,
             };
     const row = this.#enter(spec, verdict.state, verdict.reason, verdict.source);
-    return { ok: true, text: `${tool}: ${words(tool, row)}` };
+    return { ok: true, text: `${tool}: ${words(tool, this.#sessionRow(tool, row))}` };
   }
 
   /**
@@ -1618,6 +1977,7 @@ export class ToolHealth {
       if (!this.#current(spec)) return;
       const verdict = this.#verdict(spec, evidence, d);
       if (verdict === "worked") return;
+      this.#recordRawHosts(spec.name, s, benign);
       this.#enter(
         spec,
         verdict?.state ?? "failing",
@@ -1640,12 +2000,14 @@ export class ToolHealth {
 
   /**
    * The `pack_request change` that declares a setup problem's fix, as `show` names it, then the owner's own
-   * `/fushi fix <tool>` (2026-12-11), which applies it from any conversation; "" when none. A fix that names a
-   * host or path the tool chose has no `change` here (a session never reads it): only the command.
+   * `/fushi fix <tool>` (2026-12-11), which applies it from any conversation; "" when none. Validated
+   * blocked hosts and writable folders observed by FUSHI are included (owner decision 2026-12-21); credential
+   * file paths under a folder stay owner-command only.
    */
   #changeLine(r: ToolHealthReport): string {
     if (r.state !== "setup" || !r.pack || BUNDLED_PACKS.has(r.pack)) return "";
-    const reason = toolHealthRow(this.#o.db, r.tool)?.reason as HealthReason | undefined;
+    const row = toolHealthRow(this.#o.db, r.tool);
+    const reason = (row ? this.#sessionRow(r.tool, row) : undefined)?.reason as HealthReason | undefined;
     const ops = fixOps(r.tool, reason?.blocks ?? []);
     const fix = this.fixFor(r.tool);
     const command = fix.ok ? `\`/fushi fix ${r.tool}\`` : undefined;
@@ -1667,7 +2029,7 @@ export class ToolHealth {
       const calls = this.#calls.get(t.name);
       const unwatched = watched && calls?.failed?.watched === false;
       const diagnosable = own || (watched && !unwatched);
-      let w = row ? words(t.name, row) : "not checked yet";
+      let w = row ? words(t.name, this.#sessionRow(t.name, row)) : "not checked yet";
       if (!row || row.state === "unknown") {
         const sib = this.#siblingOf(t, tools, (n) => rows.get(n));
         if (sib) w += `; may be the same as ${sib.name} (same program, no keychain)`;
