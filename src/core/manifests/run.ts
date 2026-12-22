@@ -36,7 +36,8 @@ import { type CapturedStream, type SpawnOptions, type SpawnResult, spawnProcess 
 import { childEnvDrops, type Secrets } from "../secrets/file.ts";
 import { pathForms } from "../sessions/fspaths.ts";
 import { secretReadDenies } from "../sessions/profiles.ts";
-import { toolFolderRefusal } from "../sessions/writescope.ts";
+import { pathFolderRefusal as sharedPathFolderRefusal, toolFolderRefusal } from "../sessions/writescope.ts";
+import { inside } from "../util/paths.ts";
 import { type ArgAliases, hasAliases } from "./aliases.ts";
 import { aliasNote, type BuiltCall, buildCall, capOutput, type RepoSet, selectLines } from "./build.ts";
 import { type CallLinks, callLinks } from "./links.ts";
@@ -93,6 +94,8 @@ export interface RunOptions {
   audit: Pick<AuditLog, "write">;
   /** Who asked: the session ID. */
   actor: string;
+  /** Call-time provenance (which conversation kind, and whether it had read outside content) for audit attribution. */
+  origin?: { kind: "owner" | "group" | "coding" | "job"; outside: boolean };
   now?: () => Date;
   /** The environment the allowlist picks from; defaults to `process.env`. */
   baseEnv?: NodeJS.ProcessEnv;
@@ -528,6 +531,7 @@ async function execute(call: BuiltCall, options: RunOptions, at: Date): Promise<
       ...(call.keychain ? { keychain: true } : {}),
       ...(call.credentials ? { credentials: call.credentials } : {}),
       ...(denied.length > 0 ? { deniedHosts: denied } : {}),
+      ...(options.origin ? { origin: options.origin } : {}),
       ...(scope && call.writes ? { writable: scope.dirs } : {}),
       ...(run ? { outputBytes: run.stdout.totalBytes, durationMs: run.durationMs } : {}),
       ...(run?.signal ? { signal: run.signal } : {}),
@@ -940,13 +944,17 @@ function writeScope(
   const dirs: string[] = [];
   for (const d of declaredDirs) {
     const lexical = d.startsWith("~/") ? join(homes.home, d.slice(2)) : resolve(d);
-    const top = [homes.home, home].find((h) => lexical === h || lexical.startsWith(`${h}/`));
-    const path = top === undefined ? lexical : `${home}${lexical.slice(top.length)}`;
+    // Exact home-prefix rewrite only (never fold allow boundaries across case-sensitive volumes, V6).
+    const top = [homes.home, home].find((h) => inside(lexical, h));
+    const path = top === undefined ? lexical : lexical === top ? home : `${home}${lexical.slice(top.length)}`;
+    const real = realish(path);
     const why =
       toolFolderRefusal(lexical, homes.home, homes.fushiHome) ??
       toolFolderRefusal(path, home, realish(homes.fushiHome)) ??
       linkRefusal(path, home) ??
-      pathFolderRefusal(path, options);
+      toolFolderRefusal(real, home, realish(homes.fushiHome)) ??
+      pathFolderRefusal(path, options) ??
+      pathFolderRefusal(real, options);
     if (why !== undefined) {
       const refused = `the tool's writable folder ${d} is refused: ${why}`;
       options.log?.(`runner: ${refused}`);
@@ -954,7 +962,7 @@ function writeScope(
     }
     dirs.push(path);
   }
-  const tmp = realpathSync(mkdtempSync(join(options.tmpRoot ?? tmpdir(), "fushi-call-")));
+  const tmp = realpathSync.native(mkdtempSync(join(options.tmpRoot ?? tmpdir(), "fushi-call-")));
   return { tmp, dirs };
 }
 
@@ -972,25 +980,10 @@ function linkRefusal(path: string, home: string): string | undefined {
 
 /**
  * Why `path` is a folder programs run from by name: one on the PATH the command gets (fushid's own) or on the
- * owner's shell PATH (`ownerPath`), by name or real path, or one holding such a folder. `/`, the home and the
- * folders above it on a PATH are passed over (they'd hold every folder).
+ * owner's shell PATH (`ownerPath`), by name or real path, or one holding such a folder.
  */
 function pathFolderRefusal(path: string, o: Homes): string | undefined {
-  const home = homesOf(o).home;
-  const tops = [home, realish(home)];
-  const raw = [(o.baseEnv ?? process.env).PATH, o.ownerPath]
-    .filter((p): p is string => p !== undefined)
-    .join(":");
-  for (const entry of raw.split(":")) {
-    if (!entry.startsWith("/")) continue;
-    for (const f of new Set([resolve(entry), realish(resolve(entry))])) {
-      if (f === "/" || tops.some((t) => t === f || t.startsWith(`${f}/`))) continue;
-      if (path === f || path.startsWith(`${f}/`))
-        return "it is a folder on a PATH (a program there runs when its name is typed)";
-      if (f.startsWith(`${path}/`)) return `it holds ${f}, a folder on a PATH`;
-    }
-  }
-  return undefined;
+  return sharedPathFolderRefusal(path, homesOf(o).home, [(o.baseEnv ?? process.env).PATH, o.ownerPath]);
 }
 
 /** The owner's home and FUSHI's runtime home (`RunOptions.homes`). */
@@ -1152,10 +1145,10 @@ function cloneReads(repos: RepoSet | undefined, homes: readonly string[], reposD
   return [...out].sort();
 }
 
-/** The real path of `p`, or of its nearest existing parent with the rest appended (a folder not made yet). */
+/** The canonical real path of `p`, or of its nearest existing parent with the rest appended (uses native realpath for APFS canonical casing, V2). */
 function realish(p: string): string {
   try {
-    return realpathSync(p);
+    return realpathSync.native(p);
   } catch {
     const parent = dirname(p);
     return parent === p ? p : join(realish(parent), basename(p));

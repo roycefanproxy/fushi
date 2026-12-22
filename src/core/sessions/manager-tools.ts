@@ -397,6 +397,9 @@ export async function runManifest(
     const watch = o.toolHealth ? await o.toolHealth.watchCall(spec, signal) : undefined;
     let ran: ToolResult;
     let captured: Denial[] | undefined;
+    // Call-time provenance, recorded in both the `tool.call` audit row and tool health so later marking
+    // (`whenMarked: keep`) never confuses whether this call ran clean or after reading outside content.
+    const origin = { kind: live.job ? "job" : live.profile, outside: live.integrity.outside } as const;
     try {
       ran = await (o.runTool ?? runTool)(spec, args, {
         repos,
@@ -408,6 +411,7 @@ export async function runManifest(
         secrets: o.secrets(),
         audit: o.audit,
         actor: live.sessionId,
+        origin,
         signal,
         ...(o.baseEnv ? { baseEnv: o.baseEnv } : {}),
         ...(o.aliases ? { aliases: o.aliases } : {}),
@@ -439,7 +443,7 @@ export async function runManifest(
             // Only this session may have FUSHI re-run its call.
             sessionId: live.sessionId,
             // Where the call came from, for `/fushi fix`'s card (in fushid's memory only).
-            origin: { kind: live.job ? "job" : live.profile, outside: live.integrity.outside },
+            origin,
           },
           captured,
         )

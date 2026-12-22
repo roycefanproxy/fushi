@@ -624,6 +624,78 @@ describe("the passthrough write scope", () => {
     assert.equal(later.outcome, "refused");
     assert.match(later.reason ?? "", /it is a link/);
   });
+
+  it("[mac] refuses declared writable folders matching a denied place or PATH folder in another letter case", {
+    skip: process.platform !== "darwin" && "macOS matches folder names case-insensitively",
+  }, async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "fushi-pt-case-")));
+    const home = join(dir, "home");
+    for (const d of [".ssh", "obin", "Library/LaunchAgents", "Library/Preferences/acme-nodejs"])
+      mkdirSync(join(home, d), { recursive: true });
+    const db = migratedRegistry(join(dir, "r.sqlite"));
+    const scoped = passSandbox({ writeScopes: true });
+    const okSpawn = fakeSpawn(() => ({ exitCode: 0 }));
+    const run = (w: string) =>
+      runTool(
+        ToolSpec.parse(tool({ writable: [w] })),
+        { argv: ["logs", "search"] },
+        runOptions(db, dir, {
+          sandbox: scoped,
+          spawn: okSpawn,
+          ownerPath: join(home, "obin"),
+        }),
+      );
+    for (const [w, re] of [
+      ["~/Library/launchagents", /login|LaunchAgent/i],
+      ["~/LIBRARY/LAUNCHAGENTS", /login|LaunchAgent/i],
+      ["~/.SSH", /SSH keys/],
+      ["~/.FUSHI/caches", /FUSHI's own files/],
+      ["~/OBIN", /a folder on a PATH/],
+      ["~/Library/preferences/com.x.plist", /apps' preferences/],
+      ["~/work/.GIT", /git folder/],
+    ] as const) {
+      const r = await run(w);
+      assert.equal(r.outcome, "refused", w);
+      assert.match(r.reason ?? "", re, w);
+    }
+    // V6: exact `~/Library/Preferences/acme-nodejs` is allowed; wrong-cased allow exception is refused.
+    const badCaseCli = await run("~/Library/preferences/acme-nodejs");
+    assert.equal(badCaseCli.outcome, "refused");
+    assert.match(badCaseCli.reason ?? "", /apps' preferences/);
+    const okCli = await run("~/Library/Preferences/acme-nodejs");
+    assert.notEqual(okCli.outcome, "refused", okCli.reason ?? "");
+
+    // V2/W2: non-ASCII writable folders (both Unicode-folding aliases like `.ſsh`/`launchagentſ` and ordinary
+    // non-ASCII folders like `~/缓存`) are refused at BOTH schema parse and runtime with actionable guidance.
+    for (const bad of ["~/.ſsh", "~/Library/launchagentſ", "~/Library/Preferenceſ", "~/缓存"]) {
+      assert.throws(
+        () => ToolSpec.parse(tool({ writable: [bad] })),
+        /printable ASCII.*rename the folder or use an ASCII path/,
+        `schema writable ${bad}`,
+      );
+      assert.throws(
+        () => ToolSpec.parse(tool({ credentials: [bad] })),
+        /printable ASCII.*rename the path or use an ASCII path/,
+        `schema credentials ${bad}`,
+      );
+      const rawSpec = { ...ToolSpec.parse(tool({ writable: ["~/.cache/ok"] })), writable: [bad] };
+      const r = await runTool(
+        rawSpec,
+        { argv: ["logs", "search"] },
+        runOptions(db, dir, {
+          sandbox: scoped,
+          spawn: okSpawn,
+          ownerPath: join(home, "obin"),
+        }),
+      );
+      assert.equal(r.outcome, "refused", `runtime writable ${bad}`);
+      assert.match(
+        r.reason ?? "",
+        /non-ASCII.*rename the folder or use an ASCII path/i,
+        `runtime reason ${bad}`,
+      );
+    }
+  });
 });
 
 describe("FUSHI's runtime home: no manifest call writes there", () => {

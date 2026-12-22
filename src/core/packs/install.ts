@@ -85,7 +85,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isMap, isScalar, parse, parseDocument } from "yaml";
@@ -118,8 +118,9 @@ import {
   TOOL_NAME,
   type ToolSpec,
 } from "../manifests/schema.ts";
+import { hostMatches, normaliseHost } from "../network/hosts.ts";
 import type { RanTool } from "../risk/outside.ts";
-import { tilde as tildeOf } from "../util/paths.ts";
+import { insideFs, sameFsPath, tilde as tildeOf } from "../util/paths.ts";
 import { fileStamp } from "../util/time.ts";
 import { SUGGESTION_MAX_CHARS } from "../writers/inputs.ts";
 import {
@@ -168,7 +169,14 @@ import {
 } from "./commit.ts";
 import { fenceFor, HIDDEN, hidesArg, hideText, toolDefinition } from "./definition.ts";
 import { draftProblems, draftRefusal } from "./draft.ts";
-import type { ToolHealth } from "./health.ts";
+import {
+  type BlockedObservation,
+  formatObservedAt,
+  isCleanOwnerOrigin,
+  originWords,
+  type SessionViewer,
+  type ToolHealth,
+} from "./health.ts";
 import {
   BUNDLED_PACKS,
   filesHash,
@@ -708,6 +716,19 @@ export interface EditorMark {
   untrusted: boolean;
   /** Values the editor never reads (FUSHI's secrets, the pack's hidden settings): hidden in what it hears. */
   hidden: readonly string[];
+  /**
+   * Validated blocked-call observations passed to the editor (owner decision 2026-12-21): bounded prompt
+   * slice shown to the editor.
+   */
+  observations?: readonly BlockedObservation[];
+  /**
+   * Full untruncated 7-day blocked-call observations from ToolHealth for the pack: used by the card and
+   * guard so an observation outside the editor's prompt slice still triggers source notes and checks (F3).
+   * Falls back to `observations` when absent.
+   */
+  allObservations?: readonly BlockedObservation[];
+  /** Home folder for tilde-shortening and resolving observed writable paths (defaults to user home). */
+  home?: string;
 }
 
 /** How much of the owner's words, and of the suggestion, the pack editor's card shows, at most (characters). */
@@ -748,10 +769,25 @@ export const EDITOR_FORMAT_HELP =
 /** The first lines of a card for a change the pack editor wrote (owner decision 2026-12-19). */
 export const EDITOR_UNTRUSTED_LINE =
   "⚠ Based on FUSHI's suggestion from a session that read outside content. FUSHI's pack editor, a fresh session, wrote this change from your own words in that conversation and took the suggestion as data only, but the suggestion may have been steered: check every line.";
-export function editorLine(e: Pick<EditorMark, "suggested" | "untrusted">): string {
-  return e.suggested
-    ? `Written by FUSHI's pack editor, a fresh session that read only your own words in the conversation, ${e.untrusted ? "that suggestion" : "FUSHI's suggestion"}, the pack's files and the tool format.`
-    : "Written by FUSHI's pack editor, a fresh session that read only your own words in the conversation, the pack's files and the tool format.";
+
+/**
+ * Leading card warning when a change adds a host, writable folder or value matching a blocked-call
+ * observation whose origin was not a clean owner conversation (F2).
+ */
+export function editorObservedWarningLine(origins: readonly string[]): string {
+  const who = [...new Set(origins)].join(", ");
+  return `⚠ Includes a host, folder or value seen in a blocked call (${who}): a conversation that read outside content can aim a call at anything. Check every line before you tap.`;
+}
+export function editorLine(e: Pick<EditorMark, "suggested" | "untrusted" | "observations">): string {
+  const parts = [
+    "your own words in the conversation",
+    ...(e.suggested ? [e.untrusted ? "that suggestion" : "FUSHI's suggestion"] : []),
+    ...((e.observations?.length ?? 0) > 0 ? ["FUSHI's own blocked-call observations"] : []),
+    "the pack's files",
+    "the tool format",
+  ];
+  const last = parts.pop();
+  return `Written by FUSHI's pack editor, a fresh session that read only ${parts.join(", ")} and ${last}.`;
 }
 
 /**
@@ -834,7 +870,7 @@ export class PackRequests {
    * `show` (see the header): the installed packs, the registered sources and what each holds now, and the
    * exact change that registers a missing source. Reads only.
    */
-  show(): { ok: boolean; text: string } {
+  show(viewer?: SessionViewer): { ok: boolean; text: string } {
     const c = this.#o.config();
     const live = this.#o.live();
     const home = this.#o.homeDir;
@@ -957,7 +993,7 @@ export class PackRequests {
       "",
       "fushid checks a source itself when a `config_request` proposes it: the folder must be one only the owner writes, be there, and hold a pack.yaml at its top naming the pack. A refusal says what's wrong (and names a subfolder that holds the pack, if one does), and the owner's card shows the version it holds. So never look into a pack's folder or its repo yourself (Bash, git, file reads): what that reads can count as outside content, and a conversation that read outside content can't change config.yaml or install a pack.",
     );
-    const health = this.#o.health?.lines() ?? [];
+    const health = this.#o.health?.lines(viewer) ?? [];
     if (health.length > 0)
       out.push(
         "",
@@ -1184,9 +1220,10 @@ export class PackRequests {
     tool: string,
     signal: AbortSignal,
     sessionId?: string,
+    viewer?: SessionViewer,
   ): Promise<{ ok: boolean; text: string }> {
     if (!this.#o.health) return { ok: false, text: "tool health isn't kept here" };
-    return this.#o.health.diagnose(tool, signal, sessionId);
+    return this.#o.health.diagnose(tool, signal, sessionId, viewer);
   }
 
   /**
@@ -2331,11 +2368,81 @@ export class PackRequests {
       )
       .sort();
     // Warning lines: what widens FUSHI, then what narrows its checks or isn't shown.
+    const home = editor?.home ?? homedir();
+    const allObs = editor ? (editor.allObservations ?? editor.observations ?? []) : [];
+    const observed =
+      editor && allObs.length > 0
+        ? findObservedAdditions(added, changed, prevTools, nextTools, editor, allObs, home, p.change?.ops)
+        : undefined;
+    const observedOps =
+      editor && allObs.length > 0 && p.change
+        ? findObservedOpValues(p.change.ops, allObs, editor.owner ?? [], home)
+        : [];
+    if (editor && ((observed && observed.size > 0) || observedOps.length > 0)) {
+      const problem = observedGuardProblem(observed, observedOps, editor, home);
+      if (problem !== undefined) return { ok: false, reason: problem };
+    }
     const widens: string[] = [];
     const warns: string[] = [];
+    const obsRiskLines: string[] = [];
+    const nonCleanOrigins: string[] = [];
     for (const n of added) widens.push(`New tool ${code(n)}: ${newToolLine(nextTools.get(n) as ToolSpec)}.`);
     for (const n of changed)
-      toolWarnings(n, prevTools.get(n) as ToolSpec, nextTools.get(n) as ToolSpec, widens, warns);
+      toolWarnings(
+        n,
+        prevTools.get(n) as ToolSpec,
+        nextTools.get(n) as ToolSpec,
+        widens,
+        warns,
+        observed,
+        editor,
+        home,
+      );
+    if (observed) {
+      for (const a of observed.values()) {
+        const from = obsOriginPhrase(a.obs);
+        if (!isCleanOwnerOrigin(a.obs.origin)) nonCleanOrigins.push(from);
+        const meant = a.kind === "host" ? `reach ${code(a.added)}` : `write ${code(a.added)}`;
+        const riskLine = `Apply it only if ${code(a.tool)} is meant to ${meant}: at ${formatObservedAt(a.obs.at)} ${from} was blocked on it, and a conversation that read outside content can aim a call at anything.`;
+        warns.push(riskLine);
+        obsRiskLines.push(riskLine);
+      }
+    }
+    for (const m of observedOps) {
+      const from = obsOriginPhrase(m.obs);
+      if (!isCleanOwnerOrigin(m.obs.origin)) nonCleanOrigins.push(from);
+      const shownObs = m.obs.kind === "write" ? tildeOf(m.obs.value, home) : m.obs.value;
+      const line = `Change to ${code(m.where)} uses ${code(shownObs)} (FUSHI also saw ${from} try it at ${formatObservedAt(m.obs.at)}): a conversation that read outside content can aim a call at anything.`;
+      warns.push(line);
+      obsRiskLines.push(line);
+    }
+    // F5: when a tool adds hosts or writable folders while other blocked observations for that tool exist,
+    // tell the owner how many were not added.
+    if (editor && allObs.length > 0) {
+      for (const n of changed) {
+        const a = prevTools.get(n) as ToolSpec;
+        const b = nextTools.get(n) as ToolSpec;
+        if (b.hosts.some((x) => !a.hosts.includes(x))) {
+          const rest = allObs.filter(
+            (o) => o.kind === "host" && o.tool === n && !b.hosts.some((h) => hostMatches(o.value, h)),
+          ).length;
+          if (rest > 0)
+            warns.push(
+              `${rest} other blocked ${rest === 1 ? "host" : "hosts"} for ${code(n)} ${rest === 1 ? "was" : "were"} not added.`,
+            );
+        }
+        if ((b.writable ?? []).some((x) => !(a.writable ?? []).includes(x))) {
+          const nextAbs = (b.writable ?? []).map((w) => resolveWritable(w, home));
+          const rest = allObs.filter(
+            (o) => o.kind === "write" && o.tool === n && !nextAbs.some((abs) => insideFs(o.value, abs)),
+          ).length;
+          if (rest > 0)
+            warns.push(
+              `${rest} other blocked ${rest === 1 ? "writable folder" : "writable folders"} for ${code(n)} ${rest === 1 ? "was" : "were"} not added.`,
+            );
+        }
+      }
+    }
     widens.push(...programEnvWarnings(prevTools, nextTools));
     // A clean pin covers its tool's pack, so any change to the pack lapses it, the unchanged tools' too.
     // A removed tool: what calls it fails, and the owner's taint setting for it applies to nothing.
@@ -2430,7 +2537,7 @@ export class PackRequests {
     if (blob)
       return {
         ok: false,
-        reason: `${shownKind(blob.path)} isn't text, so the card can't show it, and a skill's files and group-safe docs are shown whole: install it from the terminal`,
+        reason: `${shownKind(blob.path)} isn't text, so the card can't show it, and a skill's files and group-safe docs are shown whole: replace it with text, or copy the pack into ~/.fushi/packs/ by hand`,
         detail: `${visibleName(blob.path)} isn't text, so the card can't show it`,
       };
     const rank = (r: FileRow) =>
@@ -2566,6 +2673,7 @@ export class PackRequests {
         ...(editor
           ? [
               ...(editor.untrusted ? wrap(EDITOR_UNTRUSTED_LINE) : []),
+              ...(nonCleanOrigins.length > 0 ? wrap(editorObservedWarningLine(nonCleanOrigins)) : []),
               ...wrap(editorLine(editor)),
               ...editorInputLines(editor),
             ]
@@ -2656,13 +2764,13 @@ export class PackRequests {
           .map((r) => `${visibleName(r.path)} (+${r.diff?.plus} −${r.diff?.minus} lines)`);
         return {
           ok: false,
-          reason: `the changes to ${counted} are too big for one card, and a skill's files and group-safe docs are shown whole: install it from the terminal or split the change`,
+          reason: `the changes to ${counted} are too big for one card, and a skill's files and group-safe docs are shown whole: split the change, or copy the pack into ~/.fushi/packs/ by hand`,
           detail: `the changes to ${listed.join(", ")}${big.length > listed.length ? `, and ${big.length - listed.length} more` : ""} are too big for one card`,
         };
       }
       return {
         ok: false,
-        reason: `the card would be too long to show whole even as a summary (${card.warnings} warnings, ${card.text.length} characters; at most ${PACK_WIDEN_MAX_LINES} and ${PACK_DETAIL_MAX_CHARS}): split the pack into smaller ones, or install it from the terminal`,
+        reason: `the card would be too long to show whole even as a summary (${card.warnings} warnings, ${card.text.length} characters; at most ${PACK_WIDEN_MAX_LINES} and ${PACK_DETAIL_MAX_CHARS}): split the pack into smaller ones, or copy it into ~/.fushi/packs/ by hand`,
       };
     }
     // The other text diffs, each whole, while the card still fits.
@@ -2716,6 +2824,7 @@ export class PackRequests {
             run: adding ? "Add" : "Apply",
           },
           reasons: [
+            ...obsRiskLines,
             p.repo
               ? `Each file FUSHI edits is copied to FUSHI's pack backups first, not beside it: the commit is the repo's record${p.prev ? "; the old installed folder is kept with the pack's backups" : ""}; the change is audited by its key paths only.`
               : `Each file FUSHI edits in the source folder is backed up beside it first (a dot-file ending .bak, which the pack leaves out)${p.prev ? "; the old installed folder is kept with the pack's backups" : ""}; the change is audited by its key paths only.`,
@@ -3103,8 +3212,399 @@ function newToolLine(t: ToolSpec): string {
   ].join(", ");
 }
 
+interface ObservedAddition {
+  tool: string;
+  kind: "host" | "write";
+  added: string;
+  exact: boolean;
+  /** Whether the owner's own typed words named this exact added host/pattern or folder verbatim (F8(b)). */
+  typedByOwner: boolean;
+  obs: BlockedObservation;
+  /** Other distinct stored observations of the same (tool, kind) in ToolHealth's full record (F5). */
+  othersForTool: readonly BlockedObservation[];
+}
+
+interface ObservedOpMatch {
+  where: string;
+  obs: BlockedObservation;
+  typedByOwner: boolean;
+}
+
+const HOST_ASK = /\b(hosts?|domains?|endpoints?|network|egress|proxy|urls?)\b|域名|主机|网络|外网|代理|接口/i;
+const WRITE_ASK =
+  /\b(writable|writes?|writing|folders?|dirs?|directories|paths?|caches?)\b|可写|写入|写权限|目录|文件夹|路径|缓存/i;
+/** Affirmative change verbs required in the same clause as the tool and host/folder word (V3). */
+const CHANGE_VERB_EN =
+  "add|adding|allow|allowing|permit|permitting|grant|granting|enable|enabling|unblock|unblocking|fix|fixing|open|opening|whitelist|whitelisting|allowlist|allowlisting|authorize|authorizing|authorise|authorising|include|including|update|updating|change|changing|set|setting|let|give|giving|configure|configuring|declare|declaring";
+const CHANGE_VERB_CJK =
+  "添加|加上|加一下|增加|加|允许|放行|开放|开通|授权|修复|修一下|修好|修|修改|改一下|改|更新|设置|配置|给|让|帮|解封|解除";
+const CHANGE_VERB = new RegExp(`\\b(?:${CHANGE_VERB_EN})\\b|${CHANGE_VERB_CJK}`, "i");
+const CLAUSE_SPLIT = /[.!?;,\n。！？；，—–:]+|\b(?:but|instead|however)\b/i;
+const CLAUSE_NEGATION =
+  /\b(?:\w+n['’]t|no|not|never|cannot|can not|keep|leave|unchanged|as is|as they are|is fine|are fine|looks fine|skip|ignore|stop|block|deny|forbid|refuse|prevent|without|except|hold off)\b|不要|别|勿|不用|(?<!能)不能|不可|不行|不想|不希望|不必|不需要|不加|不改|不许|不让|禁止|拒绝|保持|不变|没问题|无需|不用加|不用改|除了|跳过/i;
+const WH_QUESTION =
+  /\b(?:why|what|which|who|where|when|how|whether)\b|为什么|为何|怎么会|怎么|什么|哪个|哪些|是否/i;
+const CLAUSE_QUESTION =
+  /[?？]|^\s*(?:why|what|which|who|where|when|how|whether|does|do|did|is|are|was|were|can|could|would|should|will|may|might)\b|\b(?:why|what|which|whether)\b|为什么|为何|怎么会|什么|哪个|哪些|是否|吗$|呢$/i;
+/**
+ * Polite requests phrased as questions or softened with "please" (W3): e.g. "can you add …?",
+ * "could you fix …?", "would you allow …?", "please allow …" (and CJK equivalents). Requires the
+ * polite lead-in to be followed by a change verb so information-seeking questions like
+ * "can you tell me what host …?" or "can you check if we should allow …?" stay refused.
+ */
+const POLITE_REQUEST = new RegExp(
+  `^(?:(?:please\\s+)?(?:can|could|would)\\s+you(?:\\s+(?:please|just|also|kindly|go\\s+ahead\\s+and|help(?:\\s+me)?(?:\\s+to)?))*\\s+(?:${CHANGE_VERB_EN})\\b|please\\s+(?:(?:just|also|kindly|go\\s+ahead\\s+and)\\s+)*(?:${CHANGE_VERB_EN})\\b)|^(?:请|麻烦|能不能|能否|可以)\\s*(?:(?:帮我|帮忙|顺便|直接|先|也)\\s*)*(?:(?:${CHANGE_VERB_CJK})|把[^，。？！?]{1,40}(?:${CHANGE_VERB_CJK}))`,
+  "i",
+);
+
+function isPoliteRequest(clause: string): boolean {
+  return !WH_QUESTION.test(clause) && POLITE_REQUEST.test(clause);
+}
+
+function isRefusedQuestion(clause: string, questionSentence: boolean): boolean {
+  if (!questionSentence && !CLAUSE_QUESTION.test(clause)) return false;
+  return !isPoliteRequest(clause);
+}
+
+function obsOriginPhrase(obs: BlockedObservation): string {
+  return obs.origin ? `a call from ${originWords(obs.origin)}` : "an earlier call (origin unknown)";
+}
+
+/**
+ * Splits owner messages into clauses while remembering whether the enclosing sentence ended in `?`/`？`
+ * (V3, W3) so real questions stay refused even across commas while polite question-form requests count.
+ */
+function ownerClauses(owner: readonly string[]): Array<{ text: string; question: boolean }> {
+  const out: Array<{ text: string; question: boolean }> = [];
+  for (const msg of owner) {
+    for (const sent of msg.split(/(?<=[.!?\n。！？])/)) {
+      const trimmed = sent.trim();
+      if (trimmed.length === 0) continue;
+      const question = /[?？]$/.test(trimmed);
+      for (const clause of trimmed.split(CLAUSE_SPLIT)) {
+        const c = clause.trim();
+        if (c.length > 0) out.push({ text: c, question });
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Whether a single clause names `tool` (F8(c)). Multi-part identifiers (`doc_comment`, `acme-stats`) match
+ * as whole words; plain single-word tool names (`search`, `read`, `comment`) must appear in backticks, as a
+ * possessive (`search's`), next to `tool` (`tool search` / `search tool`), or in CJK tool phrasing so
+ * ordinary prose never accidentally names them.
+ */
+function toolMentionedInClause(clause: string, tool: string): boolean {
+  const escaped = tool.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (tool.includes("_") || tool.includes("-")) {
+    return new RegExp(`(?<![a-z0-9_-])${escaped}(?![a-z0-9_-])`, "i").test(clause);
+  }
+  return (
+    new RegExp(`\`${escaped}\``, "i").test(clause) ||
+    new RegExp(`(?<![a-z0-9_-])${escaped}'s(?![a-z0-9_-])`, "i").test(clause) ||
+    new RegExp(`\\btool\\s+${escaped}(?![a-z0-9_-])|(?<![a-z0-9_-])${escaped}\\s+tool\\b`, "i").test(
+      clause,
+    ) ||
+    new RegExp(
+      `(?:给|把|让|帮|修一下|修改)\\s*${escaped}(?![a-z0-9_-])|(?<![a-z0-9_-])${escaped}\\s*(?:的|工具)`,
+      "i",
+    ).test(clause)
+  );
+}
+
+function ownerMentionsTool(owner: readonly string[], tool: string): boolean {
+  return ownerClauses(owner).some(
+    ({ text, question }) =>
+      !CLAUSE_NEGATION.test(text) && !isRefusedQuestion(text, question) && toolMentionedInClause(text, tool),
+  );
+}
+
+/**
+ * Whether the owner's own typed words affirmatively ask to change hosts/domains (for `host`) or writable
+ * folders/paths (for `write`) on the named `tool` in the same non-negated clause with an explicit action
+ * verb (F8(c), V3, W3). Polite requests phrased as questions (`can/could/would you` or `please` + action
+ * verb) count; general requests, refusals, keep-unchanged statements, and real questions return false.
+ */
+export function ownerAskedForObserved(
+  kind: "host" | "write",
+  owner: readonly string[],
+  tool: string,
+): boolean {
+  const ask = kind === "host" ? HOST_ASK : WRITE_ASK;
+  return ownerClauses(owner).some(
+    ({ text, question }) =>
+      !CLAUSE_NEGATION.test(text) &&
+      !isRefusedQuestion(text, question) &&
+      CHANGE_VERB.test(text) &&
+      toolMentionedInClause(text, tool) &&
+      ask.test(text),
+  );
+}
+
+/**
+ * Whether any text in `texts` mentions `host` (or a host pattern such as `*.example.com`) verbatim, allowing
+ * a sentence-ending period not followed by another label character (F8(a)).
+ */
+export function textMentionsHost(texts: readonly string[], host: string): boolean {
+  const needle = host.trim().toLowerCase();
+  if (needle.length === 0) return false;
+  const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(?<![a-z0-9.*-])${escaped}(?![a-z0-9-]|\\.[a-z0-9-])`, "i");
+  return texts.some((m) => re.test(m));
+}
+
+function resolveWritable(written: string, home: string): string {
+  const expanded = written === "~" ? home : written.startsWith("~/") ? join(home, written.slice(2)) : written;
+  return resolve(expanded);
+}
+
+/** Whether any text in `texts` mentions a writable folder path verbatim (raw, resolved, or tilde form). */
+export function textMentionsPath(
+  texts: readonly string[],
+  written: string,
+  absPath: string,
+  home: string,
+): boolean {
+  const variants = new Set([written, absPath, tildeOf(absPath, home)]);
+  for (const v of variants) {
+    if (v.length === 0) continue;
+    const escaped = v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(`(?<![a-z0-9._/~-])${escaped}(?![a-z0-9_/~-]|\\.[a-z0-9_-])`, "i");
+    if (texts.some((m) => re.test(m))) return true;
+  }
+  return false;
+}
+
+function findObservedAdditions(
+  addedTools: readonly string[],
+  changedTools: readonly string[],
+  prevTools: ReadonlyMap<string, ToolSpec>,
+  nextTools: ReadonlyMap<string, ToolSpec>,
+  editor: EditorMark,
+  allObs: readonly BlockedObservation[],
+  home: string,
+  ops?: readonly PackOp[],
+): Map<string, ObservedAddition> {
+  const out = new Map<string, ObservedAddition>();
+  const owner = editor.owner ?? [];
+  const hostObs = allObs.filter((o) => o.kind === "host");
+  const writeObs = allObs.filter((o) => o.kind === "write");
+
+  const preferOrigin = (list: readonly BlockedObservation[]): BlockedObservation | undefined =>
+    // If multiple distinct observations match a wider pattern, surface a non-clean origin first so the card
+    // never hides a steered source behind a clean one.
+    list.find((o) => !isCleanOwnerOrigin(o.origin)) ?? list[0];
+
+  const matchHost = (
+    tool: string,
+    added: string,
+  ): { obs: BlockedObservation; exact: boolean } | undefined => {
+    const norm = normaliseHost(added);
+    const matching = hostObs.filter((o) => hostMatches(o.value, added));
+    if (matching.length === 0) return undefined;
+    const pick =
+      matching.find((o) => o.tool === tool && o.value === norm) ??
+      preferOrigin(matching.filter((o) => o.tool === tool)) ??
+      matching.find((o) => o.value === norm) ??
+      preferOrigin(matching);
+    return pick ? { obs: pick, exact: pick.value === norm } : undefined;
+  };
+
+  const matchWrite = (tool: string, abs: string): { obs: BlockedObservation; exact: boolean } | undefined => {
+    const matching = writeObs.filter((o) => insideFs(o.value, abs));
+    if (matching.length === 0) return undefined;
+    const pick =
+      matching.find((o) => o.tool === tool && sameFsPath(o.value, abs)) ??
+      preferOrigin(matching.filter((o) => o.tool === tool)) ??
+      matching.find((o) => sameFsPath(o.value, abs)) ??
+      preferOrigin(matching);
+    return pick ? { obs: pick, exact: pick.value === abs } : undefined;
+  };
+
+  const checkTool = (n: string, prevHosts: readonly string[], prevWritable: readonly string[]) => {
+    const b = nextTools.get(n);
+    if (!b) return;
+    for (const h of b.hosts.filter((x) => !prevHosts.includes(x))) {
+      const m = matchHost(n, h);
+      if (!m) continue;
+      // F8(b): always record the match even when the owner typed it so the card still shows provenance;
+      // F4: check `typedByOwner` against `h` itself (never the narrower `m.obs.value`).
+      const typedByOwner = textMentionsHost(owner, h);
+      const othersForTool =
+        m.obs.tool === n ? hostObs.filter((o) => o.tool === n && o.value !== m.obs.value) : [];
+      out.set(`host\0${n}\0${h}`, {
+        tool: n,
+        kind: "host",
+        added: h,
+        exact: m.exact,
+        typedByOwner,
+        obs: m.obs,
+        othersForTool,
+      });
+    }
+    for (const w of (b.writable ?? []).filter((x) => !prevWritable.includes(x))) {
+      const abs = resolveWritable(w, home);
+      const m = matchWrite(n, abs);
+      if (!m) continue;
+      const typedByOwner = textMentionsPath(owner, w, abs, home);
+      const othersForTool =
+        m.obs.tool === n ? writeObs.filter((o) => o.tool === n && !sameFsPath(o.value, m.obs.value)) : [];
+      out.set(`write\0${n}\0${w}`, {
+        tool: n,
+        kind: "write",
+        added: w,
+        exact: m.exact,
+        typedByOwner,
+        obs: m.obs,
+        othersForTool,
+      });
+    }
+  };
+
+  for (const n of changedTools) {
+    const a = prevTools.get(n);
+    checkTool(n, a?.hosts ?? [], a?.writable ?? []);
+  }
+  for (const n of addedTools) {
+    const addOp = ops?.find((o): o is AddToolOp => o.op === "add_tool" && o.tool === n);
+    const like = addOp ? prevTools.get(addOp.like) : undefined;
+    checkTool(
+      n,
+      addOp?.copy.includes("hosts") ? (like?.hosts ?? []) : [],
+      addOp?.copy.includes("writable") ? (like?.writable ?? []) : [],
+    );
+  }
+  return out;
+}
+
+function collectStrings(v: unknown, out: string[]): void {
+  if (typeof v === "string") {
+    if (v.length > 0) out.push(v);
+    return;
+  }
+  if (Array.isArray(v)) {
+    for (const x of v) collectStrings(x, out);
+    return;
+  }
+  if (v !== null && typeof v === "object") {
+    for (const x of Object.values(v)) collectStrings(x, out);
+  }
+}
+
+/**
+ * Scans non-host/non-writable pack operations (env values, arg defaults/enums, command literals, policy,
+ * knowledge doc edits, new tool fields) for any observed host or writable folder string (N4).
+ */
+function findObservedOpValues(
+  ops: readonly PackOp[],
+  allObs: readonly BlockedObservation[],
+  owner: readonly string[],
+  home: string,
+): ObservedOpMatch[] {
+  const out: ObservedOpMatch[] = [];
+  const seen = new Set<string>();
+  const scan = (where: string, strings: readonly string[], skipIn?: string) => {
+    if (strings.length === 0) return;
+    for (const o of allObs) {
+      const key = `${where}\0${o.kind}\0${o.value}`;
+      if (seen.has(key)) continue;
+      if (o.kind === "host") {
+        if (!textMentionsHost(strings, o.value)) continue;
+        if (skipIn !== undefined && textMentionsHost([skipIn], o.value)) continue;
+        seen.add(key);
+        out.push({ where, obs: o, typedByOwner: textMentionsHost(owner, o.value) });
+      } else {
+        const tilde = tildeOf(o.value, home);
+        if (!textMentionsPath(strings, tilde, o.value, home)) continue;
+        if (skipIn !== undefined && textMentionsPath([skipIn], tilde, o.value, home)) continue;
+        seen.add(key);
+        out.push({ where, obs: o, typedByOwner: textMentionsPath(owner, tilde, o.value, home) });
+      }
+    }
+  };
+
+  for (const op of ops) {
+    if (op.op === "remove_tool") continue;
+    if (op.op === "edit_doc") {
+      scan(op.doc, [op.value], op.find);
+      continue;
+    }
+    if (op.op === "add_tool") {
+      const strings: string[] = [];
+      collectStrings(op.value, strings);
+      scan(`add_tool ${op.tool}`, strings);
+      continue;
+    }
+    if (op.op === "unset" || op.op === "drop") continue;
+    // Skip tool `hosts` and `writable`, which `findObservedAdditions` checks against the resolved diff.
+    if (op.tool !== undefined && (op.path[0] === "hosts" || op.path[0] === "writable")) continue;
+    const where = `${op.tool ? `tools[${op.tool}]` : (op.file ?? "pack")}.${op.path.join(".")}`;
+    const strings: string[] = [];
+    collectStrings(op.value, strings);
+    scan(where, strings);
+  }
+  return out;
+}
+
+function observedGuardProblem(
+  observed: ReadonlyMap<string, ObservedAddition> | undefined,
+  observedOps: readonly ObservedOpMatch[],
+  editor: EditorMark,
+  home: string,
+): string | undefined {
+  const owner = editor.owner ?? [];
+  for (const a of observed?.values() ?? []) {
+    if (a.typedByOwner) continue;
+    const what = a.kind === "host" ? "host" : "writable folder";
+    const plural = a.kind === "host" ? "hosts" : "writable folders";
+    const shownObs = a.kind === "write" ? tildeOf(a.obs.value, home) : a.obs.value;
+    const provenance = `${obsOriginPhrase(a.obs)}, ${formatObservedAt(a.obs.at)}`;
+    // F4: an observation only authorises the exact observed host or folder, never a covering wildcard,
+    // parent domain or parent folder (even if the owner typed the narrower observed value).
+    if (!a.exact)
+      return `observed ${what} \`${shownObs}\` (${provenance}) doesn't allow wider pattern \`${a.added}\`: add only the exact observed ${what} \`${shownObs}\`, or call \`give_up\` asking the owner to type \`${a.added}\` in their own words`;
+    if (a.obs.tool !== a.tool)
+      return `observed ${what} \`${shownObs}\` (${provenance}) was recorded for \`${a.obs.tool}\`, not \`${a.tool}\`: don't copy one tool's observation onto another`;
+    if (!ownerMentionsTool(owner, a.tool))
+      return `the owner's words didn't name \`${a.tool}\` (or \`${shownObs}\`): don't add observed ${what} \`${a.added}\` (${provenance}) to \`${a.tool}\`. Call \`give_up\` quoting \`${shownObs}\` and its origin and asking the owner to confirm adding it to \`${a.tool}\` in their own words`;
+    if (!ownerAskedForObserved(a.kind, owner, a.tool))
+      return `the owner's words didn't ask to change ${plural} on \`${a.tool}\`: don't add observed ${what} \`${a.added}\` (${provenance}). Call \`give_up\` quoting \`${shownObs}\` and its origin and asking the owner to confirm adding it to \`${a.tool}\` in their own words`;
+    // F5: when multiple distinct observations exist for this (tool, kind) and the owner didn't name the
+    // exact host/folder, refuse so the owner sees every candidate with its origin and picks the right one.
+    if (a.othersForTool.length > 0) {
+      const candidates = [a.obs, ...a.othersForTool]
+        .map((o) => {
+          const v = a.kind === "write" ? tildeOf(o.value, home) : o.value;
+          return `\`${v}\` (${obsOriginPhrase(o)}, ${formatObservedAt(o.at)})`;
+        })
+        .join(", ");
+      return `more than one blocked ${what} was observed for \`${a.tool}\` (${candidates}), and the owner's words didn't name which one: don't guess or add them all. Call \`give_up\` listing those candidates and their origins so the owner can type the exact ${what} they want`;
+    }
+  }
+  // N4: never copy an observed host or folder into a non-host/non-writable op unless the owner typed it.
+  for (const m of observedOps) {
+    if (m.typedByOwner) continue;
+    const what = m.obs.kind === "host" ? "host" : "writable folder";
+    const shownObs = m.obs.kind === "write" ? tildeOf(m.obs.value, home) : m.obs.value;
+    return `observed ${what} \`${shownObs}\` (${obsOriginPhrase(m.obs)}) cannot be written into \`${m.where}\` unless the owner typed \`${shownObs}\` in their own words. Call \`give_up\` quoting \`${shownObs}\` and asking the owner to confirm in their own words`;
+  }
+  return undefined;
+}
+
 /** A changed tool's warning lines: each field whose change widens it (or narrows its checks). */
-function toolWarnings(n: string, a: ToolSpec, b: ToolSpec, widens: string[], warns: string[]): void {
+function toolWarnings(
+  n: string,
+  a: ToolSpec,
+  b: ToolSpec,
+  widens: string[],
+  warns: string[],
+  observed?: ReadonlyMap<string, ObservedAddition>,
+  editor?: EditorMark,
+  home: string = homedir(),
+): void {
+  const owner = editor?.owner ?? [];
   const looser = Object.entries(b.args).flatMap(([k, spec]) => {
     const why = argLoosening(a.args[k], spec);
     return why.length > 0 ? [`${code(k)} (${why.join("; ")})`] : [];
@@ -3114,14 +3614,45 @@ function toolWarnings(n: string, a: ToolSpec, b: ToolSpec, widens: string[], war
     warns.push(
       `Tool ${code(n)}'s description changes: sessions are told differently when and how to use it (its lines below).`,
     );
-  for (const h of b.hosts.filter((x) => !a.hosts.includes(x)))
-    widens.push(`Tool ${code(n)} may reach ${code(h)}.`);
+  for (const h of b.hosts.filter((x) => !a.hosts.includes(x))) {
+    const src = observed?.get(`host\0${n}\0${h}`);
+    if (src) {
+      const from = obsOriginPhrase(src.obs);
+      const at = formatObservedAt(src.obs.at);
+      const note = src.typedByOwner
+        ? src.exact
+          ? `FUSHI also saw ${from} try it at ${at}`
+          : `covers ${code(src.obs.value)}, which FUSHI also saw ${from} try at ${at}`
+        : `${from} tried it at ${at}; not in your typed words`;
+      widens.push(`Tool ${code(n)} may reach ${code(h)} (${note}).`);
+    } else if (editor && !textMentionsHost(owner, h)) {
+      widens.push(`Tool ${code(n)} may reach ${code(h)} (not in your typed words).`);
+    } else {
+      widens.push(`Tool ${code(n)} may reach ${code(h)}.`);
+    }
+  }
   for (const pr of b.profiles.filter((x) => !a.profiles.includes(x)))
     widens.push(
       `Tool ${code(n)} is offered to ${pr} sessions${pr === "group" ? " (groups can use it)" : ""}.`,
     );
-  for (const w of (b.writable ?? []).filter((x) => !(a.writable ?? []).includes(x)))
-    widens.push(`Tool ${code(n)} may write ${code(w)}.`);
+  for (const w of (b.writable ?? []).filter((x) => !(a.writable ?? []).includes(x))) {
+    const src = observed?.get(`write\0${n}\0${w}`);
+    if (src) {
+      const from = obsOriginPhrase(src.obs);
+      const at = formatObservedAt(src.obs.at);
+      const shownObs = tildeOf(src.obs.value, home);
+      const note = src.typedByOwner
+        ? src.exact
+          ? `FUSHI also saw ${from} try it at ${at}`
+          : `covers ${code(shownObs)}, which FUSHI also saw ${from} try at ${at}`
+        : `${from} tried it at ${at}; not in your typed words`;
+      widens.push(`Tool ${code(n)} may write ${code(w)} (${note}).`);
+    } else if (editor && !textMentionsPath(owner, w, resolveWritable(w, home), home)) {
+      widens.push(`Tool ${code(n)} may write ${code(w)} (not in your typed words).`);
+    } else {
+      widens.push(`Tool ${code(n)} may write ${code(w)}.`);
+    }
+  }
   if (!a.keychain && b.keychain)
     widens.push(`Tool ${code(n)} may reach the login Keychain (FUSHI's own Claude login is there).`);
   for (const c of (b.credentials ?? []).filter((x) => !(a.credentials ?? []).includes(x)))

@@ -72,7 +72,7 @@ import {
   webFetchHost,
 } from "../risk/classify.ts";
 import type { ToolAllow, ToolCall, ToolDeny, ToolHooks, ToolRan, ToolWait } from "../runtime/port.ts";
-import { inside } from "../util/paths.ts";
+import { inside, insideFs } from "../util/paths.ts";
 import { describeToolCall } from "./activity.ts";
 import { type FileScope, fileScopeViolation, realPathOf } from "./fspaths.ts";
 import { profileDef } from "./profile-registry.ts";
@@ -779,7 +779,8 @@ export class Guard implements ToolHooks {
   #inScope(scope: FileScope, p: string): boolean {
     const abs = resolve(scope.cwd, p);
     const real = realPathOf(abs, scope.realpath);
-    if (scope.denyWrite.some((d) => inside(abs, d) || inside(real, d))) return true;
+    if (scope.denyWrite.some((d) => insideFs(abs, d) || insideFs(real, d))) return true;
+    // Allow-list: exact match only so case-sensitive volumes are never over-allowed (V6).
     return scope.allowWrite.some((d) => inside(real, d));
   }
 

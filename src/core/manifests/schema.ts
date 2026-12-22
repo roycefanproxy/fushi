@@ -625,6 +625,10 @@ export const ToolSpec = z
           .max(500)
           .regex(WRITABLE_DIR, "an absolute or ~/ path, without quotes or backslashes")
           .refine((d) => !hasControlChar(d), "no control characters")
+          .refine(
+            (d) => /^[\x20-\x7e]*$/.test(d),
+            "printable ASCII only (no non-ASCII characters; rename the path or use an ASCII path)",
+          )
           .refine((d) => !d.split("/").some((x) => x === "." || x === ".."), "no . or .. segments")
           .refine((d) => !d.endsWith("/"), "no trailing /")
           .refine((d) => d !== "~/" && d !== "/", "not the home or the root"),
@@ -648,6 +652,10 @@ export const ToolSpec = z
           .max(500)
           .regex(WRITABLE_DIR, "an absolute or ~/ folder, without quotes or backslashes")
           .refine((d) => !hasControlChar(d), "no control characters")
+          .refine(
+            (d) => /^[\x20-\x7e]*$/.test(d),
+            "printable ASCII only (no non-ASCII characters; rename the folder or use an ASCII path)",
+          )
           .refine((d) => !d.split("/").some((x) => x === "." || x === ".."), "no . or .. segments")
           .refine((d) => d !== "~/" && d !== "/", "not the home or the root"),
       )

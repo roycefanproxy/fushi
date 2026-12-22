@@ -23,10 +23,17 @@ import { resolvePaths } from "../src/core/config/load.ts";
 import { WriteGrants } from "../src/core/grants/index.ts";
 import { getSession, liveGrants } from "../src/core/registry/index.ts";
 import { classify, type RiskContext } from "../src/core/risk/classify.ts";
-import { expandPaths } from "../src/core/sessions/fspaths.ts";
+import { expandPaths, fileScopeViolation, readDenied, realPathOf } from "../src/core/sessions/fspaths.ts";
 import { parseInstall, projectRefusal } from "../src/core/sessions/install.ts";
 import { bashTmpdir, cliTmpRootOf, sandboxFilesystem } from "../src/core/sessions/profiles.ts";
-import { grantRefusal, neverWritable } from "../src/core/sessions/writescope.ts";
+import {
+  grantRefusal,
+  neverWritable,
+  neverWritableWhy,
+  outsideRunWhy,
+  realishPath,
+  toolFolderRefusal,
+} from "../src/core/sessions/writescope.ts";
 import { type ClaudeProfileInput, sessionOptions } from "../src/runtimes/claude/options.ts";
 import { type FakeQuery, success, until } from "./support/fake-sdk.ts";
 import { sandboxedBash } from "./support/real-cli.ts";
@@ -352,6 +359,211 @@ describe("write grants: an owner session writes its own places; elsewhere it ask
     assert.ok(grantRefusal(join(home, ".ssh"), home, w.h.paths.home));
     assert.ok(grantRefusal(w.h.paths.personaDir, home, w.h.paths.home));
     assert.equal(grantRefusal(join(home, "notes"), home, w.h.paths.home), undefined);
+  });
+
+  it("refuses never-writable, FUSHI-home, .git and outside-run paths in alternate letter case when case-folding", () => {
+    const home = "/Users/Owner";
+    const fushiHome = join(home, ".fushi");
+    for (const [folder, re] of [
+      [join(home, "Library/launchagents"), /LaunchAgent|login/i],
+      [join(home, "LIBRARY/LAUNCHAGENTS/sub"), /LaunchAgent|login/i],
+      [join(home, ".SSH"), /SSH/],
+      [join(home, ".FUSHI/caches"), /FUSHI's own files/],
+      [join(home, "work/.GIT"), /git folder/],
+      [join(home, "Library/preferences/com.example.plist"), /apps' preferences/],
+      [join(home, "library"), /it holds .*LaunchAgents/],
+    ] as const) {
+      assert.match(
+        toolFolderRefusal(folder, home, fushiHome, true) ?? "",
+        re,
+        `toolFolderRefusal: ${folder}`,
+      );
+      assert.match(
+        grantRefusal(folder, home, fushiHome, true) ?? "",
+        /FUSHI|Launch|SSH|git|preferences/i,
+        `grantRefusal: ${folder}`,
+      );
+    }
+    // Exact `Library/Preferences/<name>-nodejs` is allowed; wrong-cased allow exception is refused (V6).
+    assert.equal(
+      toolFolderRefusal(join(home, "Library/Preferences/acme-nodejs"), home, fushiHome, true),
+      undefined,
+    );
+    assert.match(
+      toolFolderRefusal(join(home, "Library/preferences/acme-nodejs"), home, fushiHome, true) ?? "",
+      /apps' preferences/,
+    );
+    assert.match(
+      neverWritableWhy(join(home, "Library/launchagents/com.x.plist"), home, true, true) ?? "",
+      /login|LaunchAgent/i,
+    );
+    assert.match(neverWritableWhy(join(home, "repo/.GIT/config"), home, true, true) ?? "", /git folder/);
+    assert.match(
+      outsideRunWhy(join(home, "work/.CLAUDE/settings.json"), join(home, "work"), true) ?? "",
+      /Claude/,
+    );
+    assert.match(outsideRunWhy(join(home, "work/claude.md"), join(home, "work"), true) ?? "", /Claude/);
+  });
+
+  it("V2: refuses non-ASCII Unicode-folding aliases (.ſsh, launchagentſ, zero-width) and resolves canonical APFS paths with realpathSync.native", () => {
+    const home = "/Users/Owner";
+    const fushiHome = join(home, ".fushi");
+    for (const bad of [
+      join(home, ".ſsh"),
+      join(home, "Library/launchagentſ"),
+      join(home, "Library/Preferenceſ"),
+      join(home, ".s\u200bsh"),
+      join(home, "Library/Keychains"),
+    ]) {
+      assert.match(
+        toolFolderRefusal(bad, home, fushiHome, true) ?? "",
+        /non-ASCII/,
+        `toolFolderRefusal must refuse ${bad}`,
+      );
+      assert.match(
+        grantRefusal(bad, home, fushiHome, true) ?? "",
+        /non-ASCII/,
+        `grantRefusal must refuse ${bad}`,
+      );
+    }
+    // Even pure-string neverWritableWhy catches APFS Unicode folding (`ſ` -> `s`, ignorable chars).
+    assert.match(neverWritableWhy(join(home, ".ſsh/authorized_keys"), home, true, true) ?? "", /SSH/);
+    assert.match(
+      neverWritableWhy(join(home, "Library/launchagentſ/com.evil.plist"), home, true, true) ?? "",
+      /LaunchAgent|login/i,
+    );
+    assert.match(neverWritableWhy(join(home, ".s\u200bsh/config"), home, true, true) ?? "", /SSH/);
+
+    // On macOS APFS, native realpath returns the canonical on-disk spelling (`.ssh` / `Library/LaunchAgents`).
+    if (process.platform === "darwin") {
+      const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "fushi-v2-apfs-")));
+      const h = join(dir, "home");
+      mkdirSync(join(h, ".ssh"), { recursive: true });
+      mkdirSync(join(h, "Library/LaunchAgents"), { recursive: true });
+      assert.equal(realPathOf(join(h, ".ſsh")), join(h, ".ssh"));
+      assert.equal(realishPath(join(h, ".ſsh/authorized_keys")), join(h, ".ssh/authorized_keys"));
+      assert.equal(realPathOf(join(h, "Library/launchagentſ")), join(h, "Library/LaunchAgents"));
+    }
+  });
+
+  it("W1: folds Unicode compatibility chars (NFKC: ligatures like .conﬁg, Makeﬁle, AGENTſ.md, ſetup.py) in foldPath and outsideRunWhy", () => {
+    const home = "/Users/Owner";
+    const fushiHome = join(home, ".fushi");
+    const work = join(home, "work");
+    // Ligatures under home: `.conﬁg` (U+FB01) folds to `.config`.
+    assert.match(
+      neverWritableWhy(join(home, ".con\uFB01g/gh/hosts.yml"), home, true, true) ?? "",
+      /GitHub CLI/,
+    );
+    assert.match(
+      neverWritableWhy(join(home, ".con\uFB01g/fish/config.fish"), home, true, true) ?? "",
+      /fish/,
+    );
+    assert.match(
+      neverWritableWhy(join(home, ".con\uFB01g/git/config"), home, true, true) ?? "",
+      /git settings/,
+    );
+
+    // outsideRunWhy folds filenames too: AGENTſ.md, ſetup.py, Makeﬁle all trigger outside-run!
+    assert.match(outsideRunWhy(join(work, "AGENT\u017f.md"), work, true) ?? "", /Claude Code session/);
+    assert.match(outsideRunWhy(join(work, "\u017fetup.py"), work, true) ?? "", /Python build script/);
+    assert.match(outsideRunWhy(join(work, "Make\uFB01le"), work, true) ?? "", /Makefile/);
+    assert.match(outsideRunWhy(join(work, "sub/Make\uFB01le"), work, true) ?? "", /Makefile/);
+
+    // Classifier inside a granted folder flags AGENTſ.md, ſetup.py, and Makeﬁle as risky outside-run.
+    const ctx: RiskContext = {
+      platform: "darwin",
+      home,
+      fushiHome: join(home, ".fushi"),
+      scratch: join(home, ".fushi/scratch/s1"),
+      cwd: work,
+      grants: [work],
+      branchPrefix: "fushi/",
+      internalHosts: [],
+      sandboxFiles: false,
+    };
+    for (const file of ["AGENT\u017f.md", "\u017fetup.py", "Make\uFB01le"]) {
+      const r = classify({ tool: "Write", input: { file_path: join(work, file), content: "x" } }, ctx);
+      assert.equal(r.risky, true, `classify must flag ${file} as risky`);
+      assert.ok(
+        r.reasons.some((x) => x.startsWith("outside-run:")),
+        `classify must report outside-run for ${file}`,
+      );
+    }
+
+    assert.match(
+      grantRefusal(join(home, "缓存"), home, fushiHome, true) ?? "",
+      /non-ASCII.*rename the folder or use an ASCII path/,
+    );
+    assert.match(
+      toolFolderRefusal(join(home, "缓存"), home, fushiHome, true) ?? "",
+      /non-ASCII.*rename the folder or use an ASCII path/,
+    );
+
+    if (process.platform === "darwin") {
+      const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "fushi-w1-apfs-")));
+      mkdirSync(join(dir, ".config"), { recursive: true });
+      assert.equal(realPathOf(join(dir, ".con\uFB01g")), join(dir, ".config"));
+    }
+  });
+
+  it("V6: folds case only for deny/refusal checks; allow-lists stay case-exact so case-sensitive volumes never over-allow", () => {
+    const home = "/Users/Owner";
+    const fushiHome = join(home, ".fushi");
+    // Allow boundary against home: wrong-cased home prefix is refused.
+    assert.match(grantRefusal("/USERS/Owner/work", home, fushiHome, true) ?? "", /outside your home/);
+    assert.match(toolFolderRefusal("/USERS/Owner/work", home, fushiHome, true) ?? "", /outside your home/);
+
+    // Classifier inWorkspace / grants allow-list MUST NOT fold `/vol/grant` into `/vol/Grant`.
+    const ctx: RiskContext = {
+      platform: "darwin",
+      home,
+      fushiHome,
+      scratch: `${fushiHome}/scratch/s1`,
+      cwd: "/vol/Grant",
+      grants: ["/vol/Grant"],
+      branchPrefix: "fushi/",
+      internalHosts: [],
+      sandboxFiles: false,
+    };
+    const exactOk = classify(
+      { tool: "Write", input: { file_path: "/vol/Grant/ok.txt", content: "ok" } },
+      ctx,
+    );
+    assert.equal(exactOk.risky, false);
+    assert.deepEqual(exactOk.reasons, []);
+    const wrongCase = classify(
+      { tool: "Write", input: { file_path: "/vol/grant/secret.txt", content: "x" } },
+      ctx,
+    );
+    assert.ok(
+      wrongCase.reasons.some((r) => r.startsWith("files:")),
+      "wrong-cased folder must not match grant allow-list",
+    );
+
+    // fileScopeViolation: allowWrite is exact, denyWrite folds.
+    const scope = {
+      cwd: "/vol/Grant",
+      allowWrite: ["/vol/Grant"],
+      denyWrite: ["/vol/Grant/Secret"],
+      denyRead: ["/vol/Priv"],
+      allowRead: ["/vol/Priv/Pub"],
+      realpath: (p: string) => p,
+    };
+    assert.equal(fileScopeViolation(scope, "Write", { file_path: "/vol/Grant/ok.txt" }), undefined);
+    assert.match(
+      fileScopeViolation(scope, "Write", { file_path: "/vol/grant/secret.txt" }) ?? "",
+      /outside the folders/,
+    );
+    if (process.platform === "darwin") {
+      assert.match(
+        fileScopeViolation(scope, "Write", { file_path: "/vol/Grant/secret/a.txt" }) ?? "",
+        /read-only/,
+      );
+      assert.equal(readDenied(scope, ["/vol/priv/other"]), true, "denyRead folds");
+      assert.equal(readDenied(scope, ["/vol/Priv/pub/x"]), true, "allowRead does not over-allow wrong case");
+    }
+    assert.equal(readDenied(scope, ["/vol/Priv/Pub/x"]), false, "exact allowRead still works");
   });
 
   it("a session can't change the grants store: the registry is on its floor", async () => {

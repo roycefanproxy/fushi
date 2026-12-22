@@ -164,8 +164,12 @@ async function request(
     });
     return r.ok ? { ok: true, text: r.text } : { ok: false, reason: r.text };
   }
+  const viewer = {
+    sessionId: live.sessionId,
+    cleanOwner: live.profile === "owner" && !live.job && !live.integrity.outside,
+  };
   if (input.action === "show") {
-    const r = requests.show();
+    const r = requests.show(viewer);
     return r.ok ? { ok: true, text: r.text } : { ok: false, reason: r.text };
   }
   if (input.action === "schema") return { ok: true, text: requests.schema().text };
@@ -198,6 +202,7 @@ async function request(
       input.tool ?? "",
       live.turn?.tools.signal ?? AbortSignal.abort(),
       live.sessionId,
+      viewer,
     );
     o.audit.write({
       actor: live.sessionId,

@@ -651,7 +651,7 @@ export function compose(o: ComposeOptions): Fushid {
       return last ? programCheck(last) : undefined;
     },
     // Tool health: each loaded tool's verdict, FUSHI's words (`fushi doctor` warns on a tool out of service).
-    toolHealth: () => s.packs.health.report().map((r) => ({ ...r })),
+    toolHealth: () => s.packs.health.report({ all: true }).map((r) => ({ ...r })),
     toolCapture: () => s.packs.health.captureReport(),
     hub,
     lifecycle,
@@ -1440,13 +1440,16 @@ export interface RequestsParts {
     snapshot: (id: string) => SnapshotInfo | undefined;
     /** The packs' live reload, held from an install's swap until the restart. */
     hold: { pause: () => void; resume: () => void };
-    /** Tool health: `show`'s lines and `diagnose` (src/core/packs/health.ts). */
-    health?: Pick<ToolHealth, "lines" | "diagnose">;
+    /** Tool health: `show`'s lines, `diagnose`, and blocked-call observations for the pack editor (src/core/packs/health.ts). */
+    health?: Pick<ToolHealth, "lines" | "diagnose"> &
+      Partial<Pick<ToolHealth, "observationsForPack" | "allObservationsForPack">>;
   };
   /** Folders sessions may write besides the loaded tools': the write grants, repos' trees and writable ones. */
   writable: () => string[];
   /** The registry's own secret key (`fingerprintKey`): install records are signed with a key from it. */
   registryKey: () => Buffer;
+  /** Owner's shell PATH (optional): passed to pack editor observation path validation (N2). */
+  ownerPath?: () => string | undefined;
   /**
    * Where a program the loaded tools run resolves, as fushid's fingerprint of it records (src/core/packs/
    * fingerprints.ts); undefined when it has none. A session-written tool runs only such a program.
@@ -1572,9 +1575,21 @@ export function packAndConfigRequests(p: RequestsParts): {
   });
   // FUSHI's pack editor (owner decision 2026-12-19): a session's pack change, written by a fresh writer session
   // from the owner's own words; its reason, when it writes none, to the owner as the planner's notices go.
+  const observations = p.packs.health?.observationsForPack;
+  const allObservations = p.packs.health?.allObservationsForPack;
   const packEditor = new PackEditor({
     requests: packRequests,
     model: p.writerModel,
+    ...(observations
+      ? {
+          observations: (pack: string) => observations.call(p.packs.health, pack),
+          ...(allObservations
+            ? { allObservations: (pack: string) => allObservations.call(p.packs.health, pack) }
+            : {}),
+          homes: { home: homedir(), fushiHome: p.paths.home },
+          ...(p.ownerPath ? { ownerPath: p.ownerPath } : {}),
+        }
+      : {}),
     tellOwner: (r) => refusals.tell(r),
     ...(p.audit ? { audit: p.audit } : {}),
     ...(p.log ? { log: p.log } : {}),
@@ -1762,6 +1777,7 @@ function sessionsAndRouting(
       ...repos.current().flatMap((r) => [r.worktreeDir, ...(r.writable ?? [])]),
     ],
     registryKey: () => fingerprintKey(db),
+    ownerPath: () => ownerPathOf(b.shell),
     // A session-written tool's program (owner decision 2026-12-11): one fushid has fingerprinted.
     programPath: (program) => fingerprint(db, program)?.path,
     // A program's help for a session proposing a tool (owner decision 2026-12-14): a probe's sandbox, the
@@ -3006,6 +3022,7 @@ function installedPacks(
     notices: b.onceNotices,
     version: b.version,
     homes: { home: homedir(), fushiHome: b.paths.home },
+    ownerPath: () => ownerPathOf(b.shell),
     packOf: (tool) => {
       const name = packOf(tool);
       if (name === undefined) return undefined;

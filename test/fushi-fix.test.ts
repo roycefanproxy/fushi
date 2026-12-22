@@ -886,20 +886,40 @@ describe("/fushi fix: the list, and the mentions", () => {
   it("the show line and the owner's notice end with the command where it applies", async () => {
     const w = world();
     await keychainDiagnosis(w);
-    await w.call("web_fetch", { deniedHosts: ["api.example.com"] });
+    await w.call(
+      "web_fetch",
+      { deniedHosts: ["api.example.com"] },
+      { sessionId: "s-clean", origin: { kind: "owner", outside: false } },
+    );
     await w.call("svc_restart", { startDenied: "Operation not permitted", startProgram: "/bin/launchctl" });
-    const show = w.health.lines();
+    const show = w.health.lines({ sessionId: "s-clean", cleanOwner: true });
     assert.match(
       show.find((l) => l.startsWith("- doc_read")) ?? "",
       /applies it on one card \(`pack_request` `change` with pack acme, this fix as `suggestion`\): \[.*\], or the owner sends `\/fushi fix doc_read`$/,
     );
-    // A host's fix: the session never sees the host, so no `change` here, only the owner's command.
+    // A host's fix from a clean owner call: visible to a clean owner viewer with editor suggestion and `/fushi fix`.
     const web = show.find((l) => l.startsWith("- web_fetch")) ?? "";
+    assert.match(web, /the host api\.example\.com/);
     assert.match(
       web,
-      /; the owner sees the exact fix and can apply it on one card with `\/fushi fix web_fetch`$/,
+      /applies it on one card \(`pack_request` `change` with pack acme, this fix as `suggestion`\): \[\{"op":"add","tool":"web_fetch","path":\["hosts"\],"value":"api\.example\.com"\}\], or the owner sends `\/fushi fix web_fetch`$/,
     );
-    assert.doesNotMatch(web, /api\.example\.com/);
+    // A marked chat's blocked host is withheld from a clean owner chat (F1): only `/fushi fix` is shown.
+    const wMarked = world();
+    await wMarked.call(
+      "web_fetch",
+      { deniedHosts: ["steered.attacker.example"] },
+      { sessionId: "s-marked", origin: { kind: "owner", outside: true } },
+    );
+    const cleanLine =
+      wMarked.health
+        .lines({ sessionId: "s-clean", cleanOwner: true })
+        .find((l) => l.startsWith("- web_fetch")) ?? "";
+    assert.doesNotMatch(cleanLine, /steered\.attacker\.example/);
+    assert.match(
+      cleanLine,
+      /the owner sees the exact fix and can apply it on one card with `\/fushi fix web_fetch`$/,
+    );
     assert.doesNotMatch(show.find((l) => l.startsWith("- svc_restart")) ?? "", /\/fushi fix/);
     const notice = (tool: string) => w.told.find((t) => t.includes(`: ${tool} (pack acme) failed`)) ?? "";
     assert.match(
@@ -911,5 +931,24 @@ describe("/fushi fix: the list, and the mentions", () => {
       /add `hosts: \[api\.example\.com\]` to it.*send `\/fushi fix web_fetch`\.$/,
     );
     assert.doesNotMatch(notice("svc_restart"), /\/fushi fix/);
+  });
+
+  it("keeps localhost and single-label intranet hosts in the owner's notice and /fushi fix (F6)", async () => {
+    for (const host of ["localhost", "wiki"]) {
+      const w = world();
+      await w.call("web_fetch", { deniedHosts: [host] });
+      const notice = w.told.find((t) => t.includes(": web_fetch (pack acme) failed")) ?? "";
+      assert.match(notice, new RegExp(`the host ${host}.*hosts: \\[${host}\\]`), host);
+      const r = await w.owner("/fushi fix web_fetch");
+      assert.equal(r.outcome, "command", host);
+      const cards = w.cards();
+      assert.equal(cards.length, 1, host);
+      assert.match(cards[0]?.message.summary ?? "", new RegExp(`the host ${host}`), host);
+      assert.match(
+        cards[0]?.message.action ?? "",
+        new RegExp(`Tool \`web_fetch\` may reach \`${host}\``),
+        host,
+      );
+    }
   });
 });

@@ -7,9 +7,9 @@
 // folder grant (src/core/grants). The places below are where something written now runs later as the owner
 // (a LaunchAgent, a shell start-up file, an SSH or git setting, a git hook, Claude Code's own settings and
 // hooks, a program on the owner's PATH): never writable from a session, for any profile, and never granted.
-import { type Dirent, lstatSync, readdirSync } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
-import { inside } from "../util/paths.ts";
+import { type Dirent, lstatSync, readdirSync, realpathSync } from "node:fs";
+import { basename, dirname, join, resolve, sep } from "node:path";
+import { CASE_INSENSITIVE_FS, foldPath, inside, insideFs, sameFsPath } from "../util/paths.ts";
 
 /** Shell start-up and login files under the home folder: each runs when the owner opens a shell. */
 export const SHELL_STARTUP = [
@@ -160,26 +160,42 @@ const OUTSIDE_RUN_FILES: ReadonlyArray<readonly [RegExp, string]> = [
  * Why writing `path` inside the granted folder `folder` runs something outside the sandbox later, or
  * undefined (safeguards §3, `outside-run`).
  */
-export function outsideRunWhy(path: string, folder: string): string | undefined {
+export function outsideRunWhy(
+  path: string,
+  folder: string,
+  caseInsensitive = CASE_INSENSITIVE_FS,
+): string | undefined {
   const abs = resolve(path);
   const f = resolve(folder);
-  if (!inside(abs, f) || abs === f) return undefined;
-  const rel = abs.slice(f.length + (f.endsWith(sep) ? 0 : 1)).split(sep);
-  for (const [name, what] of OUTSIDE_RUN_FOLDERS)
-    if (rel.slice(0, -1).includes(name) || rel.at(-1) === name) return what;
+  const af = foldPath(abs, caseInsensitive);
+  const ff = foldPath(f, caseInsensitive);
+  if (!inside(af, ff) || af === ff) return undefined;
+  const rel = af.slice(ff.length + (ff.endsWith(sep) ? 0 : 1)).split(sep);
+  for (const [name, what] of OUTSIDE_RUN_FOLDERS) {
+    const folded = foldPath(name, caseInsensitive);
+    if (rel.slice(0, -1).includes(folded) || rel.at(-1) === folded) return what;
+  }
   const joined = rel.join("/");
   if (/(^|\/)\.vscode\/tasks\.json$/.test(joined)) return "the editor's tasks";
   if (/(^|\/)\.github\/workflows(\/|$)/.test(joined)) return "CI workflows";
-  const base = rel.at(-1) ?? "";
-  for (const [re, what] of OUTSIDE_RUN_FILES) if (re.test(base)) return what;
+  const base = foldPath(basename(abs), caseInsensitive);
+  for (const [re, what] of OUTSIDE_RUN_FILES) {
+    const m = caseInsensitive && !re.flags.includes("i") ? new RegExp(re.source, `${re.flags}i`) : re;
+    if (m.test(base)) return what;
+  }
   return undefined;
 }
 
 /** Why `p` is never writable from a session, or undefined. `gitFolders`: any `.git` folder counts too. */
-export function neverWritableWhy(p: string, home: string, gitFolders: boolean): string | undefined {
+export function neverWritableWhy(
+  p: string,
+  home: string,
+  gitFolders: boolean,
+  caseInsensitive = CASE_INSENSITIVE_FS,
+): string | undefined {
   const abs = resolve(p);
-  for (const n of neverWritable(home)) if (inside(abs, n.path)) return n.why;
-  if (gitFolders && abs.split(sep).includes(".git"))
+  for (const n of neverWritable(home)) if (insideFs(abs, n.path, caseInsensitive)) return n.why;
+  if (gitFolders && abs.split(sep).some((s) => sameFsPath(s, ".git", caseInsensitive)))
     return "a git folder (its hooks and config run as you on the next git command)";
   return undefined;
 }
@@ -201,20 +217,42 @@ function folderExists(p: string): boolean {
   }
 }
 
+const NON_ASCII = /[^\x20-\x7e]/;
+
+/**
+ * Whether `abs` has any non-ASCII character outside the owner's `home` prefix itself (V2: APFS Unicode case
+ * folding treats names like `.ſsh` or `LaunchAgentſ` as `.ssh` / `LaunchAgents`).
+ */
+function hasNonAsciiRelative(abs: string, home: string): boolean {
+  if (!NON_ASCII.test(abs)) return false;
+  return inside(abs, home) ? NON_ASCII.test(abs.slice(home.length)) : true;
+}
+
 /**
  * Why FUSHI won't offer a grant on `folder`, or undefined: it must be inside the home folder and not the
- * home folder itself, not FUSHI's own runtime home, and neither inside nor around a never-writable place.
- * A `.git` folder inside it is fine (the sandbox denies it); one around it is not.
+ * home folder itself, pure ASCII below the home (V2), not FUSHI's own runtime home, and neither inside nor
+ * around a never-writable place. A `.git` folder inside it is fine (the sandbox denies it); one around it is not.
  */
-export function grantRefusal(folder: string, home: string, fushiHome: string): string | undefined {
+export function grantRefusal(
+  folder: string,
+  home: string,
+  fushiHome: string,
+  caseInsensitive = CASE_INSENSITIVE_FS,
+): string | undefined {
   const f = resolve(folder);
   const h = resolve(home);
+  const fh = resolve(fushiHome);
+  // Allow boundary: require exact prefix match against `home` so a case-sensitive volume isn't over-allowed (V6).
   if (!inside(f, h)) return "it is outside your home folder";
-  if (f === h) return "it is your whole home folder";
-  if (inside(f, fushiHome) || inside(resolve(fushiHome), f)) return "it holds FUSHI's own files";
-  const why = neverWritableWhy(f, h, true);
+  if (sameFsPath(f, h, caseInsensitive)) return "it is your whole home folder";
+  if (hasNonAsciiRelative(f, h))
+    return "it contains non-ASCII characters (filesystem Unicode folding could alias a protected folder; rename the folder or use an ASCII path)";
+  if (insideFs(f, fh, caseInsensitive) || insideFs(fh, f, caseInsensitive))
+    return "it holds FUSHI's own files";
+  const why = neverWritableWhy(f, h, true, caseInsensitive);
   if (why) return `it is ${why}`;
-  for (const n of neverWritable(h)) if (inside(n.path, f)) return `it holds ${n.path}, ${n.why}`;
+  for (const n of neverWritable(h))
+    if (insideFs(n.path, f, caseInsensitive)) return `it holds ${n.path}, ${n.why}`;
   return undefined;
 }
 
@@ -225,26 +263,37 @@ export function grantRefusal(folder: string, home: string, fushiHome: string): s
  * Anything else there is refused: the folder itself, a plist (existing or not, any case: an app reads it as
  * it starts, a Terminal profile's start command among them), a file, a deeper path, any other name.
  */
-export function toolFolderRefusal(folder: string, home: string, fushiHome: string): string | undefined {
+export function toolFolderRefusal(
+  folder: string,
+  home: string,
+  fushiHome: string,
+  caseInsensitive = CASE_INSENSITIVE_FS,
+): string | undefined {
   const f = resolve(folder);
   const h = resolve(home);
+  const fh = resolve(fushiHome);
+  // Allow boundary: require exact prefix match against `home` (V6).
   if (!inside(f, h)) return "it is outside your home folder";
-  if (f === h) return "it is your whole home folder";
-  if (inside(f, fushiHome) || inside(resolve(fushiHome), f)) return "it holds FUSHI's own files";
+  if (sameFsPath(f, h, caseInsensitive)) return "it is your whole home folder";
+  if (hasNonAsciiRelative(f, h))
+    return "it contains non-ASCII characters (filesystem Unicode folding could alias a protected folder; rename the folder or use an ASCII path)";
+  if (insideFs(f, fh, caseInsensitive) || insideFs(fh, f, caseInsensitive))
+    return "it holds FUSHI's own files";
   const prefs = join(h, PREFERENCES);
   const places = neverWritable(h);
   const prefsWhy = places.find((n) => n.path === prefs)?.why ?? "apps' preferences";
   const list = places.filter((n) => n.path !== prefs);
-  if (inside(f, prefs)) {
-    const rest = f.slice(prefs.length + 1);
+  if (insideFs(f, prefs, caseInsensitive)) {
+    // Fold for the refusal check, but require exact `Library/Preferences` casing for the `-nodejs` allow exception (V6).
+    const rest = inside(f, prefs) && f !== prefs ? f.slice(prefs.length + (prefs.endsWith(sep) ? 0 : 1)) : "";
     const cli = rest !== "" && !rest.includes(sep) && /-nodejs$/i.test(rest) && !isFile(f);
     if (!cli) return `it is ${prefsWhy}; only a CLI's own \`<name>-nodejs\` folder there may be declared`;
   }
-  for (const n of list) if (inside(f, n.path)) return `it is ${n.why}`;
-  if (f.split(sep).includes(".git"))
+  for (const n of list) if (insideFs(f, n.path, caseInsensitive)) return `it is ${n.why}`;
+  if (f.split(sep).some((s) => sameFsPath(s, ".git", caseInsensitive)))
     return "it is a git folder (its hooks and config run as you on the next git command)";
-  for (const n of list) if (inside(n.path, f)) return `it holds ${n.path}, ${n.why}`;
-  if (inside(prefs, f)) return `it holds ${prefs}, ${prefsWhy}`;
+  for (const n of list) if (insideFs(n.path, f, caseInsensitive)) return `it holds ${n.path}, ${n.why}`;
+  if (insideFs(prefs, f, caseInsensitive)) return `it holds ${prefs}, ${prefsWhy}`;
   return undefined;
 }
 
@@ -266,7 +315,7 @@ const SKIP = new Set(["node_modules", ".git"]);
  * sandbox can deny them while the folder is granted. A repo made later in the folder is not listed until
  * the session's next process; the guard refuses a write naming a `.git` path in any case.
  */
-export function gitDirsUnder(folder: string): string[] {
+export function gitDirsUnder(folder: string, caseInsensitive = CASE_INSENSITIVE_FS): string[] {
   const out: string[] = [];
   let seen = 0;
   const walk = (dir: string, depth: number) => {
@@ -280,11 +329,55 @@ export function gitDirsUnder(folder: string): string[] {
     }
     for (const d of names) {
       const p = join(dir, d.name);
-      if (d.name === ".git") out.push(p);
-      if (d.isDirectory() && !SKIP.has(d.name)) walk(p, depth + 1);
+      const name = foldPath(d.name, caseInsensitive);
+      if (name === ".git") out.push(p);
+      if (d.isDirectory() && !SKIP.has(name)) walk(p, depth + 1);
     }
   };
   out.push(join(folder, ".git"));
   walk(folder, 0);
   return [...new Set(out)];
+}
+
+/** `realpathSync.native` on `p` (returns canonical on-disk spelling on APFS), walking up to the nearest existing ancestor. */
+export function realishPath(p: string): string {
+  const abs = resolve(p);
+  const tail: string[] = [];
+  let cur = abs;
+  for (;;) {
+    try {
+      return join(realpathSync.native(cur), ...tail);
+    } catch {
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      tail.unshift(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+/**
+ * Why `path` is a folder programs run from by name: one on the PATH the command gets or on the owner's
+ * shell PATH, by name or real path, or one holding such a folder. `/`, the home and the folders above it on
+ * a PATH are passed over (they'd hold every folder). Shared between the manifest runner (`writeScope`) and
+ * observed-path validation (`validObservedPath`) so they never disagree (N2).
+ */
+export function pathFolderRefusal(
+  path: string,
+  home: string,
+  pathDirs: readonly (string | undefined)[],
+  caseInsensitive = CASE_INSENSITIVE_FS,
+): string | undefined {
+  const tops = [home, realishPath(home)];
+  const raw = pathDirs.filter((p): p is string => p !== undefined).join(":");
+  for (const entry of raw.split(":")) {
+    if (!entry.startsWith("/")) continue;
+    for (const f of new Set([resolve(entry), realishPath(resolve(entry))])) {
+      if (f === "/" || tops.some((t) => insideFs(t, f, caseInsensitive))) continue;
+      if (insideFs(path, f, caseInsensitive))
+        return "it is a folder on a PATH (a program there runs when its name is typed)";
+      if (insideFs(f, path, caseInsensitive)) return `it holds ${f}, a folder on a PATH`;
+    }
+  }
+  return undefined;
 }

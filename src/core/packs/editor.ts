@@ -20,16 +20,37 @@
 // with fixed words. The editor's own words (a give-up's reason, the last check's problems) go to the owner as
 // a notice in their DM, never to the chat session: they may quote the pack's files. One job at a time, at most
 // `EDITOR_PER_HOUR` an hour; each is a `pack.editor` audit row with its outcome and counts, never its words.
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { z } from "zod";
 import type { AuditEntry } from "../audit/index.ts";
 import { MAX_OPS } from "../config/requests.ts";
 import type { ToolDef } from "../runtime/port.ts";
+import { tilde as tildeOf } from "../util/paths.ts";
 import { ownerTypedWords, SUGGESTION_MAX_CHARS } from "../writers/inputs.ts";
 import type { WriterModel, WriterProfile } from "../writers/model.ts";
 import { WRITER_PROFILES } from "../writers/profiles.ts";
 import { runWriter, type WriterOutcome } from "../writers/runner.ts";
 import { packOpsPaths, readPackOps } from "./change.ts";
-import type { EditorFile, EditorMark, PackPlan, PackRequests } from "./install.ts";
+import {
+  type BlockedObservation,
+  dedupeObservations,
+  filterObservations,
+  formatObservedAt,
+  formatPackObservations,
+  isCleanOwnerOrigin,
+  originWords,
+  type PackObservations,
+  type ToolHealth,
+} from "./health.ts";
+import {
+  type EditorFile,
+  type EditorMark,
+  type PackPlan,
+  type PackRequests,
+  textMentionsHost,
+  textMentionsPath,
+} from "./install.ts";
 import type { RefusalDetail } from "./refusal-notice.ts";
 import { toolFormatText } from "./tool-format.ts";
 
@@ -53,6 +74,22 @@ export interface PackEditorOptions {
   requests: Pick<PackRequests, "editorSource" | "tryChange">;
   /** The writer's model (the runtime module's); undefined: no pack editor here. */
   model: WriterModel | undefined;
+  /**
+   * FUSHI's own recent blocked-call observations for the pack being edited (owner decision 2026-12-21):
+   * validated and bounded again before the editor sees them.
+   */
+  observations?: (pack: string) => PackObservations;
+  /**
+   * Full untruncated 7-day blocked-call observations for the pack (used by the card and guard so entries
+   * beyond the editor's prompt slice are still caught, F3). Defaults to `observations(pack).blocked`.
+   */
+  allObservations?: (pack: string) => readonly BlockedObservation[];
+  /** Optional ToolHealth handle (alternative to passing `observations` directly). */
+  health?: Pick<ToolHealth, "observationsForPack"> & Partial<Pick<ToolHealth, "allObservationsForPack">>;
+  /** Home folders used to validate and tilde-shorten observed writable paths (defaults to user home). */
+  homes?: { home: string; fushiHome: string };
+  /** Owner's shell PATH (optional): refuses observed writable folders on PATH, matching `writeScope` (N2). */
+  ownerPath?: () => string | undefined;
   /** The owner's notice (src/core/packs/refusal-notice.ts): the editor's reason, or its last check's problems. */
   tellOwner?: (r: RefusalDetail) => Promise<boolean> | boolean;
   audit?: { write: (e: AuditEntry) => unknown };
@@ -140,13 +177,47 @@ export class PackEditor {
   async #edit(model: WriterModel, r: PackEditRequest): Promise<PackEditOutcome> {
     const src = await this.#o.requests.editorSource(r.pack);
     if (!src.ok) return { ok: false, reason: src.reason };
+    const baseHomes = this.#o.homes ?? { home: homedir(), fushiHome: join(homedir(), ".fushi") };
+    const ownerPath = this.#o.ownerPath?.();
+    const homes = ownerPath !== undefined ? { ...baseHomes, ownerPath } : baseHomes;
+    const rawObs = this.#o.observations?.(r.pack) ?? this.#o.health?.observationsForPack(r.pack);
+    const rawAllObs =
+      this.#o.allObservations?.(r.pack) ??
+      this.#o.health?.allObservationsForPack?.(r.pack) ??
+      rawObs?.blocked;
+    const blocked = rawObs ? filterObservations(rawObs.blocked, this.#now(), homes) : [];
+    const allBlocked = rawAllObs ? dedupeObservations(rawAllObs, this.#now(), homes) : [];
+    const observations = rawObs
+      ? formatPackObservations({ tools: rawObs.tools, blocked }, homes.home)
+      : undefined;
+    // F3: a suggestion carrying a non-clean observation the owner didn't type counts as untrusted even if the
+    // asking session wasn't marked.
+    const suggestionHasUntrustedObs =
+      r.suggestion !== undefined &&
+      !r.suggestion.untrusted &&
+      allBlocked.some((o) => {
+        if (isCleanOwnerOrigin(o.origin)) return false;
+        const text = r.suggestion?.text ?? "";
+        if (o.kind === "host")
+          return textMentionsHost([text], o.value) && !textMentionsHost(r.owner, o.value);
+        const tilde = tildeOf(o.value, homes.home);
+        return (
+          textMentionsPath([text], tilde, o.value, homes.home) &&
+          !textMentionsPath(r.owner, tilde, o.value, homes.home)
+        );
+      });
+    const effectiveSuggestion = r.suggestion
+      ? { ...r.suggestion, untrusted: r.suggestion.untrusted || suggestionHasUntrustedObs }
+      : undefined;
     const mark: EditorMark = {
-      suggested: r.suggestion !== undefined,
-      untrusted: r.suggestion?.untrusted === true,
+      suggested: effectiveSuggestion !== undefined,
+      untrusted: effectiveSuggestion?.untrusted === true,
       hidden: src.hidden,
       // The card shows what the editor worked from (independent review 2026-12-19).
       owner: r.owner,
-      ...(r.suggestion ? { suggestion: r.suggestion.text } : {}),
+      ...(effectiveSuggestion ? { suggestion: effectiveSuggestion.text } : {}),
+      ...(blocked.length > 0 ? { observations: blocked, home: homes.home } : {}),
+      ...(allBlocked.length > 0 ? { allObservations: allBlocked, home: homes.home } : {}),
     };
     const profile = this.profile;
     let lastProblem: string | undefined;
@@ -179,7 +250,8 @@ export class PackEditor {
         profile,
         inputs: {
           owner: r.owner,
-          ...(r.suggestion ? { suggestion: r.suggestion } : {}),
+          ...(effectiveSuggestion ? { suggestion: effectiveSuggestion } : {}),
+          ...(observations !== undefined ? { observations } : {}),
           target: targetText(r.pack, src.version, src.files, src.likes),
           docs: [{ title: "The tool format", text: toolFormatText({ editor: true }) }],
         },
@@ -228,18 +300,22 @@ export class PackEditor {
     lastProblem: string | undefined,
   ): Promise<PackEditOutcome> {
     const nothing = "Nothing was asked or changed";
+    const obsNote = observedNoticeNote(
+      mark.observations ?? [],
+      mark.home ?? this.#o.homes?.home ?? homedir(),
+    );
     switch (o.why) {
       case "stopped":
         return { ok: false, reason: `Stopped. ${nothing}` };
       case "gave_up":
-        await this.#tell(r, mark, `The editor's reason:\n${o.detail ?? ""}`);
+        await this.#tell(r, mark, `The editor's reason:\n${o.detail ?? ""}${obsNote}`);
         return { ok: false, reason: EDITOR_GAVE_UP };
       case "attempts": {
         const told = lastProblem
           ? await this.#tell(
               r,
               mark,
-              `The editor's drafts kept failing FUSHI's checks (${o.checks} tries). The last check said:\n${lastProblem}`,
+              `The editor's drafts kept failing FUSHI's checks (${o.checks} tries). The last check said:\n${lastProblem}${obsNote}`,
             )
           : false;
         return {
@@ -289,6 +365,9 @@ export class PackEditor {
           ownerMessages: r.owner.length,
           suggested: mark.suggested,
           untrusted: mark.untrusted,
+          ...(mark.observations && mark.observations.length > 0
+            ? { observations: mark.observations.length }
+            : {}),
           ...(o.ok && o.result.input.action === "change" ? { paths: packOpsPaths(o.result.input.ops) } : {}),
           ...(o.costUsd !== undefined ? { costUsd: o.costUsd } : {}),
         },
@@ -297,6 +376,25 @@ export class PackEditor {
       this.#o.log?.(`packs: the pack editor's audit row couldn't be written: ${(err as Error).message}`);
     }
   }
+}
+
+/**
+ * FUSHI's own provenance summary appended to a give-up / failed-checks owner notice when blocked-call
+ * observations were present (V4): never relies solely on the editor's own wording to tell the owner where an
+ * observed host or folder came from before they decide whether to retype it.
+ */
+function observedNoticeNote(obs: readonly BlockedObservation[], home: string): string {
+  if (obs.length === 0) return "";
+  const lines = obs.map((o) => {
+    const what = o.kind === "host" ? "host" : "writable folder";
+    const val = o.kind === "write" ? tildeOf(o.value, home) : o.value;
+    const origin = o.origin ? `a call from ${originWords(o.origin)}` : "an earlier call (origin unknown)";
+    const warn = !isCleanOwnerOrigin(o.origin)
+      ? " (a conversation that read outside content can aim a call at anything)"
+      : "";
+    return `- \`${o.tool}\`: blocked ${what} \`${val}\` (seen ${formatObservedAt(o.at)}, from ${origin})${warn}`;
+  });
+  return `\n\nFUSHI's recent blocked-call observations for this pack:\n${lines.join("\n")}`;
 }
 
 /** What the editor is told of its target: the pack, its version, its files and its possible `like` tools. */
