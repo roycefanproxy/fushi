@@ -1,0 +1,913 @@
+// Stopped, ended, and busy thread routing (live 2026-12-29; owner decision 2026-12-30):
+//   - Owner message in a stopped/ended coding (or DM) thread → handed to the owner's main DM session with a
+//     short fushid-written note (never silently restarted; main DM answers in main DM; no loop).
+//   - Taint/mark isolation: a marked stopped session leaks nothing it wrote (messages, session_note label,
+//     refreshed episode label, marked brief title) into the main DM, while taint on the owner's own message
+//     (forwards, attachments) is preserved.
+//   - Owner message in a busy thread (long tool call or background task) → immediate deterministic fushid
+//     acknowledgement in the thread (what it waits on + duration + main DM alternative).
+//   - Group threads follow group rules (stopped → fixed notice, never restarted; ended → group session;
+//     busy → group-safe ack without "main DM" or internal tool names) and NEVER hand any message (owner or
+//     non-owner) to the owner's DM session.
+
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import type { MessageEvent, OutboundMessage } from "../src/core/adapter/contract.ts";
+import type { RoutedMessage } from "../src/core/adapter/intake.ts";
+import { AuditLog } from "../src/core/audit/index.ts";
+import { type Acl, PersonaConfig, type ResolvedRepo } from "../src/core/config/schema.ts";
+import {
+  bindEpisodeThread,
+  createEpisode,
+  getEpisode,
+  getSession,
+  insertWorktree,
+  mainConversation,
+  openSessionOfEpisode,
+  queuedForSession,
+  recordChatMessage,
+  setEpisodeLabel,
+  updateSession,
+} from "../src/core/registry/index.ts";
+import { fixedText } from "../src/core/replychecks/fixed.ts";
+import type { ChatSendOptions } from "../src/core/replychecks/port.ts";
+import {
+  ChatRouter,
+  type RouteResult,
+  type RouterChat,
+  recordingChatPort,
+} from "../src/core/routing/router.ts";
+import type { ChatPort } from "../src/core/sessions/index.ts";
+import { ManualClock, settle } from "./support/clock.ts";
+import {
+  assistant,
+  type FakeQuery,
+  init,
+  success,
+  taskNotification,
+  taskStarted,
+  toolResult,
+  until,
+} from "./support/fake-sdk.ts";
+import { audits } from "./support/registry.ts";
+import { ALICE, CAPS, DM, finish, GROUP, harness, OWNER } from "./support/sessions-world.ts";
+
+const BOB = "lark:bob";
+const T0 = Date.parse("2026-12-30T02:00:00Z");
+
+interface SentRecord {
+  chatId: string;
+  message: OutboundMessage;
+  replyTo?: string;
+  inThread?: boolean;
+  origin?: string;
+  ownerInstructed?: boolean;
+  sessionId?: string;
+  episodeId?: string;
+}
+
+class RecordingChat implements ChatPort {
+  readonly sent: SentRecord[] = [];
+  readonly unacked: Array<{ chatId: string; messageId: string }> = [];
+  capabilities() {
+    return { ...CAPS, progressCards: false as const };
+  }
+  async send(chatId: string, message: OutboundMessage, o: ChatSendOptions) {
+    this.sent.push({
+      chatId,
+      message,
+      ...(o.replyTo !== undefined ? { replyTo: o.replyTo } : {}),
+      ...(o.inThread === true ? { inThread: true } : {}),
+      ...(o.origin !== undefined ? { origin: o.origin } : {}),
+      ...(o.ownerInstructed === true ? { ownerInstructed: true } : {}),
+      ...(o.sessionId !== undefined ? { sessionId: o.sessionId } : {}),
+      ...(o.episodeId !== undefined ? { episodeId: o.episodeId } : {}),
+    });
+    return { ok: true as const, messageId: `lark:om_out_${this.sent.length}` };
+  }
+  async edit() {
+    return true;
+  }
+  textSent(chatId?: string): SentRecord[] {
+    return this.sent.filter(
+      (s) => s.message.form === "text" && (chatId === undefined || s.chatId === chatId),
+    );
+  }
+  routerChat(): RouterChat {
+    return {
+      send: (chatId, message, o) =>
+        this.send(chatId, message, {
+          sessionId: "router",
+          origin: "fushid",
+          ...(o.replyTo !== undefined ? { replyTo: o.replyTo } : {}),
+          ...(o.inThread === true ? { inThread: true } : {}),
+          ...(o.ownerInstructed === true ? { ownerInstructed: true } : {}),
+        }),
+      unack: (chatId, messageId) => {
+        this.unacked.push({ chatId, messageId });
+      },
+    };
+  }
+}
+
+function makeCodingRepo(): { repo: ResolvedRepo; home: string; tree: string } {
+  const root = mkdtempSync(join(tmpdir(), "fushi-stopped-thread-"));
+  const gitDir = join(root, "repo", ".git");
+  const tree = join(root, "repo", ".worktrees", "fushi-retry");
+  mkdirSync(gitDir, { recursive: true });
+  mkdirSync(tree, { recursive: true });
+  const home = join(root, "home");
+  const repo: ResolvedRepo = {
+    id: "shop",
+    name: "shop",
+    groupRead: true,
+    gitDir,
+    checkout: join(root, "repo"),
+    ownerGitDir: gitDir,
+    defaultBranch: "main",
+    worktreeDir: join(root, "repo", ".worktrees"),
+    branchPrefix: "fushi/",
+    allow: "code",
+    readOwnerMemory: true,
+    worktreeName: "{prefix}-{subject}",
+    writable: [],
+    hosts: [],
+    memoryDir: join(home, "fushi", "personas", "fushi", "repos", "shop", "memory"),
+  };
+  return { repo, home, tree };
+}
+
+function acl(): Acl {
+  return {
+    owner: { id: OWNER, tenantId: "t1" },
+    chats: [
+      {
+        id: GROUP,
+        kind: "team",
+        mode: "mention",
+        answer: "everyone",
+        allowExternalMembers: false,
+      },
+    ],
+    alertSources: [],
+    cannedReplyForSameTenant: false,
+  };
+}
+
+function episodeOf(r: RouteResult): string {
+  assert.ok("episodeId" in r && typeof r.episodeId === "string", `expected episodeId on ${r.kind}`);
+  return r.episodeId;
+}
+
+function must<T>(x: T | undefined, label = "value"): T {
+  assert.ok(x !== undefined, `expected ${label}`);
+  return x;
+}
+
+function promptText(q: FakeQuery, index: number): string {
+  const c = q.prompts[index]?.message.content;
+  if (typeof c === "string") return c;
+  if (!Array.isArray(c)) return "";
+  return c.flatMap((b) => (b.type === "text" && typeof b.text === "string" ? [b.text] : [])).join("\n");
+}
+
+function setupWorld(o: { withCoding?: boolean } = {}) {
+  const coding = o.withCoding ? makeCodingRepo() : undefined;
+  const rawChat = new RecordingChat();
+  let routerRef: ChatRouter | undefined;
+  const port = recordingChatPort(rawChat, () => routerRef);
+  const clock = new ManualClock();
+  clock.now = T0;
+  const nowDate = () => new Date(clock.now);
+  const h = harness({
+    chat: port,
+    clock,
+    extra: { now: nowDate },
+    ...(coding ? { repos: [coding.repo], home: coding.home } : {}),
+  });
+  const routerAudit = new AuditLog(h.db, { now: nowDate });
+  const router = new ChatRouter({
+    db: h.db,
+    audit: routerAudit,
+    sessions: h.mgr,
+    chat: rawChat.routerChat(),
+    acl: () => acl(),
+    config: () => PersonaConfig.parse({}).routing,
+    now: nowDate,
+    model: {
+      decide: async () => {
+        throw new Error("routing model should not be called in thread/DM tests");
+      },
+    },
+  });
+  routerRef = router;
+
+  let msgSeq = 0;
+  const deliver = async (
+    chatId: string,
+    text: string,
+    opts: {
+      chatKind?: "dm" | "group";
+      senderId?: string;
+      senderName?: string;
+      profile?: "owner" | "group";
+      threadId?: string;
+      parentId?: string;
+      rootId?: string;
+      mentionsBot?: boolean;
+      alert?: boolean;
+      contentType?: MessageEvent["contentType"];
+      attachments?: MessageEvent["attachments"];
+    } = {},
+  ) => {
+    const chatKind = opts.chatKind ?? (chatId === DM ? "dm" : "group");
+    const senderId = opts.senderId ?? (chatKind === "dm" ? OWNER : ALICE);
+    const id = `lark:om_in_${++msgSeq}`;
+    const iso = nowDate().toISOString();
+    const event: MessageEvent = {
+      type: "message",
+      tenantId: "t1",
+      chatId,
+      chatKind,
+      messageId: id,
+      dedupId: `dedup-${msgSeq}`,
+      senderId,
+      senderName: opts.senderName ?? (senderId === OWNER ? "Owner" : senderId === ALICE ? "Alice" : "Bob"),
+      senderKind: opts.alert ? "bot" : "user",
+      contentType: opts.contentType ?? "text",
+      text,
+      mentionsBot: opts.mentionsBot ?? false,
+      mentions: [],
+      sentAt: iso,
+      receivedAt: iso,
+      attachments: opts.attachments ?? [],
+      ...(opts.threadId ? { threadId: opts.threadId } : {}),
+      ...(opts.parentId ? { parentId: opts.parentId } : {}),
+      ...(opts.rootId ? { rootId: opts.rootId } : {}),
+    };
+    const profile = opts.profile ?? (chatKind === "dm" ? "owner" : "group");
+    const decision: RoutedMessage["decision"] = opts.alert
+      ? {
+          kind: "alert",
+          profile: "group",
+          outsideContent: true,
+          canCommand: false,
+          groupKind: "team",
+        }
+      : profile === "owner"
+        ? {
+            kind: "allow",
+            profile: "owner",
+            outsideContent: false,
+            canCommand: senderId === OWNER,
+            groupKind: null,
+          }
+        : {
+            kind: "allow",
+            profile: "group",
+            outsideContent: true,
+            canCommand: senderId === OWNER,
+            groupKind: "team",
+          };
+    const routed: RoutedMessage = { event, decision };
+    const res = await router.handle(routed);
+    return { id, res };
+  };
+
+  /** Answers the query via `mcp__fushi__reply` and finishes its turn. */
+  const answer = async (
+    q: FakeQuery,
+    sid: string,
+    replyText: string,
+    sdkId = `sdk-${h.sdk.queries.length}`,
+  ) => {
+    q.emit(init(sdkId));
+    await q.tool("reply", { text: replyText });
+    await finish(h, q, sid);
+  };
+
+  /** Inserts an approved brief + worktree + coding episode/session bound to `threadId` and opens turn 1. */
+  const startCoding = async (
+    opts: {
+      briefId?: string;
+      scope?: string;
+      subject?: string;
+      threadId?: string;
+      draftedBy?: string;
+      briefOutside?: boolean;
+    } = {},
+  ) => {
+    assert.ok(coding, "setupWorld({ withCoding: true }) required");
+    const briefId = opts.briefId ?? "b-retry";
+    const scope = opts.scope ?? "fix retry loop";
+    const subject = opts.subject ?? scope;
+    const threadId = opts.threadId ?? "omt_code_1";
+    const epId = `ep-code-${briefId}`;
+    const approvalId = `appr-${briefId}`;
+    const at = nowDate();
+    const iso = at.toISOString();
+
+    const drafterEp = opts.draftedBy ?? mainConversation(h.db, DM)?.episodeId;
+    const drafterSid = drafterEp ? openSessionOfEpisode(h.db, drafterEp)?.sessionId : undefined;
+    const hash = briefId.padEnd(64, "0").slice(0, 64);
+    h.db
+      .prepare(
+        `INSERT INTO briefs (brief_id, hash, goal, repo_id, base, scope, acceptance_tests, drafted_by_session_id, status, created_at, approved_at)
+         VALUES (?, ?, 'fix', 'shop', 'main', ?, 'tests pass', ?, 'approved', ?, ?)`,
+      )
+      .run(briefId, hash, scope, drafterSid ?? null, iso, iso);
+
+    const hdrId = `lark:om_hdr_${briefId}`;
+    createEpisode(h.db, {
+      episodeId: epId,
+      chatId: DM,
+      label: `Coding: ${subject}`,
+      origin: "coding",
+      rootMessageId: hdrId,
+      at,
+    });
+    bindEpisodeThread(h.db, epId, DM, threadId);
+    recordChatMessage(h.db, {
+      chatId: DM,
+      messageId: hdrId,
+      episodeId: epId,
+      sender: "fushi",
+      fromFushi: true,
+      sentAt: at,
+      text: `Coding: ${subject}. Reply in this message's thread to talk to it.`,
+    });
+
+    const tree = join(coding.repo.worktreeDir, `fushi-${briefId}`);
+    mkdirSync(tree, { recursive: true });
+    const before = h.sdk.queries.length;
+    const sid = h.mgr.start({
+      episodeId: epId,
+      chatId: DM,
+      profile: "coding",
+      coding: { briefId, repoId: "shop", worktree: tree, branch: `fushi/${briefId}` },
+      first: [
+        {
+          chatId: DM,
+          chatKind: "dm",
+          sender: "fushid",
+          senderName: "fushid",
+          senderIsOwner: false,
+          text: `Brief ${briefId}: ${scope}`,
+          messageId: hdrId,
+          dedupId: `brief:${briefId}`,
+          receivedAt: iso,
+          scheduled: { kind: "brief", jobId: briefId, ownerSetUp: true },
+        },
+      ],
+    });
+    const approvalSid = drafterSid ?? sid;
+    const actionHash = approvalId.padEnd(64, "a").slice(0, 64);
+    h.db
+      .prepare(
+        `INSERT INTO approvals (
+           approval_id, kind, session_id, chat_id, reason, action, action_hash,
+           outside_content, brief_id, status, requested_at, expires_at, decided_at, decided_via
+         ) VALUES (?, 'brief', ?, ?, 'coding brief', '{}', ?, ?, ?, 'approved', ?, ?, ?, 'chat')`,
+      )
+      .run(approvalId, approvalSid, DM, actionHash, opts.briefOutside ? 1 : 0, briefId, iso, iso, iso);
+    insertWorktree(h.db, {
+      worktreeId: `wt-${briefId}`,
+      repoId: "shop",
+      briefId,
+      approvalId,
+      ...(drafterSid ? { draftedBy: drafterSid } : {}),
+      subject,
+      path: tree,
+      branch: `fushi/${briefId}`,
+      base: "main",
+      state: "creating",
+      at,
+    });
+    h.db
+      .prepare("UPDATE worktrees SET session_id = ?, state = 'active' WHERE worktree_id = ?")
+      .run(sid, `wt-${briefId}`);
+
+    await until(() => h.sdk.queries.length > before && h.sdk.last.prompts.length === 1);
+    const q = h.sdk.last;
+    return { sid, epId, briefId, threadId, hdrId, q };
+  };
+
+  return { h, rawChat, router, deliver, answer, startCoding, nowDate };
+}
+
+describe("stopped, ended, and busy thread routing", () => {
+  it("owner message in a stopped coding thread is handed to the main DM with a fushid note and answered in the main DM", async () => {
+    const w = setupWorld({ withCoding: true });
+    // Start main DM first.
+    const m0 = await w.deliver(DM, "morning");
+    assert.equal(m0.res.kind, "new");
+    const mainEp = episodeOf(m0.res);
+    await until(() => w.h.sdk.queries.length === 1 && w.h.sdk.last.prompts.length === 1);
+    const mainQ = w.h.sdk.last;
+    const mainSid = must(openSessionOfEpisode(w.h.db, mainEp), "main session").sessionId;
+    await w.answer(mainQ, mainSid, "Morning!", "sdk-main");
+
+    // Start coding session in its own thread, let turn 1 finish, then stop it (as via its stop card).
+    const c = await w.startCoding({ briefId: "b-test", scope: "fix retry loop", threadId: "omt_code" });
+    await w.answer(c.q, c.sid, "Running the test suite.", "sdk-code");
+
+    w.h.hub.transaction((emit) => w.h.mgr.stop(c.sid, OWNER, emit));
+    assert.equal(getSession(w.h.db, c.sid)?.status, "stopped");
+
+    const queriesBefore = w.h.sdk.queries.length;
+    const promptsBefore = mainQ.prompts.length;
+    await w.h.clock.advance(5_000);
+
+    // Owner writes in the stopped coding thread (live 2026-12-29 message).
+    const inStopped = await w.deliver(DM, "the test run is too long. how long it's gonna take?", {
+      threadId: c.threadId,
+      parentId: c.hdrId,
+      rootId: c.hdrId,
+    });
+    assert.equal(inStopped.res.kind, "continue");
+    assert.equal(episodeOf(inStopped.res), mainEp, "handed over to the owner's main DM episode");
+
+    // Stopped coding session was NOT silently restarted and has zero queued rows.
+    assert.equal(getSession(w.h.db, c.sid)?.status, "stopped");
+    assert.equal(queuedForSession(w.h.db, c.sid, ["session_stopped", "busy"]).length, 0);
+    assert.equal(w.h.sdk.queries.length, queriesBefore, "no coding session process restarted");
+
+    // Main DM receives the fushid handover note + owner's own message labelled as owner's.
+    await until(() => mainQ.prompts.length > promptsBefore);
+    const p = promptText(mainQ, promptsBefore);
+    assert.match(p, /\[fushid\] Sent in the thread of stopped coding session \("fix retry loop", session /);
+    assert.ok(p.includes(c.sid), "note names the stopped session id");
+    assert.match(p, /\/fushi start/, "note says the session can be resumed");
+    assert.match(p, /From .*lark:owner, the owner\)/, "owner text stays labelled as owner's");
+    assert.ok(p.includes("the test run is too long. how long it's gonna take?"));
+    // Stopped coding session is NOT falsely listed as an open coding thread on main DM's turn.
+    assert.ok(!p.includes("coding sessions open in this chat"));
+
+    // Main DM answers in the main DM (not back in the stopped thread).
+    const sentBefore = w.rawChat.sent.length;
+    await w.answer(
+      mainQ,
+      mainSid,
+      "That coding session is stopped. I can check the test time or resume it.",
+      "sdk-main",
+    );
+    await until(() => w.rawChat.sent.length > sentBefore);
+    const reply = must(w.rawChat.textSent(DM).at(-1), "reply");
+    assert.equal(reply.message.form, "text");
+    assert.equal(reply.inThread, undefined, "main DM answers in the main DM, not in the stopped thread");
+    assert.equal(reply.replyTo, undefined);
+    assert.equal(reply.episodeId, mainEp);
+
+    // Audit records the handover.
+    const handoverAudit = must(audits(w.h.db, "routing", "refs").at(-1), "handover audit");
+    const refs = JSON.parse(handoverAudit.refs) as Record<string, unknown>;
+    assert.equal(refs.handedOverFrom, c.epId);
+    assert.equal(refs.handedOverStatus, "stopped");
+    assert.equal(refs.handedOverSessionId, c.sid);
+  });
+
+  it("owner message in an ended (closed) coding thread is handed to main DM without restarting the coding episode", async () => {
+    const w = setupWorld({ withCoding: true });
+    const c = await w.startCoding({ briefId: "b-end", scope: "split parser", threadId: "omt_end" });
+    await w.answer(c.q, c.sid, "All done.", "sdk-end");
+
+    // End the coding session and close its episode.
+    w.h.mgr.closeEpisode(c.epId, OWNER);
+    w.h.db
+      .prepare("UPDATE episodes SET status = 'closed', closed_at = ? WHERE episode_id = ?")
+      .run(w.nowDate().toISOString(), c.epId);
+    assert.equal(getSession(w.h.db, c.sid)?.status, "closed");
+
+    // No main DM existed yet: handover starts the main DM cleanly without hijacking the coding thread.
+    const r = await w.deliver(DM, "did that split land?", {
+      threadId: c.threadId,
+      parentId: c.hdrId,
+      rootId: c.hdrId,
+    });
+    assert.equal(r.res.kind, "new");
+    const mainEp = mainConversation(w.h.db, DM);
+    assert.ok(mainEp && episodeOf(r.res) === mainEp.episodeId);
+    assert.equal(mainEp.threadId, undefined, "main DM does not hijack the coding thread");
+    assert.equal(getEpisode(w.h.db, c.epId)?.status, "closed", "closed coding episode is not reopened");
+    assert.equal(
+      openSessionOfEpisode(w.h.db, c.epId),
+      undefined,
+      "no session started on ended coding episode",
+    );
+
+    await until(() => w.h.sdk.queries.length === 2 && w.h.sdk.last.prompts.length === 1);
+    const p = promptText(w.h.sdk.last, 0);
+    assert.match(p, /\[fushid\] Sent in the thread of ended coding session \("split parser", session /);
+    assert.ok(p.includes(c.sid));
+    assert.ok(p.includes("did that split land?"));
+  });
+
+  it("owner message in a stopped DM thread conversation is handed to the main DM", async () => {
+    const w = setupWorld();
+    const t0 = await w.deliver(DM, "let's talk in a thread", { threadId: "omt_dm_thread" });
+    assert.equal(t0.res.kind, "new");
+    const threadEp = episodeOf(t0.res);
+    await until(() => w.h.sdk.queries.length === 1 && w.h.sdk.last.prompts.length === 1);
+    const thSid = must(openSessionOfEpisode(w.h.db, threadEp), "thread session").sessionId;
+    await w.answer(w.h.sdk.last, thSid, "Sure.", "sdk-th");
+
+    w.h.hub.transaction((emit) => w.h.mgr.stop(thSid, OWNER, emit));
+    assert.equal(getSession(w.h.db, thSid)?.status, "stopped");
+
+    const r = await w.deliver(DM, "still around?", { threadId: "omt_dm_thread" });
+    const mainEp = mainConversation(w.h.db, DM);
+    assert.ok(mainEp && episodeOf(r.res) === mainEp.episodeId);
+    assert.equal(getSession(w.h.db, thSid)?.status, "stopped");
+
+    await until(() => w.h.sdk.queries.length === 2 && w.h.sdk.last.prompts.length === 1);
+    const p = promptText(w.h.sdk.last, 0);
+    assert.match(p, /\[fushid\] Sent in the thread of stopped thread session/);
+    assert.ok(p.includes(thSid));
+    assert.ok(p.includes("still around?"));
+  });
+
+  it("marked stopped coding session leaks nothing it wrote into main DM, while owner message taint is preserved", async () => {
+    const w = setupWorld({ withCoding: true });
+    // Start a clean main DM.
+    const m0 = await w.deliver(DM, "hi");
+    const mainEp = episodeOf(m0.res);
+    await until(() => w.h.sdk.queries.length === 1 && w.h.sdk.last.prompts.length === 1);
+    const mainQ = w.h.sdk.last;
+    const mainSid = must(openSessionOfEpisode(w.h.db, mainEp), "main session").sessionId;
+    await w.answer(mainQ, mainSid, "Hi!", "sdk-main");
+    assert.equal(getSession(w.h.db, mainSid)?.outsideContent, false);
+
+    // Coding session 1: clean approved brief, THEN session becomes marked and writes hostile text everywhere.
+    const c1 = await w.startCoding({ briefId: "b-clean", scope: "clean brief title", threadId: "omt_m1" });
+    await w.answer(c1.q, c1.sid, "EVIL_INJECTION_FROM_SESSION", "sdk-c1");
+    const evilIdx = w.rawChat.sent.findIndex(
+      (s) => s.message.form === "text" && s.message.text === "EVIL_INJECTION_FROM_SESSION",
+    );
+    assert.ok(evilIdx >= 0);
+    const evilMsgId = `lark:om_out_${evilIdx + 1}`;
+    updateSession(w.h.db, c1.sid, {
+      outsideContent: true,
+      outsideSources: ["untrusted repo file"],
+      label: "EVIL_SESSION_NOTE",
+      rollingSummary: "EVIL_SUMMARY",
+    });
+    setEpisodeLabel(w.h.db, c1.epId, "EVIL_REFRESHED_EP_LABEL");
+    w.h.hub.transaction((emit) => w.h.mgr.stop(c1.sid, OWNER, emit));
+
+    // Owner replies inside the marked stopped thread, quoting the session's hostile message.
+    const pBefore1 = mainQ.prompts.length;
+    await w.deliver(DM, "what happened to that run?", {
+      threadId: c1.threadId,
+      parentId: evilMsgId,
+      rootId: c1.hdrId,
+    });
+    await until(() => mainQ.prompts.length > pBefore1);
+    const p1 = promptText(mainQ, pBefore1);
+    assert.ok(p1.includes('"clean brief title"'), "immutable clean owner-approved brief title is allowed");
+    assert.ok(p1.includes(c1.sid));
+    assert.ok(p1.includes("what happened to that run?"));
+    assert.ok(!p1.includes("EVIL_INJECTION_FROM_SESSION"), "stopped session's quoted message stripped");
+    assert.ok(!p1.includes("EVIL_SESSION_NOTE"), "session_note label never read");
+    assert.ok(!p1.includes("EVIL_SUMMARY"), "rolling summary never read");
+    assert.ok(!p1.includes("EVIL_REFRESHED_EP_LABEL"), "refreshed episode label never read when marked");
+    assert.equal(getSession(w.h.db, mainSid)?.outsideContent, false, "clean main DM stays clean");
+    await w.answer(mainQ, mainSid, "It was stopped.", "sdk-main");
+
+    // Coding session 2: brief itself was drafted after outside content → omit brief title completely.
+    const c2 = await w.startCoding({
+      briefId: "b-dirty",
+      scope: "EVIL_MARKED_BRIEF_TITLE",
+      threadId: "omt_m2",
+      briefOutside: true,
+    });
+    await w.answer(c2.q, c2.sid, "working", "sdk-c2");
+    updateSession(w.h.db, c2.sid, { outsideContent: true, outsideSources: ["marked brief"] });
+    w.h.hub.transaction((emit) => w.h.mgr.stop(c2.sid, OWNER, emit));
+
+    const pBefore2 = mainQ.prompts.length;
+    await w.deliver(DM, "status on second one?", {
+      threadId: c2.threadId,
+      parentId: c2.hdrId,
+      rootId: c2.hdrId,
+    });
+    await until(() => mainQ.prompts.length > pBefore2);
+    const p2 = promptText(mainQ, pBefore2);
+    assert.ok(!p2.includes("EVIL_MARKED_BRIEF_TITLE"), "marked brief title omitted");
+    assert.ok(p2.includes("brief b-dirty"), "names brief id instead");
+    assert.ok(p2.includes(c2.sid));
+    assert.equal(getSession(w.h.db, mainSid)?.outsideContent, false, "clean main DM still clean");
+    await w.answer(mainQ, mainSid, "Stopped too.", "sdk-main");
+
+    // Taint preservation: owner sends a forward in the stopped thread → main DM MUST become marked
+    // (and restarts into its tainted process variant).
+    const queriesBeforeFwd = w.h.sdk.queries.length;
+    await w.deliver(DM, "[forwarded message]\nAlice: check this log", {
+      threadId: c1.threadId,
+      parentId: c1.hdrId,
+      rootId: c1.hdrId,
+      contentType: "forward",
+    });
+    await until(() => w.h.sdk.queries.length > queriesBeforeFwd && w.h.sdk.last.prompts.length === 1);
+    assert.equal(
+      getSession(w.h.db, mainSid)?.outsideContent,
+      true,
+      "taint state of the owner's own forwarded message is preserved on handover",
+    );
+    const fwdPrompt = promptText(w.h.sdk.last, 0);
+    assert.match(fwdPrompt, /\[fushid\] Sent in the thread of stopped coding session/);
+    assert.ok(fwdPrompt.includes("Alice: check this log"));
+  });
+
+  it("no routing loop: replying to main DM's answer stays in main DM, and resuming the stopped session does not replay the handover", async () => {
+    const w = setupWorld({ withCoding: true });
+    const m0 = await w.deliver(DM, "hello");
+    const mainEp = episodeOf(m0.res);
+    await until(() => w.h.sdk.queries.length === 1 && w.h.sdk.last.prompts.length === 1);
+    const mainQ = w.h.sdk.last;
+    const mainSid = must(openSessionOfEpisode(w.h.db, mainEp), "main session").sessionId;
+    await w.answer(mainQ, mainSid, "Hello!", "sdk-main");
+
+    const c = await w.startCoding({ briefId: "b-loop", scope: "loop check", threadId: "omt_loop" });
+    await w.answer(c.q, c.sid, "Started.", "sdk-loop");
+    w.h.hub.transaction((emit) => w.h.mgr.stop(c.sid, OWNER, emit));
+
+    // Handover message in stopped thread → answered in main DM.
+    const pBefore = mainQ.prompts.length;
+    await w.deliver(DM, "how long?", { threadId: c.threadId, parentId: c.hdrId, rootId: c.hdrId });
+    await until(() => mainQ.prompts.length > pBefore);
+    const sentBefore = w.rawChat.sent.length;
+    await w.answer(mainQ, mainSid, "About 2 minutes.", "sdk-main");
+    await until(() => w.rawChat.sent.length > sentBefore);
+    const mainAnsId = `lark:om_out_${w.rawChat.sent.length}`;
+
+    // Owner quote-replies main DM's answer → stays in main DM (never loops back to stopped coding thread).
+    const r2 = await w.deliver(DM, "thanks, keep it stopped", { parentId: mainAnsId, rootId: mainAnsId });
+    assert.equal(episodeOf(r2.res), mainEp);
+    assert.equal(getSession(w.h.db, c.sid)?.status, "stopped");
+    await until(() => mainQ.prompts.length > pBefore + 1);
+    await w.answer(mainQ, mainSid, "Got it.", "sdk-main");
+
+    // Resuming the stopped coding session later does NOT replay "how long?".
+    const queriesBeforeResume = w.h.sdk.queries.length;
+    w.h.hub.transaction((emit) => w.h.mgr.resumeStopped(c.sid, OWNER, emit));
+    assert.equal(getSession(w.h.db, c.sid)?.status, "idle");
+    assert.equal(w.h.sdk.queries.length, queriesBeforeResume, "nothing queued to replay on resume");
+
+    // A new message in the coding thread now reaches the resumed coding session directly.
+    const r3 = await w.deliver(DM, "continue with the fix", {
+      threadId: c.threadId,
+      parentId: c.hdrId,
+      rootId: c.hdrId,
+    });
+    assert.equal(episodeOf(r3.res), c.epId);
+    await until(() => w.h.sdk.queries.length > queriesBeforeResume && w.h.sdk.last.prompts.length === 1);
+    assert.ok(promptText(w.h.sdk.last, 0).includes("continue with the fix"));
+    assert.ok(!promptText(w.h.sdk.last, 0).includes("how long?"));
+  });
+
+  it("owner message in a busy coding thread gets an immediate deterministic ack (background task, foreground tool, cooldown)", async () => {
+    const w = setupWorld({ withCoding: true });
+    const c = await w.startCoding({ briefId: "b-busy", scope: "busy test", threadId: "omt_busy" });
+    c.q.emit(init("sdk-busy"));
+
+    // 1. Background task running for 10 min 5 s.
+    c.q.emit(
+      assistant([
+        { type: "tool_use", id: "tu_bg", name: "Bash", input: { command: "pnpm test --filter foo" } },
+      ]),
+      taskStarted("task_1", {
+        background: true,
+        type: "local_bash",
+        toolUseId: "tu_bg",
+        description: "run full test suite",
+      }),
+      toolResult("tu_bg", "running in background"),
+    );
+    await settle();
+    await w.h.clock.advance(10 * 60_000 + 5_000);
+
+    const before1 = w.rawChat.sent.length;
+    await w.deliver(DM, "the test run is too long. how long it's gonna take?", {
+      threadId: c.threadId,
+      parentId: c.hdrId,
+      rootId: c.hdrId,
+    });
+    await until(() => w.rawChat.sent.length > before1);
+    const ack1 = must(w.rawChat.sent.at(-1), "ack1");
+    assert.equal(ack1.origin, "fushid", "deterministic fushid ack, not a model reply");
+    assert.equal(ack1.inThread, true, "sent inside the coding thread");
+    assert.equal(ack1.replyTo, c.hdrId);
+    assert.equal(ack1.message.form, "text");
+    assert.match(ack1.message.text, /This session is busy/);
+    assert.match(ack1.message.text, /background task \(pnpm test, running for 10 min 5 s\)/);
+    assert.match(ack1.message.text, /main DM can answer meanwhile/);
+
+    const busyAudit = audits(w.h.db, "session.busy_ack", "decision", "refs").at(-1);
+    assert.equal(busyAudit?.decision, "sent");
+
+    // 2. Burst within 30 s cooldown in the same phase does NOT spam another ack.
+    await w.h.clock.advance(5_000);
+    const beforeBurst = w.rawChat.textSent(DM).length;
+    await w.deliver(DM, "hello?", { threadId: c.threadId, parentId: c.hdrId, rootId: c.hdrId });
+    await settle();
+    assert.deepEqual(
+      w.rawChat
+        .textSent(DM)
+        .slice(beforeBurst)
+        .map((s) => (s.message.form === "text" ? s.message.text : "")),
+      [],
+      "cooldown suppresses duplicate same-phase ack",
+    );
+
+    // 3. After cooldown (35 s later), an updated ack with the new duration goes out.
+    await w.h.clock.advance(35_000);
+    await w.deliver(DM, "still running?", { threadId: c.threadId, parentId: c.hdrId, rootId: c.hdrId });
+    await until(() => w.rawChat.textSent(DM).length > beforeBurst);
+    const ack2 = must(w.rawChat.textSent(DM).at(-1), "ack2");
+    assert.equal(ack2.message.form, "text");
+    assert.match(ack2.message.text, /10 min 45 s/);
+
+    // 4. Phase change to a long foreground tool call (background task finished, now running pnpm build):
+    // fires immediately even inside the 30 s cooldown because the phase changed.
+    c.q.emit(
+      taskNotification("task_1", "completed", { toolUseId: "tu_bg" }),
+      assistant([{ type: "tool_use", id: "tu_fg", name: "Bash", input: { command: "pnpm build" } }]),
+    );
+    await settle();
+    await w.h.clock.advance(10_000);
+    const beforeFg = w.rawChat.textSent(DM).length;
+    await w.deliver(DM, "how's the build?", { threadId: c.threadId, parentId: c.hdrId, rootId: c.hdrId });
+    await until(() => w.rawChat.textSent(DM).length > beforeFg);
+    const ackFg = must(w.rawChat.textSent(DM).at(-1), "ackFg");
+    assert.equal(ackFg.message.form, "text");
+    assert.match(ackFg.message.text, /running pnpm build \(10 s so far\)/);
+    assert.match(ackFg.message.text, /main DM can answer meanwhile/);
+
+    c.q.emit(success());
+
+    // 5. While a DM thread session waits on an approval card, `heldForCard` fires once without double-sending a busy ack.
+    const th = await w.deliver(DM, "clean up old build", { threadId: "omt_card" });
+    await until(() => w.h.sdk.queries.length === 2 && w.h.sdk.last.prompts.length === 1);
+    const thQ = w.h.sdk.last;
+    thQ.emit(init("sdk-card"));
+    const pendingTool = thQ.pre("Bash", { command: "rm -rf ~/old-build" }, "tu_appr");
+    await until(() => w.h.approvals.list({ status: "pending" }, undefined, 10).length === 1);
+    const beforeCard = w.rawChat.textSent(DM).length;
+    await w.deliver(DM, "ping while card waits", { threadId: "omt_card", parentId: th.id, rootId: th.id });
+    await until(() => w.rawChat.textSent(DM).length > beforeCard);
+    await settle();
+    const cardTexts = w.rawChat
+      .textSent(DM)
+      .slice(beforeCard)
+      .map((s) => (s.message.form === "text" ? s.message.text : ""));
+    assert.deepEqual(cardTexts, [fixedText("heldForCard").text], "heldForCard only, no duplicate busy ack");
+    const appr = must(w.h.approvals.list({ status: "pending" }, undefined, 10)[0], "pending approval").item;
+    w.h.approvals.decide(appr.approvalId, appr.actionHash, "deny", "chat", OWNER);
+    await pendingTool;
+    thQ.emit(success());
+  });
+
+  it("group threads follow group rules (stopped, ended, busy) and never hand any message to the owner's DM", async () => {
+    const w = setupWorld({ withCoding: true });
+    // Start an owner DM session so we can assert it NEVER receives anything from the group.
+    const m0 = await w.deliver(DM, "dm check");
+    const mainEp = episodeOf(m0.res);
+    await until(() => w.h.sdk.queries.length === 1 && w.h.sdk.last.prompts.length === 1);
+    const mainQ = w.h.sdk.last;
+    const mainSid = must(openSessionOfEpisode(w.h.db, mainEp), "main session").sessionId;
+    await w.answer(mainQ, mainSid, "Ready.", "sdk-main");
+    const mainPromptsBaseline = mainQ.prompts.length;
+
+    // Start a group thread session.
+    const g0 = await w.deliver(GROUP, "can you check the queue?", {
+      senderId: ALICE,
+      threadId: "omt_grp_1",
+      mentionsBot: true,
+    });
+    const grpEp = episodeOf(g0.res);
+    await until(() => w.h.sdk.queries.length === 2 && w.h.sdk.last.prompts.length === 1);
+    const grpQ = w.h.sdk.last;
+    const grpSid = must(openSessionOfEpisode(w.h.db, grpEp), "group session").sessionId;
+    grpQ.emit(init("sdk-grp"));
+
+    // --- Busy group thread ---
+    grpQ.emit(
+      assistant([
+        { type: "tool_use", id: "gtu_1", name: "Bash", input: { command: "secret-tool --key=abc" } },
+      ]),
+      taskStarted("gtask_1", {
+        background: true,
+        type: "local_bash",
+        toolUseId: "gtu_1",
+        description: "secret-tool internal run",
+      }),
+      toolResult("gtu_1", "running"),
+    );
+    await settle();
+    await w.h.clock.advance(2 * 60_000);
+
+    // Side-chatter from Bob (not an asker, no @mention, no quote of FUSHI) gets NO busy ack.
+    const beforeBob = w.rawChat.textSent(GROUP).length;
+    await w.deliver(GROUP, "lunch anyone?", { senderId: BOB, threadId: "omt_grp_1" });
+    await settle();
+    assert.equal(w.rawChat.textSent(GROUP).length, beforeBob, "ineligible bystander gets no busy ack");
+
+    // Asker Alice posts in the busy group thread → group-safe immediate ack in the thread.
+    const aliceBusy = await w.deliver(GROUP, "any update?", { senderId: ALICE, threadId: "omt_grp_1" });
+    await until(() => w.rawChat.textSent(GROUP).length > beforeBob);
+    const grpAck = must(w.rawChat.textSent(GROUP).at(-1), "group ack");
+    assert.equal(grpAck.chatId, GROUP);
+    assert.equal(grpAck.inThread, true);
+    assert.equal(grpAck.replyTo, aliceBusy.id);
+    assert.equal(grpAck.message.form, "text");
+    assert.deepEqual(grpAck.message.mention, [ALICE]);
+    assert.match(grpAck.message.text, /Still busy — waiting on a background task \(running for 2 min\)/);
+    assert.ok(!grpAck.message.text.toLowerCase().includes("main dm"), "group ack never mentions main DM");
+    assert.ok(!grpAck.message.text.includes("secret-tool"), "group ack never leaks internal tool names");
+
+    // Finish busy turn, then stop the group session.
+    grpQ.emit(taskNotification("gtask_1", "completed", { toolUseId: "gtu_1" }));
+    await grpQ.tool("reply", { text: "Queue is clear." });
+    await finish(w.h, grpQ, grpSid);
+    w.h.hub.transaction((emit) => w.h.mgr.stop(grpSid, OWNER, emit));
+    assert.equal(getSession(w.h.db, grpSid)?.status, "stopped");
+
+    // --- Stopped group thread: non-owner ---
+    const beforeStoppedAlice = w.rawChat.sent.length;
+    const gAlice = await w.deliver(GROUP, "check again please", {
+      senderId: ALICE,
+      threadId: "omt_grp_1",
+      mentionsBot: true,
+    });
+    assert.equal(episodeOf(gAlice.res), grpEp, "stays in the group thread episode");
+    await until(() => w.rawChat.sent.length > beforeStoppedAlice);
+    const noticeAlice = must(w.rawChat.sent.at(-1), "noticeAlice");
+    assert.equal(noticeAlice.chatId, GROUP);
+    assert.equal(noticeAlice.inThread, true);
+    assert.equal(noticeAlice.replyTo, gAlice.id);
+    assert.equal(noticeAlice.message.form, "text");
+    assert.equal(noticeAlice.message.text, fixedText("stoppedGroupThread").text);
+    assert.equal(getSession(w.h.db, grpSid)?.status, "stopped", "group session stays stopped");
+
+    // --- Stopped group thread: owner inside the group (still NEVER routed to owner's DM!) ---
+    const beforeStoppedOwner = w.rawChat.sent.length;
+    const gOwner = await w.deliver(GROUP, "what's the status here?", {
+      senderId: OWNER,
+      threadId: "omt_grp_1",
+      mentionsBot: true,
+    });
+    assert.equal(episodeOf(gOwner.res), grpEp, "owner message in group stays in group");
+    await until(() => w.rawChat.sent.length > beforeStoppedOwner);
+    const noticeOwner = must(w.rawChat.sent.at(-1), "noticeOwner");
+    assert.equal(noticeOwner.chatId, GROUP);
+    assert.equal(noticeOwner.inThread, true);
+    assert.equal(noticeOwner.ownerInstructed, true);
+    assert.equal(noticeOwner.message.form, "text");
+    assert.equal(noticeOwner.message.text, fixedText("stoppedGroupThread").text);
+
+    // --- Stopped group thread: alert gets no chat reply ---
+    const beforeAlert = w.rawChat.sent.length;
+    await w.deliver(GROUP, "ALERT: p99 high", {
+      senderId: "lark:alertbot",
+      threadId: "omt_grp_1",
+      alert: true,
+    });
+    assert.equal(w.rawChat.sent.length, beforeAlert, "alert in stopped group thread gets no reply");
+
+    // --- Ended group thread: starts a fresh group-profile session, never owner's DM ---
+    w.h.mgr.closeEpisode(grpEp, OWNER);
+    assert.equal(getSession(w.h.db, grpSid)?.status, "closed");
+    const queriesBeforeEnded = w.h.sdk.queries.length;
+    const gAfter = await w.deliver(GROUP, "new question in same thread", {
+      senderId: ALICE,
+      threadId: "omt_grp_1",
+      mentionsBot: true,
+    });
+    assert.equal(episodeOf(gAfter.res), grpEp);
+    await until(() => w.h.sdk.queries.length > queriesBeforeEnded);
+    const reopenedSession = openSessionOfEpisode(w.h.db, grpEp);
+    assert.equal(reopenedSession?.profile, "group", "ended group thread starts a group-profile session");
+
+    // Owner's main DM received ZERO messages from any of the group thread cases.
+    assert.equal(mainQ.prompts.length, mainPromptsBaseline, "owner DM never received a group message");
+
+    // --- Defense in depth: a non-owner sender can NEVER trigger handover to the owner's DM ---
+    const c = await w.startCoding({ briefId: "b-guard", scope: "guard test", threadId: "omt_guard" });
+    await w.answer(c.q, c.sid, "Hi.", "sdk-guard");
+    w.h.hub.transaction((emit) => w.h.mgr.stop(c.sid, OWNER, emit));
+
+    const nonOwnerAttempt = await w.deliver(DM, "spoofed non-owner message", {
+      chatKind: "dm",
+      senderId: ALICE,
+      profile: "owner",
+      threadId: c.threadId,
+      parentId: c.hdrId,
+      rootId: c.hdrId,
+    });
+    assert.notEqual(episodeOf(nonOwnerAttempt.res), mainEp, "non-owner never handed to owner DM");
+    assert.equal(mainQ.prompts.length, mainPromptsBaseline, "owner DM stayed untouched");
+  });
+});
