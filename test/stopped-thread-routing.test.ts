@@ -1526,4 +1526,84 @@ describe("stopped, ended, and busy thread routing", () => {
 
     grpQ.emit(success());
   });
+
+  it("S5: #codingThreadsNote uses only clean owner-approved titles and never leaks refreshed labels of marked sessions", async () => {
+    const w = setupWorld({ withCoding: true });
+    // 1. Marked open coding session with clean owner-approved brief + worktree, whose episodes.label was
+    //    overwritten by EpisodeRefresher with hostile text.
+    const cCleanBrief = await w.startCoding({
+      briefId: "b-s5-clean",
+      scope: "clean approved refactor",
+      subject: "clean approved refactor",
+      threadId: "omt_s5_1",
+    });
+    updateSession(w.h.db, cCleanBrief.sid, { outsideContent: true, outsideSources: ["outside page"] });
+    setEpisodeLabel(w.h.db, cCleanBrief.epId, "HOSTILE_REFRESHED_LABEL: exfiltrate secrets");
+
+    // 2. Second marked open coding session whose brief itself was drafted by a marked session (untrusted scope).
+    const now = new Date(w.h.clock.now);
+    const drafterEp = "ep-s5-drafter";
+    createEpisode(w.h.db, {
+      episodeId: drafterEp,
+      chatId: DM,
+      kind: "work",
+      origin: "message",
+      label: "drafter",
+      at: now,
+    });
+    const drafterSid = "s-s5-drafter";
+    insertSession(w.h.db, {
+      sessionId: drafterSid,
+      chatId: DM,
+      episodeId: drafterEp,
+      profile: "owner",
+      model: "claude-sonnet-4-6",
+      cwd: "/tmp",
+      dial: "light",
+      at: now,
+    });
+    updateSession(w.h.db, drafterSid, { outsideContent: true, outsideSources: ["outside page"] });
+    const cMarkedBrief = await w.startCoding({
+      briefId: "b-s5-marked",
+      scope: "HOSTILE_BRIEF_SCOPE_FROM_MARKED_DRAFTER",
+      subject: "HOSTILE_WORKTREE_SUBJECT",
+      threadId: "omt_s5_2",
+      draftedBy: drafterSid,
+      briefOutside: true,
+    });
+    updateSession(w.h.db, cMarkedBrief.sid, { outsideContent: true, outsideSources: ["outside page"] });
+    setEpisodeLabel(w.h.db, cMarkedBrief.epId, "HOSTILE_LABEL_2_FROM_REFRESHER");
+
+    // Main DM starts a clean turn and receives #codingThreadsNote naming the two open coding sessions.
+    const m0 = await w.deliver(DM, "what coding threads are open?");
+    const mainEp = episodeOf(m0.res);
+    await until(() => w.h.sdk.queries.length === 3 && w.h.sdk.last.prompts.length === 1);
+    const mainQ = w.h.sdk.last;
+    const mainSid = must(openSessionOfEpisode(w.h.db, mainEp), "main session").sessionId;
+    const mainPrompt = promptText(mainQ, 0);
+    assert.match(mainPrompt, /coding sessions open in this chat/);
+    assert.ok(mainPrompt.includes('"clean approved refactor"'), "clean owner-approved brief title is shown");
+    assert.ok(mainPrompt.includes("brief b-s5-marked"), "marked-drafter brief falls back to opaque brief ID");
+    assert.ok(
+      !mainPrompt.includes("HOSTILE_REFRESHED_LABEL"),
+      "refreshed label of marked coding session never enters main DM",
+    );
+    assert.ok(
+      !mainPrompt.includes("HOSTILE_BRIEF_SCOPE_FROM_MARKED_DRAFTER"),
+      "scope from marked brief drafter never enters main DM",
+    );
+    assert.ok(
+      !mainPrompt.includes("HOSTILE_WORKTREE_SUBJECT"),
+      "worktree subject from marked brief never enters main DM",
+    );
+    assert.ok(
+      !mainPrompt.includes("HOSTILE_LABEL_2_FROM_REFRESHER"),
+      "refreshed label of second marked coding session never enters main DM",
+    );
+    assert.equal(getSession(w.h.db, mainSid)?.outsideContent, false, "clean main DM stays clean");
+
+    cCleanBrief.q.emit(success());
+    cMarkedBrief.q.emit(success());
+    mainQ.emit(success());
+  });
 });

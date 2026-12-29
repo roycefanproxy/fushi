@@ -50,6 +50,7 @@ import {
   type AckScope,
   appendTranscript,
   chatFloor,
+  cleanBriefTitle,
   dropForSession,
   dropWaitingOutbox,
   enqueueInbound,
@@ -81,6 +82,7 @@ import {
   type SessionProfile,
   type SessionRow,
   sessionHasLinks,
+  sessionMarkNow,
   sessionsWithGroups,
   sessionsWithQueued,
   sessionVersion,
@@ -2231,25 +2233,50 @@ export class SessionManager implements SessionsForRouter {
 
   /**
    * The note naming the coding sessions open in the owner's DM, for its main conversation's turn: when the
-   * set changed since the session was last told (labels only, as a group's other threads are named).
+   * set changed since the session was last told. Uses only clean, owner-approved brief/worktree titles
+   * (`cleanBriefTitle`) — never refreshed `episodes.label` from a marked session.
    */
   #codingThreadsNote(live: Live, row: SessionRow): string | undefined {
     if (!this.#isMainConversation(row)) return undefined;
-    const open = this.#o.db
+    const db = this.#o.db;
+    const open = db
       .prepare(
-        `SELECT e.episode_id, e.label
+        `SELECT e.episode_id, e.label, s.session_id, s.brief_id, s.outside_content
          FROM episodes e
          JOIN sessions s ON s.episode_id = e.episode_id
          WHERE e.chat_id = ? AND e.origin = 'coding' AND e.status = 'open'
            AND s.status IN ('active', 'idle')
          ORDER BY e.created_at`,
       )
-      .all(row.chatId) as Array<{ episode_id: string; label: string }>;
+      .all(row.chatId) as Array<{
+      episode_id: string;
+      label: string;
+      session_id: string;
+      brief_id: string | null;
+      outside_content: number;
+    }>;
     const key = open.map((e) => e.episode_id).join(",");
     if (key === (live.codingThreads ?? "")) return undefined;
     live.codingThreads = key;
     if (open.length === 0) return undefined;
-    const labels = open.map((e) => `"${e.label.slice(0, 80)}"`).join("; ");
+    const labels = open
+      .map((e) => {
+        const marked =
+          e.outside_content === 1 ||
+          sessionMarkNow(db, e.session_id) !== undefined ||
+          db
+            .prepare("SELECT 1 FROM sessions WHERE episode_id = ? AND outside_content = 1 LIMIT 1")
+            .get(e.episode_id) !== undefined;
+        const clean = cleanBriefTitle(
+          db,
+          { origin: "coding", label: e.label },
+          { sessionId: e.session_id, briefId: e.brief_id ?? undefined },
+          marked,
+        );
+        if (clean) return `"${clean}"`;
+        return e.brief_id ? `brief ${e.brief_id}` : `coding session ${e.session_id}`;
+      })
+      .join("; ");
     return `coding sessions open in this chat, each in its own thread (labels only): ${labels}. The owner talks to one in its thread; nothing said here is forwarded to it. If a message here is meant for one (an answer to its question, an instruction for it), say in one line that it belongs in that session's thread, and don't act on it for them.`;
   }
 

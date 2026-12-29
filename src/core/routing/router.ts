@@ -47,10 +47,10 @@ import {
   askByMessage,
   beforeFloor,
   bindEpisodeThread,
-  briefMark,
   type ChatFloor,
   chatFloor,
   chatMessage,
+  cleanBriefTitle,
   closeEpisodeRow,
   countAlertEpisodes,
   createAsk,
@@ -102,7 +102,6 @@ import {
   touchEpisode,
   touchPerson,
   touchTopic,
-  worktreeOfSession,
 } from "../registry/index.ts";
 import { fixedText } from "../replychecks/fixed.ts";
 import type { ChatPort, DeliverResult, SessionsForRouter } from "../sessions/manager.ts";
@@ -2249,58 +2248,6 @@ export class ChatRouter implements Router {
 /** How many of the candidates are open episodes (topics don't count). */
 function episodeCount(candidates: readonly ModelCandidate[]): number {
   return candidates.filter((x) => x.kind === "episode").length;
-}
-
-/**
- * A safe, single-line title for a stopped/ended thread handover note. Never reads text the stopped
- * session itself wrote (`session.label`, `rollingSummary`, `ep.summary`, or `ep.label` when marked —
- * `EpisodeRefresher` can overwrite `episodes.label` from the session's last reply). Reads immutable
- * owner-approved brief/worktree fields only when the brief itself was drafted clean.
- */
-function cleanBriefTitle(
-  db: Db,
-  ep: EpisodeRow,
-  sessionRow: SessionRow | undefined,
-  stoppedMarked: boolean,
-): string | undefined {
-  const cleanLine = (raw: string | undefined): string | undefined => {
-    if (!raw) return undefined;
-    const s = raw
-      .replace(/^Coding:\s*/i, "")
-      .replace(/[\r\n\t]+/g, " ")
-      .replace(/["<>]/g, "")
-      .replace(/\s+/g, " ")
-      .trim();
-    if (!s) return undefined;
-    return s.length > 60 ? `${s.slice(0, 59)}…` : s;
-  };
-
-  if (ep.origin === "coding" && sessionRow) {
-    const wt = worktreeOfSession(db, sessionRow.sessionId);
-    const briefId = sessionRow.briefId ?? wt?.briefId;
-    const wtMarked = wt ? briefMark(db, wt.approvalId) !== undefined : false;
-    if (briefId) {
-      const brief = db
-        .prepare("SELECT scope, drafted_by_session_id FROM briefs WHERE brief_id = ?")
-        .get(briefId) as { scope: string; drafted_by_session_id: string | null } | undefined;
-      const drafter = brief?.drafted_by_session_id ?? null;
-      const drafterMarked = drafter !== null && sessionMarkNow(db, drafter) !== undefined;
-      const traceable = wt !== undefined || drafter !== null;
-      if (!wtMarked && !drafterMarked && (!stoppedMarked || traceable)) {
-        const fromWt = cleanLine(wt?.subject);
-        if (fromWt) return fromWt;
-        const fromBrief = cleanLine(brief?.scope);
-        if (fromBrief) return fromBrief;
-      }
-      return undefined;
-    }
-    if (wt && !wtMarked) {
-      const fromWt = cleanLine(wt.subject);
-      if (fromWt) return fromWt;
-    }
-  }
-  if (stoppedMarked) return undefined;
-  return cleanLine(ep.label);
 }
 
 /** Short fushid-written note placed ahead of an owner message handed over from a stopped/ended thread. */
