@@ -544,7 +544,7 @@ export class SessionManager implements SessionsForRouter {
         ? { replyTo: m.messageId, inThread: true as const }
         : {};
 
-    void t.out.line(line, sendOpts).then((decision) => {
+    const finish = (decision: "sent" | "held" | "failed") => {
       if (decision !== "sent") {
         if (group) {
           if (t.lastGroupBusyAckAt === nowMs) {
@@ -571,7 +571,9 @@ export class SessionManager implements SessionsForRouter {
           group,
         },
       });
-    });
+    };
+
+    void t.out.line(line, sendOpts).then(finish, () => finish("failed"));
   }
 
   start(spec: StartSpec): string {

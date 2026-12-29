@@ -78,10 +78,15 @@ class RecordingChat implements ChatPort {
   readonly sent: SentRecord[] = [];
   readonly unacked: Array<{ chatId: string; messageId: string }> = [];
   failNextText = false;
+  throwNextText = false;
   capabilities() {
     return { ...CAPS, progressCards: false as const };
   }
   async send(chatId: string, message: OutboundMessage, o: ChatSendOptions) {
+    if (this.throwNextText && message.form === "text") {
+      this.throwNextText = false;
+      throw new Error("simulated chat transport throw");
+    }
     if (this.failNextText && message.form === "text") {
       this.failNextText = false;
       return { ok: false as const, reason: "simulated send failure" };
@@ -1694,6 +1699,74 @@ describe("stopped, ended, and busy thread routing", () => {
     grpQ.emit(taskNotification("nn3_bg2", "completed", { toolUseId: "nn3_bg_tu2" }));
     await settle();
     grpQ.emit(success());
+  });
+
+  it("NN6: thrown chat.send releases the busy-ack slot, resets cooldown/sender, and audits 'failed'", async () => {
+    const w = setupWorld({ withCoding: true });
+
+    // 1. Group thread: chat.send throws -> audited 'failed', slot/cooldown/sender released so immediate
+    //    retry from the same sender succeeds.
+    const g0 = await w.deliver(GROUP, "check logs", {
+      senderId: ALICE,
+      threadId: "omt_nn6_grp",
+      mentionsBot: true,
+    });
+    const grpEp = episodeOf(g0.res);
+    await until(() => w.h.sdk.queries.length === 1 && w.h.sdk.last.prompts.length === 1);
+    const grpQ = w.h.sdk.last;
+    const grpSid = must(openSessionOfEpisode(w.h.db, grpEp), "group session").sessionId;
+    grpQ.emit(init("sdk-nn6-grp"));
+    grpQ.emit(
+      assistant([{ type: "tool_use", id: "nn6_bg_tu", name: "Bash", input: { command: "probe" } }]),
+      taskStarted("nn6_bg", { background: true, type: "local_bash", toolUseId: "nn6_bg_tu" }),
+      toolResult("nn6_bg_tu", "running"),
+    );
+    await settle();
+    await w.h.clock.advance(30_000);
+
+    w.rawChat.throwNextText = true;
+    await w.deliver(GROUP, "ping 1", { senderId: ALICE, threadId: "omt_nn6_grp", mentionsBot: true });
+    await until(() => audits(w.h.db, "session.busy_ack").some((r) => r.actor === grpSid));
+    assert.equal(w.rawChat.textSent(GROUP).length, 0, "thrown send delivered nothing");
+    assert.equal(
+      audits(w.h.db, "session.busy_ack").find((r) => r.actor === grpSid)?.decision,
+      "failed",
+      "thrown send is audited as 'failed'",
+    );
+
+    // Only +1 s later (well inside 3-min cooldown) and from the same sender Alice: succeeds because the
+    // slot, cooldown, and sender set were all rolled back on throw.
+    await w.h.clock.advance(1_000);
+    await w.deliver(GROUP, "ping 2", { senderId: ALICE, threadId: "omt_nn6_grp", mentionsBot: true });
+    await until(() => w.rawChat.textSent(GROUP).length === 1);
+    const grpAudits = audits(w.h.db, "session.busy_ack").filter((r) => r.actor === grpSid);
+    assert.deepEqual(
+      grpAudits.map((r) => r.decision),
+      ["failed", "sent"],
+    );
+    grpQ.emit(taskNotification("nn6_bg", "completed", { toolUseId: "nn6_bg_tu" }));
+    await settle();
+    grpQ.emit(success());
+
+    // 2. Owner DM coding thread: chat.send throws -> audited 'failed', 30 s cooldown rolled back.
+    const c = await w.startCoding({ briefId: "b-nn6", scope: "throw rollback", threadId: "omt_nn6_dm" });
+    await w.h.clock.advance(30_000);
+    const beforeDm = w.rawChat.textSent(DM).length;
+    w.rawChat.throwNextText = true;
+    await w.deliver(DM, "dm ping 1", { threadId: c.threadId, parentId: c.hdrId, rootId: c.hdrId });
+    await until(() => audits(w.h.db, "session.busy_ack").some((r) => r.actor === c.sid));
+    assert.equal(w.rawChat.textSent(DM).length, beforeDm);
+    assert.equal(audits(w.h.db, "session.busy_ack").find((r) => r.actor === c.sid)?.decision, "failed");
+
+    await w.h.clock.advance(1_000);
+    await w.deliver(DM, "dm ping 2", { threadId: c.threadId, parentId: c.hdrId, rootId: c.hdrId });
+    await until(() => w.rawChat.textSent(DM).length === beforeDm + 1);
+    const dmAudits = audits(w.h.db, "session.busy_ack").filter((r) => r.actor === c.sid);
+    assert.deepEqual(
+      dmAudits.map((r) => r.decision),
+      ["failed", "sent"],
+    );
+    c.q.emit(success());
   });
 
   it("S5: #codingThreadsNote uses only clean owner-approved titles and never leaks refreshed labels of marked sessions", async () => {

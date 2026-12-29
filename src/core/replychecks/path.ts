@@ -888,27 +888,35 @@ export class TurnOut {
     const caps = chat.capabilities();
     const fixed = typeof text === "string" ? undefined : text.fixed;
     const mention = o.mention && caps?.mentions ? { mention: [o.mention] } : undefined;
-    const r = await chat.send(
-      this.info.chatId,
-      {
-        form: "text",
-        text: typeof text === "string" ? text : text.text,
-        ...(mention ?? (fixed !== undefined ? { fixed } : {})),
-      },
-      {
-        sessionId: this.info.sessionId,
-        episodeId: this.info.episodeId,
-        origin: "fushid",
-        ...(o.gap ? { gapMs: this.#o.config().minGapMs } : {}),
-        // In a thread of the owner's DM, its lines go in the thread too.
-        ...(this.info.thread
-          ? this.#target(false)
-          : o.replyTo
-            ? { replyTo: o.replyTo, ...(o.inThread ? { inThread: true as const } : {}) }
-            : {}),
-        ...(o.asNonOwner ? {} : this.#origin()),
-      },
-    );
+    let r: Awaited<ReturnType<ChatPort["send"]>>;
+    try {
+      r = await chat.send(
+        this.info.chatId,
+        {
+          form: "text",
+          text: typeof text === "string" ? text : text.text,
+          ...(mention ?? (fixed !== undefined ? { fixed } : {})),
+        },
+        {
+          sessionId: this.info.sessionId,
+          episodeId: this.info.episodeId,
+          origin: "fushid",
+          ...(o.gap ? { gapMs: this.#o.config().minGapMs } : {}),
+          // In a thread of the owner's DM, its lines go in the thread too.
+          ...(this.info.thread
+            ? this.#target(false)
+            : o.replyTo
+              ? { replyTo: o.replyTo, ...(o.inThread ? { inThread: true as const } : {}) }
+              : {}),
+          ...(o.asNonOwner ? {} : this.#origin()),
+        },
+      );
+    } catch (err) {
+      this.#o.log?.(
+        `session ${this.info.sessionId}: line send threw: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return "failed";
+    }
     if (!r.ok) {
       this.#o.log?.(`session ${this.info.sessionId}: line not sent: ${r.reason}`);
       return "failed";
