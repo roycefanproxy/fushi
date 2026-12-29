@@ -37,8 +37,9 @@ Node 26 LTS, pinned in `.node-version` / `.nvmrc` and `engines` (engine-strict).
 |---|---|
 | Install | `pnpm install` (lockfile `pnpm-lock.yaml` is committed) |
 | Typecheck | `pnpm typecheck` |
-| Test | `pnpm test` (`node --test` on the `.ts` files directly; fast-check for property tests) |
-| Test some files | `pnpm test:files test/a.test.ts test/b.test.ts` (the same temp-folder wrapper as `pnpm test`: a fresh `$TMPDIR`, removed afterwards) |
+| Test (local) | `pnpm test:affected` (the tests a change can affect; `--list` prints the selection, `--base <ref>` overrides the base) |
+| Test some files | `pnpm test:files test/a.test.ts test/b.test.ts` (for specific files; uses the same temp-folder wrapper: a fresh `$TMPDIR`, removed afterwards) |
+| Test (PR CI) | `pnpm test` (full suite: `node --test` on `.ts` files directly and fast-check property tests — runs in PR CI; do not run locally, it takes a long time on macOS) |
 | Lint | `pnpm lint` |
 | Format | `pnpm format` |
 | Build | `pnpm build` (outputs to `dist/`) |
@@ -47,7 +48,7 @@ Node 26 LTS, pinned in `.node-version` / `.nvmrc` and `engines` (engine-strict).
 | Config and CLI references | `pnpm gen:config-ref` (`docs/reference/config.md`), `pnpm gen:cli-ref` (`docs/reference/cli.md`); `test/reference-docs.test.ts` fails when either is stale, or a config field has no `.describe()` |
 | Public-vocabulary guard | `pnpm vocab:check` (local only: scans the tree and this branch's commit messages for the terms in an untracked list, `FUSHI_PRIVATE_VOCAB_FILE` or `~/.config/fushi/private-vocab.txt`; skips without it) |
 
-Before pushing, run `pnpm typecheck`, `pnpm lint` and only the test files covering what you changed (`pnpm test:files test/<file>.test.ts …`, never a bare `node --test`: the tests make temp folders and leave them, and only the wrapper's fresh `$TMPDIR` takes them away), plus `pnpm test:mac` only if you touched code that `[mac]` tests cover. The full suite runs once, in the PR's CI: don't run `pnpm test` locally "to be safe", only to reproduce a CI failure.
+Before pushing, run `pnpm typecheck`, `pnpm lint` and `pnpm test:affected` (or `pnpm test:files test/<file>.test.ts …` for specific files — never a bare `node --test`: the tests make temp folders and leave them, and only the wrapper's fresh `$TMPDIR` takes them away), plus `pnpm test:mac` only if you touched code that `[mac]` tests cover. The full suite (`pnpm test`) runs in PR CI; do not run it locally (it takes a long time on macOS).
 
 `node --test` runs the files in parallel; a file can also run its own tests concurrently with a `concurrency` option on a `describe` (the deploy, release, coding-setup and evals-replay files do). Tests in such a describe must not share mutable state: each makes its own temp dir and world, nothing is reassigned in `beforeEach`, no fixed paths. A test that needs another's result stays in a sequential `describe`. `test/test-concurrency.test.ts` checks the `beforeEach` case. Opt a file in only if its tests wait (on spawned processes, I/O, real timers): concurrency inside one process doesn't speed up CPU-bound tests.
 
