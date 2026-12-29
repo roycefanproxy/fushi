@@ -874,7 +874,7 @@ export class TurnOut {
    */
   async line(
     text: string | FixedText,
-    o: { replyTo?: string; inThread?: true; mention?: string; gap?: true } = {},
+    o: { replyTo?: string; inThread?: true; mention?: string; gap?: true; asNonOwner?: true } = {},
   ): Promise<"sent" | "held" | "failed"> {
     // A job run posts nothing but its held replies, and those only when the run ends well.
     if (this.#holding()) {
@@ -906,7 +906,7 @@ export class TurnOut {
           : o.replyTo
             ? { replyTo: o.replyTo, ...(o.inThread ? { inThread: true as const } : {}) }
             : {}),
-        ...this.#origin(),
+        ...(o.asNonOwner ? {} : this.#origin()),
       },
     );
     if (!r.ok) {

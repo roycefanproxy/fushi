@@ -538,6 +538,7 @@ export class SessionManager implements SessionsForRouter {
           ...(m.messageId ? { replyTo: m.messageId, inThread: true as const } : {}),
           ...(m.sender ? { mention: m.sender } : {}),
           gap: true as const,
+          ...(!m.senderIsOwner ? { asNonOwner: true as const } : {}),
         }
       : m.messageId
         ? { replyTo: m.messageId, inThread: true as const }

@@ -1621,6 +1621,81 @@ describe("stopped, ended, and busy thread routing", () => {
     grpQ.emit(success());
   });
 
+  it("NN3: group busy ack answering a non-owner never carries the turn's ownerInstructed flag", async () => {
+    const w = setupWorld();
+    // Owner starts the group thread turn, so `t.out.info.ownerInstruction` is `true`.
+    const g0 = await w.deliver(GROUP, "check the cluster", {
+      senderId: OWNER,
+      threadId: "omt_nn3_grp",
+      mentionsBot: true,
+    });
+    const grpEp = episodeOf(g0.res);
+    await until(() => w.h.sdk.queries.length === 1 && w.h.sdk.last.prompts.length === 1);
+    const grpQ = w.h.sdk.last;
+    grpQ.emit(init("sdk-nn3-grp"));
+    grpQ.emit(
+      assistant([{ type: "tool_use", id: "nn3_bg_tu", name: "Bash", input: { command: "probe" } }]),
+      taskStarted("nn3_bg", { background: true, type: "local_bash", toolUseId: "nn3_bg_tu" }),
+      toolResult("nn3_bg_tu", "running"),
+    );
+    await settle();
+    await w.h.clock.advance(30_000);
+
+    // Non-owner Bob @mentions FUSHI while the owner-started turn is busy: Bob's ack MUST NOT carry
+    // `ownerInstructed: true`.
+    await w.deliver(GROUP, "any update?", {
+      senderId: BOB,
+      threadId: "omt_nn3_grp",
+      mentionsBot: true,
+    });
+    await until(() => w.rawChat.textSent(GROUP).length === 1);
+    const bobAck = must(w.rawChat.textSent(GROUP)[0], "bob group ack");
+    assert.equal(bobAck.message.form, "text");
+    assert.match(bobAck.message.text, /Still busy —/);
+    assert.equal(
+      bobAck.ownerInstructed,
+      undefined,
+      "non-owner's group busy ack must not inherit owner's ownerInstructed flag",
+    );
+
+    // Finish turn 1: Bob's queued message drains as turn 2 (non-owner turn -> ownerInstruction = false).
+    const grpSid = must(openSessionOfEpisode(w.h.db, grpEp), "grp").sessionId;
+    grpQ.emit(taskNotification("nn3_bg", "completed", { toolUseId: "nn3_bg_tu" }));
+    await settle();
+    await w.answer(grpQ, grpSid, "Cluster OK.", "sdk-nn3-grp");
+    await until(() => grpQ.prompts.length === 2);
+    await w.answer(grpQ, grpSid, "Still OK, Bob.", "sdk-nn3-grp");
+
+    // Start turn 3 from the owner (`ownerInstruction = true`), and verify the owner's own busy ack still
+    // keeps `ownerInstructed: true` (through the turn's `ownerInstruction`).
+    await w.deliver(GROUP, "check again", {
+      senderId: OWNER,
+      threadId: "omt_nn3_grp",
+      mentionsBot: true,
+    });
+    await until(() => grpQ.prompts.length === 3);
+    grpQ.emit(
+      assistant([{ type: "tool_use", id: "nn3_bg_tu2", name: "Bash", input: { command: "probe2" } }]),
+      taskStarted("nn3_bg2", { background: true, type: "local_bash", toolUseId: "nn3_bg_tu2" }),
+      toolResult("nn3_bg_tu2", "running"),
+    );
+    await settle();
+    await w.h.clock.advance(30_000);
+
+    const beforeOwnerAck = w.rawChat.textSent(GROUP).length;
+    await w.deliver(GROUP, "still going?", {
+      senderId: OWNER,
+      threadId: "omt_nn3_grp",
+      mentionsBot: true,
+    });
+    await until(() => w.rawChat.textSent(GROUP).length === beforeOwnerAck + 1);
+    const ownerAck = must(w.rawChat.textSent(GROUP).at(-1), "owner group ack");
+    assert.equal(ownerAck.ownerInstructed, true, "owner's own ack keeps turn's ownerInstructed");
+    grpQ.emit(taskNotification("nn3_bg2", "completed", { toolUseId: "nn3_bg_tu2" }));
+    await settle();
+    grpQ.emit(success());
+  });
+
   it("S5: #codingThreadsNote uses only clean owner-approved titles and never leaks refreshed labels of marked sessions", async () => {
     const w = setupWorld({ withCoding: true });
     // 1. Marked open coding session with clean owner-approved brief + worktree, whose episodes.label was
