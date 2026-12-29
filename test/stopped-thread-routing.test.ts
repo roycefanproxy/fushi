@@ -994,7 +994,7 @@ describe("stopped, ended, and busy thread routing", () => {
     assert.equal(mainQ.prompts.length, mainPromptsBaseline, "owner DM stayed untouched");
   });
 
-  it("B1/N3: reply to a finished (closed) job run reopens the job episode with its post intact; only owner-stopped job runs hand over", async () => {
+  it("B1/N3: reply to a closed job run reopens the job episode with its post intact; a stopped follow-up job session hands over", async () => {
     const w = setupWorld();
     // Establish main DM so we can prove replies to a finished job post do NOT get diverted there.
     const m0 = await w.deliver(DM, "morning");
@@ -1075,7 +1075,7 @@ describe("stopped, ended, and busy thread routing", () => {
       parentId: jobPostId,
       rootId: jobPostId,
     });
-    assert.equal(episodeOf(r2.res), mainEp, "owner-stopped job session hands over to main DM");
+    assert.equal(episodeOf(r2.res), mainEp, "stopped follow-up job session hands over to main DM");
     await until(() => mainQ.prompts.length === mainBaseline + 1);
     assert.equal(getSession(w.h.db, jobFollowSid)?.status, "stopped", "stopped job session not restarted");
     await w.answer(mainQ, mainSid, "Yes, that job thread is stopped.", "sdk-main");
