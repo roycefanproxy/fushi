@@ -742,18 +742,23 @@ export class ChatRouter implements Router {
   }
 
   /**
-   * A side lane (coding session or job run) whose session is stopped, closed/ended, or absent: never
-   * silently restart it or drop the owner's message — hand over to the owner's main DM instead.
+   * A side lane that must hand over to the owner's main DM instead of routing into the lane:
+   * - any side lane whose session the owner explicitly stopped (stop card / kill switch), and
+   * - a coding lane whose episode closed or has no open session (coding sessions are started from an
+   *   approved brief + worktree and are not designed to reopen as an `owner` session on reply).
+   * A finished job run closes its session and episode by design (`scheduler.turnEnded`), and a reply to
+   * its post is meant to reopen the episode with the job's post as context — so closed job episodes keep
+   * routing through `#continue`.
    */
   #isStoppedOrEndedSideLane(ep: EpisodeRow): boolean {
-    if (ep.status === "closed") return true;
     const open = this.#o.sessions.sessionOf(ep.episodeId) ?? openSessionOfEpisode(this.#o.db, ep.episodeId);
-    return open === undefined || open.status === "stopped";
+    if (open?.status === "stopped") return true;
+    if (ep.origin === "job") return false;
+    return ep.status === "closed" || open === undefined;
   }
 
-  /** A DM thread conversation whose session was stopped by the owner or whose episode was closed. */
+  /** A DM thread conversation whose session was explicitly stopped by the owner. */
   #isStoppedThread(ep: EpisodeRow): boolean {
-    if (ep.status === "closed") return true;
     const open = this.#o.sessions.sessionOf(ep.episodeId) ?? openSessionOfEpisode(this.#o.db, ep.episodeId);
     return open?.status === "stopped";
   }

@@ -21,9 +21,11 @@ import { AuditLog } from "../src/core/audit/index.ts";
 import { type Acl, PersonaConfig, type ResolvedRepo } from "../src/core/config/schema.ts";
 import {
   bindEpisodeThread,
+  closeEpisodeRow,
   createEpisode,
   getEpisode,
   getSession,
+  insertSession,
   insertWorktree,
   mainConversation,
   openSessionOfEpisode,
@@ -909,5 +911,111 @@ describe("stopped, ended, and busy thread routing", () => {
     });
     assert.notEqual(episodeOf(nonOwnerAttempt.res), mainEp, "non-owner never handed to owner DM");
     assert.equal(mainQ.prompts.length, mainPromptsBaseline, "owner DM stayed untouched");
+  });
+
+  it("B1/N3: reply to a finished (closed) job run reopens the job episode with its post intact; only owner-stopped job runs hand over", async () => {
+    const w = setupWorld();
+    // Establish main DM so we can prove replies to a finished job post do NOT get diverted there.
+    const m0 = await w.deliver(DM, "morning");
+    const mainEp = episodeOf(m0.res);
+    await until(() => w.h.sdk.queries.length === 1 && w.h.sdk.last.prompts.length === 1);
+    const mainQ = w.h.sdk.last;
+    const mainSid = must(openSessionOfEpisode(w.h.db, mainEp), "main session").sessionId;
+    await w.answer(mainQ, mainSid, "Morning.", "sdk-main");
+    const mainBaseline = mainQ.prompts.length;
+
+    // Mirror scheduler.turnEnded: job run posts its digest, then BOTH session and episode are closed.
+    const now = new Date(w.h.clock.now);
+    const jobEp = "ep-job-daily";
+    const jobPostId = "m_job_digest";
+    createEpisode(w.h.db, {
+      episodeId: jobEp,
+      chatId: DM,
+      kind: "work",
+      origin: "job",
+      label: "Daily digest",
+      rootMessageId: jobPostId,
+      at: now,
+    });
+    const jobSid = "s-job-run-1";
+    insertSession(w.h.db, {
+      sessionId: jobSid,
+      chatId: DM,
+      episodeId: jobEp,
+      profile: "owner",
+      model: "claude-sonnet-4-6",
+      cwd: "/tmp",
+      dial: "light",
+      jobId: "job-daily",
+      at: now,
+    });
+    recordChatMessage(w.h.db, {
+      chatId: DM,
+      messageId: jobPostId,
+      sender: "fushi",
+      fromFushi: true,
+      text: "Daily digest: 3 alerts fired overnight on billing-api.",
+      sentAt: now,
+      episodeId: jobEp,
+    });
+    updateSession(w.h.db, jobSid, { status: "closed", closedAt: now.toISOString() });
+    closeEpisodeRow(w.h.db, jobEp, "fushid:scheduler", now);
+    assert.equal(getSession(w.h.db, jobSid)?.status, "closed");
+    assert.equal(getEpisode(w.h.db, jobEp)?.status, "closed");
+
+    // Later, the owner replies to the finished job post (in its thread, quoting it): MUST reopen the job
+    // episode with the job's post intact in the quote chain, NOT hand over to main DM.
+    await w.h.clock.advance(60_000);
+    const r1 = await w.deliver(DM, "which 3 alerts?", {
+      threadId: "omt_job_daily",
+      parentId: jobPostId,
+      rootId: jobPostId,
+    });
+    assert.equal(episodeOf(r1.res), jobEp, "finished job run reopens on reply");
+    assert.equal(getEpisode(w.h.db, jobEp)?.status, "open", "job episode reopened");
+    await until(() => w.h.sdk.queries.length === 2 && w.h.sdk.last.prompts.length === 1);
+    const jobFollowQ = w.h.sdk.last;
+    const jobFollowSid = must(openSessionOfEpisode(w.h.db, jobEp), "reopened job session").sessionId;
+    const jobPrompt = promptText(jobFollowQ, 0);
+    assert.match(
+      jobPrompt,
+      /Daily digest: 3 alerts fired overnight on billing-api\./,
+      "job post context preserved in reopened job session",
+    );
+    assert.match(jobPrompt, /which 3 alerts\?/);
+    assert.equal(mainQ.prompts.length, mainBaseline, "main DM did not hijack finished job reply");
+    await w.answer(jobFollowQ, jobFollowSid, "Alerts A, B, and C.", "sdk-job-follow");
+
+    // Now the owner explicitly STOPS that job thread session: a subsequent reply MUST hand over to main DM.
+    w.h.hub.transaction((emit) => w.h.mgr.stop(jobFollowSid, OWNER, emit));
+    assert.equal(getSession(w.h.db, jobFollowSid)?.status, "stopped");
+    const r2 = await w.deliver(DM, "did we stop checking billing-api?", {
+      threadId: "omt_job_daily",
+      parentId: jobPostId,
+      rootId: jobPostId,
+    });
+    assert.equal(episodeOf(r2.res), mainEp, "owner-stopped job session hands over to main DM");
+    await until(() => mainQ.prompts.length === mainBaseline + 1);
+    assert.equal(getSession(w.h.db, jobFollowSid)?.status, "stopped", "stopped job session not restarted");
+    await w.answer(mainQ, mainSid, "Yes, that job thread is stopped.", "sdk-main");
+
+    // N3: a legacy closed DM thread conversation (not stopped by owner) reopens on reply as before.
+    const legacyEp = "ep-legacy-thread";
+    createEpisode(w.h.db, {
+      episodeId: legacyEp,
+      chatId: DM,
+      kind: "chat",
+      origin: "message",
+      conversation: "thread",
+      label: "old thread",
+      threadId: "omt_legacy_closed",
+      at: now,
+    });
+    closeEpisodeRow(w.h.db, legacyEp, "fushid:idle", now);
+    const rLegacy = await w.deliver(DM, "picking this old thread back up", {
+      threadId: "omt_legacy_closed",
+    });
+    assert.equal(episodeOf(rLegacy.res), legacyEp, "legacy closed DM thread reopens instead of handing over");
+    assert.equal(getEpisode(w.h.db, legacyEp)?.status, "open");
   });
 });
