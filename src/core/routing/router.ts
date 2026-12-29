@@ -786,7 +786,7 @@ export class ChatRouter implements Router {
       (sessionRow !== undefined &&
         (sessionRow.outsideContent || sessionMarkNow(db, sessionRow.sessionId) !== undefined));
     const note = stoppedThreadHandoverNote(db, stoppedEp, sessionRow, sessionId, stopped, marked);
-    const turn = this.#stripStoppedSessionQuotes(c.turn, stoppedEp, c.parentId, marked);
+    const turn = this.#sanitizeHandoverQuotes(c, c.turn);
     const handed: Ctx = {
       ...c,
       threadId: undefined,
@@ -804,43 +804,35 @@ export class ChatRouter implements Router {
   }
 
   /**
-   * Removes FUSHI/session messages belonging to the stopped episode from a handed-over message's quote chain
-   * and quoted field so nothing a marked stopped session wrote enters the main session's context (and a
-   * plain thread reply to a coding header doesn't falsely mark a clean main DM). Non-FUSHI quotes (such as
-   * the owner's own forwards/uploads or another person's messages) stay so their taint state is preserved.
+   * Sanitises a handed-over message's quote context before delivering it to the owner's main DM:
+   * - drops ALL FUSHI-authored quote entries (`from === "fushi"` / `quoted.sender === "fushi"`), whether
+   *   from the stopped thread or from an earlier main conversation before `/fushi new`, so no session-written
+   *   text crosses thread or `/fushi new` boundaries on handover; and
+   * - applies the main conversation's `/fushi new` floor (`#floor(c)`, fail-closed on undated messages) to
+   *   any remaining non-FUSHI quote entries.
+   * Non-FUSHI quotes from after the floor (and attachments/forwards on the owner's own message) stay so
+   * taint on the owner's own message is preserved.
    */
-  #stripStoppedSessionQuotes(
-    turn: ComposedTurn,
-    stoppedEp: EpisodeRow,
-    parentId: string | undefined,
-    stoppedMarked: boolean,
-  ): ComposedTurn {
-    const db = this.#o.db;
-    const isStoppedSessionMsg = (messageId: string, fromFushi: boolean): boolean => {
-      if (!fromFushi) return false;
-      if (messageId === stoppedEp.rootMessageId) return true;
-      const cm = chatMessage(db, turn.chatId, messageId);
-      if (cm?.episodeId === stoppedEp.episodeId) return true;
-      const ob = outboxSentMessage(db, turn.chatId, messageId);
-      if (ob?.episodeId === stoppedEp.episodeId) return true;
-      return stoppedMarked && cm?.episodeId === undefined && ob?.episodeId === undefined;
-    };
+  #sanitizeHandoverQuotes(c: Ctx, turn: ComposedTurn): ComposedTurn {
+    const floor = this.#floor(c)?.at;
     const next: ComposedTurn = { ...turn };
     let droppedParent = false;
     if (next.quoteChain !== undefined) {
       const kept = next.quoteChain.filter((q) => {
-        const drop = isStoppedSessionMsg(q.messageId, q.from === "fushi");
-        if (drop && q.messageId === parentId) droppedParent = true;
+        const sentAt = q.sentAt ?? this.#sentAt(turn.chatId, q.messageId);
+        const drop = q.from === "fushi" || beforeFloor(floor, sentAt);
+        if (drop && q.messageId === c.parentId) droppedParent = true;
         return !drop;
       });
       if (kept.length === 0) delete next.quoteChain;
       else next.quoteChain = kept;
     }
     if (next.quoted !== undefined) {
+      const parentSentAt = c.parentId ? this.#sentAt(turn.chatId, c.parentId) : undefined;
       const dropQuoted =
         droppedParent ||
-        (parentId !== undefined && isStoppedSessionMsg(parentId, next.quoted.sender === "fushi")) ||
-        (stoppedMarked && next.quoted.sender === "fushi");
+        next.quoted.sender === "fushi" ||
+        (floor !== undefined && beforeFloor(floor, parentSentAt));
       if (dropQuoted) delete next.quoted;
     }
     return next;
