@@ -12,11 +12,13 @@ import {
   importSpecifiers,
   isRunAllTrigger,
   parseArgs,
+  REPO_WIDE_GUARDS,
   UsageError,
 } from "../tools/test-affected.ts";
 import { git } from "./support/gitrepo.ts";
 
-const TOOL = resolve(import.meta.dirname, "..", "tools", "test-affected.ts");
+const REPO_ROOT = resolve(import.meta.dirname, "..");
+const TOOL = resolve(REPO_ROOT, "tools", "test-affected.ts");
 
 function writeFile(root: string, rel: string, content: string): void {
   const full = join(root, rel);
@@ -509,5 +511,79 @@ describe("test:affected selection", { concurrency: 4 }, () => {
       true,
       `selected test must have executed\nstdout:\n${ran.stdout.text}\nstderr:\n${ran.stderr.text}`,
     );
+  });
+
+  it("selects test/docs-links.test.ts for any changed *.md file anywhere, including root README.md and CLAUDE.md", async () => {
+    const dir = await makeFixtureRepo();
+    // Dynamically scans markdown files without naming README.md, CLAUDE.md, or nested folders.
+    writeFile(dir, "test/docs-links.test.ts", 'import { it } from "node:test";\nit("links", () => {});\n');
+    writeFile(dir, "README.md", "# Readme\n");
+    writeFile(dir, "CLAUDE.md", "# Guide\n");
+    writeFile(dir, "packs/example/NOTE.md", "# Note\n");
+    await git(["-C", dir, "add", "."]);
+    await git(["-C", dir, "commit", "-qm", "add docs-links and markdown files"]);
+    await git(["-C", dir, "update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+    for (const md of ["README.md", "CLAUDE.md", "packs/example/NOTE.md"]) {
+      writeFile(dir, md, "# Updated\n");
+      const res = await findAffectedTests(dir);
+      assert.deepEqual(res.selected, [
+        { file: "test/docs-links.test.ts", reason: `checks markdown links (${md})` },
+      ]);
+      await git(["-C", dir, "checkout", "--", md]);
+    }
+
+    // Non-markdown root file does NOT trigger test/docs-links.test.ts.
+    writeFile(dir, "notes.txt", "plain text\n");
+    const nonMd = await findAffectedTests(dir);
+    assert.deepEqual(nonMd.selected, []);
+  });
+
+  it("always includes existing REPO_WIDE_GUARDS with reason 'repo-wide guard' whenever anything changed", async () => {
+    // Sanity check against the real repo so a renamed/deleted guard fails loudly.
+    assert.ok(REPO_WIDE_GUARDS.length >= 3);
+    for (const guard of REPO_WIDE_GUARDS) {
+      assert.equal(existsSync(join(REPO_ROOT, guard)), true, `missing guard in repo: ${guard}`);
+    }
+
+    const dir = await makeFixtureRepo();
+    for (const guard of REPO_WIDE_GUARDS) {
+      writeFile(dir, guard, 'import { it } from "node:test";\nit("guard", () => {});\n');
+    }
+    await git(["-C", dir, "add", "."]);
+    await git(["-C", dir, "commit", "-qm", "add repo-wide guards"]);
+    await git(["-C", dir, "update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+    // 1. Clean repo -> nothing selected (guards do not run when nothing changed).
+    const clean = await findAffectedTests(dir);
+    assert.deepEqual(clean.selected, []);
+
+    // 2. Even an unreferenced file change runs every repo-wide guard and nothing else.
+    writeFile(dir, "notes/orphan.txt", "contains something to check\n");
+    const orphan = await findAffectedTests(dir);
+    const expectedGuards = [...REPO_WIDE_GUARDS].sort().map((file) => ({ file, reason: "repo-wide guard" }));
+    assert.deepEqual(orphan.selected, expectedGuards);
+
+    // 3. A src change selects its dependent tests plus every repo-wide guard, not unrelated tests.
+    await git(["-C", dir, "checkout", "--", "notes/orphan.txt"]);
+    writeFile(dir, "src/a.ts", 'export const A = "a3";\n');
+    const srcChange = await findAffectedTests(dir);
+    assert.deepEqual(
+      srcChange.selected.map((s) => s.file),
+      ["test/direct.test.ts", "test/transitive.test.ts", ...REPO_WIDE_GUARDS].sort(),
+    );
+    for (const guard of REPO_WIDE_GUARDS) {
+      const entry = srcChange.selected.find((s) => s.file === guard);
+      assert.equal(entry?.reason, "repo-wide guard", guard);
+    }
+
+    // 4. Editing a guard test itself keeps reason "changed" for it and "repo-wide guard" for the rest.
+    await git(["-C", dir, "checkout", "--", "src/a.ts"]);
+    writeFile(dir, "test/public-hosts.test.ts", 'import { it } from "node:test";\nit("edited", () => {});\n');
+    const guardEdit = await findAffectedTests(dir);
+    assert.equal(guardEdit.selected.find((s) => s.file === "test/public-hosts.test.ts")?.reason, "changed");
+    for (const guard of REPO_WIDE_GUARDS.filter((g) => g !== "test/public-hosts.test.ts")) {
+      assert.equal(guardEdit.selected.find((s) => s.file === guard)?.reason, "repo-wide guard", guard);
+    }
   });
 });

@@ -12,18 +12,23 @@
 // Non-TS data-file heuristic: tests also read non-TS files at runtime without importing them (goldens under
 // `test/golden/`, docs read by link/reference tests, fixtures, snapshots, JSON/YAML/schema files, scripts).
 // For each changed non-TS file:
-//   1. Compute its repo-relative path, its parent and ancestor folder paths (stopping before bare `test` and
+//   1. Any changed `*.md` file anywhere (root `README.md` / `CLAUDE.md` included) selects
+//      `test/docs-links.test.ts`.
+//   2. Compute its repo-relative path, its parent and ancestor folder paths (stopping before bare `test` and
 //      `src`), and its basename.
-//   2. Select every `test/**/*.test.ts` whose source text contains a multi-segment path/folder needle
+//   3. Select every `test/**/*.test.ts` whose source text contains a multi-segment path/folder needle
 //      (matched on path boundaries so e.g. `packs/git` matches `"packs/git/tools.yaml"` without matching
 //      `src/core/packs/git.ts`), or whose non-comment code contains a single-segment folder literal/prefix
 //      (`"docs"`, `docs/`) or the basename on `[A-Za-z0-9_-]` boundaries (stripping comments keeps
 //      walkthrough doc comments from pulling unrelated tests while catching `join(ROOT, "docs")` and
 //      `readFileSync("a.json")`).
-//   3. Also check non-test helpers under `test/` and scripts under `tools/` for multi-segment path/folder
+//   4. Also check non-test helpers under `test/` and scripts under `tools/` for multi-segment path/folder
 //      matches and transitively select tests importing those helpers (catching e.g. `test/golden/...` via
 //      `test/support/golden.ts`, `test/snapshots/owner-cards/*.json` via `test/support/owner-cards.ts`, and
 //      `protocol/v1.schema.json` via `tools/gen-protocol.ts`).
+//
+// Repo-wide guards (`REPO_WIDE_GUARDS`): fast tests that walk the tree instead of importing changed files are
+// always included whenever anything changed, with reason `repo-wide guard`.
 //
 // Run-all fallback: selects every `test/**/*.test.ts` (and prints why) when a change touches global config
 // or tooling (`package.json`, `pnpm-lock.yaml`, `tsconfig*.json`, `.node-version`, `.nvmrc`, `biome.json*`,
@@ -35,6 +40,24 @@ import { dirname, join, posix, relative, resolve } from "node:path";
 import { spawnProcess, spawnStreaming } from "../src/core/process/spawn.ts";
 
 const SCAN_DIRS = ["src", "protocol", "test", "tools"] as const;
+
+const DOCS_LINKS_TEST = "test/docs-links.test.ts";
+
+/**
+ * Fast repo-wide guard tests that walk the tree for a rule instead of importing the files they check.
+ * Always included whenever any file changed (reason: `repo-wide guard`) because they take ~1s together and
+ * catch real CI failures that no import edge reaches (a stray hostname, private term, import cycle, core
+ * boundary leak, untagged `[mac]` skip, or concurrent `beforeEach` mutation).
+ * (`test/golden-guard.test.ts` tests `tools/golden-guard.sh` on temp fixtures rather than walking this tree.)
+ */
+export const REPO_WIDE_GUARDS: readonly string[] = [
+  "test/imports.test.ts",
+  "test/mac-tags.test.ts",
+  "test/no-lark-in-core.test.ts",
+  "test/public-hosts.test.ts",
+  "test/public-vocab.test.ts",
+  "test/test-concurrency.test.ts",
+];
 
 const RUN_ALL_EXACT = new Set([
   "package.json",
@@ -533,6 +556,14 @@ export function selectFromGraph(
 
   const nonTsChanges = sortedChanges.filter((f) => !f.endsWith(".ts"));
   for (const file of nonTsChanges) {
+    if (
+      file.toLowerCase().endsWith(".md") &&
+      allTestsSet.has(DOCS_LINKS_TEST) &&
+      !reasons.has(DOCS_LINKS_TEST)
+    ) {
+      reasons.set(DOCS_LINKS_TEST, `checks markdown links (${file})`);
+    }
+
     const dirs = ancestorDirs(file);
     const base = posix.basename(file);
 
@@ -581,6 +612,13 @@ export function selectFromGraph(
           reasons.set(imp, `mentions ${file} via ${nextChain.slice(1).join(" -> ")}`);
         }
       }
+    }
+  }
+
+  // 4. Always include fast repo-wide tree-walking guard tests whenever anything changed.
+  for (const guard of REPO_WIDE_GUARDS) {
+    if (allTestsSet.has(guard) && !reasons.has(guard)) {
+      reasons.set(guard, "repo-wide guard");
     }
   }
 
