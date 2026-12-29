@@ -338,6 +338,7 @@ export {
   getSession,
   insertEpisode,
   insertSession,
+  latestSessionOfEpisode,
   listSessions,
   liveSessionRows,
   MARKED_NOW_SQL,

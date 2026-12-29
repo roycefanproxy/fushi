@@ -871,7 +871,10 @@ export class TurnOut {
    * A closed template (`fixedText`) keeps its mark for the outbox row, so it reads back clean; with a
    * mention it is no longer one (a person's name shows in it).
    */
-  async line(text: string | FixedText, o: { replyTo?: string; mention?: string } = {}): Promise<void> {
+  async line(
+    text: string | FixedText,
+    o: { replyTo?: string; inThread?: true; mention?: string } = {},
+  ): Promise<void> {
     // A job run posts nothing but its held replies, and those only when the run ends well.
     if (this.#holding()) {
       this.#o.log?.(
@@ -896,7 +899,11 @@ export class TurnOut {
         episodeId: this.info.episodeId,
         origin: "fushid",
         // In a thread of the owner's DM, its lines go in the thread too.
-        ...(this.info.thread ? this.#target(false) : o.replyTo ? { replyTo: o.replyTo } : {}),
+        ...(this.info.thread
+          ? this.#target(false)
+          : o.replyTo
+            ? { replyTo: o.replyTo, ...(o.inThread ? { inThread: true as const } : {}) }
+            : {}),
         ...this.#origin(),
       },
     );
