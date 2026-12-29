@@ -563,12 +563,10 @@ describe("clean writers step 5: what the independent review of this step found",
     const a = await git(["-C", row.path, "rev-parse", "HEAD"]);
     assert.equal((await q.tool("push_branch", {})).isError, false);
     write(row.path, "pay/retry.go", "package pay\n// retry once\n// and log it\n");
-    const b = await commitPush(row.path, row.branch, "log it").then(async () => {
-      await git(["-C", row.path, "reset", "-q", "--soft", "HEAD~1"]);
-      await git(["-C", row.path, "commit", "-qm", "log it"]);
-      return git(["-C", row.path, "rev-parse", "HEAD"]);
-    });
-    assert.equal((await q.tool("push_branch", {})).isError, false, "fushid pushes b");
+    await git(["-C", row.path, "commit", "-qam", "log it"]);
+    const b = await git(["-C", row.path, "rev-parse", "HEAD"]);
+    const pushed = await q.tool("push_branch", {});
+    assert.equal(pushed.isError, false, `fushid pushes b: ${pushed.text}`);
     // The clone lags behind, its fetches paused; the tree goes back to a.
     const clone = w.clones.path("mono") as string;
     await git([`--git-dir=${clone}`, "update-ref", `refs/remotes/origin/${row.branch}`, a]);
