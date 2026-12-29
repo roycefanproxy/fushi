@@ -737,6 +737,20 @@ describe("router: the owner's DM is one conversation, threads their own (owner d
       rootMessageId: "lark:om_hdr",
       at: T0,
     });
+    insertSession(h.db, {
+      sessionId: "scode",
+      chatId: DM,
+      episodeId: "Ecode",
+      profile: "coding",
+      model: "x",
+      cwd: "/",
+      dial: "light",
+      at: T0,
+      briefId: "b1",
+      repoId: "shop",
+      worktreePath: "/t",
+      branch: "fushi/retry",
+    });
     h.db.exec("PRAGMA foreign_keys = ON");
     recordChatMessage(h.db, {
       chatId: DM,

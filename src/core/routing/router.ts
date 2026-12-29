@@ -47,6 +47,7 @@ import {
   askByMessage,
   beforeFloor,
   bindEpisodeThread,
+  briefMark,
   type ChatFloor,
   chatFloor,
   chatMessage,
@@ -72,6 +73,7 @@ import {
   lastDecisionFor,
   lastDecisionOfEpisode,
   lastSessionSummary,
+  latestSessionOfEpisode,
   longRunningTopics,
   mainConversation,
   markedProfilesOfEpisode,
@@ -88,6 +90,8 @@ import {
   reopenEpisode,
   resolveAsk,
   resumableConversationRef,
+  type SessionRow,
+  sessionMarkNow,
   setAskMessage,
   setChatMessageText,
   setEpisodeRoot,
@@ -98,6 +102,7 @@ import {
   touchEpisode,
   touchPerson,
   touchTopic,
+  worktreeOfSession,
 } from "../registry/index.ts";
 import { fixedText } from "../replychecks/fixed.ts";
 import type { ChatPort, DeliverResult, SessionsForRouter } from "../sessions/manager.ts";
@@ -168,12 +173,12 @@ export type RouteResult =
     }
   | { kind: "closed"; episodeId: string };
 
-/** How the router posts its own messages (asks, the 👀 ack, "Closed: …") into the chat. */
+/** How the router posts its own messages (asks, the 👀 ack, "Closed: …", thread notices) into the chat. */
 export interface RouterChat {
   send(
     chatId: string,
     message: OutboundMessage,
-    options: { replyTo?: string },
+    options: { replyTo?: string; inThread?: true; ownerInstructed?: boolean },
   ): Promise<{ ok: true; messageId: string } | { ok: false; reason: string }>;
   /** Takes the 👀 ack off a message that was routed without a turn to end (closing an episode, only kept). */
   unack?(chatId: string, messageId: string): void;
@@ -623,7 +628,7 @@ export class ChatRouter implements Router {
     // 2: a thread is one episode (a new thread is a chat episode, like any conversation).
     if (c.threadId) {
       const ep = episodeByThread(db, c.chatId, c.threadId);
-      return ep ? this.#continue(c, ep, "thread") : this.#new(c, "thread", { chat: true });
+      return ep ? this.#continueGroupThread(c, ep, "thread") : this.#new(c, "thread", { chat: true });
     }
     // 3: the reply chain (a reply to FUSHI's question was its answer, above). A quote of a message from
     // before the chat's last `/fushi new` was dropped above; a conversation closed by then isn't taken up
@@ -632,7 +637,7 @@ export class ChatRouter implements Router {
       if (!id) continue;
       if (askByMessage(db, c.chatId, id)) continue;
       const ep = this.#episodeOfMessage(c.chatId, id);
-      if (ep) return this.#continue(c, ep, "reply");
+      if (ep) return ep.threadId ? this.#continueGroupThread(c, ep, "reply") : this.#continue(c, ep, "reply");
     }
     // 4: exact IDs (an alert's rule is kept on its episode for a shared incident room, but never routes).
     const ids = c.anchors.filter((a) => a.kind !== "rule").map((a) => a.anchor);
@@ -721,6 +726,7 @@ export class ChatRouter implements Router {
       // Its thread is bound to it, so the thread's later messages find it even when its root is long gone.
       if (c.threadId && side.threadId === undefined)
         bindEpisodeThread(db, side.episodeId, c.chatId, c.threadId);
+      if (this.#isStoppedOrEndedSideLane(side)) return this.#handoverToMain(c, side);
       return this.#continue(c, side, c.threadId ? "thread" : "reply");
     }
     if (c.threadId) {
@@ -728,9 +734,134 @@ export class ChatRouter implements Router {
       if (!ep) return this.#new(c, "thread", { chat: true, conversation: "thread" });
       // A thread episode from before this is the thread's conversation from now on.
       if (ep.conversation === undefined) adoptConversation(db, ep.episodeId, "thread");
-      return this.#continue(c, getEpisode(db, ep.episodeId) ?? ep, "thread");
+      const current = getEpisode(db, ep.episodeId) ?? ep;
+      if (this.#isStoppedThread(current)) return this.#handoverToMain(c, current);
+      return this.#continue(c, current, "thread");
     }
     return this.#toMain(c, "main", {});
+  }
+
+  /**
+   * A side lane (coding session or job run) whose session is stopped, closed/ended, or absent: never
+   * silently restart it or drop the owner's message — hand over to the owner's main DM instead.
+   */
+  #isStoppedOrEndedSideLane(ep: EpisodeRow): boolean {
+    if (ep.status === "closed") return true;
+    const open = this.#o.sessions.sessionOf(ep.episodeId) ?? openSessionOfEpisode(this.#o.db, ep.episodeId);
+    return open === undefined || open.status === "stopped";
+  }
+
+  /** A DM thread conversation whose session was stopped by the owner or whose episode was closed. */
+  #isStoppedThread(ep: EpisodeRow): boolean {
+    if (ep.status === "closed") return true;
+    const open = this.#o.sessions.sessionOf(ep.episodeId) ?? openSessionOfEpisode(this.#o.db, ep.episodeId);
+    return open?.status === "stopped";
+  }
+
+  /**
+   * Hands an owner message from a stopped/ended DM thread over to the owner's main DM session, with a short
+   * fushid-written note in front. The main session answers in the main DM (never back into the stopped
+   * thread), so the owner sees clearly which session answered and no routing loop can form. Never restarts
+   * the stopped session, never leaks text written by a marked stopped session, and never routes a non-owner
+   * or group message into the owner's DM.
+   */
+  async #handoverToMain(c: Ctx, stoppedEp: EpisodeRow): Promise<RouteResult> {
+    if (!c.ownerDm || !c.senderIsOwner || c.chatKind !== "dm" || c.alert) {
+      return this.#continue(c, stoppedEp, c.threadId ? "thread" : "reply");
+    }
+    const db = this.#o.db;
+    const open =
+      this.#o.sessions.sessionOf(stoppedEp.episodeId) ?? openSessionOfEpisode(db, stoppedEp.episodeId);
+    const latest = latestSessionOfEpisode(db, stoppedEp.episodeId);
+    const sessionRow = latest ?? (open ? getSession(db, open.sessionId) : undefined);
+    const sessionId = sessionRow?.sessionId ?? open?.sessionId;
+    const stopped = open?.status === "stopped" || sessionRow?.status === "stopped";
+    const marked =
+      open?.outsideContent === true ||
+      (sessionRow !== undefined &&
+        (sessionRow.outsideContent || sessionMarkNow(db, sessionRow.sessionId) !== undefined));
+    const note = stoppedThreadHandoverNote(db, stoppedEp, sessionRow, sessionId, stopped, marked);
+    const turn = this.#stripStoppedSessionQuotes(c.turn, stoppedEp, c.parentId, marked);
+    const handed: Ctx = {
+      ...c,
+      threadId: undefined,
+      parentId: undefined,
+      rootId: undefined,
+      turn: { ...turn, handoverNote: note },
+    };
+    return this.#toMain(handed, "main", {
+      audit: {
+        handedOverFrom: stoppedEp.episodeId,
+        handedOverStatus: stopped ? "stopped" : "ended",
+        ...(sessionId ? { handedOverSessionId: sessionId } : {}),
+      },
+    });
+  }
+
+  /**
+   * Removes FUSHI/session messages belonging to the stopped episode from a handed-over message's quote chain
+   * and quoted field so nothing a marked stopped session wrote enters the main session's context (and a
+   * plain thread reply to a coding header doesn't falsely mark a clean main DM). Non-FUSHI quotes (such as
+   * the owner's own forwards/uploads or another person's messages) stay so their taint state is preserved.
+   */
+  #stripStoppedSessionQuotes(
+    turn: ComposedTurn,
+    stoppedEp: EpisodeRow,
+    parentId: string | undefined,
+    stoppedMarked: boolean,
+  ): ComposedTurn {
+    const db = this.#o.db;
+    const isStoppedSessionMsg = (messageId: string, fromFushi: boolean): boolean => {
+      if (!fromFushi) return false;
+      if (messageId === stoppedEp.rootMessageId) return true;
+      const cm = chatMessage(db, turn.chatId, messageId);
+      if (cm?.episodeId === stoppedEp.episodeId) return true;
+      const ob = outboxSentMessage(db, turn.chatId, messageId);
+      if (ob?.episodeId === stoppedEp.episodeId) return true;
+      return stoppedMarked && cm?.episodeId === undefined && ob?.episodeId === undefined;
+    };
+    const next: ComposedTurn = { ...turn };
+    let droppedParent = false;
+    if (next.quoteChain !== undefined) {
+      const kept = next.quoteChain.filter((q) => {
+        const drop = isStoppedSessionMsg(q.messageId, q.from === "fushi");
+        if (drop && q.messageId === parentId) droppedParent = true;
+        return !drop;
+      });
+      if (kept.length === 0) delete next.quoteChain;
+      else next.quoteChain = kept;
+    }
+    if (next.quoted !== undefined) {
+      const dropQuoted =
+        droppedParent ||
+        (parentId !== undefined && isStoppedSessionMsg(parentId, next.quoted.sender === "fushi")) ||
+        (stoppedMarked && next.quoted.sender === "fushi");
+      if (dropQuoted) delete next.quoted;
+    }
+    return next;
+  }
+
+  /**
+   * Routes a group thread message following the group's own profile rules (never handed to the owner's DM).
+   * If the group thread's session is stopped, keeps it stopped (never silently restarted) and sends a fixed
+   * fushid notice in the thread for non-alert messages.
+   */
+  async #continueGroupThread(c: Ctx, ep: EpisodeRow, method: "thread" | "reply"): Promise<RouteResult> {
+    const open = this.#o.sessions.sessionOf(ep.episodeId) ?? openSessionOfEpisode(this.#o.db, ep.episodeId);
+    if (open?.status === "stopped") {
+      const res = await this.#continue(c, ep, method, { audit: { threadSessionStopped: open.sessionId } });
+      if (!c.alert) {
+        void this.#o.chat
+          ?.send(c.chatId, fixedText("stoppedGroupThread"), {
+            ...(c.messageId ? { replyTo: c.messageId, inThread: true } : {}),
+            ...(c.senderIsOwner ? { ownerInstructed: true } : {}),
+          })
+          .catch(() => undefined);
+        if (c.messageId) this.#o.chat?.unack?.(c.chatId, c.messageId);
+      }
+      return res;
+    }
+    return this.#continue(c, ep, method);
   }
 
   /**
@@ -1906,7 +2037,7 @@ export class ChatRouter implements Router {
       anchors: this.#anchorsOf(e, alert),
       turn,
       at: this.#now(),
-      ownerDm: e.chatKind === "dm" && m.decision.profile === "owner",
+      ownerDm: e.chatKind === "dm" && m.decision.profile === "owner" && owner,
       alert,
       profile: m.decision.profile,
       alsoMessages: [],
@@ -2029,7 +2160,7 @@ export class ChatRouter implements Router {
       anchors,
       turn,
       at,
-      ownerDm: turn.chatKind === "dm",
+      ownerDm: turn.chatKind === "dm" && turn.senderIsOwner,
       alert: turn.alert === true,
       profile: turn.chatKind === "dm" ? "owner" : "group",
       alsoMessages: [],
@@ -2071,6 +2202,83 @@ export class ChatRouter implements Router {
 /** How many of the candidates are open episodes (topics don't count). */
 function episodeCount(candidates: readonly ModelCandidate[]): number {
   return candidates.filter((x) => x.kind === "episode").length;
+}
+
+/**
+ * A safe, single-line title for a stopped/ended thread handover note. Never reads text the stopped
+ * session itself wrote (`session.label`, `rollingSummary`, `ep.summary`, or `ep.label` when marked —
+ * `EpisodeRefresher` can overwrite `episodes.label` from the session's last reply). Reads immutable
+ * owner-approved brief/worktree fields only when the brief itself was drafted clean.
+ */
+function cleanBriefTitle(
+  db: Db,
+  ep: EpisodeRow,
+  sessionRow: SessionRow | undefined,
+  stoppedMarked: boolean,
+): string | undefined {
+  const cleanLine = (raw: string | undefined): string | undefined => {
+    if (!raw) return undefined;
+    const s = raw
+      .replace(/^Coding:\s*/i, "")
+      .replace(/[\r\n\t]+/g, " ")
+      .replace(/["<>]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!s) return undefined;
+    return s.length > 60 ? `${s.slice(0, 59)}…` : s;
+  };
+
+  if (ep.origin === "coding" && sessionRow) {
+    const wt = worktreeOfSession(db, sessionRow.sessionId);
+    const briefId = sessionRow.briefId ?? wt?.briefId;
+    const wtMarked = wt ? briefMark(db, wt.approvalId) !== undefined : false;
+    if (briefId) {
+      const brief = db
+        .prepare("SELECT scope, drafted_by_session_id FROM briefs WHERE brief_id = ?")
+        .get(briefId) as { scope: string; drafted_by_session_id: string | null } | undefined;
+      const drafter = brief?.drafted_by_session_id ?? null;
+      const drafterMarked = drafter !== null && sessionMarkNow(db, drafter) !== undefined;
+      const traceable = wt !== undefined || drafter !== null;
+      if (!wtMarked && !drafterMarked && (!stoppedMarked || traceable)) {
+        const fromWt = cleanLine(wt?.subject);
+        if (fromWt) return fromWt;
+        const fromBrief = cleanLine(brief?.scope);
+        if (fromBrief) return fromBrief;
+      }
+      return undefined;
+    }
+    if (wt && !wtMarked) {
+      const fromWt = cleanLine(wt.subject);
+      if (fromWt) return fromWt;
+    }
+  }
+  if (stoppedMarked) return undefined;
+  return cleanLine(ep.label);
+}
+
+/** Short fushid-written note placed ahead of an owner message handed over from a stopped/ended thread. */
+function stoppedThreadHandoverNote(
+  db: Db,
+  ep: EpisodeRow,
+  sessionRow: SessionRow | undefined,
+  sessionId: string | undefined,
+  stopped: boolean,
+  marked: boolean,
+): string {
+  const kind =
+    ep.origin === "coding" ? "coding session" : ep.origin === "job" ? "job session" : "thread session";
+  const state = stopped ? "stopped" : "ended";
+  const title = cleanBriefTitle(db, ep, sessionRow, marked);
+  const briefId = sessionRow?.briefId;
+  const parts: string[] = [];
+  if (title) parts.push(`"${title}"`);
+  else if (briefId) parts.push(`brief ${briefId}`);
+  if (sessionId) parts.push(`session ${sessionId}`);
+  const ident = parts.length > 0 ? ` (${parts.join(", ")})` : "";
+  const resumeHint = stopped
+    ? "It stays stopped; the owner can resume it with /fushi start. "
+    : "It is no longer running. ";
+  return `Sent in the thread of ${state} ${kind}${ident}. ${resumeHint}Answer the owner's message below here in the main DM.`;
 }
 
 /**

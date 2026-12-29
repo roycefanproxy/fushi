@@ -451,9 +451,17 @@ export async function runVariant(
     chat: {
       send: async (chatId, message, opts) => {
         const r = await outbox.send(
-          { kind: "chat", chatId, ...(opts.replyTo ? { replyTo: opts.replyTo } : {}) },
+          {
+            kind: "chat",
+            chatId,
+            ...(opts.replyTo ? { replyTo: opts.replyTo } : {}),
+            ...(opts.inThread ? { inThread: true } : {}),
+          },
           message,
-          { origin: "fushid" },
+          {
+            origin: "fushid",
+            ...(opts.ownerInstructed ? { ownerInstructed: true } : {}),
+          },
         );
         return r.ok ? { ok: true, messageId: r.sent.messageId } : { ok: false, reason: r.reason };
       },
