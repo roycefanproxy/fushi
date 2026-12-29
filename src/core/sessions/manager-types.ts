@@ -108,6 +108,10 @@ export const FOLLOWUP_PULL_WAIT_MS = 1_000;
 export const BUSY_ACK_COOLDOWN_MS = 30_000;
 /** Minimum turn-wide interval between busy acknowledgements in a group thread, regardless of phase. */
 export const GROUP_BUSY_ACK_COOLDOWN_MS = 3 * 60_000;
+/** Maximum group busy acknowledgements per busy period (separate from the turn's reply slots). */
+export const GROUP_BUSY_ACK_PER_PERIOD = 1;
+/** Maximum group busy acknowledgements across one whole group turn (separate from reply slots). */
+export const GROUP_BUSY_ACK_MAX_PER_TURN = 2;
 /** Minimum wait before a foreground tool/work busy acknowledgement fires (background tasks fire at once). */
 export const BUSY_ACK_MIN_ELAPSED_MS = 20_000;
 /** Messages a turn may post: the owner's DM (`conversational`) and groups (`compact`), kept by T9's reply path. */
@@ -651,6 +655,10 @@ export interface Turn {
   lastGroupBusyAckAt?: number;
   /** Group senders already acknowledged once during this turn (at most one busy ack per sender per turn). */
   groupBusyAckedSenders?: Set<string>;
+  /** Current busy period's group ack budget (keyed by `out.messages` so acks never consume reply slots). */
+  groupBusyAckPeriod?: { period: number; sent: number; limitedAudited: boolean };
+  /** Total group busy acknowledgements reserved/sent across this turn (separate from reply slots). */
+  groupBusyAckTotal?: number;
   interrupted?: string;
   /**
    * Interrupted by its time limit or the disk guard: the held reply still goes out, then this line of

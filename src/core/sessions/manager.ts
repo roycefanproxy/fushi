@@ -160,6 +160,8 @@ import {
   FOLLOWUP_PULL_WAIT_MS,
   FOLLOWUP_TIME_LEFT_MS,
   GROUP_BUSY_ACK_COOLDOWN_MS,
+  GROUP_BUSY_ACK_MAX_PER_TURN,
+  GROUP_BUSY_ACK_PER_PERIOD,
   HELD_QUIET_MS,
   INTERRUPT_GRACE_MS,
   type InterruptKind,
@@ -481,12 +483,41 @@ export class SessionManager implements SessionsForRouter {
 
     const prevDmAck = t.lastBusyAck;
     const prevGroupAt = t.lastGroupBusyAckAt;
+    let periodState: { period: number; sent: number; limitedAudited: boolean } | undefined;
     if (group) {
       if (t.groupBusyAckedSenders?.has(m.sender)) return;
       if (prevGroupAt !== undefined && nowMs - prevGroupAt < GROUP_BUSY_ACK_COOLDOWN_MS) return;
+      const period = t.out.messages;
+      if (t.groupBusyAckPeriod?.period !== period) {
+        t.groupBusyAckPeriod = { period, sent: 0, limitedAudited: false };
+      }
+      periodState = t.groupBusyAckPeriod;
+      if (
+        periodState.sent >= GROUP_BUSY_ACK_PER_PERIOD ||
+        (t.groupBusyAckTotal ?? 0) >= GROUP_BUSY_ACK_MAX_PER_TURN
+      ) {
+        if (!periodState.limitedAudited) {
+          periodState.limitedAudited = true;
+          this.#o.audit.write({
+            actor: row.sessionId,
+            kind: "session.busy_ack",
+            decision: "limited",
+            refs: {
+              chatId: row.chatId,
+              episodeId: row.episodeId,
+              phase: status.phase,
+              joined,
+              group,
+            },
+          });
+        }
+        return;
+      }
       if (!t.groupBusyAckedSenders) t.groupBusyAckedSenders = new Set();
       t.groupBusyAckedSenders.add(m.sender);
       t.lastGroupBusyAckAt = nowMs;
+      periodState.sent++;
+      t.groupBusyAckTotal = (t.groupBusyAckTotal ?? 0) + 1;
     } else {
       if (
         prevDmAck !== undefined &&
@@ -506,7 +537,7 @@ export class SessionManager implements SessionsForRouter {
       ? {
           ...(m.messageId ? { replyTo: m.messageId, inThread: true as const } : {}),
           ...(m.sender ? { mention: m.sender } : {}),
-          limited: true as const,
+          gap: true as const,
         }
       : m.messageId
         ? { replyTo: m.messageId, inThread: true as const }
@@ -515,10 +546,14 @@ export class SessionManager implements SessionsForRouter {
     void t.out.line(line, sendOpts).then((decision) => {
       if (decision !== "sent") {
         if (group) {
-          if (prevGroupAt === undefined) delete t.lastGroupBusyAckAt;
-          else t.lastGroupBusyAckAt = prevGroupAt;
+          if (t.lastGroupBusyAckAt === nowMs) {
+            if (prevGroupAt === undefined) delete t.lastGroupBusyAckAt;
+            else t.lastGroupBusyAckAt = prevGroupAt;
+          }
           t.groupBusyAckedSenders?.delete(m.sender);
-        } else {
+          if (periodState) periodState.sent = Math.max(0, periodState.sent - 1);
+          t.groupBusyAckTotal = Math.max(0, (t.groupBusyAckTotal ?? 1) - 1);
+        } else if (t.lastBusyAck?.at === nowMs) {
           if (prevDmAck === undefined) delete t.lastBusyAck;
           else t.lastBusyAck = prevDmAck;
         }

@@ -1510,7 +1510,8 @@ describe("stopped, ended, and busy thread routing", () => {
     );
 
     // 4. After 3-min cooldown, a new eligible sender Dave passes cooldown & per-sender checks, then hits
-    //    REPLY_LIMIT.group (2) and is refused (0 extra chat post, audited as 'limited').
+    //    the group ack's own per-busy-period budget (1) and is suppressed (0 extra chat post, audited once
+    //    as 'limited'), without spending any of the session's reply slots.
     const beforeDave = w.rawChat.textSent(GROUP).length;
     const beforeAudits = audits(w.h.db, "session.busy_ack").length;
     await w.deliver(GROUP, "me too", { senderId: DAVE, threadId: "omt_s4_grp", mentionsBot: true });
@@ -1518,12 +1519,105 @@ describe("stopped, ended, and busy thread routing", () => {
     assert.equal(
       w.rawChat.textSent(GROUP).length,
       beforeDave,
-      "group reply limit blocks 3rd message in turn",
+      "group ack budget blocks a 2nd ack in the same busy period",
     );
     const limitedAudit = audits(w.h.db, "session.busy_ack").at(-1);
     assert.equal(limitedAudit?.actor, grpSid);
-    assert.equal(limitedAudit?.decision, "limited", "limit-blocked group busy ack audited as 'limited'");
+    assert.equal(limitedAudit?.decision, "limited", "budget-blocked group busy ack audited as 'limited'");
 
+    // 5. The session's real final answer is still delivered (reply slot 2 of 2 was never spent by acks).
+    const beforeAnswer = w.rawChat.textSent(GROUP).length;
+    const replyRes = await grpQ.tool("reply", { text: "Deploy is healthy." });
+    assert.ok(!replyRes.isError, "real answer must not be refused because of busy acks");
+    assert.equal(w.rawChat.textSent(GROUP).length, beforeAnswer + 1);
+    const finalAns = must(w.rawChat.textSent(GROUP).at(-1), "final answer");
+    assert.equal(finalAns.message.form, "text");
+    assert.equal(finalAns.message.text, "Deploy is healthy.");
+
+    grpQ.emit(success());
+  });
+
+  it("NB1/NN2: group busy acks use their own budget, audit 'limited' once per busy period, and never block the real answer", async () => {
+    const CAROL = "lark:carol";
+    const DAVE = "lark:dave";
+    const w = setupWorld();
+    const g0 = await w.deliver(GROUP, "investigate alert spike", {
+      senderId: ALICE,
+      threadId: "omt_nb1_grp",
+      mentionsBot: true,
+    });
+    const grpEp = episodeOf(g0.res);
+    await until(() => w.h.sdk.queries.length === 1 && w.h.sdk.last.prompts.length === 1);
+    const grpQ = w.h.sdk.last;
+    const grpSid = must(openSessionOfEpisode(w.h.db, grpEp), "group session").sessionId;
+    grpQ.emit(init("sdk-nb1-grp"));
+
+    // Long background task starts (turn timer paused while background task runs).
+    grpQ.emit(
+      assistant([{ type: "tool_use", id: "nb1_bg_tu", name: "Bash", input: { command: "long-probe" } }]),
+      taskStarted("nb1_bg", { background: true, type: "local_bash", toolUseId: "nb1_bg_tu" }),
+      toolResult("nb1_bg_tu", "running"),
+    );
+    await settle();
+
+    // 1. Alice asks at +1 min: gets the 1 ack allowed for this busy period.
+    await w.h.clock.advance(60_000);
+    await w.deliver(GROUP, "any update?", {
+      senderId: ALICE,
+      threadId: "omt_nb1_grp",
+      mentionsBot: true,
+    });
+    await until(() => w.rawChat.textSent(GROUP).length === 1);
+    const firstAck = must(w.rawChat.textSent(GROUP)[0], "alice ack");
+    assert.equal(firstAck.message.form, "text");
+    assert.match(firstAck.message.text, /Still busy —/);
+
+    // 2. Bob asks at +4 min 10 s (past 3-min cooldown): hits the ack budget -> no 2nd ack, 1 'limited' audit.
+    await w.h.clock.advance(3 * 60_000 + 10_000);
+    await w.deliver(GROUP, "still investigating?", {
+      senderId: BOB,
+      threadId: "omt_nb1_grp",
+      mentionsBot: true,
+    });
+    await until(
+      () =>
+        audits(w.h.db, "session.busy_ack").filter((r) => r.actor === grpSid && r.decision === "limited")
+          .length === 1,
+    );
+    assert.equal(w.rawChat.textSent(GROUP).length, 1, "no second busy ack in same busy period");
+
+    // 3. Carol and Dave ask later in the same busy period (still past Alice's 3-min cooldown and inside the
+    //    5-min foreground turn limit): still 0 extra acks AND still only 1 'limited' audit (NN2).
+    await w.h.clock.advance(10_000);
+    await w.deliver(GROUP, "update please?", {
+      senderId: CAROL,
+      threadId: "omt_nb1_grp",
+      mentionsBot: true,
+    });
+    await w.h.clock.advance(10_000);
+    await w.deliver(GROUP, "me too", {
+      senderId: DAVE,
+      threadId: "omt_nb1_grp",
+      mentionsBot: true,
+    });
+    await settle();
+    assert.equal(w.rawChat.textSent(GROUP).length, 1);
+    const limitedRows = audits(w.h.db, "session.busy_ack").filter(
+      (r) => r.actor === grpSid && r.decision === "limited",
+    );
+    assert.equal(limitedRows.length, 1, "write at most one 'limited' audit row per busy period (NN2)");
+
+    // 4. Background task finishes: session posts its real answer (even 2 full messages of REPLY_LIMIT.group)
+    //    and neither is refused.
+    grpQ.emit(taskNotification("nb1_bg", "completed", { toolUseId: "nb1_bg_tu" }));
+    await settle();
+    const r1 = await grpQ.tool("reply", { text: "Root cause: cache stampede after deploy." });
+    const r2 = await grpQ.tool("reply", { text: "Mitigated by rolling back worker pool." });
+    assert.ok(!r1.isError, "first real answer delivered after busy acks");
+    assert.ok(!r2.isError, "second real answer delivered (full REPLY_LIMIT.group kept intact)");
+    const texts = w.rawChat.textSent(GROUP).map((s) => (s.message.form === "text" ? s.message.text : ""));
+    assert.ok(texts.includes("Root cause: cache stampede after deploy."));
+    assert.ok(texts.includes("Mitigated by rolling back worker pool."));
     grpQ.emit(success());
   });
 
