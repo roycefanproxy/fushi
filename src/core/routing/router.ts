@@ -797,13 +797,32 @@ export class ChatRouter implements Router {
       rootId: undefined,
       turn: { ...turn, handoverNote: note },
     };
-    return this.#toMain(handed, "main", {
+    const mainEp = mainConversation(db, c.chatId);
+    const mainOpen = mainEp
+      ? (this.#o.sessions.sessionOf(mainEp.episodeId) ?? openSessionOfEpisode(db, mainEp.episodeId))
+      : undefined;
+    const mainStopped = mainOpen?.status === "stopped";
+    const res = await this.#toMain(handed, "main", {
       audit: {
         handedOverFrom: stoppedEp.episodeId,
         handedOverStatus: stopped ? "stopped" : "ended",
         ...(sessionId ? { handedOverSessionId: sessionId } : {}),
+        ...(mainStopped ? { mainSessionStopped: true } : {}),
       },
     });
+    if (c.messageId) {
+      const pointer = mainStopped
+        ? fixedText("bothThreadsStopped")
+        : fixedText(stopped ? "handedStoppedToMainDm" : "handedEndedToMainDm");
+      await this.#o.chat
+        ?.send(c.chatId, pointer, {
+          replyTo: c.messageId,
+          ...(c.threadId ? { inThread: true } : {}),
+        })
+        .catch(() => undefined);
+      if (mainStopped) this.#o.chat?.unack?.(c.chatId, c.messageId);
+    }
+    return res;
   }
 
   /**

@@ -1606,4 +1606,89 @@ describe("stopped, ended, and busy thread routing", () => {
     cMarkedBrief.q.emit(success());
     mainQ.emit(success());
   });
+
+  it("N1/N7: handover posts a closed-template pointer in the thread, and notices when main DM is also stopped", async () => {
+    const w = setupWorld({ withCoding: true });
+    // Start main DM and a coding thread, then stop the coding thread.
+    const m0 = await w.deliver(DM, "hello");
+    const mainEp = episodeOf(m0.res);
+    await until(() => w.h.sdk.queries.length === 1 && w.h.sdk.last.prompts.length === 1);
+    const mainQ = w.h.sdk.last;
+    const mainSid = must(openSessionOfEpisode(w.h.db, mainEp), "main session").sessionId;
+    await w.answer(mainQ, mainSid, "Hi.", "sdk-n1-main");
+
+    const c = await w.startCoding({ briefId: "b-n1", scope: "check pointers", threadId: "omt_n1" });
+    await w.answer(c.q, c.sid, "Working.", "sdk-n1-code");
+    w.h.hub.transaction((emit) => w.h.mgr.stop(c.sid, OWNER, emit));
+
+    // N7 (stopped): pointer posted in the stopped thread pointing owner to the main DM.
+    const beforePtr = w.rawChat.textSent(DM).length;
+    const m1 = await w.deliver(DM, "what happened here?", {
+      threadId: c.threadId,
+      parentId: c.hdrId,
+      rootId: c.hdrId,
+    });
+    const ptrStopped = must(w.rawChat.textSent(DM)[beforePtr], "stopped handover pointer");
+    assert.equal(ptrStopped.inThread, true);
+    assert.equal(ptrStopped.replyTo, m1.id);
+    assert.equal(ptrStopped.message.form, "text");
+    assert.equal(ptrStopped.message.text, fixedText("handedStoppedToMainDm").text);
+    assert.equal(ptrStopped.message.fixed, "handedStoppedToMainDm");
+    await until(() => mainQ.prompts.length === 2);
+    await w.answer(mainQ, mainSid, "Answered in main DM.", "sdk-n1-main");
+
+    // N1 (both stopped): stop the main DM too; owner writing in the stopped coding thread gets the
+    // closed-template `bothThreadsStopped` notice and neither session is restarted.
+    w.h.hub.transaction((emit) => w.h.mgr.stop(mainSid, OWNER, emit));
+    assert.equal(getSession(w.h.db, mainSid)?.status, "stopped");
+    const queriesBeforeBoth = w.h.sdk.queries.length;
+    const beforeBoth = w.rawChat.textSent(DM).length;
+    const m2 = await w.deliver(DM, "hello? anyone there?", {
+      threadId: c.threadId,
+      parentId: c.hdrId,
+      rootId: c.hdrId,
+    });
+    const bothNotice = must(w.rawChat.textSent(DM)[beforeBoth], "bothStopped notice");
+    assert.equal(bothNotice.inThread, true);
+    assert.equal(bothNotice.replyTo, m2.id);
+    assert.equal(bothNotice.message.form, "text");
+    assert.equal(bothNotice.message.text, fixedText("bothThreadsStopped").text);
+    assert.equal(bothNotice.message.fixed, "bothThreadsStopped");
+    assert.equal(w.h.sdk.queries.length, queriesBeforeBoth, "neither stopped session restarted");
+    assert.equal(getSession(w.h.db, mainSid)?.status, "stopped");
+    assert.equal(getSession(w.h.db, c.sid)?.status, "stopped");
+    const auditRow = must(audits(w.h.db, "routing", "refs").at(-1), "bothStopped audit");
+    const refs = JSON.parse(auditRow.refs) as Record<string, unknown>;
+    assert.equal(refs.mainSessionStopped, true);
+
+    // N7 (ended): resume main DM, end the coding thread, verify `handedEndedToMainDm` pointer.
+    const queriesBeforeResume = w.h.sdk.queries.length;
+    w.h.hub.transaction((emit) => w.h.mgr.resumeStopped(mainSid, OWNER, emit));
+    await until(() => w.h.sdk.queries.length > queriesBeforeResume && w.h.sdk.last.prompts.length === 1);
+    const resumedMainQ = w.h.sdk.last;
+    await w.answer(resumedMainQ, mainSid, "Back online.", "sdk-n1-main");
+    w.h.mgr.closeEpisode(c.epId, OWNER);
+    w.h.db
+      .prepare("UPDATE episodes SET status = 'closed', closed_at = ? WHERE episode_id = ?")
+      .run(new Date(w.h.clock.now).toISOString(), c.epId);
+    const beforeEnded = w.rawChat.textSent(DM).length;
+    const queriesBeforeEnded = w.h.sdk.queries.length;
+    const m3 = await w.deliver(DM, "did it merge?", {
+      threadId: c.threadId,
+      parentId: c.hdrId,
+      rootId: c.hdrId,
+    });
+    const ptrEnded = must(w.rawChat.textSent(DM)[beforeEnded], "ended handover pointer");
+    assert.equal(ptrEnded.inThread, true);
+    assert.equal(ptrEnded.replyTo, m3.id);
+    assert.equal(ptrEnded.message.form, "text");
+    assert.equal(ptrEnded.message.text, fixedText("handedEndedToMainDm").text);
+    assert.equal(ptrEnded.message.fixed, "handedEndedToMainDm");
+    // Closing the coding thread changes main DM's `#codingThreadsNote`, so main DM resumes on a fresh query.
+    await until(() => w.h.sdk.queries.length > queriesBeforeEnded && w.h.sdk.last.prompts.length === 1);
+    const endedPrompt = promptText(w.h.sdk.last, 0);
+    assert.match(endedPrompt, /did it merge\?/);
+    assert.match(endedPrompt, /ended coding session/);
+    w.h.sdk.last.emit(success());
+  });
 });
