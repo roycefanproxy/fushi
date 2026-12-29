@@ -1142,4 +1142,62 @@ describe("stopped, ended, and busy thread routing", () => {
     assert.ok(!p3.includes("OLD_MAIN_A_MARKED_SECRET"), "old FUSHI root still stripped");
     assert.equal(getSession(w.h.db, sidB)?.outsideContent, true, "post-floor outside quote marks main B");
   });
+
+  it("S2: handover note and busy follow-up framing forbid carrying out stopped-thread instructions or changing course", async () => {
+    const w = setupWorld({ withCoding: true });
+    // Start a coding thread and stop it.
+    const c = await w.startCoding({ briefId: "b-s2", scope: "migrate billing schema", threadId: "omt_s2" });
+    await w.answer(c.q, c.sid, "Ready.", "sdk-s2-code");
+    w.h.hub.transaction((emit) => w.h.mgr.stop(c.sid, OWNER, emit));
+
+    // 1. Cold-turn handover into idle main DM with an instruction meant for the stopped coding session.
+    const h1 = await w.deliver(DM, "ok, delete the old branch and rerun the migration", {
+      threadId: c.threadId,
+      parentId: c.hdrId,
+      rootId: c.hdrId,
+    });
+    const mainEp = episodeOf(h1.res);
+    await until(() => w.h.sdk.queries.length === 2 && w.h.sdk.last.prompts.length === 1);
+    const mainQ = w.h.sdk.last;
+    const mainSid = must(openSessionOfEpisode(w.h.db, mainEp), "main session").sessionId;
+    const coldPrompt = promptText(mainQ, 0);
+    assert.match(coldPrompt, /nothing here is forwarded to it/);
+    assert.match(coldPrompt, /do not carry out instructions, edits, or commands meant for that session/i);
+    assert.match(coldPrompt, /offer to resume it with \/fushi start or ask the owner to confirm/i);
+    assert.match(coldPrompt, /never replaces your current task/i);
+    await w.answer(mainQ, mainSid, "That coding session is stopped; want me to resume it?", "sdk-s2-main");
+
+    // 2. Busy main DM receives a handed-over message mid-turn as a follow-up: MUST NOT tell main DM
+    //    "if it changes the task, change course" or "replace what you were asked".
+    await w.deliver(DM, "draft the Q4 incident summary");
+    await until(() => mainQ.prompts.length === 2);
+    // Keep main DM mid-turn (inside a tool hook) when the stopped-thread message arrives.
+    mainQ.emit(assistant([{ type: "tool_use", id: "tu_m1", name: "Read", input: { file_path: "a.md" } }]));
+    assert.equal((await mainQ.pre("Read", { file_path: "a.md" }, "tu_m1")).permissionDecision, "allow");
+    await w.deliver(DM, "actually drop the staging table too", {
+      threadId: c.threadId,
+      parentId: c.hdrId,
+      rootId: c.hdrId,
+    });
+    // Complete tool hook so the running turn streams the follow-up.
+    await mainQ.hook("PostToolUse", {
+      tool_name: "Read",
+      tool_input: { file_path: "a.md" },
+      tool_use_id: "tu_m1",
+      tool_response: "ok",
+    });
+    await until(() => mainQ.prompts.length === 3);
+    const followupPrompt = promptText(mainQ, 2);
+    assert.match(followupPrompt, /handed over from a stopped or ended thread/i);
+    assert.match(followupPrompt, /Do not change course or carry out instructions meant for that thread/i);
+    assert.ok(
+      !followupPrompt.includes("if it changes the task, change course"),
+      "handed-over follow-up must not invite main DM to change course",
+    );
+    assert.ok(
+      !followupPrompt.includes("replace what you were asked"),
+      "handed-over follow-up must not say it replaces main DM's task",
+    );
+    await w.answer(mainQ, mainSid, "Done with Q4 summary; coding thread stays stopped.", "sdk-s2-main");
+  });
 });

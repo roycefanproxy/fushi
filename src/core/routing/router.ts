@@ -2272,10 +2272,10 @@ function stoppedThreadHandoverNote(
   else if (briefId) parts.push(`brief ${briefId}`);
   if (sessionId) parts.push(`session ${sessionId}`);
   const ident = parts.length > 0 ? ` (${parts.join(", ")})` : "";
-  const resumeHint = stopped
-    ? "It stays stopped; the owner can resume it with /fushi start. "
-    : "It is no longer running. ";
-  return `Sent in the thread of ${state} ${kind}${ident}. ${resumeHint}Answer the owner's message below here in the main DM.`;
+  const actionRule = stopped
+    ? "It stays stopped and nothing here is forwarded to it. Answer questions about its state here in the main DM, but do not carry out instructions, edits, or commands meant for that session — offer to resume it with /fushi start or ask the owner to confirm before acting here."
+    : "It is no longer running and nothing here is forwarded to it. Answer questions about it here in the main DM, but do not carry out instructions, edits, or commands meant for that session without asking the owner to confirm first.";
+  return `Sent in the thread of ${state} ${kind}${ident}. ${actionRule} This handed-over message never replaces your current task.`;
 }
 
 /**

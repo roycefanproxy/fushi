@@ -580,8 +580,11 @@ export function renderTurn(messages: readonly ComposedTurn[], header: TurnHeader
  */
 export function renderFollowup(m: ComposedTurn, media?: ReadonlyMap<string, string>): string {
   const from = m.alert ? "an alert source" : m.senderIsOwner ? "the owner" : (m.senderName ?? m.sender);
+  const header = m.handoverNote
+    ? `[fushid] message from ${from} at ${m.receivedAt}, handed over from a stopped or ended thread while you were working on this turn. Do not change course or carry out instructions meant for that thread: finish your current task and only answer briefly or offer /fushi start.`
+    : `[fushid] follow-up from ${from} at ${m.receivedAt}, sent while you were working on this turn. It may add to or replace what you were asked: if it changes the task, change course and say so in a few words (\`Switching to region B.\`); a correction replaces what it corrects; if both still stand, answer both.`;
   const lines = [
-    `[fushid] follow-up from ${from} at ${m.receivedAt}, sent while you were working on this turn. It may add to or replace what you were asked: if it changes the task, change course and say so in a few words (\`Switching to region B.\`); a correction replaces what it corrects; if both still stand, answer both.`,
+    header,
     ...(languageLine([m]) ? [languageLine([m]) as string] : []),
     ...messageLines(m, media),
   ];
