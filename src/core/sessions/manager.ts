@@ -478,6 +478,7 @@ export class SessionManager implements SessionsForRouter {
     ) {
       return;
     }
+    const prevDmAck = t.lastBusyAck;
     t.lastBusyAck = { at: nowMs, phase: status.phase };
 
     const line = group
@@ -493,18 +494,23 @@ export class SessionManager implements SessionsForRouter {
         ? { replyTo: m.messageId, inThread: true as const }
         : {};
 
-    void t.out.line(line, sendOpts);
-    this.#o.audit.write({
-      actor: row.sessionId,
-      kind: "session.busy_ack",
-      decision: "sent",
-      refs: {
-        chatId: row.chatId,
-        episodeId: row.episodeId,
-        phase: status.phase,
-        joined,
-        group,
-      },
+    void t.out.line(line, sendOpts).then((decision) => {
+      if (decision !== "sent") {
+        if (prevDmAck === undefined) delete t.lastBusyAck;
+        else t.lastBusyAck = prevDmAck;
+      }
+      this.#o.audit.write({
+        actor: row.sessionId,
+        kind: "session.busy_ack",
+        decision,
+        refs: {
+          chatId: row.chatId,
+          episodeId: row.episodeId,
+          phase: status.phase,
+          joined,
+          group,
+        },
+      });
     });
   }
 

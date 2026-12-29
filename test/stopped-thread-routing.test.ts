@@ -77,13 +77,13 @@ interface SentRecord {
 class RecordingChat implements ChatPort {
   readonly sent: SentRecord[] = [];
   readonly unacked: Array<{ chatId: string; messageId: string }> = [];
-  failNext = false;
+  failNextText = false;
   capabilities() {
     return { ...CAPS, progressCards: false as const };
   }
   async send(chatId: string, message: OutboundMessage, o: ChatSendOptions) {
-    if (this.failNext) {
-      this.failNext = false;
+    if (this.failNextText && message.form === "text") {
+      this.failNextText = false;
       return { ok: false as const, reason: "simulated send failure" };
     }
     const sentId = `lark:om_out_${this.sent.length + 1}`;
@@ -1334,5 +1334,76 @@ describe("stopped, ended, and busy thread routing", () => {
       undefined,
       "reply route outside thread omits inThread so no spurious new thread is opened",
     );
+  });
+
+  it("S6: busy ack audits 'held' for held job runs and 'failed' when chat send fails (never falsely 'sent')", async () => {
+    const w = setupWorld({ withCoding: true });
+    const now = new Date(w.h.clock.now);
+    const jobEp = "ep-job-s6";
+    createEpisode(w.h.db, {
+      episodeId: jobEp,
+      chatId: DM,
+      kind: "work",
+      origin: "job",
+      label: "Hourly check",
+      at: now,
+    });
+    const beforeQ = w.h.sdk.queries.length;
+    const jobSid = w.h.mgr.start({
+      episodeId: jobEp,
+      chatId: DM,
+      profile: "owner",
+      first: [
+        {
+          dedupId: "job:j-s6:s1",
+          chatId: DM,
+          chatKind: "dm",
+          sender: "fushid",
+          senderIsOwner: false,
+          text: "run hourly check",
+          receivedAt: now.toISOString(),
+          scheduled: { kind: "job", jobId: "j-s6", ownerSetUp: true },
+        },
+      ],
+      job: { jobId: "j-s6", slot: "s1", minutes: 5, usd: 1 },
+    });
+    await until(() => w.h.sdk.queries.length > beforeQ && w.h.sdk.last.prompts.length === 1);
+    const jobQ = w.h.sdk.last;
+    jobQ.emit(init("sdk-job-s6"));
+    await w.h.clock.advance(30_000);
+
+    const beforeText = w.rawChat.textSent(DM).length;
+    assert.equal(
+      w.h.mgr.deliver(jobEp, {
+        dedupId: "dm-job-s6-ping",
+        chatId: DM,
+        chatKind: "dm",
+        messageId: "lark:om_job_ping",
+        sender: OWNER,
+        senderIsOwner: true,
+        text: "is this job still running?",
+        receivedAt: new Date(w.h.clock.now).toISOString(),
+      }),
+      "queued",
+    );
+    await until(() => audits(w.h.db, "session.busy_ack").some((r) => r.actor === jobSid));
+    assert.equal(w.rawChat.textSent(DM).length, beforeText, "held job run posts no mid-run busy ack");
+    const jobAckAudit = audits(w.h.db, "session.busy_ack").find((r) => r.actor === jobSid);
+    assert.equal(jobAckAudit?.decision, "held", "held job run busy ack is audited as 'held', not 'sent'");
+    jobQ.emit(success());
+
+    // When chat.send fails on a live busy coding thread, audit truthfully records 'failed' (never 'sent').
+    const c = await w.startCoding({ briefId: "b-s6", scope: "fail audit test", threadId: "omt_s6_fail" });
+    await w.h.clock.advance(30_000);
+    w.rawChat.failNextText = true;
+    await w.deliver(DM, "ping while send fails", {
+      threadId: c.threadId,
+      parentId: c.hdrId,
+      rootId: c.hdrId,
+    });
+    await until(() => audits(w.h.db, "session.busy_ack").some((r) => r.actor === c.sid));
+    const failAudit = audits(w.h.db, "session.busy_ack").find((r) => r.actor === c.sid);
+    assert.equal(failAudit?.decision, "failed", "failed chat.send is audited as 'failed'");
+    c.q.emit(success());
   });
 });

@@ -867,23 +867,28 @@ export class TurnOut {
   }
 
   /**
-   * fushid's own line in the session's chat (an error, a time limit, a post's outcome): no limit, no checks.
+   * fushid's own line in the session's chat (an error, a time limit, a post's outcome): no limit, no checks
+   * unless `limited` is set (group busy acks respect the group's reply limit and gap).
    * A closed template (`fixedText`) keeps its mark for the outbox row, so it reads back clean; with a
    * mention it is no longer one (a person's name shows in it).
    */
   async line(
     text: string | FixedText,
-    o: { replyTo?: string; inThread?: true; mention?: string } = {},
-  ): Promise<void> {
+    o: { replyTo?: string; inThread?: true; mention?: string; limited?: true } = {},
+  ): Promise<"sent" | "held" | "limited" | "failed"> {
     // A job run posts nothing but its held replies, and those only when the run ends well.
     if (this.#holding()) {
       this.#o.log?.(
         `session ${this.info.sessionId}: line held back in a scheduled run: ${oneLine(typeof text === "string" ? text : text.text, 120)}`,
       );
-      return;
+      return "held";
     }
     const chat = this.#o.chat();
-    if (!chat) return;
+    if (!chat) return "failed";
+    if (o.limited) {
+      if (this.#messages >= this.limit) return "limited";
+      this.#messages++;
+    }
     const caps = chat.capabilities();
     const fixed = typeof text === "string" ? undefined : text.fixed;
     const mention = o.mention && caps?.mentions ? { mention: [o.mention] } : undefined;
@@ -898,6 +903,7 @@ export class TurnOut {
         sessionId: this.info.sessionId,
         episodeId: this.info.episodeId,
         origin: "fushid",
+        ...(o.limited ? { gapMs: this.#o.config().minGapMs } : {}),
         // In a thread of the owner's DM, its lines go in the thread too.
         ...(this.info.thread
           ? this.#target(false)
@@ -907,8 +913,13 @@ export class TurnOut {
         ...this.#origin(),
       },
     );
-    if (!r.ok) this.#o.log?.(`session ${this.info.sessionId}: line not sent: ${r.reason}`);
-    else this.#shown();
+    if (!r.ok) {
+      if (o.limited) this.#messages--;
+      this.#o.log?.(`session ${this.info.sessionId}: line not sent: ${r.reason}`);
+      return "failed";
+    }
+    this.#shown();
+    return "sent";
   }
 
   /**
