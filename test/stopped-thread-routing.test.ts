@@ -117,7 +117,6 @@ class RecordingChat implements ChatPort {
           origin: "fushid",
           ...(o.replyTo !== undefined ? { replyTo: o.replyTo } : {}),
           ...(o.inThread === true ? { inThread: true } : {}),
-          ...(o.ownerInstructed === true ? { ownerInstructed: true } : {}),
         }),
       unack: (chatId, messageId) => {
         this.unacked.push({ chatId, messageId });
@@ -877,7 +876,11 @@ describe("stopped, ended, and busy thread routing", () => {
     const noticeOwner = must(w.rawChat.sent.at(-1), "noticeOwner");
     assert.equal(noticeOwner.chatId, GROUP);
     assert.equal(noticeOwner.inThread, true);
-    assert.equal(noticeOwner.ownerInstructed, true);
+    assert.equal(
+      noticeOwner.ownerInstructed,
+      undefined,
+      "router never sets ownerInstructed outside reply path",
+    );
     assert.equal(noticeOwner.message.form, "text");
     assert.equal(noticeOwner.message.text, fixedText("stoppedGroupThread").text);
 

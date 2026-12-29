@@ -178,7 +178,7 @@ export interface RouterChat {
   send(
     chatId: string,
     message: OutboundMessage,
-    options: { replyTo?: string; inThread?: true; ownerInstructed?: boolean },
+    options: { replyTo?: string; inThread?: true },
   ): Promise<{ ok: true; messageId: string } | { ok: false; reason: string }>;
   /** Takes the 👀 ack off a message that was routed without a turn to end (closing an episode, only kept). */
   unack?(chatId: string, messageId: string): void;
@@ -851,7 +851,6 @@ export class ChatRouter implements Router {
         void this.#o.chat
           ?.send(c.chatId, fixedText("stoppedGroupThread"), {
             ...(c.messageId ? { replyTo: c.messageId, inThread: true } : {}),
-            ...(c.senderIsOwner ? { ownerInstructed: true } : {}),
           })
           .catch(() => undefined);
         if (c.messageId) this.#o.chat?.unack?.(c.chatId, c.messageId);

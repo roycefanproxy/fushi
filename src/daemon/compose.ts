@@ -2708,10 +2708,7 @@ function sessionsAndRouting(
             ...(opts.inThread ? { inThread: true } : {}),
           },
           message,
-          {
-            origin: "fushid",
-            ...(opts.ownerInstructed ? { ownerInstructed: true } : {}),
-          },
+          { origin: "fushid" },
         );
         return r.ok ? { ok: true, messageId: r.sent.messageId } : { ok: false, reason: r.reason };
       },
