@@ -139,6 +139,8 @@ import {
   validateChoice,
 } from "./model.ts";
 
+const STOPPED_GROUP_NOTICE_COOLDOWN_MS = 5 * 60_000;
+
 export type RouteMethod =
   | "main"
   | "thread"
@@ -169,7 +171,7 @@ export type RouteResult =
   | { kind: "ask"; askId: string }
   | {
       kind: "recorded";
-      reason: "stopped" | "alert_mention_mode" | "alert_storm" | "shared" | "topic_command";
+      reason: "stopped" | "alert_mention_mode" | "alert_storm" | "shared" | "topic_command" | "not_owner";
     }
   | { kind: "closed"; episodeId: string };
 
@@ -574,6 +576,8 @@ export class ChatRouter implements Router {
       return this.#recorded(c, "topic_command");
     }
     await this.#flushExpired(c.chatId);
+    // Defense in depth: a non-owner message in a DM is only recorded (no 👀 ack, no routing).
+    if (c.chatKind === "dm" && !c.senderIsOwner) return this.#recorded(c, "not_owner");
     this.#ack(c);
     // What it quotes, walked up the chain (same chat only), for the session and the model step; never past
     // the chat's last `/fushi new` (owner decision 2026-12-11), but for a reply to what that leaves as it was:
@@ -772,7 +776,7 @@ export class ChatRouter implements Router {
    */
   async #handoverToMain(c: Ctx, stoppedEp: EpisodeRow): Promise<RouteResult> {
     if (!c.ownerDm || !c.senderIsOwner || c.chatKind !== "dm" || c.alert) {
-      return this.#continue(c, stoppedEp, c.threadId ? "thread" : "reply");
+      return this.#recorded(c, "not_owner");
     }
     const db = this.#o.db;
     const open =
@@ -840,24 +844,71 @@ export class ChatRouter implements Router {
 
   /**
    * Routes a group thread message following the group's own profile rules (never handed to the owner's DM).
-   * If the group thread's session is stopped, keeps it stopped (never silently restarted) and sends a fixed
-   * fushid notice in the thread for non-alert messages.
+   * If the group thread's session is stopped, keeps it stopped (never silently restarted) and sends at most
+   * one fixed fushid notice per stop (persisted in the registry audit log across restarts) when the message
+   * directly addresses FUSHI (`@mention` or quote-reply of FUSHI). Replies outside the thread omit
+   * `inThread` so they never open a spurious new thread.
    */
   async #continueGroupThread(c: Ctx, ep: EpisodeRow, method: "thread" | "reply"): Promise<RouteResult> {
     const open = this.#o.sessions.sessionOf(ep.episodeId) ?? openSessionOfEpisode(this.#o.db, ep.episodeId);
     if (open?.status === "stopped") {
       const res = await this.#continue(c, ep, method, { audit: { threadSessionStopped: open.sessionId } });
-      if (!c.alert) {
-        void this.#o.chat
+      if (this.#stoppedGroupNoticeEligible(c) && this.#shouldNotifyStoppedGroup(open.sessionId, c.at)) {
+        const sent = await this.#o.chat
           ?.send(c.chatId, fixedText("stoppedGroupThread"), {
-            ...(c.messageId ? { replyTo: c.messageId, inThread: true } : {}),
+            ...(c.messageId
+              ? { replyTo: c.messageId, ...(method === "thread" ? { inThread: true } : {}) }
+              : {}),
           })
-          .catch(() => undefined);
+          .catch(() => ({ ok: false as const, reason: "send_error" }));
+        if (sent) {
+          this.#o.audit.write({
+            actor: open.sessionId,
+            kind: "routing.stopped_group_notice",
+            decision: sent.ok ? "sent" : "failed",
+            refs: { chatId: c.chatId, episodeId: ep.episodeId, method },
+          });
+        }
         if (c.messageId) this.#o.chat?.unack?.(c.chatId, c.messageId);
       }
       return res;
     }
     return this.#continue(c, ep, method);
+  }
+
+  /** Whether a message in a stopped group thread directly addresses FUSHI (eligible for the stopped notice). */
+  #stoppedGroupNoticeEligible(c: Ctx): boolean {
+    if (c.alert) return false;
+    if (c.turn.mentionsBot === true) return true;
+    if (c.turn.quoted?.sender === "fushi") return true;
+    return (c.turn.quoteChain ?? []).some((q) => !q.root && q.from === "fushi");
+  }
+
+  /**
+   * Registry-persisted once-per-stop cooldown for `stoppedGroupThread` notices: sends at most once per stop
+   * event on a session (surviving fushid restarts, and resetting if the session is resumed and stopped again).
+   */
+  #shouldNotifyStoppedGroup(sessionId: string, now: Date): boolean {
+    const db = this.#o.db;
+    const prev = db
+      .prepare(
+        `SELECT audit_id, at FROM audit
+         WHERE kind = 'routing.stopped_group_notice' AND actor = ? AND decision = 'sent'
+         ORDER BY audit_id DESC LIMIT 1`,
+      )
+      .get(sessionId) as { audit_id: number; at: string } | undefined;
+    if (!prev) return true;
+    const lastStop = db
+      .prepare(
+        `SELECT audit_id FROM audit
+         WHERE kind = 'session.stop' AND json_extract(refs, '$.sessionId') = ?
+         ORDER BY audit_id DESC LIMIT 1`,
+      )
+      .get(sessionId) as { audit_id: number } | undefined;
+    if (lastStop !== undefined) return prev.audit_id < lastStop.audit_id;
+    const stopStamp = getSession(db, sessionId)?.stoppedAt;
+    if (stopStamp !== undefined) return prev.at < stopStamp;
+    return now.getTime() - Date.parse(prev.at) >= STOPPED_GROUP_NOTICE_COOLDOWN_MS;
   }
 
   /**
@@ -1799,7 +1850,7 @@ export class ChatRouter implements Router {
 
   #recorded(
     c: Ctx,
-    reason: "stopped" | "alert_mention_mode" | "alert_storm" | "shared" | "topic_command",
+    reason: "stopped" | "alert_mention_mode" | "alert_storm" | "shared" | "topic_command" | "not_owner",
   ): RouteResult {
     this.#audit(c, "recorded", { reason });
     return { kind: "recorded", reason };

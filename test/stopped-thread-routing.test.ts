@@ -847,51 +847,68 @@ describe("stopped, ended, and busy thread routing", () => {
     w.h.hub.transaction((emit) => w.h.mgr.stop(grpSid, OWNER, emit));
     assert.equal(getSession(w.h.db, grpSid)?.status, "stopped");
 
-    // --- Stopped group thread: non-owner ---
-    const beforeStoppedAlice = w.rawChat.sent.length;
+    // --- Stopped group thread: bystander without @mention/quote gets NO notice (S3) ---
+    const beforeBystander = w.rawChat.textSent(GROUP).length;
+    const gBob = await w.deliver(GROUP, "anyone grabbing coffee?", {
+      senderId: BOB,
+      threadId: "omt_grp_1",
+      mentionsBot: false,
+    });
+    assert.equal(episodeOf(gBob.res), grpEp);
+    assert.equal(
+      w.rawChat.textSent(GROUP).length,
+      beforeBystander,
+      "bystander chatter in stopped group gets no notice",
+    );
+
+    // --- Stopped group thread: first eligible @mention gets one fixed notice in-thread ---
+    const beforeStoppedAlice = w.rawChat.textSent(GROUP).length;
     const gAlice = await w.deliver(GROUP, "check again please", {
       senderId: ALICE,
       threadId: "omt_grp_1",
       mentionsBot: true,
     });
     assert.equal(episodeOf(gAlice.res), grpEp, "stays in the group thread episode");
-    await until(() => w.rawChat.sent.length > beforeStoppedAlice);
-    const noticeAlice = must(w.rawChat.sent.at(-1), "noticeAlice");
+    await until(() => w.rawChat.textSent(GROUP).length > beforeStoppedAlice);
+    const noticeAlice = must(w.rawChat.textSent(GROUP).at(-1), "noticeAlice");
     assert.equal(noticeAlice.chatId, GROUP);
     assert.equal(noticeAlice.inThread, true);
     assert.equal(noticeAlice.replyTo, gAlice.id);
+    assert.equal(
+      noticeAlice.ownerInstructed,
+      undefined,
+      "router never sets ownerInstructed outside reply path",
+    );
     assert.equal(noticeAlice.message.form, "text");
     assert.equal(noticeAlice.message.text, fixedText("stoppedGroupThread").text);
     assert.equal(getSession(w.h.db, grpSid)?.status, "stopped", "group session stays stopped");
 
-    // --- Stopped group thread: owner inside the group (still NEVER routed to owner's DM!) ---
-    const beforeStoppedOwner = w.rawChat.sent.length;
+    // --- Stopped group thread: owner inside the group (NEVER routed to owner's DM, and suppressed by once-per-stop cooldown) ---
+    const beforeStoppedOwner = w.rawChat.textSent(GROUP).length;
     const gOwner = await w.deliver(GROUP, "what's the status here?", {
       senderId: OWNER,
       threadId: "omt_grp_1",
       mentionsBot: true,
     });
     assert.equal(episodeOf(gOwner.res), grpEp, "owner message in group stays in group");
-    await until(() => w.rawChat.sent.length > beforeStoppedOwner);
-    const noticeOwner = must(w.rawChat.sent.at(-1), "noticeOwner");
-    assert.equal(noticeOwner.chatId, GROUP);
-    assert.equal(noticeOwner.inThread, true);
     assert.equal(
-      noticeOwner.ownerInstructed,
-      undefined,
-      "router never sets ownerInstructed outside reply path",
+      w.rawChat.textSent(GROUP).length,
+      beforeStoppedOwner,
+      "once-per-stop cooldown suppresses repeat notice",
     );
-    assert.equal(noticeOwner.message.form, "text");
-    assert.equal(noticeOwner.message.text, fixedText("stoppedGroupThread").text);
 
     // --- Stopped group thread: alert gets no chat reply ---
-    const beforeAlert = w.rawChat.sent.length;
+    const beforeAlert = w.rawChat.textSent(GROUP).length;
     await w.deliver(GROUP, "ALERT: p99 high", {
       senderId: "lark:alertbot",
       threadId: "omt_grp_1",
       alert: true,
     });
-    assert.equal(w.rawChat.sent.length, beforeAlert, "alert in stopped group thread gets no reply");
+    assert.equal(
+      w.rawChat.textSent(GROUP).length,
+      beforeAlert,
+      "alert in stopped group thread gets no reply",
+    );
 
     // --- Ended group thread: starts a fresh group-profile session, never owner's DM ---
     w.h.mgr.closeEpisode(grpEp, OWNER);
@@ -910,11 +927,12 @@ describe("stopped, ended, and busy thread routing", () => {
     // Owner's main DM received ZERO messages from any of the group thread cases.
     assert.equal(mainQ.prompts.length, mainPromptsBaseline, "owner DM never received a group message");
 
-    // --- Defense in depth: a non-owner sender can NEVER trigger handover to the owner's DM ---
+    // --- Defense in depth (N6): a non-owner DM sender can NEVER trigger handover or queue on owner lanes ---
     const c = await w.startCoding({ briefId: "b-guard", scope: "guard test", threadId: "omt_guard" });
     await w.answer(c.q, c.sid, "Hi.", "sdk-guard");
     w.h.hub.transaction((emit) => w.h.mgr.stop(c.sid, OWNER, emit));
 
+    const beforeNonOwnerDm = w.rawChat.sent.length;
     const nonOwnerAttempt = await w.deliver(DM, "spoofed non-owner message", {
       chatKind: "dm",
       senderId: ALICE,
@@ -923,7 +941,17 @@ describe("stopped, ended, and busy thread routing", () => {
       parentId: c.hdrId,
       rootId: c.hdrId,
     });
-    assert.notEqual(episodeOf(nonOwnerAttempt.res), mainEp, "non-owner never handed to owner DM");
+    assert.deepEqual(
+      nonOwnerAttempt.res,
+      { kind: "recorded", reason: "not_owner" },
+      "non-owner DM attempt is only recorded (never handed over or queued)",
+    );
+    assert.equal(
+      queuedForSession(w.h.db, c.sid, ["session_stopped", "busy"]).length,
+      0,
+      "nothing queued on stopped coding session",
+    );
+    assert.equal(w.rawChat.sent.length, beforeNonOwnerDm, "no notice posted into owner DM");
     assert.equal(mainQ.prompts.length, mainPromptsBaseline, "owner DM stayed untouched");
   });
 
@@ -1202,5 +1230,109 @@ describe("stopped, ended, and busy thread routing", () => {
       "handed-over follow-up must not say it replaces main DM's task",
     );
     await w.answer(mainQ, mainSid, "Done with Q4 summary; coding thread stays stopped.", "sdk-s2-main");
+  });
+
+  it("S3: stopped-group notice persists once-per-stop across restart, resets on re-stop, and omits inThread on reply route", async () => {
+    const w = setupWorld();
+    const g0 = await w.deliver(GROUP, "check latency", {
+      senderId: ALICE,
+      threadId: "omt_s3_grp",
+      mentionsBot: true,
+    });
+    const grpEp = episodeOf(g0.res);
+    await until(() => w.h.sdk.queries.length === 1 && w.h.sdk.last.prompts.length === 1);
+    const grpQ = w.h.sdk.last;
+    const grpSid = must(openSessionOfEpisode(w.h.db, grpEp), "group session").sessionId;
+    grpQ.emit(init("sdk-s3-grp"));
+    await grpQ.tool("reply", { text: "Latency is normal." });
+    const fushiReplyId = must(w.rawChat.textSent(GROUP).at(-1), "fushi group reply").sentId;
+    await finish(w.h, grpQ, grpSid);
+
+    // Stop 1.
+    w.h.hub.transaction((emit) => w.h.mgr.stop(grpSid, OWNER, emit));
+    const before1 = w.rawChat.textSent(GROUP).length;
+    await w.deliver(GROUP, "still normal?", {
+      senderId: ALICE,
+      threadId: "omt_s3_grp",
+      mentionsBot: true,
+    });
+    assert.equal(w.rawChat.textSent(GROUP).length, before1 + 1, "first eligible @mention gets one notice");
+    assert.equal(w.rawChat.textSent(GROUP).at(-1)?.inThread, true, "thread route stays in-thread");
+
+    // Simulate fushid restart with a brand-new ChatRouter on the same DB: cooldown persists!
+    const restartedRouter = new ChatRouter({
+      db: w.h.db,
+      audit: new AuditLog(w.h.db, { now: () => new Date(w.h.clock.now) }),
+      sessions: w.h.mgr,
+      chat: w.rawChat.routerChat(),
+      acl: () => acl(),
+      config: () => PersonaConfig.parse({}).routing,
+      now: () => new Date(w.h.clock.now),
+      model: {
+        decide: async () => {
+          throw new Error("should not call model");
+        },
+      },
+    });
+    const beforeAfterRestart = w.rawChat.textSent(GROUP).length;
+    const iso = new Date(w.h.clock.now).toISOString();
+    await restartedRouter.handle({
+      event: {
+        type: "message",
+        tenantId: "t1",
+        chatId: GROUP,
+        chatKind: "group",
+        messageId: "lark:om_after_restart",
+        dedupId: "dedup-after-restart",
+        senderId: ALICE,
+        senderName: "Alice",
+        senderKind: "user",
+        contentType: "text",
+        text: "ping after restart",
+        mentionsBot: true,
+        mentions: [],
+        sentAt: iso,
+        receivedAt: iso,
+        attachments: [],
+        threadId: "omt_s3_grp",
+      },
+      decision: {
+        kind: "allow",
+        profile: "group",
+        outsideContent: true,
+        canCommand: false,
+        groupKind: "team",
+      },
+    });
+    assert.equal(
+      w.rawChat.textSent(GROUP).length,
+      beforeAfterRestart,
+      "once-per-stop notice persists across restart",
+    );
+
+    // Resume and stop a second time: a quote-reply OUTSIDE the thread (method === "reply") gets 1 notice
+    // again, WITHOUT inThread: true so it never opens a spurious new thread on the member's message.
+    w.h.hub.transaction((emit) => w.h.mgr.resumeStopped(grpSid, OWNER, emit));
+    await w.h.clock.advance(1_000);
+    w.h.hub.transaction((emit) => w.h.mgr.stop(grpSid, OWNER, emit));
+    const beforeReplyRoute = w.rawChat.textSent(GROUP).length;
+    const outsideReply = await w.deliver(GROUP, "quoting this from main group timeline", {
+      senderId: ALICE,
+      parentId: fushiReplyId,
+      mentionsBot: false,
+    });
+    assert.equal(episodeOf(outsideReply.res), grpEp);
+    assert.equal(
+      w.rawChat.textSent(GROUP).length,
+      beforeReplyRoute + 1,
+      "re-stop resets once-per-stop notice; quoting FUSHI is eligible",
+    );
+    const replyNotice = must(w.rawChat.textSent(GROUP).at(-1), "reply-route notice");
+    assert.equal(replyNotice.replyTo, outsideReply.id);
+    assert.equal(
+      replyNotice.inThread,
+      undefined,
+      "reply route outside thread omits inThread so no spurious new thread is opened",
+    );
   });
 });
