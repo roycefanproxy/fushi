@@ -715,7 +715,7 @@ describe("stopped, ended, and busy thread routing", () => {
     assert.equal(ack1.message.form, "text");
     assert.match(ack1.message.text, /This session is busy/);
     assert.match(ack1.message.text, /background task \(pnpm test, running for 10 min 5 s\)/);
-    assert.match(ack1.message.text, /main DM can answer meanwhile/);
+    assert.match(ack1.message.text, /send it in the main DM if you want an answer right away/);
 
     const busyAudit = audits(w.h.db, "session.busy_ack", "decision", "refs").at(-1);
     assert.equal(busyAudit?.decision, "sent");
@@ -742,21 +742,48 @@ describe("stopped, ended, and busy thread routing", () => {
     assert.equal(ack2.message.form, "text");
     assert.match(ack2.message.text, /10 min 45 s/);
 
-    // 4. Phase change to a long foreground tool call (background task finished, now running pnpm build):
-    // fires immediately even inside the 30 s cooldown because the phase changed.
+    // 4. Phase change to a foreground tool call (background task finished, now running pnpm build):
+    // N2: quick foreground tool calls (< 20 s) do NOT fire a busy ack; once >= 20 s, it fires because the
+    // wait-kind phase changed from "bg" to "tool".
     c.q.emit(
       taskNotification("task_1", "completed", { toolUseId: "tu_bg" }),
       assistant([{ type: "tool_use", id: "tu_fg", name: "Bash", input: { command: "pnpm build" } }]),
     );
     await settle();
-    await w.h.clock.advance(10_000);
+    await w.h.clock.advance(5_000);
+    const beforeShortFg = w.rawChat.textSent(DM).length;
+    await w.deliver(DM, "quick ping at 5s", { threadId: c.threadId, parentId: c.hdrId, rootId: c.hdrId });
+    await settle();
+    assert.equal(
+      w.rawChat.textSent(DM).length,
+      beforeShortFg,
+      "N2: <20s foreground tool call emits no busy ack",
+    );
+
+    await w.h.clock.advance(20_000);
     const beforeFg = w.rawChat.textSent(DM).length;
     await w.deliver(DM, "how's the build?", { threadId: c.threadId, parentId: c.hdrId, rootId: c.hdrId });
     await until(() => w.rawChat.textSent(DM).length > beforeFg);
     const ackFg = must(w.rawChat.textSent(DM).at(-1), "ackFg");
     assert.equal(ackFg.message.form, "text");
-    assert.match(ackFg.message.text, /running pnpm build \(10 s so far\)/);
-    assert.match(ackFg.message.text, /main DM can answer meanwhile/);
+    assert.match(ackFg.message.text, /running pnpm build \(25 s so far\)/);
+    assert.match(ackFg.message.text, /send it in the main DM if you want an answer right away/);
+
+    // N2: switching to another foreground tool within 30 s cooldown does NOT bypass cooldown (kind-keyed phase "tool").
+    c.q.emit(
+      toolResult("tu_fg", "ok"),
+      assistant([{ type: "tool_use", id: "tu_fg2", name: "Bash", input: { command: "pnpm lint" } }]),
+    );
+    await settle();
+    await w.h.clock.advance(20_000);
+    const beforeSecondTool = w.rawChat.textSent(DM).length;
+    await w.deliver(DM, "now checking lint?", { threadId: c.threadId, parentId: c.hdrId, rootId: c.hdrId });
+    await settle();
+    assert.equal(
+      w.rawChat.textSent(DM).length,
+      beforeSecondTool,
+      "N2: tool->tool switch inside 30s cooldown does not spam a second ack",
+    );
 
     c.q.emit(success());
 
@@ -1405,5 +1432,98 @@ describe("stopped, ended, and busy thread routing", () => {
     const failAudit = audits(w.h.db, "session.busy_ack").find((r) => r.actor === c.sid);
     assert.equal(failAudit?.decision, "failed", "failed chat.send is audited as 'failed'");
     c.q.emit(success());
+  });
+
+  it("S4: group busy ack respects reply limit, minGapMs, once-per-sender, phase-independent cooldown, and wording", async () => {
+    const CAROL = "lark:carol";
+    const DAVE = "lark:dave";
+    const w = setupWorld();
+    const g0 = await w.deliver(GROUP, "check deploy status", {
+      senderId: ALICE,
+      threadId: "omt_s4_grp",
+      mentionsBot: true,
+    });
+    const grpEp = episodeOf(g0.res);
+    await until(() => w.h.sdk.queries.length === 1 && w.h.sdk.last.prompts.length === 1);
+    const grpQ = w.h.sdk.last;
+    const grpSid = must(openSessionOfEpisode(w.h.db, grpEp), "group session").sessionId;
+    grpQ.emit(init("sdk-s4-grp"));
+
+    // Session posts 1 reply first (1 of 2 allowed by REPLY_LIMIT.group), then starts a background task.
+    await grpQ.tool("reply", { text: "Checking deploy logs now." });
+    grpQ.emit(
+      assistant([{ type: "tool_use", id: "s4_bg_tu", name: "Bash", input: { command: "long-job" } }]),
+      taskStarted("s4_bg", { background: true, type: "local_bash", toolUseId: "s4_bg_tu" }),
+      toolResult("s4_bg_tu", "running"),
+    );
+    await settle();
+    await w.h.clock.advance(30_000);
+
+    // 1. Alice (asker) gets 1 busy ack (2 of 2 allowed by REPLY_LIMIT.group) with gapMs forwarded and NO
+    //    "will be answered" promise.
+    const before1 = w.rawChat.textSent(GROUP).length;
+    await w.deliver(GROUP, "still running?", { senderId: ALICE, threadId: "omt_s4_grp" });
+    await until(() => w.rawChat.textSent(GROUP).length === before1 + 1);
+    const ackAlice = must(w.rawChat.textSent(GROUP).at(-1), "alice group ack");
+    assert.equal(ackAlice.message.form, "text");
+    assert.match(ackAlice.message.text, /Your message is queued\.$/);
+    assert.ok(!ackAlice.message.text.includes("will be answered"), "group ack must not promise an answer");
+    assert.ok(ackAlice.gapMs !== undefined && ackAlice.gapMs > 0, "group busy ack forwards minGapMs");
+
+    // 2. Phase flip (bg -> long foreground tool) + second eligible sender Carol inside 3-min cooldown:
+    //    MUST NOT bypass the turn-wide group cooldown!
+    grpQ.emit(
+      taskNotification("s4_bg", "completed", { toolUseId: "s4_bg_tu" }),
+      assistant([{ type: "tool_use", id: "s4_fg_tu", name: "Bash", input: { command: "step-2" } }]),
+    );
+    await settle();
+    await w.h.clock.advance(25_000);
+    const beforeCarolEarly = w.rawChat.textSent(GROUP).length;
+    await w.deliver(GROUP, "checking in too", {
+      senderId: CAROL,
+      threadId: "omt_s4_grp",
+      mentionsBot: true,
+    });
+    await settle();
+    assert.equal(
+      w.rawChat.textSent(GROUP).length,
+      beforeCarolEarly,
+      "phase change cannot bypass 3-minute turn-wide group busy-ack cooldown",
+    );
+
+    // 3. After 3-min cooldown (still inside the 5-min group turn), same sender Alice STILL gets no 2nd ack
+    //    in the same turn (once per sender).
+    await w.h.clock.advance(3 * 60_000);
+    const beforeAliceAgain = w.rawChat.textSent(GROUP).length;
+    const beforeAliceAudits = audits(w.h.db, "session.busy_ack").length;
+    await w.deliver(GROUP, "any news yet?", { senderId: ALICE, threadId: "omt_s4_grp", mentionsBot: true });
+    await settle();
+    assert.equal(
+      w.rawChat.textSent(GROUP).length,
+      beforeAliceAgain,
+      "same sender gets at most one group busy ack per turn",
+    );
+    assert.equal(
+      audits(w.h.db, "session.busy_ack").length,
+      beforeAliceAudits,
+      "per-sender cap suppresses before hitting chat or limit",
+    );
+
+    // 4. After 3-min cooldown, a new eligible sender Dave passes cooldown & per-sender checks, then hits
+    //    REPLY_LIMIT.group (2) and is refused (0 extra chat post, audited as 'limited').
+    const beforeDave = w.rawChat.textSent(GROUP).length;
+    const beforeAudits = audits(w.h.db, "session.busy_ack").length;
+    await w.deliver(GROUP, "me too", { senderId: DAVE, threadId: "omt_s4_grp", mentionsBot: true });
+    await until(() => audits(w.h.db, "session.busy_ack").length > beforeAudits);
+    assert.equal(
+      w.rawChat.textSent(GROUP).length,
+      beforeDave,
+      "group reply limit blocks 3rd message in turn",
+    );
+    const limitedAudit = audits(w.h.db, "session.busy_ack").at(-1);
+    assert.equal(limitedAudit?.actor, grpSid);
+    assert.equal(limitedAudit?.decision, "limited", "limit-blocked group busy ack audited as 'limited'");
+
+    grpQ.emit(success());
   });
 });

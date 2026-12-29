@@ -104,8 +104,12 @@ export const SEEN_MAX = 2_000;
 export const FOLLOWUP_TIME_LEFT_MS = { group: 60_000, other: 120_000 };
 /** A follow-up released in a tool hook: the hook answers once the runtime took it, or after this long. */
 export const FOLLOWUP_PULL_WAIT_MS = 1_000;
-/** Minimum interval between identical-phase busy acknowledgements on one turn. */
+/** Minimum interval between identical-phase busy acknowledgements on one owner DM turn. */
 export const BUSY_ACK_COOLDOWN_MS = 30_000;
+/** Minimum turn-wide interval between busy acknowledgements in a group thread, regardless of phase. */
+export const GROUP_BUSY_ACK_COOLDOWN_MS = 3 * 60_000;
+/** Minimum wait before a foreground tool/work busy acknowledgement fires (background tasks fire at once). */
+export const BUSY_ACK_MIN_ELAPSED_MS = 20_000;
 /** Messages a turn may post: the owner's DM (`conversational`) and groups (`compact`), kept by T9's reply path. */
 export const REPLY_LIMIT = { dm: MESSAGES_PER_TURN.conversational, group: MESSAGES_PER_TURN.compact };
 
@@ -641,8 +645,12 @@ export interface Turn {
   results?: Set<string>;
   /** The turn's latest step, as a card names it (the upgrade's card lists it). */
   lastStep?: string;
-  /** The last deterministic busy acknowledgement posted in this turn's thread (cooldown + phase). */
+  /** The last deterministic busy acknowledgement posted in this owner DM turn's thread (cooldown + kind). */
   lastBusyAck?: { at: number; phase: string };
+  /** Turn-wide timestamp of the last group busy acknowledgement (phase-independent cooldown). */
+  lastGroupBusyAckAt?: number;
+  /** Group senders already acknowledged once during this turn (at most one busy ack per sender per turn). */
+  groupBusyAckedSenders?: Set<string>;
   interrupted?: string;
   /**
    * Interrupted by its time limit or the disk guard: the held reply still goes out, then this line of

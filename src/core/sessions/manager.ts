@@ -153,9 +153,11 @@ import { builtinsFor } from "./manager-tools.ts";
 import type { RunningTurn } from "./manager-types.ts";
 import {
   BUSY_ACK_COOLDOWN_MS,
+  BUSY_ACK_MIN_ELAPSED_MS,
   type DeliverResult,
   FOLLOWUP_PULL_WAIT_MS,
   FOLLOWUP_TIME_LEFT_MS,
+  GROUP_BUSY_ACK_COOLDOWN_MS,
   HELD_QUIET_MS,
   INTERRUPT_GRACE_MS,
   type InterruptKind,
@@ -471,24 +473,38 @@ export class SessionManager implements SessionsForRouter {
 
     const nowMs = this.#now().getTime();
     const status = describeBusyStatus(live, t, nowMs, group);
-    if (
-      t.lastBusyAck !== undefined &&
-      t.lastBusyAck.phase === status.phase &&
-      nowMs - t.lastBusyAck.at < BUSY_ACK_COOLDOWN_MS
-    ) {
-      return;
-    }
+    // Avoid chatter on quick foreground turns/tool calls: fire immediately when a background task is
+    // running, or once the active foreground tool/turn has run for at least BUSY_ACK_MIN_ELAPSED_MS.
+    if (!status.background && status.elapsedMs < BUSY_ACK_MIN_ELAPSED_MS) return;
+
     const prevDmAck = t.lastBusyAck;
-    t.lastBusyAck = { at: nowMs, phase: status.phase };
+    const prevGroupAt = t.lastGroupBusyAckAt;
+    if (group) {
+      if (t.groupBusyAckedSenders?.has(m.sender)) return;
+      if (prevGroupAt !== undefined && nowMs - prevGroupAt < GROUP_BUSY_ACK_COOLDOWN_MS) return;
+      if (!t.groupBusyAckedSenders) t.groupBusyAckedSenders = new Set();
+      t.groupBusyAckedSenders.add(m.sender);
+      t.lastGroupBusyAckAt = nowMs;
+    } else {
+      if (
+        prevDmAck !== undefined &&
+        prevDmAck.phase === status.phase &&
+        nowMs - prevDmAck.at < BUSY_ACK_COOLDOWN_MS
+      ) {
+        return;
+      }
+      t.lastBusyAck = { at: nowMs, phase: status.phase };
+    }
 
     const line = group
-      ? `Still busy — ${status.what}. Your message is queued and will be answered when it finishes.`
-      : `This session is busy — ${status.what}. Your message is queued for ${joined ? "its next step" : "when this finishes"}; the main DM can answer meanwhile.`;
+      ? `Still busy — ${status.what}. Your message is queued.`
+      : `This session is busy — ${status.what}. Your message is queued for ${joined ? "its next step" : "when this finishes"}; send it in the main DM if you want an answer right away.`;
 
     const sendOpts = group
       ? {
           ...(m.messageId ? { replyTo: m.messageId, inThread: true as const } : {}),
           ...(m.sender ? { mention: m.sender } : {}),
+          limited: true as const,
         }
       : m.messageId
         ? { replyTo: m.messageId, inThread: true as const }
@@ -496,8 +512,14 @@ export class SessionManager implements SessionsForRouter {
 
     void t.out.line(line, sendOpts).then((decision) => {
       if (decision !== "sent") {
-        if (prevDmAck === undefined) delete t.lastBusyAck;
-        else t.lastBusyAck = prevDmAck;
+        if (group) {
+          if (prevGroupAt === undefined) delete t.lastGroupBusyAckAt;
+          else t.lastGroupBusyAckAt = prevGroupAt;
+          t.groupBusyAckedSenders?.delete(m.sender);
+        } else {
+          if (prevDmAck === undefined) delete t.lastBusyAck;
+          else t.lastBusyAck = prevDmAck;
+        }
       }
       this.#o.audit.write({
         actor: row.sessionId,
@@ -3746,20 +3768,23 @@ function cleanTaskDetail(live: Live, t: Turn, task: LiveTask): string | undefine
   return t.out.checkNow(cut).ok ? cut : undefined;
 }
 
-/** Deterministic summary of what a busy turn is currently waiting on, plus a phase key for cooldown. */
+/** Deterministic summary of what a busy turn is currently waiting on, plus a wait-kind phase key for cooldown. */
 function describeBusyStatus(
   live: Live,
   t: Turn,
   nowMs: number,
   group: boolean,
-): { phase: string; what: string } {
+): { phase: "bg" | "tool" | "work"; what: string; elapsedMs: number; background: boolean } {
   const bg = [...live.tasks.values()].filter((x) => x.background);
   if (bg.length > 0 || t.held !== undefined) {
     const started = bg.length > 0 ? Math.min(...bg.map((x) => x.startedAt)) : (t.heldAt ?? t.since);
-    const elapsed = formatDuration(Math.max(0, nowMs - started));
+    const elapsedMs = Math.max(0, nowMs - started);
+    const elapsed = formatDuration(elapsedMs);
     if (bg.length > 1) {
       return {
-        phase: `bg:${bg.length}`,
+        phase: "bg",
+        elapsedMs,
+        background: true,
         what: group
           ? `waiting on ${bg.length} background tasks (running for ${elapsed})`
           : `waiting on ${bg.length} background tasks (longest running for ${elapsed})`,
@@ -3768,7 +3793,9 @@ function describeBusyStatus(
     const only = bg.length === 1 ? bg[0] : undefined;
     const detail = !group && only ? cleanTaskDetail(live, t, only) : undefined;
     return {
-      phase: detail ? `bg:1:${detail}` : "bg:1",
+      phase: "bg",
+      elapsedMs,
+      background: true,
       what: detail
         ? `waiting on a background task (${detail}, running for ${elapsed})`
         : `waiting on a background task (running for ${elapsed})`,
@@ -3782,23 +3809,39 @@ function describeBusyStatus(
     activeTool = use;
   }
   if (activeTool) {
-    const elapsed = formatDuration(Math.max(0, nowMs - (activeTool.startedAt ?? t.since)));
+    const elapsedMs = Math.max(0, nowMs - (activeTool.startedAt ?? t.since));
+    const elapsed = formatDuration(elapsedMs);
     if (group) {
-      return { phase: "tool", what: `working on the current step (${elapsed} so far)` };
+      return {
+        phase: "tool",
+        elapsedMs,
+        background: false,
+        what: `working on the current step (${elapsed} so far)`,
+      };
     }
     const label = describeToolCall(activeTool.name, activeTool.input)?.label;
     return {
-      phase: `tool:${label ?? activeTool.name}`,
+      phase: "tool",
+      elapsedMs,
+      background: false,
       what: label ? `running ${label} (${elapsed} so far)` : `running a tool call (${elapsed} so far)`,
     };
   }
 
-  const elapsed = formatDuration(Math.max(0, nowMs - t.since));
+  const elapsedMs = Math.max(0, nowMs - t.since);
+  const elapsed = formatDuration(elapsedMs);
   if (group) {
-    return { phase: "work", what: `working on the previous request (${elapsed} so far)` };
+    return {
+      phase: "work",
+      elapsedMs,
+      background: false,
+      what: `working on the previous request (${elapsed} so far)`,
+    };
   }
   return {
-    phase: `work:${t.lastStep ?? ""}`,
+    phase: "work",
+    elapsedMs,
+    background: false,
     what: t.lastStep
       ? `still working (${t.lastStep}, ${elapsed} into this turn)`
       : `still working (${elapsed} into this turn)`,
