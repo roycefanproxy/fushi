@@ -59,6 +59,7 @@ import { audits } from "./support/registry.ts";
 import { ALICE, CAPS, DM, finish, GROUP, harness, OWNER } from "./support/sessions-world.ts";
 
 const BOB = "lark:bob";
+const POST_ONLY_GROUP = "lark:oc_announce";
 const T0 = Date.parse("2026-12-30T02:00:00Z");
 
 interface SentRecord {
@@ -166,6 +167,12 @@ function acl(): Acl {
         kind: "team",
         mode: "mention",
         answer: "everyone",
+        allowExternalMembers: false,
+      },
+      {
+        id: POST_ONLY_GROUP,
+        kind: "team",
+        mode: "post_only",
         allowExternalMembers: false,
       },
     ],
@@ -1932,5 +1939,94 @@ describe("stopped, ended, and busy thread routing", () => {
     assert.match(endedPrompt, /did it merge\?/);
     assert.match(endedPrompt, /ended coding session/);
     w.h.sdk.last.emit(success());
+  });
+
+  it("NN4/NN5: post_only skips stopped-group notice (auditing post-only) and every stopped-group message clears eyes reaction", async () => {
+    const w = setupWorld();
+
+    // 1. NN4: stopped thread in a `post_only` group — owner's @mention skips chat.send, audits
+    //    decision='skipped' with reason='post-only', and clears the eyes ack reaction.
+    const p0 = await w.deliver(POST_ONLY_GROUP, "post summary", {
+      senderId: OWNER,
+      threadId: "omt_nn4_post_only",
+      mentionsBot: true,
+    });
+    const poEp = episodeOf(p0.res);
+    await until(() => w.h.sdk.queries.length === 1 && w.h.sdk.last.prompts.length === 1);
+    const poQ = w.h.sdk.last;
+    const poSid = must(openSessionOfEpisode(w.h.db, poEp), "post_only session").sessionId;
+    await w.answer(poQ, poSid, "Posted.", "sdk-nn4-po");
+    w.h.hub.transaction((emit) => w.h.mgr.stop(poSid, OWNER, emit));
+
+    const beforePoText = w.rawChat.textSent(POST_ONLY_GROUP).length;
+    const poPing = await w.deliver(POST_ONLY_GROUP, "follow up?", {
+      senderId: OWNER,
+      threadId: "omt_nn4_post_only",
+      mentionsBot: true,
+    });
+    assert.equal(
+      w.rawChat.textSent(POST_ONLY_GROUP).length,
+      beforePoText,
+      "post_only group must not attempt sending the stopped-group notice",
+    );
+    const poAudit = must(
+      audits(w.h.db, "routing.stopped_group_notice", "actor", "decision", "refs").find(
+        (r) => r.actor === poSid,
+      ),
+      "post_only skip audit",
+    );
+    assert.equal(poAudit.decision, "skipped");
+    assert.equal((JSON.parse(poAudit.refs) as Record<string, unknown>).reason, "post-only");
+    assert.ok(
+      w.rawChat.unacked.some((u) => u.chatId === POST_ONLY_GROUP && u.messageId === poPing.id),
+      "eyes reaction cleared on stopped post_only group thread message",
+    );
+
+    // 2. NN5: normal group stopped thread — bystander (no notice), eligible first message (gets notice),
+    //    and repeat eligible message (suppressed by once-per-stop cooldown) ALL clear their eyes reaction.
+    const g0 = await w.deliver(GROUP, "check db", {
+      senderId: ALICE,
+      threadId: "omt_nn5_unack",
+      mentionsBot: true,
+    });
+    const grpEp = episodeOf(g0.res);
+    await until(() => w.h.sdk.queries.length === 2 && w.h.sdk.last.prompts.length === 1);
+    const grpQ = w.h.sdk.last;
+    const grpSid = must(openSessionOfEpisode(w.h.db, grpEp), "group session").sessionId;
+    await w.answer(grpQ, grpSid, "DB checked.", "sdk-nn5-grp");
+    w.h.hub.transaction((emit) => w.h.mgr.stop(grpSid, OWNER, emit));
+
+    const beforeGrpText = w.rawChat.textSent(GROUP).length;
+    const bystander = await w.deliver(GROUP, "just talking to bob", {
+      senderId: BOB,
+      threadId: "omt_nn5_unack",
+    });
+    assert.equal(w.rawChat.textSent(GROUP).length, beforeGrpText, "bystander gets no notice");
+    assert.ok(
+      w.rawChat.unacked.some((u) => u.chatId === GROUP && u.messageId === bystander.id),
+      "bystander message with no notice still clears its eyes reaction (NN5)",
+    );
+
+    const firstMention = await w.deliver(GROUP, "hello bot?", {
+      senderId: ALICE,
+      threadId: "omt_nn5_unack",
+      mentionsBot: true,
+    });
+    assert.equal(w.rawChat.textSent(GROUP).length, beforeGrpText + 1, "first @mention gets the notice");
+    assert.ok(
+      w.rawChat.unacked.some((u) => u.chatId === GROUP && u.messageId === firstMention.id),
+      "noticed message clears its eyes reaction",
+    );
+
+    const repeatMention = await w.deliver(GROUP, "still stopped?", {
+      senderId: BOB,
+      threadId: "omt_nn5_unack",
+      mentionsBot: true,
+    });
+    assert.equal(w.rawChat.textSent(GROUP).length, beforeGrpText + 1, "repeat @mention gets no 2nd notice");
+    assert.ok(
+      w.rawChat.unacked.some((u) => u.chatId === GROUP && u.messageId === repeatMention.id),
+      "cooldown-suppressed message with no notice still clears its eyes reaction (NN5)",
+    );
   });
 });

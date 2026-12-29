@@ -862,33 +862,43 @@ export class ChatRouter implements Router {
 
   /**
    * Routes a group thread message following the group's own profile rules (never handed to the owner's DM).
-   * If the group thread's session is stopped, keeps it stopped (never silently restarted) and sends at most
-   * one fixed fushid notice per stop (persisted in the registry audit log across restarts) when the message
-   * directly addresses FUSHI (`@mention` or quote-reply of FUSHI). Replies outside the thread omit
-   * `inThread` so they never open a spurious new thread.
+   * If the group thread's session is stopped, keeps it stopped (never silently restarted), clears the seen
+   * ack reaction on every message routed there, and sends at most one fixed fushid notice per stop
+   * (persisted in the registry audit log across restarts) when a non-alert message directly addresses FUSHI
+   * (`@mention` or quote-reply of FUSHI) — skipping the notice (and auditing why) in `post_only` groups.
+   * Replies outside the thread omit `inThread` so they never open a spurious new thread.
    */
   async #continueGroupThread(c: Ctx, ep: EpisodeRow, method: "thread" | "reply"): Promise<RouteResult> {
     const open = this.#o.sessions.sessionOf(ep.episodeId) ?? openSessionOfEpisode(this.#o.db, ep.episodeId);
     if (open?.status === "stopped") {
       const res = await this.#continue(c, ep, method, { audit: { threadSessionStopped: open.sessionId } });
-      if (this.#stoppedGroupNoticeEligible(c) && this.#shouldNotifyStoppedGroup(open.sessionId, c.at)) {
-        const sent = await this.#o.chat
-          ?.send(c.chatId, fixedText("stoppedGroupThread"), {
-            ...(c.messageId
-              ? { replyTo: c.messageId, ...(method === "thread" ? { inThread: true } : {}) }
-              : {}),
-          })
-          .catch(() => ({ ok: false as const, reason: "send_error" }));
-        if (sent) {
+      if (this.#stoppedGroupNoticeEligible(c)) {
+        if (this.#o.acl().chats.find((x) => x.id === c.chatId)?.mode === "post_only") {
           this.#o.audit.write({
             actor: open.sessionId,
             kind: "routing.stopped_group_notice",
-            decision: sent.ok ? "sent" : "failed",
-            refs: { chatId: c.chatId, episodeId: ep.episodeId, method },
+            decision: "skipped",
+            refs: { chatId: c.chatId, episodeId: ep.episodeId, method, reason: "post-only" },
           });
+        } else if (this.#shouldNotifyStoppedGroup(open.sessionId, c.at)) {
+          const sent = await this.#o.chat
+            ?.send(c.chatId, fixedText("stoppedGroupThread"), {
+              ...(c.messageId
+                ? { replyTo: c.messageId, ...(method === "thread" ? { inThread: true } : {}) }
+                : {}),
+            })
+            .catch(() => ({ ok: false as const, reason: "send_error" }));
+          if (sent) {
+            this.#o.audit.write({
+              actor: open.sessionId,
+              kind: "routing.stopped_group_notice",
+              decision: sent.ok ? "sent" : "failed",
+              refs: { chatId: c.chatId, episodeId: ep.episodeId, method },
+            });
+          }
         }
-        if (c.messageId) this.#o.chat?.unack?.(c.chatId, c.messageId);
       }
+      if (c.messageId) this.#o.chat?.unack?.(c.chatId, c.messageId);
       return res;
     }
     return this.#continue(c, ep, method);
