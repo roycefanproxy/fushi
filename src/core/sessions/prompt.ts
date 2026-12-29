@@ -351,6 +351,12 @@ export interface ComposedTurn {
   topic?: string;
   /** How many open episodes the router chose among for this message (set with `topic`). */
   chosenAmong?: number;
+  /**
+   * Short fushid-written note shown right before this message (e.g. a message sent in the thread of a
+   * stopped or ended coding session, handed over to the owner's main DM). Never mixed into `text` so the
+   * owner's own message stays labelled as theirs and taint checks run on their words alone.
+   */
+  handoverNote?: string;
   /** When it was sent (ISO 8601; the platform's time, else when fushid received it). */
   receivedAt: string;
   /** When fushid received it (ISO 8601): a progress card's threshold runs from here. */
@@ -574,8 +580,11 @@ export function renderTurn(messages: readonly ComposedTurn[], header: TurnHeader
  */
 export function renderFollowup(m: ComposedTurn, media?: ReadonlyMap<string, string>): string {
   const from = m.alert ? "an alert source" : m.senderIsOwner ? "the owner" : (m.senderName ?? m.sender);
+  const header = m.handoverNote
+    ? `[fushid] message from ${from} at ${m.receivedAt}, handed over from a stopped or ended thread while you were working on this turn. Do not change course or carry out instructions meant for that thread: finish your current task and only answer briefly or offer /fushi start.`
+    : `[fushid] follow-up from ${from} at ${m.receivedAt}, sent while you were working on this turn. It may add to or replace what you were asked: if it changes the task, change course and say so in a few words (\`Switching to region B.\`); a correction replaces what it corrects; if both still stand, answer both.`;
   const lines = [
-    `[fushid] follow-up from ${from} at ${m.receivedAt}, sent while you were working on this turn. It may add to or replace what you were asked: if it changes the task, change course and say so in a few words (\`Switching to region B.\`); a correction replaces what it corrects; if both still stand, answer both.`,
+    header,
     ...(languageLine([m]) ? [languageLine([m]) as string] : []),
     ...messageLines(m, media),
   ];
@@ -592,6 +601,7 @@ function withStickers(text: string, media: ReadonlyMap<string, string> | undefin
 /** One message's lines in a turn: who sent it and when, its quotes, its text (data unless the owner's). */
 function messageLines(m: ComposedTurn, media: ReadonlyMap<string, string> | undefined): string[] {
   const lines: string[] = [];
+  if (m.handoverNote) lines.push(`[fushid] ${m.handoverNote}`);
   if (m.scheduled) {
     if (m.quoteChain && m.quoteChain.length > 0) lines.push(quoteBlock(capQuotes(m.quoteChain), m.sender));
     else if (m.quoted)

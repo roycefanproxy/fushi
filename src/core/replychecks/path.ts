@@ -867,41 +867,62 @@ export class TurnOut {
   }
 
   /**
-   * fushid's own line in the session's chat (an error, a time limit, a post's outcome): no limit, no checks.
+   * fushid's own line in the session's chat (an error, a time limit, a post's outcome, a busy ack): never
+   * consumes the session's reply-limit slots (`#messages`), and applies `minGapMs` when `gap` is set.
    * A closed template (`fixedText`) keeps its mark for the outbox row, so it reads back clean; with a
    * mention it is no longer one (a person's name shows in it).
    */
-  async line(text: string | FixedText, o: { replyTo?: string; mention?: string } = {}): Promise<void> {
+  async line(
+    text: string | FixedText,
+    o: { replyTo?: string; inThread?: true; mention?: string; gap?: true; asNonOwner?: true } = {},
+  ): Promise<"sent" | "held" | "failed"> {
     // A job run posts nothing but its held replies, and those only when the run ends well.
     if (this.#holding()) {
       this.#o.log?.(
         `session ${this.info.sessionId}: line held back in a scheduled run: ${oneLine(typeof text === "string" ? text : text.text, 120)}`,
       );
-      return;
+      return "held";
     }
     const chat = this.#o.chat();
-    if (!chat) return;
+    if (!chat) return "failed";
     const caps = chat.capabilities();
     const fixed = typeof text === "string" ? undefined : text.fixed;
     const mention = o.mention && caps?.mentions ? { mention: [o.mention] } : undefined;
-    const r = await chat.send(
-      this.info.chatId,
-      {
-        form: "text",
-        text: typeof text === "string" ? text : text.text,
-        ...(mention ?? (fixed !== undefined ? { fixed } : {})),
-      },
-      {
-        sessionId: this.info.sessionId,
-        episodeId: this.info.episodeId,
-        origin: "fushid",
-        // In a thread of the owner's DM, its lines go in the thread too.
-        ...(this.info.thread ? this.#target(false) : o.replyTo ? { replyTo: o.replyTo } : {}),
-        ...this.#origin(),
-      },
-    );
-    if (!r.ok) this.#o.log?.(`session ${this.info.sessionId}: line not sent: ${r.reason}`);
-    else this.#shown();
+    let r: Awaited<ReturnType<ChatPort["send"]>>;
+    try {
+      r = await chat.send(
+        this.info.chatId,
+        {
+          form: "text",
+          text: typeof text === "string" ? text : text.text,
+          ...(mention ?? (fixed !== undefined ? { fixed } : {})),
+        },
+        {
+          sessionId: this.info.sessionId,
+          episodeId: this.info.episodeId,
+          origin: "fushid",
+          ...(o.gap ? { gapMs: this.#o.config().minGapMs } : {}),
+          // In a thread of the owner's DM, its lines go in the thread too.
+          ...(this.info.thread
+            ? this.#target(false)
+            : o.replyTo
+              ? { replyTo: o.replyTo, ...(o.inThread ? { inThread: true as const } : {}) }
+              : {}),
+          ...(o.asNonOwner ? {} : this.#origin()),
+        },
+      );
+    } catch (err) {
+      this.#o.log?.(
+        `session ${this.info.sessionId}: line send threw: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return "failed";
+    }
+    if (!r.ok) {
+      this.#o.log?.(`session ${this.info.sessionId}: line not sent: ${r.reason}`);
+      return "failed";
+    }
+    this.#shown();
+    return "sent";
   }
 
   /**

@@ -21,6 +21,7 @@ import {
   type SessionSummary,
   type TranscriptEntry,
 } from "../../../protocol/v1.ts";
+import { formatDuration } from "../adapter/stream.ts";
 import { clearMarkNotice, MARK_NOTICE_KIND, markNoticeTold } from "../audit/once.ts";
 import { compareLoaded, type SkillSet } from "../packs/skillsets.ts";
 import { killProcessGroup } from "../process/spawn.ts";
@@ -49,6 +50,7 @@ import {
   type AckScope,
   appendTranscript,
   chatFloor,
+  cleanBriefTitle,
   dropForSession,
   dropWaitingOutbox,
   enqueueInbound,
@@ -80,6 +82,7 @@ import {
   type SessionProfile,
   type SessionRow,
   sessionHasLinks,
+  sessionMarkNow,
   sessionsWithGroups,
   sessionsWithQueued,
   sessionVersion,
@@ -130,6 +133,7 @@ import {
   arrivedAt,
   backgroundCount,
   closedError,
+  groupEligible,
   sessionPlace,
   summaryOf,
   toEntry,
@@ -150,14 +154,20 @@ import { type Clock, cardWait, onStreamEvent, progressFor, turnLine } from "./ma
 import { builtinsFor } from "./manager-tools.ts";
 import type { RunningTurn } from "./manager-types.ts";
 import {
+  BUSY_ACK_COOLDOWN_MS,
+  BUSY_ACK_MIN_ELAPSED_MS,
   type DeliverResult,
   FOLLOWUP_PULL_WAIT_MS,
   FOLLOWUP_TIME_LEFT_MS,
+  GROUP_BUSY_ACK_COOLDOWN_MS,
+  GROUP_BUSY_ACK_MAX_PER_TURN,
+  GROUP_BUSY_ACK_PER_PERIOD,
   HELD_QUIET_MS,
   INTERRUPT_GRACE_MS,
   type InterruptKind,
   type JobRunSpec,
   type Live,
+  type LiveTask,
   OTHER_THREADS_MAX,
   OTHER_THREADS_WINDOW_MS,
   RESTARTED_NOTE,
@@ -394,7 +404,8 @@ export class SessionManager implements SessionsForRouter {
       // Kept as a busy row first (Q2); the Gate may let it join the running turn at its next tool call.
       const queueId = enqueueInbound(db, queuedRow(this.#o, turn, "busy", episodeId, row.sessionId));
       const joined = followUp(this.#o, live, row, live.turn, turn, queueId);
-      this.#heldForCard(live.turn, row.profile, turn);
+      const heldCard = this.#heldForCard(live.turn, row.profile, turn);
+      if (!heldCard) this.#busyAck(live, row, live.turn, turn, joined);
       return joined ? "followup" : "queued";
     }
     // A scheduled follow-up resumes its session: the upgrade's start hold never holds it (§2.6).
@@ -425,13 +436,144 @@ export class SessionManager implements SessionsForRouter {
   /**
    * The owner's message waits behind a card (owner decision 2026-12-13): fushid says so once per held burst,
    * so it doesn't sit silently until the tap (up to the card's expiry). Never in a group, never for a
-   * scheduled turn.
+   * scheduled turn. Returns true while the turn is waiting on an approval card in the owner's DM.
    */
-  #heldForCard(t: Turn, profile: SessionProfile, m: ComposedTurn): void {
-    if (t.approvals.size === 0 || t.heldTold || inGroup(profileDef(profile))) return;
-    if (!m.senderIsOwner || m.alert === true || m.scheduled !== undefined) return;
-    t.heldTold = true;
-    void t.out.line(fixedText("heldForCard"));
+  #heldForCard(t: Turn, profile: SessionProfile, m: ComposedTurn): boolean {
+    if (t.approvals.size === 0 || inGroup(profileDef(profile))) return false;
+    if (!m.senderIsOwner || m.alert === true || m.scheduled !== undefined) return false;
+    if (!t.heldTold) {
+      t.heldTold = true;
+      void t.out.line(fixedText("heldForCard"));
+    }
+    return true;
+  }
+
+  /**
+   * Immediate deterministic acknowledgement when a message arrives in a running thread while its session is
+   * busy (long tool call, background task, or working). Owner DM threads say what the session is waiting on
+   * (with duration) and point out that the main DM can answer meanwhile; group threads follow group rules
+   * (`groupEligible`, no internal tool/command details, never mention the owner's main DM).
+   */
+  #busyAck(live: Live, row: SessionRow, t: Turn, m: ComposedTurn, joined: boolean): void {
+    if (m.alert === true || m.scheduled !== undefined || m.sender === "fushid") return;
+    if (t.interrupted !== undefined || !t.out.canSend()) return;
+    const group = inGroup(profileDef(row.profile));
+    const ep = getEpisode(this.#o.db, row.episodeId);
+    if (group) {
+      if (ep?.threadId === undefined && t.out.info.thread === undefined) return;
+      if (!groupEligible(t, m)) return;
+    } else {
+      if (!m.senderIsOwner) return;
+      const isThread =
+        t.out.info.thread !== undefined ||
+        ep?.threadId !== undefined ||
+        ep?.conversation === "thread" ||
+        ep?.origin === "coding" ||
+        ep?.origin === "job" ||
+        row.profile === "coding" ||
+        row.jobId !== undefined;
+      if (!isThread) return;
+    }
+
+    const nowMs = this.#now().getTime();
+    const status = describeBusyStatus(live, t, nowMs, group);
+    // Avoid chatter on quick foreground turns/tool calls: fire immediately when a background task is
+    // running, or once the active foreground tool/turn has run for at least BUSY_ACK_MIN_ELAPSED_MS.
+    if (!status.background && status.elapsedMs < BUSY_ACK_MIN_ELAPSED_MS) return;
+
+    const prevDmAck = t.lastBusyAck;
+    const prevGroupAt = t.lastGroupBusyAckAt;
+    let periodState: { period: number; sent: number; limitedAudited: boolean } | undefined;
+    if (group) {
+      if (t.groupBusyAckedSenders?.has(m.sender)) return;
+      if (prevGroupAt !== undefined && nowMs - prevGroupAt < GROUP_BUSY_ACK_COOLDOWN_MS) return;
+      const period = t.out.messages;
+      if (t.groupBusyAckPeriod?.period !== period) {
+        t.groupBusyAckPeriod = { period, sent: 0, limitedAudited: false };
+      }
+      periodState = t.groupBusyAckPeriod;
+      if (
+        periodState.sent >= GROUP_BUSY_ACK_PER_PERIOD ||
+        (t.groupBusyAckTotal ?? 0) >= GROUP_BUSY_ACK_MAX_PER_TURN
+      ) {
+        if (!periodState.limitedAudited) {
+          periodState.limitedAudited = true;
+          this.#o.audit.write({
+            actor: row.sessionId,
+            kind: "session.busy_ack",
+            decision: "limited",
+            refs: {
+              chatId: row.chatId,
+              episodeId: row.episodeId,
+              phase: status.phase,
+              joined,
+              group,
+            },
+          });
+        }
+        return;
+      }
+      if (!t.groupBusyAckedSenders) t.groupBusyAckedSenders = new Set();
+      t.groupBusyAckedSenders.add(m.sender);
+      t.lastGroupBusyAckAt = nowMs;
+      periodState.sent++;
+      t.groupBusyAckTotal = (t.groupBusyAckTotal ?? 0) + 1;
+    } else {
+      if (
+        prevDmAck !== undefined &&
+        prevDmAck.phase === status.phase &&
+        nowMs - prevDmAck.at < BUSY_ACK_COOLDOWN_MS
+      ) {
+        return;
+      }
+      t.lastBusyAck = { at: nowMs, phase: status.phase };
+    }
+
+    const line = group
+      ? `Still busy — ${status.what}. Your message is queued.`
+      : `This session is busy — ${status.what}. Your message is queued for ${joined ? "its next step" : "when this finishes"}; send it in the main DM if you want an answer right away.`;
+
+    const sendOpts = group
+      ? {
+          ...(m.messageId ? { replyTo: m.messageId, inThread: true as const } : {}),
+          ...(m.sender ? { mention: m.sender } : {}),
+          gap: true as const,
+          ...(!m.senderIsOwner ? { asNonOwner: true as const } : {}),
+        }
+      : m.messageId
+        ? { replyTo: m.messageId, inThread: true as const }
+        : {};
+
+    const finish = (decision: "sent" | "held" | "failed") => {
+      if (decision !== "sent") {
+        if (group) {
+          if (t.lastGroupBusyAckAt === nowMs) {
+            if (prevGroupAt === undefined) delete t.lastGroupBusyAckAt;
+            else t.lastGroupBusyAckAt = prevGroupAt;
+          }
+          t.groupBusyAckedSenders?.delete(m.sender);
+          if (periodState) periodState.sent = Math.max(0, periodState.sent - 1);
+          t.groupBusyAckTotal = Math.max(0, (t.groupBusyAckTotal ?? 1) - 1);
+        } else if (t.lastBusyAck?.at === nowMs) {
+          if (prevDmAck === undefined) delete t.lastBusyAck;
+          else t.lastBusyAck = prevDmAck;
+        }
+      }
+      this.#o.audit.write({
+        actor: row.sessionId,
+        kind: "session.busy_ack",
+        decision,
+        refs: {
+          chatId: row.chatId,
+          episodeId: row.episodeId,
+          phase: status.phase,
+          joined,
+          group,
+        },
+      });
+    };
+
+    void t.out.line(line, sendOpts).then(finish, () => finish("failed"));
   }
 
   start(spec: StartSpec): string {
@@ -2129,20 +2271,50 @@ export class SessionManager implements SessionsForRouter {
 
   /**
    * The note naming the coding sessions open in the owner's DM, for its main conversation's turn: when the
-   * set changed since the session was last told (labels only, as a group's other threads are named).
+   * set changed since the session was last told. Uses only clean, owner-approved brief/worktree titles
+   * (`cleanBriefTitle`) — never refreshed `episodes.label` from a marked session.
    */
   #codingThreadsNote(live: Live, row: SessionRow): string | undefined {
     if (!this.#isMainConversation(row)) return undefined;
-    const open = this.#o.db
+    const db = this.#o.db;
+    const open = db
       .prepare(
-        "SELECT episode_id, label FROM episodes WHERE chat_id = ? AND origin = 'coding' AND status = 'open' ORDER BY created_at",
+        `SELECT e.episode_id, e.label, s.session_id, s.brief_id, s.outside_content
+         FROM episodes e
+         JOIN sessions s ON s.episode_id = e.episode_id
+         WHERE e.chat_id = ? AND e.origin = 'coding' AND e.status = 'open'
+           AND s.status IN ('active', 'idle')
+         ORDER BY e.created_at`,
       )
-      .all(row.chatId) as Array<{ episode_id: string; label: string }>;
+      .all(row.chatId) as Array<{
+      episode_id: string;
+      label: string;
+      session_id: string;
+      brief_id: string | null;
+      outside_content: number;
+    }>;
     const key = open.map((e) => e.episode_id).join(",");
     if (key === (live.codingThreads ?? "")) return undefined;
     live.codingThreads = key;
     if (open.length === 0) return undefined;
-    const labels = open.map((e) => `"${e.label.slice(0, 80)}"`).join("; ");
+    const labels = open
+      .map((e) => {
+        const marked =
+          e.outside_content === 1 ||
+          sessionMarkNow(db, e.session_id) !== undefined ||
+          db
+            .prepare("SELECT 1 FROM sessions WHERE episode_id = ? AND outside_content = 1 LIMIT 1")
+            .get(e.episode_id) !== undefined;
+        const clean = cleanBriefTitle(
+          db,
+          { origin: "coding", label: e.label },
+          { sessionId: e.session_id, briefId: e.brief_id ?? undefined },
+          marked,
+        );
+        if (clean) return `"${clean}"`;
+        return e.brief_id ? `brief ${e.brief_id}` : `coding session ${e.session_id}`;
+      })
+      .join("; ");
     return `coding sessions open in this chat, each in its own thread (labels only): ${labels}. The owner talks to one in its thread; nothing said here is forwarded to it. If a message here is meant for one (an answer to its question, an instruction for it), say in one line that it belongs in that session's thread, and don't act on it for them.`;
   }
 
@@ -2549,7 +2721,7 @@ export class SessionManager implements SessionsForRouter {
             if (entryId) this.#deltas.end(live.sessionId, entryId);
             delete t.assistant;
           } else {
-            t.toolUses.set(part.id, { name: part.name, input: part.input });
+            t.toolUses.set(part.id, { name: part.name, input: part.input, startedAt: this.#now().getTime() });
             const label =
               part.name !== mcpName("reply") && !isBookkeeping(part.name)
                 ? describeToolCall(part.name, part.input)?.label
@@ -2655,10 +2827,23 @@ export class SessionManager implements SessionsForRouter {
     >,
   ): void {
     const t = live.turn;
+    const nowMs = this.#now().getTime();
+    const stepOf = (toolUseId: string | undefined): string | undefined => {
+      if (!toolUseId || !t) return undefined;
+      const use = t.toolUses.get(toolUseId);
+      return use ? describeToolCall(use.name, use.input)?.label : undefined;
+    };
     switch (ev.kind) {
       case "task_started":
-        if (!ev.ambient)
-          live.tasks.set(ev.taskId, { description: ev.description, background: ev.background });
+        if (!ev.ambient) {
+          const step = stepOf(ev.toolUseId);
+          live.tasks.set(ev.taskId, {
+            description: ev.description,
+            background: ev.background,
+            startedAt: nowMs,
+            ...(step ? { step } : {}),
+          });
+        }
         linkBgBashTask(live, ev.taskId, ev.toolUseId, ev.taskType);
         break;
       case "task_updated": {
@@ -2669,7 +2854,13 @@ export class SessionManager implements SessionsForRouter {
         const task = live.tasks.get(ev.taskId);
         if (ev.background === true) {
           if (task) task.background = true;
-          else live.tasks.set(ev.taskId, { description: ev.description ?? "", background: true });
+          else {
+            live.tasks.set(ev.taskId, {
+              description: ev.description ?? "",
+              background: true,
+              startedAt: nowMs,
+            });
+          }
         }
         break;
       }
@@ -2690,7 +2881,7 @@ export class SessionManager implements SessionsForRouter {
         for (const [id, x] of now) {
           const task = live.tasks.get(id);
           if (task) task.background = true;
-          else live.tasks.set(id, { description: x.description, background: true });
+          else live.tasks.set(id, { description: x.description, background: true, startedAt: nowMs });
         }
         break;
       }
@@ -3623,4 +3814,101 @@ function openedKey(net: { allowed: readonly string[]; denied: readonly string[] 
 function repoChecksOf(o: Pick<SessionManagerOptions, "repos" | "reposInvalid">, repoId: string | undefined) {
   const checks = repoId === undefined ? undefined : repoChecksFor(o, repoId);
   return checks !== undefined ? { checks } : {};
+}
+
+/**
+ * Sanitises a background task's description for the owner's DM busy acknowledgement only when the session
+ * is clean and `TurnOut.checkNow` passes (no secrets or alert-card persons).
+ */
+function cleanTaskDetail(live: Live, t: Turn, task: LiveTask): string | undefined {
+  if (task.step) return task.step;
+  if (live.integrity.outside) return undefined;
+  const raw = task.description
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/["<>]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!raw) return undefined;
+  const cut = raw.length > 50 ? `${raw.slice(0, 49)}…` : raw;
+  return t.out.checkNow(cut).ok ? cut : undefined;
+}
+
+/** Deterministic summary of what a busy turn is currently waiting on, plus a wait-kind phase key for cooldown. */
+function describeBusyStatus(
+  live: Live,
+  t: Turn,
+  nowMs: number,
+  group: boolean,
+): { phase: "bg" | "tool" | "work"; what: string; elapsedMs: number; background: boolean } {
+  const bg = [...live.tasks.values()].filter((x) => x.background);
+  if (bg.length > 0 || t.held !== undefined) {
+    const started = bg.length > 0 ? Math.min(...bg.map((x) => x.startedAt)) : (t.heldAt ?? t.since);
+    const elapsedMs = Math.max(0, nowMs - started);
+    const elapsed = formatDuration(elapsedMs);
+    if (bg.length > 1) {
+      return {
+        phase: "bg",
+        elapsedMs,
+        background: true,
+        what: group
+          ? `waiting on ${bg.length} background tasks (running for ${elapsed})`
+          : `waiting on ${bg.length} background tasks (longest running for ${elapsed})`,
+      };
+    }
+    const only = bg.length === 1 ? bg[0] : undefined;
+    const detail = !group && only ? cleanTaskDetail(live, t, only) : undefined;
+    return {
+      phase: "bg",
+      elapsedMs,
+      background: true,
+      what: detail
+        ? `waiting on a background task (${detail}, running for ${elapsed})`
+        : `waiting on a background task (running for ${elapsed})`,
+    };
+  }
+
+  let activeTool: { name: string; input: unknown; startedAt?: number } | undefined;
+  for (const [id, use] of t.toolUses) {
+    if (t.results?.has(id)) continue;
+    if (use.name === mcpName("reply") || isBookkeeping(use.name)) continue;
+    activeTool = use;
+  }
+  if (activeTool) {
+    const elapsedMs = Math.max(0, nowMs - (activeTool.startedAt ?? t.since));
+    const elapsed = formatDuration(elapsedMs);
+    if (group) {
+      return {
+        phase: "tool",
+        elapsedMs,
+        background: false,
+        what: `working on the current step (${elapsed} so far)`,
+      };
+    }
+    const label = describeToolCall(activeTool.name, activeTool.input)?.label;
+    return {
+      phase: "tool",
+      elapsedMs,
+      background: false,
+      what: label ? `running ${label} (${elapsed} so far)` : `running a tool call (${elapsed} so far)`,
+    };
+  }
+
+  const elapsedMs = Math.max(0, nowMs - t.since);
+  const elapsed = formatDuration(elapsedMs);
+  if (group) {
+    return {
+      phase: "work",
+      elapsedMs,
+      background: false,
+      what: `working on the previous request (${elapsed} so far)`,
+    };
+  }
+  return {
+    phase: "work",
+    elapsedMs,
+    background: false,
+    what: t.lastStep
+      ? `still working (${t.lastStep}, ${elapsed} into this turn)`
+      : `still working (${elapsed} into this turn)`,
+  };
 }

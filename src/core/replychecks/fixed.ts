@@ -43,6 +43,15 @@ export const FIXED_LINES = {
    * tap; said once per held burst.
    */
   heldForCard: "Waiting on the card above. I'll get to this after you tap it.",
+  /** A message arrived in a group thread whose session the owner stopped (never silently restarted or sent to DM). */
+  stoppedGroupThread: "This thread's session is stopped. Ask the owner to resume it, or start a new thread.",
+  /** Pointer line in a stopped owner DM thread whose message was handed over to the main DM. */
+  handedStoppedToMainDm: "This session is stopped. Handed your message to the main DM.",
+  /** Pointer line in an ended owner DM coding thread whose message was handed over to the main DM. */
+  handedEndedToMainDm: "This session has ended. Handed your message to the main DM.",
+  /** Notice in a stopped owner DM thread when the main DM session is also stopped (neither is restarted). */
+  bothThreadsStopped:
+    "Both this thread's session and the main DM are stopped. Run /fushi start to resume one.",
   /** A turn stopped at its time limit. */
   timeLimit: "Stopped: time limit.",
   /** What the asker reads once when background work outlives `sessions.backgroundLimitMinutes`. */

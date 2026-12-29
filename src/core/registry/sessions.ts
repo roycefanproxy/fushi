@@ -393,6 +393,14 @@ export function openSessionOfEpisode(db: Db, episodeId: string): SessionRow | un
   return r ? fromRow(r) : undefined;
 }
 
+/** The episode's latest session of any status (closed included), newest first. */
+export function latestSessionOfEpisode(db: Db, episodeId: string): SessionRow | undefined {
+  const r = db
+    .prepare("SELECT * FROM sessions WHERE episode_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1")
+    .get(episodeId) as Row | undefined;
+  return r ? fromRow(r) : undefined;
+}
+
 export interface SessionPatch {
   sdkSessionId?: string;
   status?: SessionStatus;

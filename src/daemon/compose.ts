@@ -2701,7 +2701,12 @@ function sessionsAndRouting(
       // Asks, "Closed: …" and the 👀 acks: fushid's own rows, through the membership check.
       send: async (chatId, message, opts) => {
         const r = await outbox.send(
-          { kind: "chat", chatId, ...(opts.replyTo ? { replyTo: opts.replyTo } : {}) },
+          {
+            kind: "chat",
+            chatId,
+            ...(opts.replyTo ? { replyTo: opts.replyTo } : {}),
+            ...(opts.inThread ? { inThread: true } : {}),
+          },
           message,
           { origin: "fushid" },
         );

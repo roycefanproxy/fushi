@@ -5,7 +5,9 @@
 // and `keep_ref` names the ref in FUSHI's clone that holds its base. Migration 18 (setup, coordinator §2.9):
 // `setup_status` is where the repo's setup steps stand, and `setup_note` (JSON, fushid's own) the run's
 // progress and what a card waits on. A row stays `creating` until setup succeeds or the owner starts it anyway.
+import { briefMark } from "./carried.ts";
 import type { Db } from "./db.ts";
+import { sessionMarkNow } from "./sessions.ts";
 
 export type WorktreeState = "queued" | "creating" | "active" | "paused" | "removed" | "kept" | "failed";
 export type MrState = "opened" | "merged" | "closed";
@@ -303,4 +305,56 @@ export function cleanCommitsOfWorktree(db: Db, worktreeId: string): Set<string> 
   } catch {
     return new Set();
   }
+}
+
+/**
+ * A safe, single-line title for a thread/coding session note shown in the owner's main DM. Never reads text
+ * a marked session itself wrote (`session.label`, `rollingSummary`, `ep.summary`, or `ep.label` — which
+ * `EpisodeRefresher` can overwrite from a session's last reply). For coding sessions, reads immutable
+ * owner-approved brief/worktree fields only when the brief itself was drafted clean.
+ */
+export function cleanBriefTitle(
+  db: Db,
+  ep: { origin: string; label: string },
+  session: { sessionId: string; briefId?: string | undefined } | undefined,
+  marked: boolean,
+): string | undefined {
+  const cleanLine = (raw: string | undefined): string | undefined => {
+    if (!raw) return undefined;
+    const s = raw
+      .replace(/^Coding:\s*/i, "")
+      .replace(/[\r\n\t]+/g, " ")
+      .replace(/["<>]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!s) return undefined;
+    return s.length > 60 ? `${s.slice(0, 59)}…` : s;
+  };
+
+  if (ep.origin === "coding" && session) {
+    const wt = worktreeOfSession(db, session.sessionId);
+    const briefId = session.briefId ?? wt?.briefId;
+    const wtMarked = wt ? briefMark(db, wt.approvalId) !== undefined : false;
+    if (briefId) {
+      const brief = db
+        .prepare("SELECT scope, drafted_by_session_id FROM briefs WHERE brief_id = ?")
+        .get(briefId) as { scope: string; drafted_by_session_id: string | null } | undefined;
+      const drafter = brief?.drafted_by_session_id ?? null;
+      const drafterMarked = drafter !== null && sessionMarkNow(db, drafter) !== undefined;
+      const traceable = wt !== undefined || drafter !== null;
+      if (!wtMarked && !drafterMarked && (!marked || traceable)) {
+        const fromWt = cleanLine(wt?.subject);
+        if (fromWt) return fromWt;
+        const fromBrief = cleanLine(brief?.scope);
+        if (fromBrief) return fromBrief;
+      }
+      return undefined;
+    }
+    if (wt && !wtMarked) {
+      const fromWt = cleanLine(wt.subject);
+      if (fromWt) return fromWt;
+    }
+  }
+  if (marked) return undefined;
+  return cleanLine(ep.label);
 }
